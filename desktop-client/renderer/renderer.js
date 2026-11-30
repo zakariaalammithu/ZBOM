@@ -23,6 +23,9 @@ const state = {
   supportSelectedId: "",
   supportInbox: null,
   supportSuggestion: "",
+  supportPendingFiles: [],
+  supportReplyPendingFiles: [],
+  supportAttachmentUrls: {},
   reviewsData: null,
   reviewsSelectedStars: 0,
   profileImageDataUrl: "",
@@ -70,6 +73,11 @@ const state = {
   moduleAccess: {},
   moduleAccessRules: null,
   moduleAccessAudit: [],
+  lockedModules: [],
+  moduleGrants: null,
+  moduleGrantsLoaded: false,
+  hasSavedLogin: false,
+  tempPasswordValue: "",
 };
 
 // Module Access Control (Admin): the files/modules the Main Admin can
@@ -452,6 +460,181 @@ function hideNetworkOverlay() {
 // user writes a problem, bug report, suggestion or feature request; the
 // Main Admin answers from the Support Messages inbox. Guests chat as
 // "Guest" from this computer.
+// ---------------------------------------------------------------------------
+// Professional Calculator (header button): a floating ERP-style panel.
+// It never changes the current module or page. Keyboard works while it is
+// open. Evaluation is a small tokenizer with correct precedence — no eval().
+// ---------------------------------------------------------------------------
+const calc = { expr: "", fresh: true, error: false };
+function calcSetDisplay(value) {
+  const el = $("#calculatorDisplay");
+  if (el) el.textContent = value;
+}
+function calcFormatResult(value) {
+  if (!Number.isFinite(value)) return "Error";
+  const rounded = Math.round(value * 1e10) / 1e10;
+  let text = String(rounded);
+  if (text.length > 15) text = Number(rounded).toPrecision(12).replace(/\.?0+$/, "");
+  return text;
+}
+function calcEvaluate(expr) {
+  // Tokens: numbers (with at most one ".") and + - × ÷ operators. % is a
+  // postfix operator: the number before it is divided by 100.
+  const tokens = [];
+  let current = "";
+  const flush = () => {
+    if (current !== "" && current !== "-") tokens.push(parseFloat(current));
+    current = "";
+  };
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    if (/[0-9.]/.test(ch)) {
+      current += ch;
+    } else if (ch === "%") {
+      flush();
+      if (tokens.length && typeof tokens[tokens.length - 1] === "number") tokens[tokens.length - 1] /= 100;
+      else return NaN;
+    } else if ("+-×÷".includes(ch)) {
+      // A leading minus (or a minus after an operator) starts a negative number.
+      if (ch === "-" && current === "" && (tokens.length === 0 || typeof tokens[tokens.length - 1] === "string")) {
+        current = "-";
+      } else {
+        flush();
+        tokens.push(ch);
+      }
+    } else {
+      return NaN;
+    }
+  }
+  flush();
+  if (!tokens.length) return NaN;
+  if (typeof tokens[tokens.length - 1] === "string") return NaN;
+  // First pass: × and ÷.
+  const first = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === "×" || token === "÷") {
+      const left = first.pop();
+      const right = tokens[i + 1];
+      if (typeof left !== "number" || typeof right !== "number") return NaN;
+      if (token === "÷" && right === 0) return NaN;
+      first.push(token === "×" ? left * right : left / right);
+      i += 1;
+    } else {
+      first.push(token);
+    }
+  }
+  // Second pass: + and -.
+  let result = first[0];
+  for (let i = 1; i < first.length; i += 2) {
+    const op = first[i];
+    const right = first[i + 1];
+    if (typeof right !== "number") return NaN;
+    if (op === "+") result += right;
+    else if (op === "-") result -= right;
+    else return NaN;
+  }
+  return result;
+}
+function calcCurrentNumber() {
+  const parts = calc.expr.split(/[+×÷-]/);
+  return parts[parts.length - 1] || "";
+}
+function calcInput(key) {
+  const panel = $("#calculatorPanel");
+  if (!panel) return;
+  if (calc.error && key !== "C" && key !== "⌫") {
+    calc.expr = "";
+    calc.error = false;
+  }
+  if (key === "C") {
+    calc.expr = "";
+    calc.fresh = true;
+    calc.error = false;
+    calcSetDisplay("0");
+    return;
+  }
+  if (key === "⌫") {
+    calc.expr = calc.expr.slice(0, -1);
+    calc.fresh = false;
+    calcSetDisplay(calc.expr === "" ? "0" : calc.expr);
+    return;
+  }
+  if (key === "=") {
+    if (calc.expr === "") return;
+    const value = calcEvaluate(calc.expr);
+    if (Number.isNaN(value)) {
+      calc.error = true;
+      calcSetDisplay("Error");
+      calc.expr = "";
+    } else {
+      const text = calcFormatResult(value);
+      calc.expr = text;
+      calc.fresh = true;
+      calcSetDisplay(text);
+    }
+    return;
+  }
+  if (key === "%") {
+    if (calc.expr === "" || /[+×÷-]$/.test(calc.expr)) return;
+    calc.expr += "%";
+    calc.fresh = false;
+    calcSetDisplay(calc.expr);
+    return;
+  }
+  if ("+-×÷".includes(key)) {
+    if (calc.expr === "") {
+      if (key === "-") { calc.expr = "-"; calcSetDisplay("-"); }
+      return;
+    }
+    if (/[+×÷-]$/.test(calc.expr)) {
+      calc.expr = calc.expr.slice(0, -1) + key;
+    } else {
+      calc.expr += key;
+    }
+    calc.fresh = false;
+    calcSetDisplay(calc.expr);
+    return;
+  }
+  // Digits and decimal point.
+  if (key === ".") {
+    if (calcCurrentNumber().includes(".")) return;
+    if (calc.fresh) {
+      calc.expr = "0.";
+      calc.fresh = false;
+    } else if (calc.expr === "" || /[+×÷-]$/.test(calc.expr)) {
+      calc.expr += "0.";
+    } else {
+      calc.expr += ".";
+    }
+    calcSetDisplay(calc.expr);
+    return;
+  }
+  if (calc.fresh) {
+    calc.expr = key;
+    calc.fresh = false;
+  } else {
+    calc.expr += key;
+  }
+  calcSetDisplay(calc.expr);
+}
+function toggleCalculator() {
+  const panel = $("#calculatorPanel");
+  if (!panel) return;
+  const willOpen = panel.classList.contains("hidden");
+  panel.classList.toggle("hidden", !willOpen);
+  if (willOpen) {
+    if (calc.expr === "" && !calc.error) calcSetDisplay("0");
+    $("#calculatorBtn")?.classList.add("active");
+  } else {
+    $("#calculatorBtn")?.classList.remove("active");
+  }
+}
+function closeCalculator() {
+  $("#calculatorPanel")?.classList.add("hidden");
+  $("#calculatorBtn")?.classList.remove("active");
+}
+
 function toggleSupportPanel() {
   const panel = $("#supportPanel");
   if (!panel) return;
@@ -471,25 +654,143 @@ async function loadSupportConversation() {
   } catch {}
 }
 
+function supportFormatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+function supportInitials(name) {
+  const parts = String(name || "?").trim().split(/\s+/).filter(Boolean);
+  const first = (parts[0] || "?")[0] || "?";
+  const second = parts.length > 1 ? (parts[parts.length - 1][0] || "") : "";
+  return (first + second).toUpperCase();
+}
+function supportTimeShort(at) {
+  const d = new Date(at);
+  if (isNaN(d.getTime())) return "";
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return d.toLocaleDateString([], { day: "2-digit", month: "short" });
+}
+function supportIsImage(attachment) {
+  return String(attachment?.mime || "").startsWith("image/") || /\.(png|jpe?g|gif|bmp|webp)$/i.test(attachment?.name || "");
+}
+function supportAttachmentsHtml(message, conversationId) {
+  const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+  if (!attachments.length) return "";
+  return `<div class="support-attachments">` + attachments.map((a) => {
+    const key = `${conversationId}|${a.id}`;
+    if (supportIsImage(a)) {
+      const cached = state.supportAttachmentUrls[key];
+      if (cached) {
+        return `<button type="button" class="support-attachment-image-btn" data-support-open-file="${escapeHtml(key)}" title="${escapeHtml(a.name || "")} — click to open"><img class="support-attachment-image" src="${cached}" alt="${escapeHtml(a.name || "")}"></button>`;
+      }
+      return `<button type="button" class="support-attachment-loading" data-support-attachment="${escapeHtml(key)}">📷 ${escapeHtml(a.name || "")} · ${supportFormatBytes(a.size)}</button>`;
+    }
+    const icon = /\.(xlsx?|csv)$/i.test(a.name || "") ? "📊" : /\.pdf$/i.test(a.name || "") ? "📄" : /\.(docx?|txt)$/i.test(a.name || "") ? "📝" : "📎";
+    return `<button type="button" class="support-attachment-file" data-support-open-file="${escapeHtml(key)}"><span class="support-attachment-icon">${icon}</span><span class="support-attachment-name">${escapeHtml(a.name || "")}</span><span class="support-attachment-size">${supportFormatBytes(a.size)}</span><span class="support-attachment-open">Open</span></button>`;
+  }).join("") + `</div>`;
+}
+async function loadSupportAttachmentImages(scope) {
+  const root = scope || document;
+  const placeholders = [...root.querySelectorAll("[data-support-attachment]")];
+  for (const el of placeholders) {
+    const key = el.dataset.supportAttachment || "";
+    const [conversationId, attachmentId] = key.split("|");
+    if (!conversationId || !attachmentId || state.supportAttachmentUrls[key]) continue;
+    try {
+      const result = await window.erp.getSupportAttachment({ conversationId, attachmentId });
+      if (result && result.ok && result.dataUrl) {
+        state.supportAttachmentUrls[key] = result.dataUrl;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "support-attachment-image-btn";
+        btn.dataset.supportOpenFile = key;
+        btn.title = "Click to open";
+        const img = document.createElement("img");
+        img.className = "support-attachment-image";
+        img.src = result.dataUrl;
+        img.alt = "";
+        btn.appendChild(img);
+        el.replaceWith(btn);
+      } else {
+        el.textContent = "📷 Attachment unavailable";
+      }
+    } catch {
+      el.textContent = "📷 Attachment unavailable";
+    }
+  }
+}
+async function openSupportAttachment(key) {
+  const [conversationId, attachmentId] = String(key || "").split("|");
+  if (!conversationId || !attachmentId) return;
+  try {
+    const result = await window.erp.openSupportAttachment({ conversationId, attachmentId });
+    if (!result || !result.ok) showNotice(result?.message || "The attachment could not be opened.", "warning");
+  } catch (error) {
+    showNotice(`The attachment could not be opened: ${error.message}`, "warning");
+  }
+}
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  return btoa(binary);
+}
+async function supportFilesFromInput(input, target, renderChips) {
+  const files = [...(input.files || [])];
+  input.value = "";
+  for (const file of files) {
+    if (state[target].length >= 5) { showNotice("Attach up to 5 files per message.", "warning"); break; }
+    if (file.size > 10 * 1024 * 1024) { showNotice(`"${file.name}" is larger than 10 MB.`, "warning"); continue; }
+    const buffer = await file.arrayBuffer();
+    state[target].push({ name: file.name, size: file.size, mime: file.type || "", data: arrayBufferToBase64(buffer) });
+  }
+  renderChips();
+}
+function renderSupportFileChips() {
+  const wrap = $("#supportFileChips");
+  if (!wrap) return;
+  wrap.innerHTML = state.supportPendingFiles.map((f, i) =>
+    `<span class="support-file-chip">${escapeHtml(f.name)} · ${supportFormatBytes(f.size)}<button type="button" data-support-remove-file="${i}" title="Remove">×</button></span>`).join("");
+  wrap.classList.toggle("hidden", !state.supportPendingFiles.length);
+}
+function renderSupportReplyFileChips() {
+  const wrap = $("#supportReplyFileChips");
+  if (!wrap) return;
+  wrap.innerHTML = state.supportReplyPendingFiles.map((f, i) =>
+    `<span class="support-file-chip">${escapeHtml(f.name)} · ${supportFormatBytes(f.size)}<button type="button" data-support-remove-reply-file="${i}" title="Remove">×</button></span>`).join("");
+  wrap.classList.toggle("hidden", !state.supportReplyPendingFiles.length);
+}
+
 function renderSupportConversation() {
   const list = $("#supportMessages");
   const statusEl = $("#supportStatus");
   const conv = state.supportConversation;
+  const statusLabel = { new: "New", pending: "Pending", in_progress: "In Progress", resolved: "Resolved" };
   if (statusEl) {
-    statusEl.textContent = conv
-      ? `Status: ${({ new: "New", pending: "Pending", in_progress: "In Progress", resolved: "Resolved" })[conv.status] || conv.status}`
-      : "No conversation yet — write your first message below.";
+    statusEl.textContent = conv ? (statusLabel[conv.status] || conv.status) : "No conversation yet";
+    statusEl.className = `support-status-pill${conv ? ` ${conv.status}` : ""}`;
   }
   if (!list) return;
   if (!conv || !conv.messages.length) {
-    list.innerHTML = `<div class="support-empty">Describe your problem, bug report, suggestion or new feature request. Support will reply here.</div>`;
+    list.innerHTML = `<div class="support-empty"><div class="support-empty-icon">💬</div><b>How can we help?</b><p>Describe your problem, bug report, suggestion or new feature request — attach a screenshot or file if it helps. Support will reply here.</p></div>`;
     return;
   }
   list.innerHTML = conv.messages.map((m) => {
     const mine = m.from === "user";
-    return `<div class="support-message ${mine ? "mine" : "theirs"}"><div class="support-message-body">${escapeHtml(m.text || "")}</div><small>${escapeHtml(m.authorName || "")} · ${formatDate(m.at)}</small></div>`;
+    const avatar = mine
+      ? `<span class="support-avatar user">${escapeHtml(supportInitials(m.authorName || "You"))}</span>`
+      : `<span class="support-avatar admin">ZB</span>`;
+    return `<div class="support-message-row ${mine ? "mine" : "theirs"}">${avatar}<div class="support-message ${mine ? "mine" : "theirs"}">${m.text ? `<div class="support-message-body">${escapeHtml(m.text)}</div>` : ""}${supportAttachmentsHtml(m, conv.id)}<small>${escapeHtml(mine ? "You" : (m.authorName || "Support"))} · ${formatDate(m.at)}</small></div></div>`;
   }).join("");
   list.scrollTop = list.scrollHeight;
+  loadSupportAttachmentImages(list);
 }
 
 function renderSupportBadge() {
@@ -518,13 +819,16 @@ async function sendSupportMessage() {
   const input = $("#supportInput");
   const category = $("#supportCategory")?.value || "Problem";
   const text = (input?.value || "").trim();
-  if (!text) { showNotice("Write a message first.", "warning"); return; }
+  const attachments = state.supportPendingFiles.slice();
+  if (!text && !attachments.length) { showNotice("Write a message or attach a file first.", "warning"); return; }
   const btn = $("#supportSendBtn");
   if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
   try {
-    const result = await window.erp.sendSupportMessage({ text, category, module: state.view || "" });
+    const result = await window.erp.sendSupportMessage({ text, category, module: state.view || "", attachments });
     if (!result || !result.ok) { showNotice(result?.message || "The message could not be sent.", "warning"); return; }
     if (input) input.value = "";
+    state.supportPendingFiles = [];
+    renderSupportFileChips();
     state.supportConversation = result.conversation || state.supportConversation;
     renderSupportConversation();
     showNotice(result.message || "Your message was sent to Support.", "success");
@@ -562,25 +866,42 @@ function renderSupportInbox() {
       if (!search) return true;
       return `${c.userName} ${c.userId} ${c.category} ${c.module} ${c.lastMessage}`.toLowerCase().includes(search);
     });
-    list.innerHTML = filtered.length ? filtered.map((c) =>
-      `<div class="support-inbox-row ${c.id === state.supportSelectedId ? "selected" : ""}" data-support-open="${escapeHtml(c.id)}">`
-      + `<div><b>${escapeHtml(c.userName || "")}</b> <small>(${escapeHtml(c.userId || "")})</small>${c.unreadAdmin ? ` <span class="support-unread-count">${c.unreadAdmin} new</span>` : ""}<br>`
-      + `<small>${escapeHtml(c.category || "")} · ${escapeHtml(c.module || "")} · ${formatDate(c.updatedAt)}</small><br>`
-      + `<small>${escapeHtml(c.lastMessage || "")}</small></div>`
-      + `<span class="support-status-chip ${c.status}">${c.status.replace("_", " ")}</span></div>`).join("")
+    list.innerHTML = filtered.length ? filtered.map((c) => {
+      let preview = c.lastMessage || "";
+      if (c.lastMessageHasAttachments) {
+        preview = preview ? `${preview} 📎` : (c.lastMessageAttachmentCount > 1 ? `📎 ${c.lastMessageAttachmentCount} files` : "📎 File attached");
+      }
+      if (!preview) preview = "No messages yet";
+      const who = c.lastMessageFrom === "admin" ? "You: " : "";
+      return `<div class="support-inbox-row ${c.id === state.supportSelectedId ? "selected" : ""} ${c.unreadAdmin ? "unread" : ""}" data-support-open="${escapeHtml(c.id)}">`
+        + `<span class="support-avatar">${escapeHtml(supportInitials(c.userName || "?"))}</span>`
+        + `<div class="support-inbox-row-main"><div class="support-inbox-row-top"><b>${escapeHtml(c.userName || "")}</b><small>${escapeHtml(supportTimeShort(c.lastMessageAt || c.updatedAt))}</small></div>`
+        + `<div class="support-inbox-row-preview"><span>${escapeHtml(who + preview)}</span>${c.unreadAdmin ? `<span class="support-unread-count">${c.unreadAdmin}</span>` : ""}</div>`
+        + `<div class="support-inbox-row-meta"><small>${escapeHtml(c.userId || "")} · ${escapeHtml(c.category || "")}${c.module ? ` · ${escapeHtml(c.module)}` : ""}</small><span class="support-status-chip ${c.status}">${c.status.replace("_", " ")}</span></div></div></div>`;
+    }).join("")
       : `<p class="module-access-note">No support messages yet.</p>`;
   }
   const detail = $("#supportInboxDetail");
   if (detail) {
     const sel = data.selected;
     if (!sel) {
-      detail.innerHTML = `<p class="module-access-note">Select a conversation to read it and reply.</p>`;
+      detail.innerHTML = `<div class="support-thread-empty"><div class="support-empty-icon">💬</div><b>Select a conversation</b><p>Choose a user on the left to read their messages and reply — just like WhatsApp.</p></div>`;
     } else {
-      detail.innerHTML = `<div class="support-inbox-messages">` + sel.messages.map((m) =>
-        `<div class="support-message ${m.from === "admin" ? "mine" : "theirs"}"><div class="support-message-body">${escapeHtml(m.text || "")}</div><small>${escapeHtml(m.authorName || "")} · ${formatDate(m.at)}</small></div>`).join("") + `</div>`
+      detail.innerHTML = `<div class="support-thread-head"><span class="support-avatar">${escapeHtml(supportInitials(sel.userName || "?"))}</span><div class="support-thread-head-main"><b>${escapeHtml(sel.userName || "")}</b><small>${escapeHtml(sel.userId || "")} · ${escapeHtml(sel.category || "")}${sel.module ? ` · ${escapeHtml(sel.module)}` : ""} · since ${formatDate(sel.createdAt)}</small></div><span class="support-status-chip ${sel.status}">${sel.status.replace("_", " ")}</span></div>`
+        + `<div class="support-inbox-messages">` + sel.messages.map((m) => {
+          const mine = m.from === "admin";
+          const avatar = mine
+            ? `<span class="support-avatar admin">ZB</span>`
+            : `<span class="support-avatar">${escapeHtml(supportInitials(m.authorName || "?"))}</span>`;
+          return `<div class="support-message-row ${mine ? "mine" : "theirs"}">${avatar}<div class="support-message ${mine ? "mine" : "theirs"}">${m.text ? `<div class="support-message-body">${escapeHtml(m.text)}</div>` : ""}${supportAttachmentsHtml(m, sel.id)}<small>${escapeHtml(mine ? "You" : (m.authorName || ""))} · ${formatDate(m.at)}</small></div></div>`;
+        }).join("") + `</div>`
         + `<div class="support-suggestion" id="supportSuggestionBox"><p class="module-access-note">Loading a suggested reply…</p></div>`
-        + `<div class="support-reply-row"><textarea id="supportReplyInput" placeholder="Write your reply…" rows="3"></textarea></div>`
-        + `<div class="support-reply-actions"><select id="supportStatusSelect">${["new", "pending", "in_progress", "resolved"].map((s) => `<option value="${s}" ${sel.status === s ? "selected" : ""}>${s.replace("_", " ")}</option>`).join("")}</select><button class="secondary" id="supportStatusBtn">Set Status</button><button class="primary" id="supportReplyBtn">Send Reply</button></div>`;
+        + `<div class="support-reply-composer"><div class="support-reply-chips hidden" id="supportReplyFileChips"></div><div class="support-reply-row"><button type="button" class="support-attach-btn" id="supportReplyAttachBtn" title="Attach a file or image">📎</button><input type="file" id="supportReplyFileInput" class="hidden" multiple><textarea id="supportReplyInput" placeholder="Write your reply…" rows="2"></textarea><button class="primary" id="supportReplyBtn">Send</button></div>`
+        + `<div class="support-reply-actions"><label>Status <select id="supportStatusSelect">${["new", "pending", "in_progress", "resolved"].map((s) => `<option value="${s}" ${sel.status === s ? "selected" : ""}>${s.replace("_", " ")}</option>`).join("")}</select></label><button class="secondary" id="supportStatusBtn">Set Status</button></div></div>`;
+      const messagesEl = detail.querySelector(".support-inbox-messages");
+      if (messagesEl) { messagesEl.scrollTop = messagesEl.scrollHeight; loadSupportAttachmentImages(detail); }
+      renderSupportReplyFileChips();
+      $("#supportReplyFileInput")?.addEventListener("change", (event) => supportFilesFromInput(event.target, "supportReplyPendingFiles", renderSupportReplyFileChips));
       loadSupportSuggestion(sel.id);
     }
   }
@@ -610,14 +931,16 @@ async function loadSupportSuggestion(conversationId) {
 async function replySupportMessage() {
   const conversationId = state.supportSelectedId || "";
   const text = ($("#supportReplyInput")?.value || "").trim();
+  const attachments = state.supportReplyPendingFiles.slice();
   if (!conversationId) { showNotice("Select a conversation first.", "warning"); return; }
-  if (!text) { showNotice("Write a reply first.", "warning"); return; }
+  if (!text && !attachments.length) { showNotice("Write a reply or attach a file first.", "warning"); return; }
   const btn = $("#supportReplyBtn");
   if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
   try {
-    const result = await window.erp.replySupportMessage({ conversationId, text });
+    const result = await window.erp.replySupportMessage({ conversationId, text, attachments });
     if (!result || !result.ok) { showNotice(result?.message || "The reply could not be sent.", "warning"); return; }
     showNotice(result.message || "Your reply was sent.", "success");
+    state.supportReplyPendingFiles = [];
     supportInboxLoaded = false;
     await loadSupportInboxPanel(true);
   } catch (error) {
@@ -4216,7 +4539,7 @@ function setMaterialMenuExpanded(expanded) {
   parent.setAttribute("aria-expanded", String(expanded));
 }
 
-function changeView(view) {
+function changeView(view, opts = {}) {
   if (!view) return;
   try {
     if (RESTRICTED_MODULES.has(view) && !canAccessRestrictedModule()) {
@@ -4225,7 +4548,13 @@ function changeView(view) {
     }
     if (state.moduleAccess && state.moduleAccess[view] === false) {
       const label = (MODULE_ACCESS_MODULES.find((m) => m.id === view) || {}).label || view;
-      showNotice(`Access to ${label} is disabled by the Admin.`, "warning");
+      if (!opts.silent) {
+        if ((state.lockedModules || []).includes(view)) {
+          showNotice(`Access to ${label} is locked. Please ask the Main Admin for access.`, "warning");
+        } else {
+          showNotice(`Access to ${label} is disabled by the Admin.`, "warning");
+        }
+      }
       return;
     }
     const previousView = state.view;
@@ -4959,21 +5288,39 @@ function renderAccess() {
   $$('[data-view="department"]').forEach((button) => button.classList.toggle("hidden", !allowedFiles.includes("department")));
   // Module Access Control (Admin): hide nav entries for disabled modules,
   // and hide a whole section group when every module inside it is disabled.
+  // Restricted modules (Fabric Material Code, Dia Wise Summary) are never
+  // hidden: without a grant they stay visible with a Locked badge.
   const moduleAccess = state.moduleAccess || {};
+  const lockedModules = new Set(state.lockedModules || []);
   $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
-    if (moduleAccess[button.dataset.view] === false) button.classList.add("hidden");
+    const view = button.dataset.view;
+    if (moduleAccess[view] === false && lockedModules.has(view)) {
+      button.classList.remove("hidden");
+      button.classList.add("nav-locked");
+      if (!button.querySelector(".nav-lock")) {
+        const badge = document.createElement("em");
+        badge.className = "nav-lock";
+        badge.textContent = "🔒 Locked";
+        button.appendChild(badge);
+      }
+    } else {
+      button.classList.remove("nav-locked");
+      button.querySelector(".nav-lock")?.remove();
+      if (moduleAccess[view] === false) button.classList.add("hidden");
+    }
   });
   const materialViews = ["materials", "codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload"];
   const summaryViews = ["summary", "diaWiseSummary", "productionCalculation", "fleeceCalculation"];
-  if (materialViews.every((id) => moduleAccess[id] === false)) {
+  if (materialViews.every((id) => moduleAccess[id] === false) && !materialViews.some((id) => lockedModules.has(id))) {
     $("#materialModuleToggle")?.classList.add("hidden");
     $("#materialSubmodules")?.classList.add("hidden");
   }
-  if (summaryViews.every((id) => moduleAccess[id] === false)) {
+  if (summaryViews.every((id) => moduleAccess[id] === false) && !summaryViews.some((id) => lockedModules.has(id))) {
     $("#primarySummaryNav")?.classList.add("hidden");
     $("#summarySubmodules")?.classList.add("hidden");
   }
   if (isMainAdmin) loadModuleAccessPanel();
+  if (isMainAdmin) loadModuleGrantsPanel();
   if (isMainAdmin) loadUserActivityPanel();
   if (isMainAdmin) loadValidityPanel();
   if (isMainAdmin) loadSupportInboxPanel();
@@ -5115,7 +5462,123 @@ function renderModuleAccessAudit() {
       entry.byName ? `${entry.byName} (${entry.by || ""})` : (entry.by || "—"),
       entry.moduleLabel || entry.module || "—",
       entry.scope === "department" ? `Department: ${entry.scopeId || ""}` : `User: ${entry.scopeId || ""}`,
-      entry.action === "disabled" ? "Disabled" : "Enabled",
+      entry.action === "disabled" ? "Disabled" : entry.action === "granted" ? "Granted" : entry.action === "revoked" ? "Revoked" : "Enabled",
+    ].forEach((text) => {
+      const td = document.createElement("td");
+      td.textContent = text;
+      tr.appendChild(td);
+    });
+    return tr;
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Restricted Module Access (Admin only): Fabric Material Code and Dia Wise
+// Summary are locked for everyone by default. The Main Admin grants one
+// user access to one module at a time; the two grants are independent.
+// ---------------------------------------------------------------------------
+const GRANT_MODULES = [
+  { id: "materials", label: "Fabric Material Code" },
+  { id: "diaWiseSummary", label: "Dia Wise Summary" },
+];
+let moduleGrantsPanelLoaded = false;
+async function loadModuleGrantsPanel(force = false) {
+  if (!force && moduleGrantsPanelLoaded) return;
+  if (typeof window.erp?.getModuleGrants !== "function") return;
+  try {
+    const result = await window.erp.getModuleGrants();
+    if (!result || !result.ok) return;
+    state.moduleGrants = result.grants || null;
+    if (Array.isArray(result.audit)) state.moduleAccessAudit = result.audit;
+    moduleGrantsPanelLoaded = true;
+    renderModuleGrantsPanel();
+  } catch (e) {}
+}
+function renderModuleGrantsPanel() {
+  const panel = $("#moduleGrantsPanel");
+  if (!panel || state.access.role !== "main_admin") return;
+  const userSelect = $("#moduleGrantsUser");
+  if (userSelect) {
+    const users = (state.access.subAdmins || []).filter((u) => u.employeeId);
+    const current = userSelect.value;
+    userSelect.replaceChildren(...users.map((u) => {
+      const opt = document.createElement("option");
+      opt.value = u.employeeId;
+      opt.textContent = `${u.fullName || u.employeeId} (${u.employeeId})`;
+      return opt;
+    }));
+    if (current && users.some((u) => u.employeeId === current)) userSelect.value = current;
+  }
+  renderModuleGrantsList();
+  renderModuleGrantsAudit();
+}
+function renderModuleGrantsList() {
+  const list = $("#moduleGrantsList");
+  if (!list) return;
+  const employeeId = ($("#moduleGrantsUser")?.value || "").trim().toLowerCase();
+  const grants = state.moduleGrants;
+  if (!grants) {
+    list.replaceChildren(Object.assign(document.createElement("p"), { textContent: "Loading grants…" }));
+    return;
+  }
+  if (!employeeId) {
+    list.replaceChildren(Object.assign(document.createElement("p"), { textContent: "Choose a user above to grant or revoke access." }));
+    return;
+  }
+  list.replaceChildren();
+  GRANT_MODULES.forEach((mod) => {
+    const isGranted = Array.isArray(grants.grants?.[mod.id]) && grants.grants[mod.id].includes(employeeId);
+    const row = document.createElement("div");
+    row.className = "module-access-row";
+    const label = document.createElement("span");
+    label.textContent = mod.label;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = isGranted ? "primary module-access-toggle" : "secondary module-access-toggle denied";
+    btn.textContent = isGranted ? "Access Granted" : "Locked";
+    btn.addEventListener("click", () => toggleModuleGrant(mod.id, !isGranted));
+    row.appendChild(label);
+    row.appendChild(btn);
+    list.appendChild(row);
+  });
+}
+async function toggleModuleGrant(moduleId, granted) {
+  const employeeId = ($("#moduleGrantsUser")?.value || "").trim();
+  if (!employeeId) {
+    showNotice("Choose a user first.", "warning");
+    return;
+  }
+  try {
+    const result = await window.erp.setModuleGrant({ module: moduleId, employeeId, granted });
+    if (!result || !result.ok) {
+      showNotice(result?.message || "Could not change access.", "warning");
+      return;
+    }
+    state.moduleGrants = result.grants || state.moduleGrants;
+    if (Array.isArray(result.audit)) state.moduleAccessAudit = result.audit;
+    showNotice(result.message || "Access updated.", "success");
+    renderModuleGrantsPanel();
+    renderModuleAccessAudit();
+    refreshAccess().catch(() => {});
+  } catch (error) {
+    showNotice(`Could not change access: ${error.message}`, "warning");
+  }
+}
+function renderModuleGrantsAudit() {
+  const tbody = $("#moduleGrantsAuditTable");
+  const count = $("#moduleGrantsAuditCount");
+  if (!tbody) return;
+  const audit = (Array.isArray(state.moduleAccessAudit) ? state.moduleAccessAudit : [])
+    .filter((entry) => entry.action === "granted" || entry.action === "revoked");
+  if (count) count.textContent = `${audit.length} CHANGE${audit.length === 1 ? "" : "S"}`;
+  tbody.replaceChildren(...audit.slice(0, 100).map((entry) => {
+    const tr = document.createElement("tr");
+    [
+      entry.at ? formatDate(entry.at) : "—",
+      entry.byName ? `${entry.byName} (${entry.by || ""})` : (entry.by || "—"),
+      entry.moduleLabel || entry.module || "—",
+      `User: ${entry.scopeId || ""}`,
+      entry.action === "granted" ? "Granted" : "Revoked",
     ].forEach((text) => {
       const td = document.createElement("td");
       td.textContent = text;
@@ -5421,6 +5884,7 @@ async function refreshAccess() {
   state.usageAnalytics = latest.usageAnalytics || [];
   state.authenticated = latest.authenticated;
   state.moduleAccess = latest.moduleAccess || state.moduleAccess || {};
+  state.lockedModules = Array.isArray(latest.lockedModules) ? latest.lockedModules : (state.lockedModules || []);
   if (latest.profileImageDataUrl !== undefined) {
     state.profileImagesByUser[state.access.username] = latest.profileImageDataUrl || "";
   }
@@ -5593,7 +6057,7 @@ async function initialize() {
     const savedView = sessionStorage.getItem("zbom-update-view");
     if (savedView && document.getElementById(savedView)) { initialView = savedView; sessionStorage.removeItem("zbom-update-view"); }
   } catch (e) {}
-  changeView(initialView);
+  changeView(initialView, { silent: true });
 
   // Asynchronous background state fetch
   window.erp.getState().then((initial) => {
@@ -5611,12 +6075,16 @@ async function initialize() {
     if (state.access?.username) state.profileImagesByUser[state.access.username] = state.profileImageDataUrl;
     state.codeRequirementPreview = initial.codeRequirementPreview || state.codeRequirementPreview;
     state.moduleAccess = initial.moduleAccess || state.moduleAccess || {};
+    state.lockedModules = Array.isArray(initial.lockedModules) ? initial.lockedModules : (state.lockedModules || []);
     if ($("#currentAppVersion")) $("#currentAppVersion").textContent = `Current version ${initial.appVersion || "1.0.0"}`;
     if ($("#autoUpdate")) $("#autoUpdate").checked = initial.config?.autoUpdate !== false;
 
     renderAccess();
     renderState();
     renderCodeRequirementPreview();
+    // If the startup view turned out to be locked for this user, land on
+    // the Overview instead (the silent startup call left it there).
+    if (initialView === "materials" && state.lockedModules.includes("materials")) changeView("dashboard");
   }).catch(() => {});
 
   // Non-blocking background data sync
@@ -5631,6 +6099,23 @@ async function initialize() {
   refreshValidityStatus(true).catch(() => {});
   refreshNetworkStatus(true).catch(() => {});
   refreshSupportBadge().catch(() => {});
+  // Remember Me: if this computer has a saved login, restore the session
+  // without asking for the password again. The main process re-validates
+  // the account and its validity before restoring.
+  window.erp.tryRememberedLogin().then((remembered) => {
+    if (remembered?.ok) {
+      state.authenticated = true;
+      if (remembered.access) state.access = remembered.access;
+      if (remembered.validity) {
+        state.validity = remembered.validity;
+        renderValidityStatus();
+      }
+      renderAccess();
+      openAssignedDepartment();
+      showNotice(remembered.message || "Signed in with your saved login.", "success");
+      refreshAccess().catch(() => {});
+    }
+  }).catch(() => {});
 
   window.setInterval(() => {
     if ($("#autoUpdate")?.checked) {
@@ -5653,6 +6138,12 @@ async function openAdminLogin() {
   const errorMsg = $("#adminLoginError");
 
   if (errorMsg) errorMsg.classList.add("hidden");
+  // Show "Forget saved login" only when this computer has a saved login.
+  try {
+    const saved = await window.erp.hasRememberedLogin();
+    state.hasSavedLogin = saved?.hasSavedLogin === true;
+  } catch { state.hasSavedLogin = false; }
+  $("#forgetSavedLogin")?.classList.toggle("hidden", !state.hasSavedLogin);
 
 
   setTimeout(() => {
@@ -5682,7 +6173,7 @@ async function confirmAdminLogin() {
   signInButton.textContent = "Signing In...";
   let result;
   try {
-    result = await window.erp.adminLogin({ username, password, remember: false });
+    result = await window.erp.adminLogin({ username, password, rememberMe: $("#rememberMeCheckbox")?.checked === true });
   } catch (error) {
     $("#adminLoginError").textContent = `Sign in failed: ${error.message}`;
     $("#adminLoginError").classList.remove("hidden");
@@ -5714,6 +6205,18 @@ async function confirmAdminLogin() {
   renderAccess();
   openAssignedDepartment();
   showNotice(result.message, "success");
+  // A temporary-password sign-in is one-time: the user must set a new
+  // password right away (the temporary password is already used up).
+  if (result.tempPasswordUsed) {
+    showNotice("You signed in with a temporary password. Please set a new password now.", "warning", {
+      label: "Change Password Now",
+      onClick: () => {
+        changeView("settings");
+        document.querySelector(".my-password-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        $("#newOwnPassword")?.focus();
+      },
+    });
+  }
 
   refreshAccess().catch((error) => {
     console.warn("Post-login refresh error:", error);
@@ -6430,6 +6933,56 @@ $("#userActivityExport")?.addEventListener("click", () => exportUserActivityCsv(
 $("#moduleAccessScopeType")?.addEventListener("change", () => renderModuleAccessPanel());
 $("#moduleAccessDepartment")?.addEventListener("change", () => renderModuleAccessList());
 $("#moduleAccessUser")?.addEventListener("change", () => renderModuleAccessList());
+$("#moduleGrantsUser")?.addEventListener("change", () => renderModuleGrantsList());
+$("#forgetSavedLogin")?.addEventListener("click", async () => {
+  await window.erp.forgetRememberedLogin().catch(() => {});
+  state.hasSavedLogin = false;
+  $("#forgetSavedLogin")?.classList.add("hidden");
+  showNotice("Saved login forgotten on this computer.", "success");
+});
+$("#generateTempPassword")?.addEventListener("click", async () => {
+  const btn = $("#generateTempPassword");
+  const targetUsername = $("#passwordAdminAccount")?.value || "";
+  if (!targetUsername) {
+    showNotice("Choose an account first.", "warning");
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = "Generating…";
+  try {
+    const result = await window.erp.generateTempPassword({ targetUsername });
+    if (!result || !result.ok) {
+      showNotice(result?.message || "Could not create a temporary password.", "warning");
+      return;
+    }
+    state.tempPasswordValue = result.tempPassword;
+    const resultBox = $("#tempPasswordResult");
+    if (resultBox) {
+      resultBox.classList.remove("hidden");
+      const valueInput = $("#tempPasswordValue");
+      if (valueInput) valueInput.value = result.tempPassword;
+      const meta = $("#tempPasswordMeta");
+      if (meta) meta.textContent = `For ${result.targetName || result.targetUsername} · works once · valid until ${formatDate(result.expiresAt)} · the main password is unchanged.`;
+    }
+    showNotice(result.message || "Temporary password created.", "success");
+  } catch (error) {
+    showNotice(`Could not create a temporary password: ${error.message}`, "warning");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Generate Temporary Password";
+  }
+});
+$("#copyTempPassword")?.addEventListener("click", async () => {
+  const value = state.tempPasswordValue || $("#tempPasswordValue")?.value || "";
+  if (!value) return;
+  try {
+    await navigator.clipboard.writeText(value);
+    showNotice("Temporary password copied.", "success");
+  } catch {
+    $("#tempPasswordValue")?.select();
+    showNotice("Select the password above and copy it.", "info");
+  }
+});
 $("#saveSubAdmin")?.addEventListener("click", async (event) => {
   event.preventDefault();
   const saveButton = $("#saveSubAdmin");
@@ -6581,8 +7134,41 @@ $("#networkRetryBtn")?.addEventListener("click", async () => {
 $("#networkCloseBtn")?.addEventListener("click", hideNetworkOverlay);
 // Support chat: floating button, send, and the Admin inbox.
 $("#supportFab")?.addEventListener("click", toggleSupportPanel);
+$("#calculatorBtn")?.addEventListener("click", toggleCalculator);
+$("#calculatorCloseBtn")?.addEventListener("click", closeCalculator);
+$("#calculatorKeys")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-calc-key]");
+  if (btn) calcInput(btn.dataset.calcKey);
+});
+document.addEventListener("keydown", (event) => {
+  if ($("#calculatorPanel")?.classList.contains("hidden")) return;
+  const tag = event.target?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  const key = event.key;
+  if (/^[0-9]$/.test(key) || key === ".") { calcInput(key); event.preventDefault(); }
+  else if (key === "+" || key === "-") { calcInput(key); event.preventDefault(); }
+  else if (key === "*") { calcInput("×"); event.preventDefault(); }
+  else if (key === "/") { calcInput("÷"); event.preventDefault(); }
+  else if (key === "%") { calcInput("%"); event.preventDefault(); }
+  else if (key === "Enter" || key === "=") { calcInput("="); event.preventDefault(); }
+  else if (key === "Backspace") { calcInput("⌫"); event.preventDefault(); }
+  else if (key === "Escape") { closeCalculator(); }
+  else if (key.toLowerCase() === "c") { calcInput("C"); }
+});
 $("#supportCloseBtn")?.addEventListener("click", toggleSupportPanel);
 $("#supportSendBtn")?.addEventListener("click", sendSupportMessage);
+$("#supportAttachBtn")?.addEventListener("click", () => $("#supportFileInput")?.click());
+$("#supportFileInput")?.addEventListener("change", (event) => supportFilesFromInput(event.target, "supportPendingFiles", renderSupportFileChips));
+$("#supportFileChips")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-support-remove-file]");
+  if (!btn) return;
+  state.supportPendingFiles.splice(Number(btn.dataset.supportRemoveFile), 1);
+  renderSupportFileChips();
+});
+$("#supportMessages")?.addEventListener("click", (event) => {
+  const openBtn = event.target.closest("[data-support-open-file]");
+  if (openBtn) openSupportAttachment(openBtn.dataset.supportOpenFile);
+});
 $("#supportInput")?.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendSupportMessage(); }
 });
@@ -6596,6 +7182,15 @@ $("#supportInboxList")?.addEventListener("click", (event) => {
   loadSupportInboxPanel(true);
 });
 $("#supportInboxDetail")?.addEventListener("click", (event) => {
+  const openBtn = event.target.closest("[data-support-open-file]");
+  if (openBtn) { openSupportAttachment(openBtn.dataset.supportOpenFile); return; }
+  if (event.target.closest("#supportReplyAttachBtn")) { $("#supportReplyFileInput")?.click(); return; }
+  const removeReply = event.target.closest("[data-support-remove-reply-file]");
+  if (removeReply) {
+    state.supportReplyPendingFiles.splice(Number(removeReply.dataset.supportRemoveReplyFile), 1);
+    renderSupportReplyFileChips();
+    return;
+  }
   if (event.target.closest("#supportUseSuggestionBtn")) {
     const input = $("#supportReplyInput");
     if (input && state.supportSuggestion) { input.value = state.supportSuggestion; input.focus(); }

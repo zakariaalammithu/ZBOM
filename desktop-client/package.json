@@ -1,6 +1,6 @@
 {
   "name": "zbom",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "ZBOM offline Windows ERP client for knitting material and ZSummary data.",
   "main": "main.cjs",
@@ -50,7 +50,8 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "ZBOM",
-      "perMachine": false
+      "perMachine": false,
+      "include": "build/installer.nsh"
     }
   }
 }

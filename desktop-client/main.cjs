@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, shell } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, shell, safeStorage } = require("electron");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
@@ -549,6 +549,73 @@ async function saveSupportMessages(config, store) {
   store.version = 1;
   return saveSharedJson(config, SUPPORT_FILE, store);
 }
+
+// Support attachments (files / images sent with a message): the files
+// live under ZBOM-Admin/support-attachments/<conversation>/ on the
+// office network, with a local-cache copy on this computer when the
+// network is down. Only the file metadata (name, size, type) is stored
+// in support-messages.json — never the file content itself.
+const SUPPORT_ATTACHMENTS_FOLDER = "support-attachments";
+const SUPPORT_ATTACHMENT_MAX_FILES = 5;
+const SUPPORT_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB per file
+function supportAttachmentStoredName(attachmentId, originalName) {
+  const safe = String(originalName || "file").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "").slice(0, 120) || "file";
+  return `${attachmentId}-${safe}`;
+}
+function supportAttachmentPaths(config, conversationId, storedName) {
+  const safeConv = String(conversationId || "").replace(/[^A-Za-z0-9-]+/g, "_");
+  const shared = sharePathUsable(config?.sharePath)
+    ? path.join(config.sharePath, "ZBOM-Admin", SUPPORT_ATTACHMENTS_FOLDER, safeConv, storedName) : null;
+  const local = path.join(app.getPath("userData"), `${SUPPORT_ATTACHMENTS_FOLDER}-cache`, safeConv, storedName);
+  return { shared, local };
+}
+function validateSupportAttachmentList(list) {
+  if (!Array.isArray(list) || !list.length) return [];
+  if (list.length > SUPPORT_ATTACHMENT_MAX_FILES) throw new Error("Attach up to 5 files per message.");
+  return list.map((file) => {
+    if (!file || typeof file.name !== "string" || !file.name.trim() || !file.data) {
+      throw new Error("An attachment is incomplete.");
+    }
+    return { name: file.name.slice(0, 200), size: Number(file.size) || 0, mime: String(file.mime || ""), data: String(file.data) };
+  });
+}
+async function saveSupportAttachment(config, conversationId, file) {
+  const buffer = Buffer.from(String(file.data || ""), "base64");
+  if (!buffer.length) throw new Error(`"${file.name}" is empty.`);
+  if (buffer.length > SUPPORT_ATTACHMENT_MAX_BYTES) throw new Error(`"${file.name}" is larger than 10 MB.`);
+  const id = `att-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const storedName = supportAttachmentStoredName(id, file.name);
+  const { shared, local } = supportAttachmentPaths(config, conversationId, storedName);
+  let stored = "local";
+  if (shared) {
+    try {
+      await fsp.mkdir(path.dirname(shared), { recursive: true });
+      await fsp.writeFile(shared, buffer);
+      stored = "share";
+    } catch {}
+  }
+  if (stored !== "share") {
+    await fsp.mkdir(path.dirname(local), { recursive: true });
+    await fsp.writeFile(local, buffer);
+  }
+  return { id, name: file.name, size: buffer.length, mime: file.mime || "", stored, file: storedName };
+}
+async function readSupportAttachmentFile(config, conversationId, attachment) {
+  const { shared, local } = supportAttachmentPaths(config, conversationId, attachment.file);
+  for (const candidate of [shared, local]) {
+    if (!candidate) continue;
+    try {
+      const data = await fsp.readFile(candidate);
+      return { data, mime: attachment.mime || "", name: attachment.name || "", path: candidate };
+    } catch {}
+  }
+  return null;
+}
+function supportAttachmentAllowed(access, identity, conversation) {
+  if (!conversation) return false;
+  if (access && access.role === "main_admin") return true;
+  return conversation.userId === identity.userId;
+}
 function supportCallerIdentity(access) {
   // Signed-in users are identified by their account; guests by this
   // computer (the same machine id the trial uses), so a guest's
@@ -1012,6 +1079,180 @@ function passwordMatches(password, credential) {
     && crypto.timingSafeEqual(calculatedBuffer, storedBuffer);
 }
 
+// ---------------------------------------------------------------------------
+// Remember Me: a random per-computer session token, stored encrypted.
+// The password itself is NEVER stored. On Windows the token is encrypted
+// with the OS credential store (DPAPI via Electron safeStorage), so only
+// the signed-in Windows user can read it back — an Admin or another user
+// on the same computer cannot see it, and copying the file to another
+// computer or user does not work. On Linux without a secret service
+// safeStorage is unavailable, so the token is encrypted with AES-256-GCM
+// using a key derived from this computer's id — good enough for the
+// offline test computer, but the Windows DPAPI path is the secure one.
+// A remembered login is valid for 30 days. Restoring a session
+// re-validates the account from the registry (must still exist and be
+// active) and its account validity (must not be expired); permissions
+// and module access are reloaded by the normal post-login refresh, so a
+// remembered login can never bypass an expiry or a permission change.
+// Logging out ends the session but keeps the saved login, so the next
+// launch restores it; unchecking Remember Me (or signing in with it off)
+// deletes the saved login. Signing in as another user replaces it.
+const REMEMBER_ME_DAYS = 30;
+const rememberMeFile = () => userFile("remember-me.json");
+function rememberMeKey() {
+  return crypto.createHash("sha256").update(`zbom-remember-me-v1|${trialMachineId()}`).digest();
+}
+function encryptRememberToken(token) {
+  if (safeStorage.isEncryptionAvailable()) {
+    return { method: "safestorage", data: safeStorage.encryptString(token).toString("base64") };
+  }
+  const key = rememberMeKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(token, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return { method: "aes-gcm", data: Buffer.concat([iv, tag, encrypted]).toString("base64") };
+}
+function decryptRememberToken(record) {
+  try {
+    if (!record || typeof record !== "object") return null;
+    if (record.method === "safestorage") {
+      if (!safeStorage.isEncryptionAvailable()) return null;
+      return safeStorage.decryptString(Buffer.from(record.data, "base64"));
+    }
+    if (record.method === "aes-gcm") {
+      const buf = Buffer.from(record.data, "base64");
+      const iv = buf.subarray(0, 12);
+      const tag = buf.subarray(12, 28);
+      const encrypted = buf.subarray(28);
+      const decipher = crypto.createDecipheriv("aes-256-gcm", rememberMeKey(), iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString("utf8");
+    }
+  } catch { return null; }
+  return null;
+}
+async function saveRememberMe(username) {
+  const token = crypto.randomBytes(32).toString("hex");
+  const now = Date.now();
+  const record = {
+    version: 1,
+    username: String(username).trim().toLowerCase(),
+    tokenHash: crypto.createHash("sha256").update(token).digest("hex"),
+    encrypted: encryptRememberToken(token),
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + REMEMBER_ME_DAYS * 24 * 60 * 60 * 1000).toISOString(),
+  };
+  await writeJsonAtomic(rememberMeFile(), record);
+  return { ok: true };
+}
+async function clearRememberMe() {
+  try { await fsp.unlink(rememberMeFile()); } catch {}
+  return { ok: true };
+}
+async function hasRememberedLogin() {
+  const record = await readJson(rememberMeFile(), null);
+  return Boolean(record && typeof record === "object" && record.username);
+}
+async function tryRememberedLogin(event) {
+  const record = await readJson(rememberMeFile(), null);
+  if (!record || typeof record !== "object" || !record.username || !record.encrypted) {
+    return { ok: false, message: "No saved login on this computer." };
+  }
+  if (record.expiresAt && Date.parse(record.expiresAt) <= Date.now()) {
+    await clearRememberMe();
+    return { ok: false, expired: true, message: "Your saved login has expired. Please sign in again." };
+  }
+  const token = decryptRememberToken(record.encrypted);
+  if (!token) return { ok: false, message: "Your saved login could not be read on this computer. Please sign in again." };
+  const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+  if (tokenHash !== record.tokenHash) {
+    await clearRememberMe();
+    return { ok: false, message: "Your saved login is no longer valid. Please sign in again." };
+  }
+  // Re-validate the account, exactly like a fresh sign-in.
+  const access = await getCurrentAccess(record.username).catch(() => null);
+  if (!access || !access.employeeId) {
+    await clearRememberMe();
+    return { ok: false, message: "Your saved account no longer exists or is not active. Please sign in again." };
+  }
+  const validity = await getAccountValidityFor(access.username);
+  if (validity.expired) {
+    return { ok: false, accountExpired: true, message: "Your account validity has expired. Please request the Admin to renew your account access." };
+  }
+  currentActiveSession = { username: access.username, lastActivityAt: Date.now() };
+  authenticatedAdminSessions.set(event.sender.id, currentActiveSession);
+  accountActivitySessions.set(event.sender.id, { username: access.username, lastHeartbeat: Date.now() });
+  recordAccountActivity(access.username, { login: true }).catch((error) => {
+    console.warn("Login activity could not be saved:", error.message);
+  });
+  logUserActivityByUser(access.employeeId || access.username, access.fullName, {
+    action: "login", detail: `Signed in as ${access.fullName || access.username} (remembered login).`,
+  }).catch(() => {});
+  return { ok: true, access, validity, remembered: true, message: `Signed in as ${access.fullName} (remembered login).` };
+}
+
+// ---------------------------------------------------------------------------
+// Temporary Password: a one-time, 24-hour password the Main Admin creates
+// for a user who cannot sign in. The temporary password is stored only as
+// a salt+hash (like every password here) with an expiry and a used flag,
+// on the account itself — the main password credential is never touched.
+// Sign-in accepts it only while it is unused and unexpired; a successful
+// sign-in with it marks it used at once, so it cannot be used again, and
+// the user is asked to set a new password right away. Expired or already
+// used temporary passwords are rejected with a specific message.
+// The old manual method (a password pasted into access.json by hand) had
+// no expiry, no one-time use and no in-app way to create or check one —
+// that is why temporary passwords kept "not working": a file put in the
+// wrong folder, or an old cached credential, silently decided the result.
+const TEMP_PASSWORD_HOURS = 24;
+function generateTempPasswordValue() {
+  const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+  let value = "";
+  for (let i = 0; i < 10; i += 1) value += alphabet[crypto.randomInt(alphabet.length)];
+  return value;
+}
+function tempPasswordForAccount(registry, account, isMainAdmin) {
+  return isMainAdmin ? registry.mainAdminTempPassword : account?.tempPasswordCredential;
+}
+function setTempPasswordForAccount(registry, account, isMainAdmin, credential) {
+  if (isMainAdmin) registry.mainAdminTempPassword = credential;
+  else if (account) account.tempPasswordCredential = credential;
+}
+async function generateTempPassword(targetUsername, access) {
+  const config = await getConfig();
+  const registry = await loadAccessRegistry(config);
+  const normalizedTarget = String(targetUsername || "").trim().toLowerCase();
+  const isMainTarget = MAIN_ADMIN_USERS.has(normalizedTarget) || normalizedTarget === "admin" || normalizedTarget === "main_admin" || normalizedTarget === "31001625";
+  const account = isMainTarget ? null : (registry.subAdmins || []).find((item) => [item.windowsUsername, item.employeeId]
+    .map((value) => String(value || "").trim().toLowerCase())
+    .includes(normalizedTarget));
+  if (!isMainTarget && !account) return { ok: false, message: "Select a valid account first." };
+  const tempPassword = generateTempPasswordValue();
+  const now = Date.now();
+  const credential = {
+    ...hashPassword(tempPassword),
+    expiresAt: new Date(now + TEMP_PASSWORD_HOURS * 60 * 60 * 1000).toISOString(),
+    createdAt: new Date(now).toISOString(),
+    createdBy: access.username || "31001625",
+    used: false,
+  };
+  setTempPasswordForAccount(registry, account, isMainTarget, credential);
+  try {
+    await saveAccessRegistry(config, registry);
+  } catch (error) {
+    return { ok: false, message: error.message || String(error) };
+  }
+  return {
+    ok: true,
+    tempPassword,
+    expiresAt: credential.expiresAt,
+    targetUsername: isMainTarget ? "31001625" : (account.employeeId || account.windowsUsername),
+    targetName: isMainTarget ? "Zakaria Alam Mithu" : account.fullName,
+    message: `Temporary password created for ${isMainTarget ? "Zakaria Alam Mithu" : account.fullName}. It works once, for ${TEMP_PASSWORD_HOURS} hours.`,
+  };
+}
+
 function publicSubAdmin(admin) {
   const { passwordCredential, ...safeAdmin } = admin;
   return { ...safeAdmin, role: normalizeRole(admin.role), passwordSet: Boolean(passwordCredential?.hash) };
@@ -1251,18 +1492,26 @@ function isModuleDeniedFor(rules, username, departments, moduleId) {
   }
   return false;
 }
-function effectiveModuleAccess(rules, username, departments, isMainAdmin) {
+function effectiveModuleAccess(rules, username, departments, isMainAdmin, grants = null) {
   const map = {};
   for (const mod of MODULE_ACCESS_MODULES) {
-    map[mod.id] = isMainAdmin ? true : !isModuleDeniedFor(rules, username, departments, mod.id);
+    if (GRANT_MODULE_IDS.has(mod.id)) {
+      // Restricted modules are default-locked: only the Main Admin or a
+      // user with an explicit grant may use them. When grants cannot be
+      // loaded (null), fail closed — locked for everyone but the Admin.
+      map[mod.id] = isMainAdmin ? true : (grants ? isModuleGrantedFor(grants, username, mod.id) : false);
+    } else {
+      map[mod.id] = isMainAdmin ? true : !isModuleDeniedFor(rules, username, departments, mod.id);
+    }
   }
   return map;
 }
 async function effectiveModuleAccessForAccess(access) {
   const config = await getConfig();
   const rules = await loadModuleAccess(config);
+  const grants = await loadModuleGrants(config);
   const key = String(access.employeeId || access.username || "").trim().toLowerCase();
-  return effectiveModuleAccess(rules, key, access.departments, access.role === "main_admin");
+  return effectiveModuleAccess(rules, key, access.departments, access.role === "main_admin", grants);
 }
 async function moduleAccessDenied(event, moduleId) {
   const access = await accessForEvent(event);
@@ -1273,6 +1522,105 @@ async function moduleAccessDenied(event, moduleId) {
   if (!isModuleDeniedFor(rules, key, access.departments, moduleId)) return null;
   const label = (MODULE_ACCESS_MODULES.find((m) => m.id === moduleId) || {}).label || moduleId;
   return { ok: false, message: `Access to ${label} is disabled by the Admin.` };
+}
+
+// ---------------------------------------------------------------------------
+// Restricted modules: default-locked, per-user grants only.
+// Fabric Material Code and Dia Wise Summary are locked for everyone by
+// default. The Main Admin can grant one user access to one module at a
+// time; grants are independent — granting Fabric Material Code never
+// grants Dia Wise Summary, and vice versa. There are no department grants
+// for these modules. Guests have no Employee ID, so they are never
+// granted. The Main Admin is always allowed (they grant the access).
+// Grants live on the LAN share (ZBOM-Admin/module-grants.json) with a
+// local cache fallback, like the deny rules. Changes are written to the
+// same access-change audit log (ZBOM-Admin/module-access-audit.json).
+const GRANT_MODULES = [
+  { id: "materials", label: "Fabric Material Code" },
+  { id: "diaWiseSummary", label: "Dia Wise Summary" },
+];
+const GRANT_MODULE_IDS = new Set(GRANT_MODULES.map((m) => m.id));
+
+function moduleGrantsFile(sharePath) {
+  return path.join(sharePath, "ZBOM-Admin", "module-grants.json");
+}
+function emptyModuleGrants() {
+  return { version: 1, updatedAt: "", updatedBy: "", grants: { materials: [], diaWiseSummary: [] } };
+}
+function normalizeModuleGrants(raw) {
+  const store = emptyModuleGrants();
+  if (raw && typeof raw === "object") {
+    if (raw.grants && typeof raw.grants === "object") {
+      for (const mod of GRANT_MODULES) {
+        const list = raw.grants[mod.id];
+        if (Array.isArray(list)) store.grants[mod.id] = list.map((v) => String(v).trim().toLowerCase()).filter(Boolean);
+      }
+    }
+    if (typeof raw.updatedAt === "string") store.updatedAt = raw.updatedAt;
+    if (typeof raw.updatedBy === "string") store.updatedBy = raw.updatedBy;
+  }
+  return store;
+}
+
+let cachedModuleGrants = null;
+let cachedModuleGrantsTime = 0;
+async function loadModuleGrants(config) {
+  const now = Date.now();
+  if (cachedModuleGrants && now - cachedModuleGrantsTime < 30000) return cachedModuleGrants;
+  const fallback = normalizeModuleGrants(await readJson(userFile("module-grants-cache.json"), emptyModuleGrants()));
+  let store = fallback;
+  cachedModuleGrants = store;
+  cachedModuleGrantsTime = now;
+  const sharedPath = config?.sharePath ? moduleGrantsFile(config.sharePath) : null;
+  if (sharedPath) {
+    try {
+      const data = await Promise.race([
+        fsp.readFile(sharedPath, "utf8"),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500)),
+      ]);
+      const remote = normalizeModuleGrants(JSON.parse(data));
+      store = remote;
+      cachedModuleGrants = remote;
+      cachedModuleGrantsTime = Date.now();
+      writeJsonAtomic(userFile("module-grants-cache.json"), remote).catch(() => {});
+    } catch {}
+  }
+  return store;
+}
+async function saveModuleGrants(config, store) {
+  store.updatedAt = new Date().toISOString();
+  const shareReachable = await Promise.race([
+    fsp.stat(config.sharePath).then(() => true).catch(() => false),
+    new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+  ]);
+  if (!shareReachable) {
+    throw new Error(`The office network is not reachable. Please connect to the office network and try again.`);
+  }
+  try {
+    await writeJsonAtomic(moduleGrantsFile(config.sharePath), store);
+  } catch (error) {
+    throw new Error(`Could not save module grants: the office network folder could not be written. Please check that this computer has write permission on the office network.`);
+  }
+  await writeJsonAtomic(userFile("module-grants-cache.json"), store);
+  cachedModuleGrants = store;
+  cachedModuleGrantsTime = Date.now();
+  return { ok: true };
+}
+function isModuleGrantedFor(store, employeeId, moduleId) {
+  const key = String(employeeId || "").trim().toLowerCase();
+  if (!key) return false;
+  const list = store?.grants?.[moduleId];
+  return Array.isArray(list) && list.includes(key);
+}
+async function moduleGrantDenied(event, moduleId) {
+  const access = await accessForEvent(event);
+  if (access.role === "main_admin") return null;
+  const config = await getConfig();
+  const store = await loadModuleGrants(config);
+  const key = String(access.employeeId || access.username || "").trim().toLowerCase();
+  if (isModuleGrantedFor(store, key, moduleId)) return null;
+  const label = (GRANT_MODULES.find((m) => m.id === moduleId) || {}).label || moduleId;
+  return { ok: false, message: `Access to ${label} is locked. Please ask the Main Admin for access.` };
 }
 
 // ---------------------------------------------------------------------------
@@ -1422,12 +1770,46 @@ async function verifyAdminPassword(usernameInput, password) {
 
   // Login requires both a known employee ID / username and its password.
   let isValid = Boolean(access && access.username) && passwordMatches(password, credential);
+  let tempPasswordUsed = false;
+  let tempError = "";
+  if (!isValid) {
+    // Fall back to a temporary password created by the Main Admin: it
+    // works once, within 24 hours, and is then marked used. The main
+    // password is never changed by this.
+    const temp = tempPasswordForAccount(registry, registeredAccount, access.role === "main_admin");
+    if (temp?.salt && temp?.hash) {
+      if (temp.used) {
+        tempError = "This temporary password has already been used. Please ask the Main Admin for a new one.";
+      } else if (temp.expiresAt && Date.parse(temp.expiresAt) <= Date.now()) {
+        tempError = "This temporary password has expired. Please ask the Main Admin for a new one.";
+      } else if (passwordMatches(password, temp)) {
+        isValid = true;
+        tempPasswordUsed = true;
+        temp.used = true;
+        temp.usedAt = new Date().toISOString();
+        setTempPasswordForAccount(registry, registeredAccount, access.role === "main_admin", temp);
+        try {
+          await saveAccessRegistry(config, registry);
+        } catch {
+          // The share is unreachable: still mark it used in the local
+          // cache, so this computer cannot reuse it offline.
+          try {
+            await writeJsonAtomic(userFile("access-cache.json"), registry);
+            cachedAccessRegistry = registry;
+            cachedAccessRegistryTime = Date.now();
+          } catch {}
+        }
+      }
+    }
+  }
 
   return {
     access,
     accountExists: true,
     active: true,
     valid: isValid,
+    tempPasswordUsed,
+    tempError,
   };
 }
 
@@ -2763,6 +3145,16 @@ app.whenReady().then(async () => {
       profileImageDataUrl(access.username),
       Promise.resolve().then(() => loadCodeRequirementPreview()),
     ]);
+    const moduleAccess = await effectiveModuleAccessForAccess(access);
+    // IPC-level enforcement for the restricted modules: their data never
+    // leaves the main process without a grant, even though the local
+    // offline cache still holds it (like the access cache).
+    const lockedModules = GRANT_MODULES.filter((m) => moduleAccess[m.id] === false).map((m) => m.id);
+    if (moduleAccess.materials === false) snapshot.materials = [];
+    if (moduleAccess.diaWiseSummary === false) {
+      snapshot.diaWiseSummary = [];
+      snapshot.diaWiseTotals = {};
+    }
     return {
       config,
       snapshot,
@@ -2774,11 +3166,14 @@ app.whenReady().then(async () => {
       authenticated: adminAuthorized(event, access),
       profileImageDataUrl: profileImage,
       codeRequirementPreview,
-      moduleAccess: await effectiveModuleAccessForAccess(access),
+      moduleAccess,
+      lockedModules,
     };
   });
   ipcMain.handle("erp:get-access", async (event) => {
     const access = await accessForEvent(event);
+    const moduleAccess = await effectiveModuleAccessForAccess(access);
+    const lockedModules = GRANT_MODULES.filter((m) => moduleAccess[m.id] === false).map((m) => m.id);
     return {
       access,
       departments: access.allDepartments,
@@ -2786,7 +3181,8 @@ app.whenReady().then(async () => {
       departmentFiles: await loadDepartmentFiles(await getConfig(), access.departments),
       authenticated: adminAuthorized(event, access),
       profileImageDataUrl: await profileImageDataUrl(access.username),
-      moduleAccess: await effectiveModuleAccessForAccess(access),
+      moduleAccess,
+      lockedModules,
     };
   });
   // 7-Day Free Trial: status for this computer, and Main-Admin controls.
@@ -2969,7 +3365,13 @@ app.whenReady().then(async () => {
     const access = await accessForEvent(event);
     const identity = supportCallerIdentity(access);
     const text = String(payload?.text || "").trim();
-    if (!text) return { ok: false, message: "Write a message first." };
+    let attachmentsIn = [];
+    try {
+      attachmentsIn = validateSupportAttachmentList(payload?.attachments || []);
+    } catch (error) {
+      return { ok: false, message: error.message || String(error) };
+    }
+    if (!text && !attachmentsIn.length) return { ok: false, message: "Write a message or attach a file first." };
     if (text.length > 2000) return { ok: false, message: "Please keep the message under 2000 characters." };
     const category = SUPPORT_CATEGORIES.includes(payload?.category) ? payload.category : "Problem";
     const module = String(payload?.module || "").trim();
@@ -2993,6 +3395,14 @@ app.whenReady().then(async () => {
       };
       store.conversations.unshift(conversation);
     }
+    const attachments = [];
+    for (const file of attachmentsIn) {
+      try {
+        attachments.push(await saveSupportAttachment(config, conversation.id, file));
+      } catch (error) {
+        return { ok: false, message: error.message || String(error) };
+      }
+    }
     conversation.messages.push({
       id: `msg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
       from: "user",
@@ -3003,6 +3413,7 @@ app.whenReady().then(async () => {
       module,
       at: new Date().toISOString(),
       readByAdmin: false,
+      attachments,
     });
     conversation.category = category;
     if (module) conversation.module = module;
@@ -3056,13 +3467,20 @@ app.whenReady().then(async () => {
     }
     return {
       ok: true,
-      conversations: conversations.map((c) => ({
-        id: c.id, userId: c.userId, userName: c.userName, userRole: c.userRole,
-        status: c.status, category: c.category, module: c.module,
-        createdAt: c.createdAt, updatedAt: c.updatedAt,
-        unreadAdmin: c.unreadAdmin || 0, messageCount: c.messages.length,
-        lastMessage: c.messages.length ? c.messages[c.messages.length - 1].text : "",
-      })),
+      conversations: conversations.map((c) => {
+        const last = c.messages.length ? c.messages[c.messages.length - 1] : null;
+        return {
+          id: c.id, userId: c.userId, userName: c.userName, userRole: c.userRole,
+          status: c.status, category: c.category, module: c.module,
+          createdAt: c.createdAt, updatedAt: c.updatedAt,
+          unreadAdmin: c.unreadAdmin || 0, messageCount: c.messages.length,
+          lastMessage: last ? (last.text || "") : "",
+          lastMessageFrom: last ? last.from : "",
+          lastMessageAt: last ? last.at : c.updatedAt,
+          lastMessageHasAttachments: Boolean(last && Array.isArray(last.attachments) && last.attachments.length),
+          lastMessageAttachmentCount: last && Array.isArray(last.attachments) ? last.attachments.length : 0,
+        };
+      }),
       selected,
       totalUnread: conversations.reduce((sum, c) => sum + (c.unreadAdmin || 0), 0),
     };
@@ -3072,12 +3490,26 @@ app.whenReady().then(async () => {
     if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can reply to support messages." };
     const conversationId = String(payload?.conversationId || "");
     const text = String(payload?.text || "").trim();
-    if (!text) return { ok: false, message: "Write a reply first." };
+    let attachmentsIn = [];
+    try {
+      attachmentsIn = validateSupportAttachmentList(payload?.attachments || []);
+    } catch (error) {
+      return { ok: false, message: error.message || String(error) };
+    }
+    if (!text && !attachmentsIn.length) return { ok: false, message: "Write a reply or attach a file first." };
     if (text.length > 2000) return { ok: false, message: "Please keep the reply under 2000 characters." };
     const config = await getConfig();
     const store = await loadSupportMessages(config);
     const conversation = store.conversations.find((c) => c.id === conversationId);
     if (!conversation) return { ok: false, message: "No support conversation was found." };
+    const attachments = [];
+    for (const file of attachmentsIn) {
+      try {
+        attachments.push(await saveSupportAttachment(config, conversation.id, file));
+      } catch (error) {
+        return { ok: false, message: error.message || String(error) };
+      }
+    }
     conversation.messages.push({
       id: `msg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
       from: "admin",
@@ -3088,6 +3520,7 @@ app.whenReady().then(async () => {
       module: conversation.module,
       at: new Date().toISOString(),
       readByUser: false,
+      attachments,
     });
     conversation.updatedAt = new Date().toISOString();
     conversation.unreadUser = (conversation.unreadUser || 0) + 1;
@@ -3109,6 +3542,48 @@ app.whenReady().then(async () => {
     conversation.updatedAt = new Date().toISOString();
     await saveSupportMessages(config, store);
     return { ok: true, conversation };
+  });
+  // Support attachments: read one (image preview) or open it with the
+  // system's default app. A user can only open attachments from their
+  // own conversation; the Main Admin can open any conversation's files.
+  ipcMain.handle("erp:get-support-attachment", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const identity = supportCallerIdentity(access);
+    const config = await getConfig();
+    const store = await loadSupportMessages(config);
+    const conversation = store.conversations.find((c) => c.id === String(payload?.conversationId || ""));
+    if (!conversation || !supportAttachmentAllowed(access, identity, conversation)) {
+      return { ok: false, message: "This attachment is not available." };
+    }
+    const attachment = (conversation.messages || [])
+      .flatMap((m) => m.attachments || [])
+      .find((a) => a.id === String(payload?.attachmentId || ""));
+    if (!attachment) return { ok: false, message: "This attachment is not available." };
+    const file = await readSupportAttachmentFile(config, conversation.id, attachment);
+    if (!file) return { ok: false, message: "The attachment file could not be found." };
+    return {
+      ok: true, name: file.name, mime: file.mime, size: file.data.length,
+      dataUrl: `data:${file.mime || "application/octet-stream"};base64,${file.data.toString("base64")}`,
+    };
+  });
+  ipcMain.handle("erp:open-support-attachment", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const identity = supportCallerIdentity(access);
+    const config = await getConfig();
+    const store = await loadSupportMessages(config);
+    const conversation = store.conversations.find((c) => c.id === String(payload?.conversationId || ""));
+    if (!conversation || !supportAttachmentAllowed(access, identity, conversation)) {
+      return { ok: false, message: "This attachment is not available." };
+    }
+    const attachment = (conversation.messages || [])
+      .flatMap((m) => m.attachments || [])
+      .find((a) => a.id === String(payload?.attachmentId || ""));
+    if (!attachment) return { ok: false, message: "This attachment is not available." };
+    const file = await readSupportAttachmentFile(config, conversation.id, attachment);
+    if (!file) return { ok: false, message: "The attachment file could not be found." };
+    const opened = await shell.openPath(file.path);
+    if (opened) return { ok: false, message: opened };
+    return { ok: true };
   });
   ipcMain.handle("erp:get-support-suggestion", async (event, payload) => {
     const access = await accessForEvent(event);
@@ -3243,6 +3718,7 @@ function summarizeUserActivity(events) {
     const config = await getConfig();
     const registry = await loadAccessRegistry(config);
     const rules = await loadModuleAccess(config);
+    const grants = await loadModuleGrants(config);
     const activity = await loadUserActivity(config);
     const selectedId = String(payload?.employeeId || "").trim().toLowerCase();
     const profiles = [];
@@ -3291,7 +3767,7 @@ function summarizeUserActivity(events) {
     }
     for (const profile of profiles) {
       profile.permissions = rolePermissionFlags(profile.role);
-      profile.moduleAccess = effectiveModuleAccess(rules, profile.employeeId, profile.departments, profile.role === "main_admin");
+      profile.moduleAccess = effectiveModuleAccess(rules, profile.employeeId, profile.departments, profile.role === "main_admin", grants);
       profile.disabledModules = MODULE_ACCESS_MODULES.filter((m) => profile.moduleAccess[m.id] === false).map((m) => m.id);
       const events = activity.filter((e) => profile.matchIds.includes(e.by));
       profile.activitySummary = summarizeUserActivity(events);
@@ -3384,6 +3860,63 @@ function summarizeUserActivity(events) {
       audit: await loadModuleAccessAudit(config),
     };
   });
+  ipcMain.handle("erp:get-module-grants", async (event) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin") {
+      return { ok: false, message: "Only the Main Admin can manage restricted module access." };
+    }
+    const config = await getConfig();
+    return {
+      ok: true,
+      modules: GRANT_MODULES,
+      grants: await loadModuleGrants(config),
+      audit: await loadModuleAccessAudit(config),
+    };
+  });
+  ipcMain.handle("erp:set-module-grant", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin") {
+      return { ok: false, message: "Only the Main Admin can manage restricted module access." };
+    }
+    const moduleId = String(payload?.module || "").trim();
+    const employeeId = String(payload?.employeeId || "").trim().toLowerCase();
+    const granted = payload?.granted === true;
+    if (!GRANT_MODULE_IDS.has(moduleId)) {
+      return { ok: false, message: "Unknown restricted module." };
+    }
+    if (!employeeId) return { ok: false, message: "Choose a user first." };
+    const config = await getConfig();
+    const store = await loadModuleGrants(config);
+    const list = Array.isArray(store.grants[moduleId]) ? [...store.grants[moduleId]] : [];
+    const already = list.includes(employeeId);
+    if (granted && !already) list.push(employeeId);
+    if (!granted && already) list.splice(list.indexOf(employeeId), 1);
+    store.grants[moduleId] = list;
+    store.updatedBy = access.username || "31001625";
+    try {
+      await saveModuleGrants(config, store);
+    } catch (error) {
+      return { ok: false, message: error.message || String(error) };
+    }
+    const label = (GRANT_MODULES.find((m) => m.id === moduleId) || {}).label || moduleId;
+    await appendModuleAccessAudit(config, {
+      at: new Date().toISOString(),
+      by: access.username || "31001625",
+      byName: access.fullName || "",
+      scope: "user",
+      scopeId: employeeId,
+      module: moduleId,
+      moduleLabel: label,
+      action: granted ? "granted" : "revoked",
+      note: `${label} ${granted ? "granted to" : "revoked from"} user ${employeeId}.`,
+    }).catch(() => {});
+    return {
+      ok: true,
+      message: `${label} ${granted ? "granted to" : "revoked from"} user ${employeeId}.`,
+      grants: store,
+      audit: await loadModuleAccessAudit(config),
+    };
+  });
   ipcMain.handle("erp:update", (_event, force) => updateFromShare(Boolean(force)));
   ipcMain.handle("erp:save-settings", async (_event, settings) => saveConfig(settings));
   ipcMain.handle("erp:choose-folder", async () => {
@@ -3401,6 +3934,12 @@ function summarizeUserActivity(events) {
     }
     if (!hasPermission(access, "export")) {
       return { ok: false, message: "Export permission is required to save CSV/Excel files." };
+    }
+    // Restricted modules: no export without a grant, even when the rows
+    // were supplied by the caller.
+    if (GRANT_MODULE_IDS.has(tableType)) {
+      const grantDenied = await moduleGrantDenied(event, tableType);
+      if (grantDenied) return grantDenied;
     }
     if (tableType === "materials" && rows.length > 50000) {
       return {
@@ -3926,10 +4465,24 @@ function summarizeUserActivity(events) {
     const username = String(payload?.username || "").trim().toLowerCase();
     const result = await verifyAdminPassword(username, payload?.password);
     if (!result.accountExists || !result.active) return { ok: false, message: "This account is not active." };
-    if (!result.valid) return { ok: false, message: "Incorrect username or password." };
+    if (!result.valid) return { ok: false, message: result.tempError || "Incorrect username or password." };
     currentActiveSession = { username: result.access.username, lastActivityAt: Date.now() };
     authenticatedAdminSessions.set(event.sender.id, currentActiveSession);
     accountActivitySessions.set(event.sender.id, { username: result.access.username, lastHeartbeat: Date.now() });
+    // A temporary-password sign-in must set a new password right away:
+    // the temporary password is already used up, so it cannot serve as
+    // the "current password" for the change.
+    currentActiveSession.mustChangePassword = result.tempPasswordUsed === true;
+
+    // Remember Me: save the encrypted token only when the user asked for
+    // it; signing in without it forgets any saved login on this computer.
+    // A temporary-password sign-in never saves a login — the user must
+    // set a new password first.
+    if (payload?.rememberMe === true && !result.tempPasswordUsed) {
+      await saveRememberMe(result.access.username).catch(() => {});
+    } else {
+      await clearRememberMe().catch(() => {});
+    }
 
     recordAccountActivity(result.access.username, { login: true }).catch((error) => {
       console.warn("Login activity could not be saved:", error.message);
@@ -3943,7 +4496,17 @@ function summarizeUserActivity(events) {
     // disabled), but cannot do file work until the Main Admin renews it.
     // The renderer shows the expiry notice from this validity status.
     const validity = await getAccountValidityFor(result.access.username);
-    return { ok: true, access: result.access, validity, message: `Signed in as ${result.access.fullName}.` };
+    return { ok: true, access: result.access, validity, tempPasswordUsed: result.tempPasswordUsed === true, message: `Signed in as ${result.access.fullName}.` };
+  });
+  ipcMain.handle("erp:try-remembered-login", async (event) => tryRememberedLogin(event));
+  ipcMain.handle("erp:has-remembered-login", async () => ({ hasSavedLogin: await hasRememberedLogin() }));
+  ipcMain.handle("erp:forget-remembered-login", async () => clearRememberMe());
+  ipcMain.handle("erp:generate-temp-password", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (!(access.role === "main_admin" || access.role === "admin") || !adminAuthorized(event, access)) {
+      return { ok: false, message: "Admin authentication is required." };
+    }
+    return generateTempPassword(payload?.targetUsername, access);
   });
   ipcMain.handle("erp:register-account", async (_event, record) => registerUserAccount(record));
   ipcMain.handle("erp:logout", async (event) => {
@@ -3980,9 +4543,14 @@ function summarizeUserActivity(events) {
     if (String(payload?.newPassword || "").length < 6) {
       return { ok: false, message: "New password must contain at least 6 characters." };
     }
-    const verification = await verifyAdminPassword(username, payload?.currentPassword);
-    if (!verification.valid) return { ok: false, message: "Current password is incorrect." };
-    return setAdminPassword(username, payload.newPassword);
+    const session = sessionForEvent(event, false);
+    if (!session?.mustChangePassword) {
+      const verification = await verifyAdminPassword(username, payload?.currentPassword);
+      if (!verification.valid) return { ok: false, message: "Current password is incorrect." };
+    }
+    const result = await setAdminPassword(username, payload.newPassword);
+    if (result.ok && session) session.mustChangePassword = false;
+    return result;
   });
   ipcMain.handle("erp:set-admin-password", async (event, payload) => {
     const access = await accessForEvent(event);

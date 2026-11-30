@@ -62,7 +62,7 @@
     <main>
       <header>
         <div><small>ZBOM</small><div class="page-title-row"><h1 id="pageTitle">Overview</h1><span class="header-last-updated hidden" id="headerLastUpdated">Last updated: <strong>Not updated yet</strong></span></div></div>
-        <div class="actions"><span class="preview-badge hidden" id="previewBadge">PREVIEW MODE · AUTO REFRESH</span><span class="connection" id="connection">● Checking</span><button class="secondary" id="reloadApp" title="Reload ZBOM Desktop Software (F5 / Ctrl+R)">↻ Reload App</button><button class="primary" id="updateNow">Update Now</button></div>
+        <div class="actions"><span class="preview-badge hidden" id="previewBadge">PREVIEW MODE · AUTO REFRESH</span><span class="connection" id="connection">● Checking</span><button class="secondary" id="calculatorBtn" title="Calculator">🧮 Calculator</button><button class="secondary" id="reloadApp" title="Reload ZBOM Desktop Software (F5 / Ctrl+R)">↻ Reload App</button><button class="primary" id="updateNow">Update Now</button></div>
       </header>
       <div class="notice hidden" id="notice"></div>
       <div class="download-complete hidden" id="downloadComplete">
@@ -475,6 +475,16 @@
               <label>Confirm password<div class="password-input"><input type="password" id="confirmAdminPassword" placeholder="Type password again"><button type="button" class="toggle-password" data-password-target="confirmAdminPassword" title="Show password" aria-label="Show password">◉</button></div></label>
               <button class="primary" id="setAdminPassword">Set / Change Password</button>
             </div>
+            <div class="temp-password-block">
+              <h4>Temporary Password</h4>
+              <p class="module-access-note">Create a one-time password for the account selected above, for a user who cannot sign in. It works once, for 24 hours, and the main password stays unchanged. The password is shown only once here — copy it and give it to the user.</p>
+              <button class="secondary" id="generateTempPassword">Generate Temporary Password</button>
+              <div class="temp-password-result hidden" id="tempPasswordResult">
+                <label>Temporary password<input type="text" id="tempPasswordValue" readonly></label>
+                <button class="secondary" id="copyTempPassword">Copy</button>
+                <p class="module-access-note" id="tempPasswordMeta"></p>
+              </div>
+            </div>
           </div>
           <div class="panel" id="departmentUploadPanel">
             <div class="panel-title"><div><h3>System &amp; Department File Upload</h3><p>Upload every material-related and department file separately under its permanent file name.</p></div><span class="role-chip" id="adminRoleChip">ADMIN</span></div>
@@ -523,6 +533,18 @@
             <div class="module-access-audit">
               <div class="panel-title"><div><h3>Access Change History</h3><p>Every enable / disable change, with who made it and when.</p></div><span class="role-chip" id="moduleAccessAuditCount">0 CHANGES</span></div>
               <div class="admin-user-table-wrap"><table class="department-file-table"><thead><tr><th>Date &amp; Time</th><th>Changed By</th><th>Module</th><th>Scope</th><th>Change</th></tr></thead><tbody id="moduleAccessAuditTable"></tbody></table></div>
+            </div>
+          </div>
+          <div class="panel main-admin-only" id="moduleGrantsPanel">
+            <div class="panel-title"><div><h3>Restricted Module Access</h3><p>Fabric Material Code and Dia Wise Summary are locked for everyone by default. Grant one user access to one module at a time — the two grants are separate, and granting one never grants the other. Only signed-in users with a grant (or the Main Admin) can open these modules.</p></div><span class="role-chip">MAIN ADMIN ONLY</span></div>
+            <div class="admin-form">
+              <label>User<select id="moduleGrantsUser"></select></label>
+              <div class="module-access-list" id="moduleGrantsList"></div>
+              <p class="module-access-note">Choose a user above. Changes apply immediately and are recorded below.</p>
+            </div>
+            <div class="module-access-audit">
+              <div class="panel-title"><div><h3>Grant Change History</h3><p>Every grant and revoke, with who made it and when.</p></div><span class="role-chip" id="moduleGrantsAuditCount">0 CHANGES</span></div>
+              <div class="admin-user-table-wrap"><table class="department-file-table"><thead><tr><th>Date &amp; Time</th><th>Changed By</th><th>Module</th><th>User</th><th>Change</th></tr></thead><tbody id="moduleGrantsAuditTable"></tbody></table></div>
             </div>
           </div>
           <div class="panel main-admin-only" id="userActivityPanel">
@@ -632,13 +654,38 @@
   </div>
   <button type="button" class="support-fab" id="supportFab" title="Support — ask a question or report a problem">💬 Support <span class="support-badge hidden" id="supportBadge"></span></button>
   <button type="button" class="review-fab" id="reviewFab" title="Review ZBOM — share your experience">★ Review</button>
+  <div class="calculator-panel hidden" id="calculatorPanel">
+    <div class="calculator-head"><b>Calculator</b><button type="button" class="calculator-close" id="calculatorCloseBtn" title="Close (Esc)">✕</button></div>
+    <div class="calculator-display" id="calculatorDisplay">0</div>
+    <div class="calculator-keys" id="calculatorKeys">
+      <button type="button" data-calc-key="C" class="calc-fn">C</button>
+      <button type="button" data-calc-key="⌫" class="calc-fn">⌫</button>
+      <button type="button" data-calc-key="%" class="calc-fn">%</button>
+      <button type="button" data-calc-key="÷" class="calc-op">÷</button>
+      <button type="button" data-calc-key="7">7</button>
+      <button type="button" data-calc-key="8">8</button>
+      <button type="button" data-calc-key="9">9</button>
+      <button type="button" data-calc-key="×" class="calc-op">×</button>
+      <button type="button" data-calc-key="4">4</button>
+      <button type="button" data-calc-key="5">5</button>
+      <button type="button" data-calc-key="6">6</button>
+      <button type="button" data-calc-key="-" class="calc-op">−</button>
+      <button type="button" data-calc-key="1">1</button>
+      <button type="button" data-calc-key="2">2</button>
+      <button type="button" data-calc-key="3">3</button>
+      <button type="button" data-calc-key="+" class="calc-op">+</button>
+      <button type="button" data-calc-key="0">0</button>
+      <button type="button" data-calc-key=".">.</button>
+      <button type="button" data-calc-key="=" class="calc-eq">=</button>
+    </div>
+  </div>
   <div class="support-panel hidden" id="supportPanel">
-    <div class="support-panel-head"><b>Support</b><span id="supportStatus">No conversation yet</span><button type="button" class="support-close" id="supportCloseBtn" title="Close">×</button></div>
+    <div class="support-panel-head"><span class="support-avatar admin">ZB</span><div class="support-panel-head-main"><b>ZBOM Support</b><small>Chat with the Main Admin</small></div><span class="support-status-pill" id="supportStatus">No conversation yet</span><button type="button" class="support-close" id="supportCloseBtn" title="Close">×</button></div>
     <div class="support-messages" id="supportMessages"></div>
     <div class="support-composer">
-      <label>Category<select id="supportCategory"><option>Problem</option><option>Bug Report</option><option>Suggestion</option><option>New Feature</option></select></label>
-      <textarea id="supportInput" placeholder="Describe your problem, bug report, suggestion or new feature request…" rows="3"></textarea>
-      <button type="button" class="primary" id="supportSendBtn">Send</button>
+      <div class="support-composer-top"><label>Category <select id="supportCategory"><option>Problem</option><option>Bug Report</option><option>Suggestion</option><option>New Feature</option></select></label><span class="support-composer-hint">Enter to send · Shift+Enter for a new line</span></div>
+      <div class="support-file-chips hidden" id="supportFileChips"></div>
+      <div class="support-composer-row"><button type="button" class="support-attach-btn" id="supportAttachBtn" title="Attach a file or image">📎</button><input type="file" id="supportFileInput" class="hidden" multiple><textarea id="supportInput" placeholder="Describe your problem, bug report, suggestion or new feature request…" rows="2"></textarea><button type="button" class="primary" id="supportSendBtn">Send</button></div>
     </div>
   </div>
   <div class="review-panel hidden" id="reviewPanel">
@@ -654,6 +701,8 @@
       <p>Sign in with an Admin, Sub-Admin or User account. Access will follow the assigned role.</p>
       <label>Employee ID / Username<input id="adminLoginUsername" autocomplete="username" placeholder="Enter employee ID"></label>
       <label>Password<input type="password" id="adminLoginPassword" autocomplete="current-password" placeholder="Enter password"></label>
+      <label class="remember-me"><input type="checkbox" id="rememberMeCheckbox"> Remember me on this computer</label>
+      <button type="button" class="link-button hidden" id="forgetSavedLogin">Forget saved login</button>
       <small class="login-error hidden" id="adminLoginError"></small>
       <div><button class="secondary registration-link" id="openRegistration">Create Account</button><button class="secondary" id="cancelAdminLogin">Cancel</button><button class="primary" id="confirmAdminLogin">Sign In</button></div>
     </div>
