@@ -1,6 +1,6 @@
 {
   "name": "zbom",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "private": true,
   "description": "ZBOM offline Windows ERP client for knitting material and ZSummary data.",
   "main": "main.cjs",
@@ -22,6 +22,7 @@
     "artifactName": "ZBOM-Setup-${version}.${ext}",
     "files": [
       "main.cjs",
+      "access.js",
       "preload.cjs",
       "renderer/**/*",
       "seed-data/**/*",
