@@ -4530,6 +4530,15 @@ function showAccessRestricted() {
   else showNotice("Access Restricted. Please log in as Master User or Admin to access this module.", "warning");
 }
 
+// Grant-restricted module (Fabric Material Code / Dia Wise Summary without
+// a grant): same professional popup pattern as LSMW's access restriction,
+// with the specified message. The module itself never shows a Locked badge.
+function showAccessDenied() {
+  const overlay = $("#accessDeniedOverlay");
+  if (overlay) overlay.classList.remove("hidden");
+  else showNotice("Access Denied! You are not authorized to access this module. Please contact the Admin to request access.", "warning");
+}
+
 function setMaterialMenuExpanded(expanded) {
   const group = $("#materialSubmodules");
   const parent = $("#materialModuleToggle");
@@ -4550,7 +4559,8 @@ function changeView(view, opts = {}) {
       const label = (MODULE_ACCESS_MODULES.find((m) => m.id === view) || {}).label || view;
       if (!opts.silent) {
         if ((state.lockedModules || []).includes(view)) {
-          showNotice(`Access to ${label} is locked. Please ask the Main Admin for access.`, "warning");
+          // Grant-restricted module: the LSMW-style professional popup.
+          showAccessDenied();
         } else {
           showNotice(`Access to ${label} is disabled by the Admin.`, "warning");
         }
@@ -5176,7 +5186,37 @@ function renderPasswordAccounts() {
     option.textContent = `${roleLabel} — ${admin.fullName} (${admin.department})`;
     select.appendChild(option);
   });
+  refreshTempPasswordStatus();
 }
+
+// Temporary-password status for the selected account (Admin panel).
+// The status comes from the shared access.js logic via the preload bridge;
+// the password itself is never shown or sent here.
+async function refreshTempPasswordStatus() {
+  const statusEl = $("#tempPasswordStatus");
+  if (!statusEl) return;
+  const targetUsername = $("#passwordAdminAccount")?.value || "";
+  if (!targetUsername || typeof window.erp.getTempPasswordStatus !== "function") {
+    statusEl.textContent = "";
+    return;
+  }
+  try {
+    const result = await window.erp.getTempPasswordStatus({ targetUsername });
+    if (!result || !result.ok) { statusEl.textContent = ""; return; }
+    if (!result.hasTemp) {
+      statusEl.textContent = "No temporary password is set for this account.";
+    } else if (result.used) {
+      statusEl.textContent = "The current temporary password has already been used — generate a new one if needed.";
+    } else if (result.expired) {
+      statusEl.textContent = `The current temporary password expired on ${formatDate(result.expiresAt)} — generate a new one if needed.`;
+    } else {
+      statusEl.textContent = `A temporary password is active for this account, valid until ${formatDate(result.expiresAt)}.`;
+    }
+  } catch {
+    statusEl.textContent = "";
+  }
+}
+$("#passwordAdminAccount")?.addEventListener("change", () => refreshTempPasswordStatus());
 
 function renderProfileImage() {
   const hasImage = Boolean(state.profileImageDataUrl);
@@ -5288,25 +5328,20 @@ function renderAccess() {
   $$('[data-view="department"]').forEach((button) => button.classList.toggle("hidden", !allowedFiles.includes("department")));
   // Module Access Control (Admin): hide nav entries for disabled modules,
   // and hide a whole section group when every module inside it is disabled.
-  // Restricted modules (Fabric Material Code, Dia Wise Summary) are never
-  // hidden: without a grant they stay visible with a Locked badge.
+  // Grant-restricted modules (Fabric Material Code, Dia Wise Summary) are
+  // never hidden and never show a Locked badge: they look exactly like any
+  // other module (the LSMW pattern). Clicking one without a grant shows
+  // the Access Denied popup instead — see changeView.
   const moduleAccess = state.moduleAccess || {};
   const lockedModules = new Set(state.lockedModules || []);
   $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
     const view = button.dataset.view;
+    button.classList.remove("nav-locked");
+    button.querySelector(".nav-lock")?.remove();
     if (moduleAccess[view] === false && lockedModules.has(view)) {
       button.classList.remove("hidden");
-      button.classList.add("nav-locked");
-      if (!button.querySelector(".nav-lock")) {
-        const badge = document.createElement("em");
-        badge.className = "nav-lock";
-        badge.textContent = "🔒 Locked";
-        button.appendChild(badge);
-      }
-    } else {
-      button.classList.remove("nav-locked");
-      button.querySelector(".nav-lock")?.remove();
-      if (moduleAccess[view] === false) button.classList.add("hidden");
+    } else if (moduleAccess[view] === false) {
+      button.classList.add("hidden");
     }
   });
   const materialViews = ["materials", "codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload"];
@@ -6965,6 +7000,7 @@ $("#generateTempPassword")?.addEventListener("click", async () => {
       if (meta) meta.textContent = `For ${result.targetName || result.targetUsername} · works once · valid until ${formatDate(result.expiresAt)} · the main password is unchanged.`;
     }
     showNotice(result.message || "Temporary password created.", "success");
+    refreshTempPasswordStatus();
   } catch (error) {
     showNotice(`Could not create a temporary password: ${error.message}`, "warning");
   } finally {
@@ -7222,6 +7258,7 @@ $("#reviewList")?.addEventListener("click", (event) => {
 });
 $("#cancelAdminLogin")?.addEventListener("click", () => $("#adminLoginOverlay").classList.add("hidden"));
 $("#cancelAccessRestricted")?.addEventListener("click", () => $("#accessRestrictedOverlay").classList.add("hidden"));
+$("#cancelAccessDenied")?.addEventListener("click", () => $("#accessDeniedOverlay").classList.add("hidden"));
 $("#goToLoginFromRestricted")?.addEventListener("click", () => {
   $("#accessRestrictedOverlay").classList.add("hidden");
   openAdminLogin();

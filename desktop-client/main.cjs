@@ -7,6 +7,20 @@ const os = require("node:os");
 const { spawn } = require("node:child_process");
 const JSZip = require("jszip/dist/jszip.js");
 const XLSX = require("xlsx");
+// Shared access + temporary-password logic (single source of truth —
+// see access.js). The renderer reaches the same code via preload.
+const {
+  TEMP_PASSWORD_HOURS,
+  hashPassword,
+  passwordMatches,
+  generateTempPasswordValue,
+  buildTempCredential,
+  normalizeTempCredential,
+  checkTempCredential,
+  tempCredentialStatus,
+  tempPasswordForAccount,
+  setTempPasswordForAccount,
+} = require("./access.js");
 
 const DEFAULT_SHARE = "\\\\squaregroup.com\\bigdata\\DATABANK\\SFLFU1\\Knitting\\sflfu-erplap-1\\ZBOM";
 const PREVIOUS_SHARE = "\\\\172.26.43.3\\ZKNG- Material code";
@@ -1065,19 +1079,7 @@ function accessFile(sharePath) {
   return sharePathUsable(sharePath) ? path.join(sharePath, "ZBOM-Admin", "access.json") : null;
 }
 
-function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
-  const hash = crypto.pbkdf2Sync(String(password), salt, 150000, 32, "sha256").toString("hex");
-  return { salt, hash };
-}
-
-function passwordMatches(password, credential) {
-  if (!credential?.salt || !credential?.hash) return false;
-  const calculated = hashPassword(password, credential.salt).hash;
-  const calculatedBuffer = Buffer.from(calculated, "hex");
-  const storedBuffer = Buffer.from(credential.hash, "hex");
-  return calculatedBuffer.length === storedBuffer.length
-    && crypto.timingSafeEqual(calculatedBuffer, storedBuffer);
-}
+// (hashPassword / passwordMatches live in access.js — imported above.)
 
 // ---------------------------------------------------------------------------
 // Remember Me: a random per-computer session token, stored encrypted.
@@ -1205,23 +1207,14 @@ async function tryRememberedLogin(event) {
 // no expiry, no one-time use and no in-app way to create or check one —
 // that is why temporary passwords kept "not working": a file put in the
 // wrong folder, or an old cached credential, silently decided the result.
-const TEMP_PASSWORD_HOURS = 24;
-function generateTempPasswordValue() {
-  const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-  let value = "";
-  for (let i = 0; i < 10; i += 1) value += alphabet[crypto.randomInt(alphabet.length)];
-  return value;
-}
-function tempPasswordForAccount(registry, account, isMainAdmin) {
-  return isMainAdmin ? registry.mainAdminTempPassword : account?.tempPasswordCredential;
-}
-function setTempPasswordForAccount(registry, account, isMainAdmin, credential) {
-  if (isMainAdmin) registry.mainAdminTempPassword = credential;
-  else if (account) account.tempPasswordCredential = credential;
-}
+// Temporary-password helpers live in access.js (imported above).
 async function generateTempPassword(targetUsername, access) {
   const config = await getConfig();
-  const registry = await loadAccessRegistry(config);
+  // Force a fresh read of the share first: generating on a stale registry
+  // and saving it back would silently erase anything added to the share
+  // since this computer last read it (e.g. a temp credential pasted from
+  // another computer, or an account created there).
+  const registry = await loadAccessRegistry(config, true);
   const normalizedTarget = String(targetUsername || "").trim().toLowerCase();
   const isMainTarget = MAIN_ADMIN_USERS.has(normalizedTarget) || normalizedTarget === "admin" || normalizedTarget === "main_admin" || normalizedTarget === "31001625";
   const account = isMainTarget ? null : (registry.subAdmins || []).find((item) => [item.windowsUsername, item.employeeId]
@@ -1229,14 +1222,7 @@ async function generateTempPassword(targetUsername, access) {
     .includes(normalizedTarget));
   if (!isMainTarget && !account) return { ok: false, message: "Select a valid account first." };
   const tempPassword = generateTempPasswordValue();
-  const now = Date.now();
-  const credential = {
-    ...hashPassword(tempPassword),
-    expiresAt: new Date(now + TEMP_PASSWORD_HOURS * 60 * 60 * 1000).toISOString(),
-    createdAt: new Date(now).toISOString(),
-    createdBy: access.username || "31001625",
-    used: false,
-  };
+  const credential = buildTempCredential(tempPassword, access.username || "31001625");
   setTempPasswordForAccount(registry, account, isMainTarget, credential);
   try {
     await saveAccessRegistry(config, registry);
@@ -1683,7 +1669,7 @@ async function logUserActivity(event, entry) {
 }
 async function recordAccountLogout(username) {
   const config = await getConfig();
-  const registry = await loadAccessRegistry(config);
+  const registry = await loadAccessRegistry(config, true);
   const normalized = String(username || "").trim().toLowerCase();
   const now = new Date().toISOString();
   let activity = null;
@@ -1775,30 +1761,31 @@ async function verifyAdminPassword(usernameInput, password) {
   if (!isValid) {
     // Fall back to a temporary password created by the Main Admin: it
     // works once, within 24 hours, and is then marked used. The main
-    // password is never changed by this.
+    // password is never changed by this. The decision (used / expired /
+    // mismatch / ok) lives in access.js — this is its only caller.
     const temp = tempPasswordForAccount(registry, registeredAccount, access.role === "main_admin");
-    if (temp?.salt && temp?.hash) {
-      if (temp.used) {
-        tempError = "This temporary password has already been used. Please ask the Main Admin for a new one.";
-      } else if (temp.expiresAt && Date.parse(temp.expiresAt) <= Date.now()) {
-        tempError = "This temporary password has expired. Please ask the Main Admin for a new one.";
-      } else if (passwordMatches(password, temp)) {
-        isValid = true;
-        tempPasswordUsed = true;
-        temp.used = true;
-        temp.usedAt = new Date().toISOString();
-        setTempPasswordForAccount(registry, registeredAccount, access.role === "main_admin", temp);
+    const check = checkTempCredential(temp, password);
+    if (check.status === "used" || check.status === "expired") {
+      tempError = check.error;
+    } else if (check.status === "ok") {
+      isValid = true;
+      tempPasswordUsed = true;
+      // Upgrade old-format credentials to the full format as they are
+      // used, so the used mark is recorded and they can never be reused.
+      const upgraded = normalizeTempCredential(temp);
+      upgraded.used = true;
+      upgraded.usedAt = new Date().toISOString();
+      setTempPasswordForAccount(registry, registeredAccount, access.role === "main_admin", upgraded);
+      try {
+        await saveAccessRegistry(config, registry);
+      } catch {
+        // The share is unreachable: still mark it used in the local
+        // cache, so this computer cannot reuse it offline.
         try {
-          await saveAccessRegistry(config, registry);
-        } catch {
-          // The share is unreachable: still mark it used in the local
-          // cache, so this computer cannot reuse it offline.
-          try {
-            await writeJsonAtomic(userFile("access-cache.json"), registry);
-            cachedAccessRegistry = registry;
-            cachedAccessRegistryTime = Date.now();
-          } catch {}
-        }
+          await writeJsonAtomic(userFile("access-cache.json"), registry);
+          cachedAccessRegistry = registry;
+          cachedAccessRegistryTime = Date.now();
+        } catch {}
       }
     }
   }
@@ -1843,7 +1830,7 @@ async function saveSubAdmin(record, access) {
   }
   const employeeId = String(record.employeeId || "").trim().toLowerCase();
   const config = await getConfig();
-  const registry = await loadAccessRegistry(config);
+  const registry = await loadAccessRegistry(config, true);
   if (!record.fullName || !employeeId || !record.department) {
     return { ok: false, message: "Full Name, Employee ID, and Department are required." };
   }
@@ -1896,7 +1883,7 @@ async function registerUserAccount(record) {
   const department = String(record.department || "").trim();
   const password = String(record.password || "");
   const config = await getConfig();
-  const registry = await loadAccessRegistry(config);
+  const registry = await loadAccessRegistry(config, true);
   if (!record.fullName || !employeeId || !record.mobile || !record.designation
     || !record.company || !registry.departments.includes(department) || password.length < 6) {
     return { ok: false, message: "Complete all required fields and use a password of at least 6 characters." };
@@ -1977,7 +1964,7 @@ async function reviewSubAdminRequest(username, approved, access) {
   }
   const normalized = String(username || "").trim().toLowerCase();
   const config = await getConfig();
-  const registry = await loadAccessRegistry(config);
+  const registry = await loadAccessRegistry(config, true);
   const account = (registry.subAdmins || []).find(
     (item) => String(item.windowsUsername || "").trim().toLowerCase() === normalized,
   );
@@ -2008,7 +1995,7 @@ async function manageSubAdminAccount(action, access) {
   }
   const username = String(action.username || "").trim().toLowerCase();
   const config = await getConfig();
-  const registry = await loadAccessRegistry(config);
+  const registry = await loadAccessRegistry(config, true);
   const index = (registry.subAdmins || []).findIndex(
     (item) => String(item.windowsUsername || "").trim().toLowerCase() === username
       || String(item.employeeId || "").trim().toLowerCase() === username,
@@ -2043,7 +2030,7 @@ async function changeAccountRole(username, role, access) {
   }
   const normalized = String(username || "").trim().toLowerCase();
   const config = await getConfig();
-  const registry = await loadAccessRegistry(config);
+  const registry = await loadAccessRegistry(config, true);
   const account = (registry.subAdmins || []).find(
     (item) => String(item.windowsUsername || "").trim().toLowerCase() === normalized
       || String(item.employeeId || "").trim().toLowerCase() === normalized,
@@ -2074,7 +2061,7 @@ async function setAdminPassword(targetUsername, password) {
     return { ok: false, message: "Password must contain at least 6 characters." };
   }
   const config = await getConfig();
-  const registry = await loadAccessRegistry(config);
+  const registry = await loadAccessRegistry(config, true);
   const normalizedTarget = String(targetUsername || "").trim().toLowerCase();
   if (MAIN_ADMIN_USERS.has(normalizedTarget)) {
     registry.mainAdminPasswordCredential = hashPassword(password);
@@ -2098,7 +2085,7 @@ async function setAdminPassword(targetUsername, password) {
 
 async function recordAccountActivity(username, { login = false, seconds = 0 } = {}) {
   const config = await getConfig();
-  const registry = await loadAccessRegistry(config);
+  const registry = await loadAccessRegistry(config, true);
   const normalized = String(username || "").trim().toLowerCase();
   const now = new Date().toISOString();
   let activity;
@@ -2193,7 +2180,7 @@ async function manageDepartment(action, access) {
   access ||= await getCurrentAccess();
   if (!hasPermission(access, "system_control")) return { ok: false, message: "Admin permission is required to manage departments." };
   const config = await getConfig();
-  const registry = await loadAccessRegistry(config);
+  const registry = await loadAccessRegistry(config, true);
   const departments = [...registry.departments];
   const newName = String(action.newName || "").trim();
   const oldName = String(action.oldName || "").trim();
@@ -3276,7 +3263,7 @@ app.whenReady().then(async () => {
     const employeeId = String(payload?.employeeId || "").trim().toLowerCase();
     if (!employeeId) return { ok: false, message: "Choose a user first." };
     const config = await getConfig();
-    const registry = await loadAccessRegistry(config);
+    const registry = await loadAccessRegistry(config, true);
     const account = (registry.subAdmins || []).find(
       (item) => String(item.employeeId || "").trim().toLowerCase() === employeeId
         || String(item.windowsUsername || "").trim().toLowerCase() === employeeId,
@@ -3334,7 +3321,7 @@ app.whenReady().then(async () => {
       return { ok: true, message: "The recovery request was rejected." };
     }
     // Approving a request renews the account with the chosen period.
-    const registry = await loadAccessRegistry(config);
+    const registry = await loadAccessRegistry(config, true);
     const account = (registry.subAdmins || []).find(
       (item) => String(item.employeeId || "").trim().toLowerCase() === String(request.employeeId || "").toLowerCase()
         || String(item.windowsUsername || "").trim().toLowerCase() === String(request.employeeId || "").toLowerCase(),
@@ -4507,6 +4494,25 @@ function summarizeUserActivity(events) {
       return { ok: false, message: "Admin authentication is required." };
     }
     return generateTempPassword(payload?.targetUsername, access);
+  });
+  // Current temp-password status for one account (Admin panel display).
+  // Uses the shared access.js status logic; never returns a password,
+  // a hash or a salt.
+  ipcMain.handle("erp:get-temp-password-status", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (!(access.role === "main_admin" || access.role === "admin") || !adminAuthorized(event, access)) {
+      return { ok: false, message: "Admin authentication is required." };
+    }
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config, true);
+    const normalizedTarget = String(payload?.targetUsername || "").trim().toLowerCase();
+    const isMainTarget = MAIN_ADMIN_USERS.has(normalizedTarget) || normalizedTarget === "admin" || normalizedTarget === "main_admin" || normalizedTarget === "31001625";
+    const account = isMainTarget ? null : (registry.subAdmins || []).find((item) => [item.windowsUsername, item.employeeId]
+      .map((value) => String(value || "").trim().toLowerCase())
+      .includes(normalizedTarget));
+    if (!isMainTarget && !account) return { ok: false, message: "Select a valid account first." };
+    const temp = tempPasswordForAccount(registry, account, isMainTarget);
+    return { ok: true, ...tempCredentialStatus(temp) };
   });
   ipcMain.handle("erp:register-account", async (_event, record) => registerUserAccount(record));
   ipcMain.handle("erp:logout", async (event) => {

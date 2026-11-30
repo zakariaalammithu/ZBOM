@@ -478,6 +478,7 @@
             <div class="temp-password-block">
               <h4>Temporary Password</h4>
               <p class="module-access-note">Create a one-time password for the account selected above, for a user who cannot sign in. It works once, for 24 hours, and the main password stays unchanged. The password is shown only once here — copy it and give it to the user.</p>
+              <p class="module-access-note" id="tempPasswordStatus"></p>
               <button class="secondary" id="generateTempPassword">Generate Temporary Password</button>
               <div class="temp-password-result hidden" id="tempPasswordResult">
                 <label>Temporary password<input type="text" id="tempPasswordValue" readonly></label>
@@ -716,6 +717,16 @@
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:15px;">
         <button class="secondary" id="cancelAccessRestricted">Cancel</button>
         <button class="primary" id="goToLoginFromRestricted">Sign In</button>
+      </div>
+    </div>
+  </div>
+  <div class="admin-login-overlay hidden" id="accessDeniedOverlay">
+    <div class="admin-login-card">
+      <img class="login-logo" src="assets/zb-logo.png" alt="ZBOM logo">
+      <b>Access Denied!</b>
+      <p>You are not authorized to access this module. Please contact the Admin to request access.</p>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:15px;">
+        <button class="primary" id="cancelAccessDenied">Close</button>
       </div>
     </div>
   </div>

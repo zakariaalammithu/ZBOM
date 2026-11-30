@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld("erp", {
   hasRememberedLogin: () => ipcRenderer.invoke("erp:has-remembered-login"),
   forgetRememberedLogin: () => ipcRenderer.invoke("erp:forget-remembered-login"),
   generateTempPassword: (payload) => ipcRenderer.invoke("erp:generate-temp-password", payload),
+  getTempPasswordStatus: (payload) => ipcRenderer.invoke("erp:get-temp-password-status", payload),
   getUserActivity: (employeeId) => ipcRenderer.invoke("erp:get-user-activity", { employeeId }),
   setModuleAccess: (payload) => ipcRenderer.invoke("erp:set-module-access", payload),
   update: (force = false) => ipcRenderer.invoke("erp:update", force),
