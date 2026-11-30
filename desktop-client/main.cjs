@@ -354,10 +354,33 @@ async function loadSharedJson(config, name, fallback) {
 async function saveSharedJson(config, name, value) {
   const sharedPath = sharedJsonFile(config, name);
   if (sharedPath) {
+    // Data preservation (1.0.5): back up the current share file first.
+    await backupSharedFile(config, name);
     try { await writeJsonAtomic(sharedPath, value); } catch {}
   }
   await writeJsonAtomic(sharedCacheFile(name), value).catch(() => {});
   return value;
+}
+
+// Merge a freshly re-read share list with a locally built one, newest
+// first, dropping exact duplicates. Used by the append-only logs so an
+// entry added on another computer is never overwritten (1.0.5).
+function mergeAppendLists(list, fresh, max) {
+  const keyOf = (e) => { try { return JSON.stringify(e); } catch { return String(e); } };
+  const merged = [];
+  const seen = new Set();
+  for (const e of list) {
+    const k = keyOf(e);
+    if (!seen.has(k)) { seen.add(k); merged.push(e); }
+  }
+  if (Array.isArray(fresh)) {
+    for (const e of fresh) {
+      const k = keyOf(e);
+      if (!seen.has(k)) { seen.add(k); merged.push(e); }
+    }
+  }
+  merged.sort((a, b) => String(b.at || "").localeCompare(String(a.at || "")));
+  return merged.slice(0, max);
 }
 
 async function isShareReachable(config) {
@@ -510,7 +533,17 @@ async function loadValidityAudit(config) {
 async function appendValidityAudit(config, entry) {
   const list = await loadValidityAudit(config);
   list.unshift(entry);
-  const trimmed = list.slice(0, VALIDITY_AUDIT_MAX);
+  let trimmed = list.slice(0, VALIDITY_AUDIT_MAX);
+  // Data preservation (1.0.5): merge with the fresh share copy so
+  // entries added on another computer are kept.
+  try {
+    const data = await Promise.race([
+      fsp.readFile(sharedJsonFile(config, VALIDITY_AUDIT_FILE), "utf8"),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500)),
+    ]);
+    const fresh = JSON.parse(data);
+    if (Array.isArray(fresh)) trimmed = mergeAppendLists(trimmed, fresh, VALIDITY_AUDIT_MAX);
+  } catch {}
   await saveSharedJson(config, VALIDITY_AUDIT_FILE, trimmed);
   return trimmed;
 }
@@ -1244,6 +1277,191 @@ function publicSubAdmin(admin) {
   return { ...safeAdmin, role: normalizeRole(admin.role), passwordSet: Boolean(passwordCredential?.hash) };
 }
 
+// ---------------------------------------------------------------------------
+// Data preservation: guarded saves + automatic backups (2026-11-30, 1.0.5)
+// ---------------------------------------------------------------------------
+// Root causes found 2026-11-30, after accounts disappeared when a new
+// version was installed:
+//  (1) A registry write made from a stale in-memory/local copy silently
+//      overwrote the LAN share's access.json and erased accounts created
+//      on another computer. 1.0.2 did this on every writer (non-forced
+//      loads); 1.0.3 forced fresh loads, but a forced load STILL falls
+//      back to the local cache — or an empty seed registry with no
+//      accounts at all — when the share read fails or times out, and the
+//      following save then writes that stale/seed registry to the share.
+//  (2) Replacing the share's access.json by hand (e.g. pasting an older
+//      delivered file over a newer one) erases newer accounts, and no
+//      backup existed to recover from.
+//  (3) No backup was ever taken before a share write or a software update.
+// The installer itself never deletes user data: accounts live on the LAN
+// share (never in the install folder) and the local cache in userData
+// survives reinstalls. But a bad save can still wipe the share copy, so:
+//  - every share write is preceded by a timestamped backup copy,
+//  - a registry/rules save first re-reads the share and REFUSES to write
+//    when the share holds accounts/rules the in-memory copy no longer has,
+//  - an update install backs up the whole ZBOM-Admin data set first.
+// A refused save changes nothing on the share; the caller reports it in
+// plain words and the user retries. Backups live in ZBOM-Admin/backups/
+// as plain JSON files, so the Main Admin can restore one by copying it
+// back over the live file — no special tool is needed.
+const DATA_BACKUP_DIRNAME = "backups";
+const DATA_BACKUP_KEEP = 10;
+const DATA_BACKUP_MIN_INTERVAL_MS = 60 * 60 * 1000;
+const SHARED_DATA_FILES = [
+  "access.json", "module-access.json", "module-grants.json",
+  "module-access-audit.json", "user-activity.json", "support-messages.json",
+  "reviews.json", "account-recovery-requests.json", "account-validity-audit.json",
+];
+function backupTimestamp(date = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}-${p(date.getHours())}${p(date.getMinutes())}${p(date.getSeconds())}`;
+}
+function backupBaseName(name) {
+  return String(name || "").replace(/\.json$/i, "");
+}
+// Copy the CURRENT share file to ZBOM-Admin/backups/ before it is
+// overwritten, keeping the newest DATA_BACKUP_KEEP copies per file.
+// Best-effort: a backup failure never blocks the save itself. When
+// force is false (high-frequency log appends), at most one backup per
+// hour per file is made, so the folder is not flooded with copies.
+async function backupSharedFile(config, name, { force = true } = {}) {
+  try {
+    const sharedPath = sharedJsonFile(config, name);
+    if (!sharedPath) return false;
+    if (!fs.existsSync(sharedPath)) return false;
+    const dir = path.join(config.sharePath, "ZBOM-Admin", DATA_BACKUP_DIRNAME);
+    await fsp.mkdir(dir, { recursive: true });
+    const base = backupBaseName(name);
+    const stamp = backupTimestamp();
+    if (!force) {
+      const existing = (await fsp.readdir(dir).catch(() => []))
+        .filter((f) => f.startsWith(`${base}-`) && f.endsWith(".json"))
+        .map((f) => ({ f, mtime: fs.statSync(path.join(dir, f)).mtimeMs }))
+        .sort((a, b) => b.mtime - a.mtime);
+      if (existing.length && Date.now() - existing[0].mtime < DATA_BACKUP_MIN_INTERVAL_MS) return false;
+    }
+    const dest = path.join(dir, `${base}-${stamp}.json`);
+    await fsp.copyFile(sharedPath, dest);
+    const kept = (await fsp.readdir(dir).catch(() => []))
+      .filter((f) => f.startsWith(`${base}-`) && f.endsWith(".json"))
+      .sort()
+      .reverse();
+    for (const old of kept.slice(DATA_BACKUP_KEEP)) {
+      await fsp.unlink(path.join(dir, old)).catch(() => {});
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+// Back up every ZBOM-Admin data file into one timestamped folder, used
+// before a software update is installed. Best-effort; never throws.
+async function backupAllSharedData(config, label) {
+  try {
+    const stamp = backupTimestamp();
+    const dir = path.join(config.sharePath, "ZBOM-Admin", DATA_BACKUP_DIRNAME, `${label}-${stamp}`);
+    await fsp.mkdir(dir, { recursive: true });
+    let copied = 0;
+    for (const name of SHARED_DATA_FILES) {
+      const sharedPath = sharedJsonFile(config, name);
+      if (sharedPath && fs.existsSync(sharedPath)) {
+        await fsp.copyFile(sharedPath, path.join(dir, name)).catch(() => {});
+        copied += 1;
+      }
+    }
+    return copied;
+  } catch {
+    return 0;
+  }
+}
+function registryAccountIds(registry) {
+  const ids = new Set();
+  for (const account of registry?.subAdmins || []) {
+    for (const value of [account.employeeId, account.windowsUsername]) {
+      const key = String(value || "").trim().toLowerCase();
+      if (key) ids.add(key);
+    }
+  }
+  return ids;
+}
+// Re-read the share's access.json right before a save. Returns
+// { status, registry }: "ok" (fresh copy), "missing" (no file on the
+// share — a genuinely fresh setup), or "unreadable" (the file is there
+// but could not be read or parsed — never write blind in this case).
+async function readSharedAccessRegistryFresh(config) {
+  const sharedPath = accessFile(config?.sharePath);
+  if (!sharedPath) return { status: "unreadable", registry: null };
+  try {
+    await fsp.stat(sharedPath);
+  } catch {
+    return { status: "missing", registry: null };
+  }
+  try {
+    const data = await Promise.race([
+      fsp.readFile(sharedPath, "utf8"),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500)),
+    ]);
+    const remote = JSON.parse(data);
+    if (remote && remote.departments) return { status: "ok", registry: remote };
+  } catch {}
+  return { status: "unreadable", registry: null };
+}
+// The guard every registry save must pass. Refuses (throws a plain-words
+// error, changing nothing) when the share's current file holds accounts
+// the registry being saved no longer has — e.g. the in-memory copy is
+// stale, or is an empty seed because the share read failed. Accounts
+// deliberately removed by this very save are listed in removedIds and
+// are allowed to be missing. A missing share file (fresh setup) allows
+// the save; an unreadable one refuses it.
+async function guardRegistrySave(config, registry, removedIds = []) {
+  const removed = new Set((removedIds || []).map((v) => String(v || "").trim().toLowerCase()).filter(Boolean));
+  const fresh = await readSharedAccessRegistryFresh(config);
+  if (fresh.status === "missing") return;
+  if (fresh.status !== "ok") {
+    throw new Error("The account data on the office network could not be verified right now. Nothing was changed. Please try again.");
+  }
+  const saveIds = registryAccountIds(registry);
+  const missing = [...registryAccountIds(fresh.registry)].filter((id) => !saveIds.has(id) && !removed.has(id));
+  if (missing.length) {
+    throw new Error("The account data on the office network changed just now (another computer saved first). Nothing was changed. Please try again — your change was not saved.");
+  }
+  if (fresh.registry.mainAdminPasswordCredential?.hash && !registry.mainAdminPasswordCredential?.hash) {
+    throw new Error("The account data on the office network changed just now (another computer saved first). Nothing was changed. Please try again — your change was not saved.");
+  }
+}
+// Re-read a small shared rules store (module-access / module-grants)
+// right before saving it, and refuse when the share holds scope keys
+// (or grant entries) the copy being saved no longer has. Keys the caller
+// deliberately removed in this very save are listed in removedKeys and
+// are allowed to be missing — without that, a legitimate revoke/enable
+// would be refused as a concurrent change (caught by the grants suite).
+async function guardSharedRulesSave(config, fileName, freshKeys, saveKeys, removedKeys = []) {
+  const sharedPath = sharedJsonFile(config, fileName);
+  if (!sharedPath) return;
+  try {
+    await fsp.stat(sharedPath);
+  } catch {
+    return;
+  }
+  let fresh = null;
+  try {
+    const data = await Promise.race([
+      fsp.readFile(sharedPath, "utf8"),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500)),
+    ]);
+    fresh = JSON.parse(data);
+  } catch {
+    throw new Error("The settings on the office network could not be verified right now. Nothing was changed. Please try again.");
+  }
+  const freshSet = new Set(freshKeys(fresh));
+  const saveSet = new Set(saveKeys);
+  const removed = new Set(removedKeys || []);
+  const missing = [...freshSet].filter((k) => !saveSet.has(k) && !removed.has(k));
+  if (missing.length) {
+    throw new Error("The settings on the office network changed just now (another computer saved first). Nothing was changed. Please try again — your change was not saved.");
+  }
+}
+
 let cachedAccessRegistry = null;
 let cachedAccessRegistryTime = 0;
 
@@ -1353,7 +1571,7 @@ async function loadAccessRegistry(config, force = false) {
 // and this computer must have write permission). Throws on failure so
 // callers (saveSubAdmin, reviewSubAdminRequest, manageSubAdminAccount,
 // changeAccountRole) report the real problem instead of a success.
-async function saveAccessRegistry(config, registry) {
+async function saveAccessRegistry(config, registry, opts = {}) {
   registry.version = Date.now();
   const shareReachable = await Promise.race([
     fsp.stat(config.sharePath).then(() => true).catch(() => false),
@@ -1362,6 +1580,12 @@ async function saveAccessRegistry(config, registry) {
   if (!shareReachable) {
     throw new Error(`The office network is not reachable. Please connect to the office network and try again.`);
   }
+  // Data preservation (1.0.5): back up the current share file, then
+  // refuse to overwrite it when it holds accounts this copy no longer
+  // has. Activity flushes pass backup:false — they only touch
+  // timestamps, and a backup on every flush would flood the folder.
+  if (opts.backup !== false) await backupSharedFile(config, "access.json");
+  await guardRegistrySave(config, registry, opts.removedIds || []);
   try {
     await writeJsonAtomic(accessFile(config.sharePath), registry);
   } catch (error) {
@@ -1395,9 +1619,9 @@ function normalizeModuleAccess(raw) {
 
 let cachedModuleAccess = null;
 let cachedModuleAccessTime = 0;
-async function loadModuleAccess(config) {
+async function loadModuleAccess(config, force = false) {
   const now = Date.now();
-  if (cachedModuleAccess && now - cachedModuleAccessTime < 30000) return cachedModuleAccess;
+  if (!force && cachedModuleAccess && now - cachedModuleAccessTime < 30000) return cachedModuleAccess;
   const fallback = normalizeModuleAccess(await readJson(userFile("module-access-cache.json"), emptyModuleAccess()));
   let rules = fallback;
   cachedModuleAccess = rules;
@@ -1418,7 +1642,7 @@ async function loadModuleAccess(config) {
   }
   return rules;
 }
-async function saveModuleAccess(config, rules) {
+async function saveModuleAccess(config, rules, opts = {}) {
   rules.updatedAt = new Date().toISOString();
   const shareReachable = await Promise.race([
     fsp.stat(config.sharePath).then(() => true).catch(() => false),
@@ -1427,6 +1651,16 @@ async function saveModuleAccess(config, rules) {
   if (!shareReachable) {
     throw new Error(`The office network is not reachable. Please connect to the office network and try again.`);
   }
+  // Data preservation (1.0.5): back up, then refuse when the share holds
+  // deny-rule scopes this copy no longer has.
+  await backupSharedFile(config, "module-access.json");
+  await guardSharedRulesSave(
+    config,
+    "module-access.json",
+    (fresh) => [...Object.keys(normalizeModuleAccess(fresh).userDenies || {}), ...Object.keys(normalizeModuleAccess(fresh).departmentDenies || {})],
+    [...Object.keys(rules.userDenies || {}), ...Object.keys(rules.departmentDenies || {})],
+    opts.removedScopeKeys || [],
+  );
   try {
     await writeJsonAtomic(moduleAccessFile(config.sharePath), rules);
   } catch (error) {
@@ -1456,7 +1690,18 @@ async function loadModuleAccessAudit(config) {
 async function appendModuleAccessAudit(config, entry) {
   const list = await loadModuleAccessAudit(config);
   list.unshift(entry);
-  const trimmed = list.slice(0, 500);
+  let trimmed = list.slice(0, 500);
+  // Data preservation (1.0.5): merge with the fresh share copy so
+  // entries added on another computer are kept.
+  try {
+    const data = await Promise.race([
+      fsp.readFile(moduleAccessAuditFile(config.sharePath), "utf8"),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500)),
+    ]);
+    const fresh = JSON.parse(data);
+    if (Array.isArray(fresh)) trimmed = mergeAppendLists(trimmed, fresh, 500);
+  } catch {}
+  await backupSharedFile(config, "module-access-audit.json", { force: false });
   try {
     await writeJsonAtomic(moduleAccessAuditFile(config.sharePath), trimmed);
   } catch {}
@@ -1550,9 +1795,9 @@ function normalizeModuleGrants(raw) {
 
 let cachedModuleGrants = null;
 let cachedModuleGrantsTime = 0;
-async function loadModuleGrants(config) {
+async function loadModuleGrants(config, force = false) {
   const now = Date.now();
-  if (cachedModuleGrants && now - cachedModuleGrantsTime < 30000) return cachedModuleGrants;
+  if (!force && cachedModuleGrants && now - cachedModuleGrantsTime < 30000) return cachedModuleGrants;
   const fallback = normalizeModuleGrants(await readJson(userFile("module-grants-cache.json"), emptyModuleGrants()));
   let store = fallback;
   cachedModuleGrants = store;
@@ -1573,7 +1818,7 @@ async function loadModuleGrants(config) {
   }
   return store;
 }
-async function saveModuleGrants(config, store) {
+async function saveModuleGrants(config, store, opts = {}) {
   store.updatedAt = new Date().toISOString();
   const shareReachable = await Promise.race([
     fsp.stat(config.sharePath).then(() => true).catch(() => false),
@@ -1582,6 +1827,16 @@ async function saveModuleGrants(config, store) {
   if (!shareReachable) {
     throw new Error(`The office network is not reachable. Please connect to the office network and try again.`);
   }
+  // Data preservation (1.0.5): back up, then refuse when the share holds
+  // grant entries this copy no longer has.
+  await backupSharedFile(config, "module-grants.json");
+  await guardSharedRulesSave(
+    config,
+    "module-grants.json",
+    (fresh) => Object.values(normalizeModuleGrants(fresh).grants || {}).flat(),
+    Object.values(store.grants || {}).flat(),
+    opts.removedIds || [],
+  );
   try {
     await writeJsonAtomic(moduleGrantsFile(config.sharePath), store);
   } catch (error) {
@@ -1640,12 +1895,87 @@ async function loadUserActivity(config) {
 async function appendUserActivity(config, entry) {
   const list = await loadUserActivity(config);
   list.unshift(entry);
-  const trimmed = list.slice(0, USER_ACTIVITY_MAX_ENTRIES);
+  let trimmed = list.slice(0, USER_ACTIVITY_MAX_ENTRIES);
+  // Data preservation (1.0.5): re-read the share copy right before
+  // writing and merge, so entries added by another computer in between
+  // are kept instead of being overwritten.
+  try {
+    const data = await Promise.race([
+      fsp.readFile(userActivityFile(config.sharePath), "utf8"),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500)),
+    ]);
+    const fresh = JSON.parse(data);
+    if (Array.isArray(fresh)) trimmed = mergeAppendLists(trimmed, fresh, USER_ACTIVITY_MAX_ENTRIES);
+  } catch {}
+  await backupSharedFile(config, "user-activity.json", { force: false });
   try {
     await writeJsonAtomic(userActivityFile(config.sharePath), trimmed);
   } catch {}
   await writeJsonAtomic(userFile("user-activity-cache.json"), trimmed).catch(() => {});
   return trimmed;
+}
+
+// User Usage Ranking (Admin panel): the panel was never fed any data —
+// no handler returned usageAnalytics, so it always showed "0 USERS".
+// It is now built from the recorded activity log + the account records
+// (1.0.5), so the Admin can see that usage data survived an update.
+// Users whose accounts no longer exist still appear, from their log
+// entries, marked as "Account not found".
+async function buildUsageAnalytics(config) {
+  const [registry, activity] = await Promise.all([
+    loadAccessRegistry(config),
+    loadUserActivity(config),
+  ]);
+  const byId = new Map();
+  const ensure = (id, fullName, role) => {
+    const key = String(id || "").trim().toLowerCase();
+    if (!key) return null;
+    if (!byId.has(key)) {
+      byId.set(key, { key, fullName: fullName || "", role: role || "", totalSeconds: 0, uses: 0, modules: new Map(), lastUsedAt: "", lastFile: "" });
+    }
+    return byId.get(key);
+  };
+  const main = ensure("31001625", "Zakaria Alam Mithu", "main_admin");
+  if (main) main.totalSeconds = Number(registry.mainAdminActivity?.totalUsageSeconds) || 0;
+  for (const account of registry.subAdmins || []) {
+    const rec = ensure(account.employeeId || account.windowsUsername, account.fullName, normalizeRole(account.role));
+    if (rec) rec.totalSeconds = Number(account.totalUsageSeconds) || 0;
+  }
+  for (const e of activity || []) {
+    const key = String(e.by || "").trim().toLowerCase();
+    if (!key) continue;
+    let rec = byId.get(key);
+    if (!rec) rec = ensure(key, e.byName || "", "Account not found");
+    if (!rec) continue;
+    rec.uses += 1;
+    if (e.at && (!rec.lastUsedAt || e.at > rec.lastUsedAt)) {
+      rec.lastUsedAt = e.at;
+      if (e.file) rec.lastFile = e.file;
+    }
+    if (e.action === "module_open" && (e.moduleLabel || e.module)) {
+      const label = e.moduleLabel || e.module;
+      const mod = rec.modules.get(label) || { seconds: 0, uses: 0, lastFile: "" };
+      mod.uses += 1;
+      if (e.file) mod.lastFile = e.file;
+      rec.modules.set(label, mod);
+    }
+  }
+  const records = [...byId.values()].filter((r) => r.uses > 0 || r.totalSeconds > 0);
+  const totalSeconds = records.reduce((sum, r) => sum + r.totalSeconds, 0);
+  records.sort((a, b) => (b.totalSeconds - a.totalSeconds) || (b.uses - a.uses));
+  return records.map((r, i) => ({
+    rank: i + 1,
+    fullName: r.fullName,
+    username: r.key,
+    role: r.role,
+    totalSeconds: r.totalSeconds,
+    percentage: totalSeconds ? (r.totalSeconds / totalSeconds) * 100 : 0,
+    totalUses: r.uses,
+    modules: Object.fromEntries([...r.modules.entries()]
+      .sort((a, b) => b[1].uses - a[1].uses)
+      .map(([label, m]) => [label, { seconds: m.seconds, lastFile: m.lastFile }])),
+    lastUsedAt: r.lastUsedAt,
+  }));
 }
 function userActivityEntry({ by, byName, action, module = "", moduleLabel = "", file = "", detail = "", status = "success" }) {
   return {
@@ -1687,7 +2017,9 @@ async function recordAccountLogout(username) {
   activity.lastSeenAt = now;
   registry.version = Date.now();
   try {
-    await writeJsonAtomic(accessFile(config.sharePath), registry);
+    // Guarded save (1.0.5): a refused save keeps the activity in the
+    // local cache only — it never wipes the share's accounts.
+    await saveAccessRegistry(config, registry, { backup: false });
   } catch {}
   await writeJsonAtomic(userFile("access-cache.json"), registry);
   cachedAccessRegistry = registry;
@@ -1938,15 +2270,16 @@ async function registerUserAccount(record) {
     };
   }
   try {
-    await writeJsonAtomic(accessFile(config.sharePath), registry);
-    await writeJsonAtomic(userFile("access-cache.json"), registry);
+    // Guarded save (1.0.5): refuses when the share holds accounts this
+    // copy no longer has, so a stale registry can never erase them.
+    await saveAccessRegistry(config, registry);
   } catch (error) {
     // The account lives on the LAN share: the ZBOM-Admin folder must be
     // created there first. A raw mkdir error (UNKNOWN/EPERM) only confuses,
     // so say plainly what is blocked and what to check.
     return {
       ok: false,
-      message: `Could not save the account: the office network folder could not be created. Please check that this computer has write permission on the office network.`,
+      message: error?.message || `Could not save the account: the office network folder could not be created. Please check that this computer has write permission on the office network.`,
     };
   }
   return {
@@ -2010,7 +2343,9 @@ async function manageSubAdminAccount(action, access) {
   } else {
     return { ok: false, message: "Invalid account action." };
   }
-  await saveAccessRegistry(config, registry);
+  // A deliberate delete is the one save allowed to drop an account from
+  // the share copy: the removed id is passed to the guard (1.0.5).
+  await saveAccessRegistry(config, registry, { removedIds: action.mode === "delete" ? [username] : [] });
   return {
     ok: true,
     message: action.mode === "delete"
@@ -2072,9 +2407,13 @@ async function setAdminPassword(targetUsername, password) {
     if (!admin) return { ok: false, message: "Select a valid Main Admin or Sub Admin." };
     admin.passwordCredential = hashPassword(password);
   }
-  registry.version = Date.now();
-  await writeJsonAtomic(accessFile(config.sharePath), registry);
-  await writeJsonAtomic(userFile("access-cache.json"), registry);
+  try {
+    // Guarded save (1.0.5): refuses when the share holds accounts this
+    // copy no longer has, so a stale registry can never erase them.
+    await saveAccessRegistry(config, registry);
+  } catch (error) {
+    return { ok: false, message: error?.message || "Could not save the new password. Please try again." };
+  }
   return {
     ok: true,
     message: MAIN_ADMIN_USERS.has(normalizedTarget)
@@ -2104,13 +2443,14 @@ async function recordAccountActivity(username, { login = false, seconds = 0 } = 
   }
   activity.lastSeenAt = now;
   activity.totalUsageSeconds = (Number(activity.totalUsageSeconds) || 0) + Math.max(0, Math.round(seconds));
-  registry.version = Date.now();
   try {
-    await writeJsonAtomic(accessFile(config.sharePath), registry);
+    // Guarded save (1.0.5): a refused save keeps the activity in the
+    // local cache only — it never wipes the share's accounts.
+    await saveAccessRegistry(config, registry, { backup: false });
   } catch {
     // Activity remains recorded locally until LAN is available again.
+    await writeJsonAtomic(userFile("access-cache.json"), registry).catch(() => {});
   }
-  await writeJsonAtomic(userFile("access-cache.json"), registry);
 }
 
 async function flushAccountActivity(event) {
@@ -2483,6 +2823,14 @@ async function installSoftwareUpdate() {
   }
 
   const localInstaller = path.join(app.getPath("userData"), path.basename(update.manifest.file));
+  // Data preservation (1.0.5): back up the whole ZBOM-Admin data set
+  // before the new version is installed, so an update can never lose
+  // accounts or settings. Best-effort — a backup failure never blocks
+  // the update itself.
+  try {
+    const config = await getConfig();
+    await backupAllSharedData(config, `update-${app.getVersion()}-to-${update.manifest.version}`);
+  } catch {}
   await fsp.copyFile(update.installer, localInstaller);
   const localHash = await sha256(localInstaller);
   if (localHash.toLowerCase() !== update.manifest.sha256.toLowerCase()) {
@@ -3159,17 +3507,21 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle("erp:get-access", async (event) => {
     const access = await accessForEvent(event);
+    const config = await getConfig();
     const moduleAccess = await effectiveModuleAccessForAccess(access);
     const lockedModules = GRANT_MODULES.filter((m) => moduleAccess[m.id] === false).map((m) => m.id);
     return {
       access,
       departments: access.allDepartments,
-      departmentStatuses: await loadDepartmentStatuses(await getConfig(), access.allDepartments),
-      departmentFiles: await loadDepartmentFiles(await getConfig(), access.departments),
+      departmentStatuses: await loadDepartmentStatuses(config, access.allDepartments),
+      departmentFiles: await loadDepartmentFiles(config, access.departments),
       authenticated: adminAuthorized(event, access),
       profileImageDataUrl: await profileImageDataUrl(access.username),
       moduleAccess,
       lockedModules,
+      // User Usage Ranking (1.0.5): built from the activity log, so the
+      // Admin panel shows recorded usage instead of always "0 USERS".
+      usageAnalytics: await buildUsageAnalytics(config).catch(() => []),
     };
   });
   // 7-Day Free Trial: status for this computer, and Main-Admin controls.
@@ -3814,7 +4166,9 @@ function summarizeUserActivity(events) {
     }
     if (!scopeId) return { ok: false, message: "Choose a user or department first." };
     const config = await getConfig();
-    const rules = await loadModuleAccess(config);
+    // Forced fresh load (1.0.5): saving from the 30s cache could erase
+    // deny rules set on another computer.
+    const rules = await loadModuleAccess(config, true);
     const key = scope === "department" ? departmentSlug(scopeId) : scopeId.toLowerCase();
     if (scope === "department" && !key) return { ok: false, message: "Choose a department first." };
     const store = scope === "department" ? rules.departmentDenies : rules.userDenies;
@@ -3825,7 +4179,9 @@ function summarizeUserActivity(events) {
     if (list.length) store[key] = list; else delete store[key];
     rules.updatedBy = access.username || "31001625";
     try {
-      await saveModuleAccess(config, rules);
+      // An enable that empties a scope's list deliberately removes that
+      // scope key — the guard must allow it (1.0.5).
+      await saveModuleAccess(config, rules, { removedScopeKeys: list.length ? [] : [key] });
     } catch (error) {
       return { ok: false, message: error.message || String(error) };
     }
@@ -3873,7 +4229,9 @@ function summarizeUserActivity(events) {
     }
     if (!employeeId) return { ok: false, message: "Choose a user first." };
     const config = await getConfig();
-    const store = await loadModuleGrants(config);
+    // Forced fresh load (1.0.5): saving from the 30s cache could erase
+    // grants set on another computer.
+    const store = await loadModuleGrants(config, true);
     const list = Array.isArray(store.grants[moduleId]) ? [...store.grants[moduleId]] : [];
     const already = list.includes(employeeId);
     if (granted && !already) list.push(employeeId);
@@ -3881,7 +4239,9 @@ function summarizeUserActivity(events) {
     store.grants[moduleId] = list;
     store.updatedBy = access.username || "31001625";
     try {
-      await saveModuleGrants(config, store);
+      // A revoke deliberately removes this employee from the grant list —
+      // the guard must allow it (1.0.5).
+      await saveModuleGrants(config, store, { removedIds: (!granted && already) ? [employeeId] : [] });
     } catch (error) {
       return { ok: false, message: error.message || String(error) };
     }
