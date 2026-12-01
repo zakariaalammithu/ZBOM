@@ -49,6 +49,7 @@ const state = {
   routing: {},
   zkng: {},
   lsmwBom: {},
+  bomCheck: {},
   characteristics: {},
   pendingDepartmentUpload: null,
 };
@@ -653,6 +654,97 @@ async function refreshLsmwBomState() {
     renderLsmwBomState();
   } catch (error) {
     showNotice(`LSMW BOM status could not load: ${error.message}`, "warning");
+  }
+}
+
+const BOM_CHECK_CATEGORY_LABELS = {
+  "missing-component": "Missing BOM component",
+  "bad-quantity": "Missing or invalid Quantity",
+  "orphan-item": "Item has no Header row",
+  "empty-bom": "Header has no Item rows",
+  "duplicate-item": "Duplicate item row",
+  "duplicate-header": "Duplicate Header row",
+};
+let bomCheckFilter = "all";
+
+function renderBomCheckState() {
+  const bomCheck = state.bomCheck || {};
+  const check = bomCheck.lastCheck || null;
+  if ($("#bomCheckMaterialInfo")) {
+    $("#bomCheckMaterialInfo").textContent = bomCheck.ready
+      ? `${bomCheck.materialFile || "LSMW BOM file"} · Processed ${formatDate(bomCheck.generatedAt)}`
+      : "No LSMW BOM files processed yet. Process a Material Code file in LSMW BOM Upload File first.";
+  }
+  if ($("#runBomCheck")) $("#runBomCheck").disabled = !bomCheck.ready;
+  if ($("#bomCheckServiceStatus")) $("#bomCheckServiceStatus").textContent = check ? (check.issueCount === 0 ? "Passed" : `${check.issueCount} issue${check.issueCount === 1 ? "" : "s"}`) : "No check yet";
+  if ($("#bomCheckServiceDate")) $("#bomCheckServiceDate").textContent = check ? `Checked ${formatDate(check.checkedAt)}` : "Run a check on the latest LSMW result";
+  if ($("#bomCheckResults")) $("#bomCheckResults").classList.toggle("hidden", !check);
+  if (check) {
+    if ($("#bomCheckHeaderRows")) $("#bomCheckHeaderRows").textContent = Number(check.headerRows || 0).toLocaleString();
+    if ($("#bomCheckItemRows")) $("#bomCheckItemRows").textContent = Number(check.itemRows || 0).toLocaleString();
+    if ($("#bomCheckIssueCount")) $("#bomCheckIssueCount").textContent = Number(check.issueCount || 0).toLocaleString();
+    if ($("#bomCheckOkRows")) $("#bomCheckOkRows").textContent = Number(check.okItemRows || 0).toLocaleString();
+  }
+  if ($("#bomCheckIssuesCard")) $("#bomCheckIssuesCard").classList.toggle("hidden", !check);
+  if ($("#bomCheckDownloadCard")) $("#bomCheckDownloadCard").classList.toggle("hidden", !check);
+  if ($("#downloadBomCheckReport")) $("#downloadBomCheckReport").disabled = !check;
+  if ($("#bomCheckReadyInfo")) $("#bomCheckReadyInfo").textContent = check ? `Checked ${formatDate(check.checkedAt)} · ${Number(check.issueCount || 0)} issue${check.issueCount === 1 ? "" : "s"}` : "Run a check to enable the download.";
+  renderBomCheckIssues();
+}
+
+function renderBomCheckIssues() {
+  const check = state.bomCheck?.lastCheck;
+  const table = $("#bomCheckIssuesTable");
+  const filters = $("#bomCheckFilters");
+  if (!table || !filters) return;
+  const counts = check?.counts || {};
+  const categories = Object.keys(BOM_CHECK_CATEGORY_LABELS);
+  filters.innerHTML = "";
+  const allButton = document.createElement("button");
+  allButton.type = "button";
+  allButton.textContent = `All (${Number(check?.issueCount || 0)})`;
+  allButton.classList.toggle("active", bomCheckFilter === "all");
+  allButton.addEventListener("click", () => { bomCheckFilter = "all"; renderBomCheckIssues(); });
+  filters.appendChild(allButton);
+  categories.forEach((id) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = `${BOM_CHECK_CATEGORY_LABELS[id]} (${Number(counts[id] || 0)})`;
+    button.classList.toggle("active", bomCheckFilter === id);
+    button.addEventListener("click", () => { bomCheckFilter = id; renderBomCheckIssues(); });
+    filters.appendChild(button);
+  });
+  const issues = (check?.issues || []).filter((issue) => bomCheckFilter === "all" || issue.category === bomCheckFilter);
+  const title = $("#bomCheckIssuesTitle");
+  if (title) title.textContent = check ? (check.issueCount === 0 ? "No issues found" : `Issues — ${issues.length} shown`) : "Issues";
+  const meta = $("#bomCheckIssuesMeta");
+  if (meta) meta.textContent = check?.truncated ? "Showing up to 500 issues per category — download the report for the full list." : "";
+  const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  table.innerHTML = `<thead><tr><th>Category</th><th>Material Number</th><th>BOM component</th><th>Quantity</th><th>File row</th><th>Detail</th></tr></thead><tbody>${
+    issues.length
+      ? issues.map((issue) => `<tr><td>${escapeHtml(BOM_CHECK_CATEGORY_LABELS[issue.category] || issue.category)}</td><td>${escapeHtml(issue.material || "")}</td><td>${escapeHtml(issue.component || "")}</td><td>${escapeHtml(issue.quantity ?? "")}</td><td>${escapeHtml(issue.row ?? "")}</td><td>${escapeHtml(issue.detail || "")}</td></tr>`).join("")
+      : `<tr><td colspan="6">${check ? "No issues in this category." : "Run BOM Check to see issues here."}</td></tr>`
+  }</tbody>`;
+}
+
+async function refreshBomCheckState() {
+  try {
+    if (typeof window.erp.getBomCheckState === "function") {
+      state.bomCheck = await window.erp.getBomCheckState();
+    } else {
+      state.bomCheck = {
+        ready: Boolean(state.lsmwBom?.ready),
+        materialFile: state.lsmwBom?.materialFile || null,
+        generatedAt: state.lsmwBom?.generatedAt || null,
+        headerRowsCount: state.lsmwBom?.headerRowsCount || 0,
+        itemRowsCount: state.lsmwBom?.itemRowsCount || 0,
+        lastCheck: null,
+      };
+    }
+    renderBomCheckState();
+  } catch (error) {
+    state.bomCheck = { ready: false, lastCheck: null };
+    renderBomCheckState();
   }
 }
 
@@ -3567,7 +3659,7 @@ function changeView(view) {
     }
     state.view = view;
     state.viewStartedAt = Date.now();
-    const materialChildViews = new Set(["codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload"]);
+    const materialChildViews = new Set(["codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "bomCheck", "routingUploadFormat", "characteristicsUpload"]);
     if (materialChildViews.has(view) || view === "materials") setMaterialMenuExpanded(true);
     $$(".view").forEach((element) => element.classList.toggle("active", element.id === view));
     $$("nav button, .submodule-nav").forEach((button) => button.classList.toggle(
@@ -3583,6 +3675,7 @@ function changeView(view) {
         routingUploadFormat: "Routing Upload File",
         zkngMaterialUpload: "ZKNG Material Upload File",
         lsmwBomUpload: "LSMW BOM Upload File",
+        bomCheck: "BOM Check",
         characteristicsUpload: "Characteristics Upload File",
         finishType: "Finish Type Short Name",
         summary: state.departments[0] || "Circular Knitting",
@@ -3615,6 +3708,7 @@ function changeView(view) {
     if (view === "routingUploadFormat") refreshRoutingState();
     if (view === "zkngMaterialUpload") refreshZkngState();
     if (view === "lsmwBomUpload") refreshLsmwBomState();
+    if (view === "bomCheck") refreshBomCheckState();
     if (view === "characteristicsUpload") refreshCharacteristicsState();
     updateHeaderLastUpdated(view);
   } catch (error) {
@@ -3629,6 +3723,7 @@ function updateHeaderLastUpdated(view = state.view) {
     routingUploadFormat: "materialFileUpdated",
     zkngMaterialUpload: "materialFileUpdated",
     lsmwBomUpload: "materialFileUpdated",
+    bomCheck: "materialFileUpdated",
     finishType: "finishTypeFileUpdated",
     summary: "summaryFileUpdated",
     diaWiseSummary: "summaryFileUpdated",
@@ -5690,6 +5785,46 @@ $("#clearLsmwBomMaterial")?.addEventListener("click", async () => {
     const result = await window.erp.clearLsmwBomSession();
     if (result.state) { state.lsmwBom = result.state; renderLsmwBomState(); }
     showNotice(result.message, result.ok ? "success" : "warning");
+  }
+});
+$("#runBomCheck")?.addEventListener("click", async () => {
+  const button = $("#runBomCheck");
+  button.disabled = true;
+  button.textContent = "Checking...";
+  showProcessingOverlay("Running BOM Check", "Checking the ready Header and Item BOM files, please wait…");
+  try {
+    if (typeof window.erp.runBomCheck === "function") {
+      const result = await window.erp.runBomCheck();
+      hideProcessingOverlay();
+      showNotice(result.message, result.ok ? "success" : "warning");
+      if (result.ok && result.check) {
+        state.bomCheck = { ...(state.bomCheck || {}), lastCheck: result.check };
+        renderBomCheckState();
+      } else {
+        await refreshBomCheckState();
+      }
+    } else {
+      hideProcessingOverlay();
+      showNotice("BOM Check is not available.", "warning");
+    }
+  } catch (error) {
+    hideProcessingOverlay();
+    showNotice(`BOM Check failed: ${error.message}`, "warning");
+  } finally {
+    hideProcessingOverlay();
+    button.textContent = "Run BOM Check";
+    button.disabled = !(state.bomCheck?.ready);
+  }
+});
+$("#downloadBomCheckReport")?.addEventListener("click", async () => {
+  if (typeof window.erp.downloadBomCheckReport === "function") {
+    const result = await window.erp.downloadBomCheckReport();
+    showNotice(result.message, result.ok ? "success" : "warning");
+    if (result.ok) {
+      state.lastDownloadedFile = result.path;
+      $("#downloadedFileName").textContent = result.path.split(/[\\/]/).pop();
+      $("#downloadComplete").classList.remove("hidden");
+    }
   }
 });
 $("#uploadCharacteristicsMaster")?.addEventListener("click", async () => {

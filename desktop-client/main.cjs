@@ -5349,6 +5349,8 @@ function summarizeUserActivity(events) {
       ready: true,
     };
     await writeJsonAtomic(sessionFile, nextState);
+    // A new LSMW result makes any earlier BOM Check result stale.
+    try { await fsp.unlink(path.join(targetDir, "bom-check.json")); } catch {}
     return { ok: true, message: `LSMW BOM processing complete: Generated 4 ready files (${headerRows.length} Header & ${itemRows.length} Item rows).`, state: nextState };
   });
   ipcMain.handle("erp:download-lsmw-bom-ready", async (event, fileType = "all") => {
@@ -5366,6 +5368,7 @@ function summarizeUserActivity(events) {
       return { ok: false, message: "No ready LSMW BOM files available." };
     }
     const downloadsFolder = app.getPath("downloads");
+    await fsp.mkdir(downloadsFolder, { recursive: true });
     let outputFolder = downloadsFolder;
     if (fileType === "all") {
       const now = new Date();
@@ -5425,6 +5428,7 @@ function summarizeUserActivity(events) {
         try { await fsp.unlink(path.join(targetDir, safeName)); } catch {}
       }
     }
+    try { await fsp.unlink(path.join(targetDir, "bom-check.json")); } catch {}
     const nextState = {
       masterReady: true,
       canManageMaster: hasPermission(access, "system_control"),
@@ -5440,6 +5444,236 @@ function summarizeUserActivity(events) {
     await writeJsonAtomic(sessionFile, nextState);
     return { ok: true, message: "LSMW BOM session cleared.", state: nextState };
   });
+
+  // ---- BOM Check: verify the ready LSMW Header/Item files before SAP upload ----
+  // The check only reads the files the LSMW module already generated and only
+  // reports — it never changes the ready files. It runs on the latest processed
+  // result on this computer.
+  const BOM_CHECK_MAX_ISSUES_PER_CATEGORY = 500;
+  const BOM_CHECK_CATEGORIES = [
+    { id: "missing-component", label: "Missing BOM component" },
+    { id: "bad-quantity", label: "Missing or invalid Quantity" },
+    { id: "orphan-item", label: "Item has no Header row" },
+    { id: "empty-bom", label: "Header has no Item rows" },
+    { id: "duplicate-item", label: "Duplicate item row" },
+    { id: "duplicate-header", label: "Duplicate Header row" },
+  ];
+
+  function bomCheckRowValue(row, ...names) {
+    for (const name of names) {
+      const value = row?.[name];
+      if (value !== undefined && value !== null && String(value).trim() !== "") return String(value).trim();
+    }
+    return "";
+  }
+
+  function runBomCheckOnRows(headerRows, itemRows) {
+    const counts = {};
+    const stored = {};
+    for (const category of BOM_CHECK_CATEGORIES) { counts[category.id] = 0; stored[category.id] = 0; }
+    const issues = [];
+    const pushIssue = (category, issue) => {
+      counts[category] += 1;
+      if (stored[category] < BOM_CHECK_MAX_ISSUES_PER_CATEGORY) {
+        stored[category] += 1;
+        issues.push({ category, ...issue });
+      }
+    };
+    const headerByMaterial = new Map();
+    let headerRowsChecked = 0;
+    (headerRows || []).forEach((row, index) => {
+      const material = bomCheckRowValue(row, "Material Number");
+      if (!material) return;
+      headerRowsChecked += 1;
+      const rowNo = index + 2;
+      if (headerByMaterial.has(material)) {
+        pushIssue("duplicate-header", { material, row: rowNo, detail: `Material ${material} appears more than once in Header_BOM.` });
+      } else {
+        headerByMaterial.set(material, { row: rowNo, items: 0 });
+      }
+    });
+    const seenItems = new Map();
+    const itemIssueRows = new Set();
+    let itemRowsChecked = 0;
+    (itemRows || []).forEach((row, index) => {
+      const rowNo = index + 2;
+      const material = bomCheckRowValue(row, "Material Number");
+      const component = bomCheckRowValue(row, " BOM component", "BOM component");
+      const quantityText = bomCheckRowValue(row, " Quantity", "Quantity");
+      if (!material && !component && !quantityText) return;
+      itemRowsChecked += 1;
+      let bad = false;
+      if (!component) {
+        pushIssue("missing-component", { material, row: rowNo, detail: `Item row ${rowNo} has no BOM component.` });
+        bad = true;
+      }
+      const quantity = quantityText === "" ? NaN : Number(String(quantityText).replace(/,/g, ""));
+      if (quantityText === "" || !Number.isFinite(quantity) || quantity <= 0) {
+        pushIssue("bad-quantity", { material, component, quantity: quantityText, row: rowNo, detail: `Item row ${rowNo} has a missing, non-numeric or zero Quantity${quantityText === "" ? "" : ` (${quantityText})`}.` });
+        bad = true;
+      }
+      if (material && !headerByMaterial.has(material)) {
+        pushIssue("orphan-item", { material, component, quantity: quantityText, row: rowNo, detail: `Material ${material} has no row in Header_BOM.` });
+        bad = true;
+      }
+      if (material && headerByMaterial.has(material)) headerByMaterial.get(material).items += 1;
+      if (material && component) {
+        const key = `${material}||${component}`;
+        if (seenItems.has(key)) {
+          pushIssue("duplicate-item", { material, component, quantity: quantityText, row: rowNo, detail: `Same material + component already on Item row ${seenItems.get(key)}.` });
+          bad = true;
+        } else {
+          seenItems.set(key, rowNo);
+        }
+      }
+      if (bad) itemIssueRows.add(rowNo);
+    });
+    for (const [material, info] of headerByMaterial) {
+      if (info.items === 0) {
+        pushIssue("empty-bom", { material, row: info.row, detail: `Header material ${material} has no Item rows.` });
+      }
+    }
+    const issueCount = Object.values(counts).reduce((a, b) => a + b, 0);
+    const truncated = BOM_CHECK_CATEGORIES.some((c) => counts[c.id] > stored[c.id]);
+    return {
+      headerRows: headerRowsChecked,
+      itemRows: itemRowsChecked,
+      issueCount,
+      counts,
+      issues,
+      okItemRows: itemRowsChecked - itemIssueRows.size,
+      truncated,
+    };
+  }
+
+  async function readLsmwBomCheckInputs() {
+    const targetDir = userFile("lsmw-bom");
+    const session = await readJson(path.join(targetDir, "session.json"), {});
+    if (!session.ready || !Array.isArray(session.generatedFiles) || !session.generatedFiles.length) {
+      return { ok: false, message: "No ready LSMW BOM files to check. Process a Material Code file in LSMW BOM Upload File first." };
+    }
+    const headerName = session.generatedFiles.find((f) => /^Header_BOM-.*\.xlsx$/i.test(f));
+    const itemName = session.generatedFiles.find((f) => /^Item_BOM-.*\.xlsx$/i.test(f));
+    if (!headerName || !itemName) {
+      return { ok: false, message: "Ready LSMW BOM files are missing. Process the file again in LSMW BOM Upload File." };
+    }
+    const headerPath = path.join(targetDir, headerName);
+    const itemPath = path.join(targetDir, itemName);
+    if (!fs.existsSync(headerPath) || !fs.existsSync(itemPath)) {
+      return { ok: false, message: "Ready LSMW BOM files are missing. Process the file again in LSMW BOM Upload File." };
+    }
+    return { ok: true, session, targetDir, headerPath, itemPath };
+  }
+
+  ipcMain.handle("erp:get-bom-check-state", async (event) => {
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const targetDir = userFile("lsmw-bom");
+    const session = await readJson(path.join(targetDir, "session.json"), {});
+    const lastCheck = await readJson(path.join(targetDir, "bom-check.json"), null);
+    return {
+      ready: Boolean(session.ready),
+      materialFile: session.materialFile || null,
+      generatedAt: session.generatedAt || null,
+      headerRowsCount: session.headerRowsCount || 0,
+      itemRowsCount: session.itemRowsCount || 0,
+      lastCheck: lastCheck || null,
+    };
+  });
+
+  ipcMain.handle("erp:run-bom-check", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const inputs = await readLsmwBomCheckInputs();
+    if (!inputs.ok) return inputs;
+    let headerRows;
+    let itemRows;
+    try {
+      headerRows = readWorkbook(inputs.headerPath);
+      itemRows = readWorkbook(inputs.itemPath);
+    } catch (error) {
+      return { ok: false, message: `Could not read the ready BOM files: ${error.message}` };
+    }
+    const check = {
+      ...runBomCheckOnRows(headerRows, itemRows),
+      materialFile: inputs.session.materialFile || null,
+      checkedAt: new Date().toISOString(),
+    };
+    await writeJsonAtomic(path.join(inputs.targetDir, "bom-check.json"), check);
+    return {
+      ok: true,
+      message: check.issueCount === 0
+        ? `BOM Check passed: ${check.itemRows} Item rows, no issues found.`
+        : `BOM Check found ${check.issueCount} issue${check.issueCount === 1 ? "" : "s"} in ${check.itemRows} Item rows.`,
+      check,
+    };
+  });
+
+  ipcMain.handle("erp:download-bom-check-report", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const targetDir = userFile("lsmw-bom");
+    const check = await readJson(path.join(targetDir, "bom-check.json"), null);
+    if (!check) return { ok: false, message: "Run BOM Check first — there is no check result to download yet." };
+    const now = new Date();
+    const dateStr = `${String(now.getDate()).padStart(2, "0")}.${String(now.getMonth() + 1).padStart(2, "0")}.${now.getFullYear()}`;
+    const downloadsFolder = app.getPath("downloads");
+    await fsp.mkdir(downloadsFolder, { recursive: true });
+    let fileName = `BOM-Check-Report-${dateStr}.xlsx`;
+    let destPath = path.join(downloadsFolder, fileName);
+    let copyNumber = 1;
+    while (fs.existsSync(destPath)) {
+      fileName = `BOM-Check-Report-${dateStr}-${copyNumber}.xlsx`;
+      destPath = path.join(downloadsFolder, fileName);
+      copyNumber += 1;
+    }
+    const summaryMatrix = [
+      ["BOM Check Report"],
+      ["Material file", check.materialFile || ""],
+      ["Checked at", check.checkedAt || ""],
+      ["Header rows", check.headerRows],
+      ["Item rows", check.itemRows],
+      ["Issues found", check.issueCount],
+      ["OK Item rows", check.okItemRows],
+      [],
+      ["Category", "Issues"],
+      ...BOM_CHECK_CATEGORIES.map((c) => [c.label, check.counts?.[c.id] || 0]),
+    ];
+    const summarySheet = XLSX.utils.aoa_to_sheet(summaryMatrix);
+    summarySheet["!cols"] = [{ wch: 28 }, { wch: 14 }];
+    const issuesMatrix = [
+      ["Category", "Material Number", "BOM component", "Quantity", "File row", "Detail"],
+      ...(check.issues || []).map((i) => [
+        BOM_CHECK_CATEGORIES.find((c) => c.id === i.category)?.label || i.category,
+        i.material || "",
+        i.component || "",
+        i.quantity !== undefined && i.quantity !== null ? i.quantity : "",
+        i.row ?? "",
+        i.detail || "",
+      ]),
+    ];
+    const issuesSheet = XLSX.utils.aoa_to_sheet(issuesMatrix);
+    issuesSheet["!cols"] = [{ wch: 24 }, { wch: 16 }, { wch: 16 }, { wch: 12 }, { wch: 10 }, { wch: 70 }];
+    issuesSheet["!autofilter"] = { ref: `A1:F${issuesMatrix.length}` };
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, summarySheet, "Summary");
+    XLSX.utils.book_append_sheet(workbook, issuesSheet, "Issues");
+    XLSX.writeFile(workbook, destPath);
+    return { ok: true, path: destPath, message: `Downloaded ${fileName} to Downloads.` };
+  });
+
   createWindow();
 });
 

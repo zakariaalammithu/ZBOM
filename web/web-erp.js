@@ -879,6 +879,9 @@
       });
       lsmwSession.state = nextState;
       lsmwSession.files = generated.files;
+      lsmwSession.headerRows = generated.headerRows;
+      lsmwSession.itemRows = generated.itemRows;
+      bomCheckSession.check = null;
       return { ok: true, message: "Processing completed: " + generated.itemRows.length + " rows added to the LSMW BOM Upload Ready files.", state: nextState };
     } catch (error) {
       return { ok: false, message: error && error.message ? error.message : String(error) };
@@ -912,9 +915,179 @@
     return { ok: true, path: downloaded[0], paths: downloaded, message: "Downloaded " + downloaded[0] + " to Downloads." };
   }
 
+  // ---- BOM Check ---------------------------------------------------
+  // Same six checks as the desktop BOM Check (erp:run-bom-check in
+  // desktop-client/main.cjs), run over the ready Header/Item rows held
+  // in memory by the LSMW session. The last check is kept in memory
+  // only — a page reload drops it, like the LSMW ready files.
+  var BOM_CHECK_MAX_ISSUES_PER_CATEGORY = 500;
+  var BOM_CHECK_CATEGORIES = [
+    { id: "missing-component", label: "Missing BOM component" },
+    { id: "bad-quantity", label: "Missing or invalid Quantity" },
+    { id: "orphan-item", label: "Item has no Header row" },
+    { id: "empty-bom", label: "Header has no Item rows" },
+    { id: "duplicate-item", label: "Duplicate item row" },
+    { id: "duplicate-header", label: "Duplicate Header row" },
+  ];
+
+  function bomCheckRowValue(row) {
+    for (var i = 1; i < arguments.length; i++) {
+      var value = row ? row[arguments[i]] : undefined;
+      if (value !== undefined && value !== null && String(value).trim() !== "") return String(value).trim();
+    }
+    return "";
+  }
+
+  function runBomCheckOnRows(headerRows, itemRows) {
+    var counts = {};
+    var stored = {};
+    BOM_CHECK_CATEGORIES.forEach(function (c) { counts[c.id] = 0; stored[c.id] = 0; });
+    var issues = [];
+    function pushIssue(category, issue) {
+      counts[category] += 1;
+      if (stored[category] < BOM_CHECK_MAX_ISSUES_PER_CATEGORY) {
+        stored[category] += 1;
+        issues.push(Object.assign({ category: category }, issue));
+      }
+    }
+    var headerByMaterial = new Map();
+    var headerRowsChecked = 0;
+    (headerRows || []).forEach(function (row, index) {
+      var material = bomCheckRowValue(row, "Material Number");
+      if (!material) return;
+      headerRowsChecked += 1;
+      var rowNo = index + 2;
+      if (headerByMaterial.has(material)) {
+        pushIssue("duplicate-header", { material: material, row: rowNo, detail: "Material " + material + " appears more than once in Header_BOM." });
+      } else {
+        headerByMaterial.set(material, { row: rowNo, items: 0 });
+      }
+    });
+    var seenItems = new Map();
+    var itemIssueRows = new Set();
+    var itemRowsChecked = 0;
+    (itemRows || []).forEach(function (row, index) {
+      var rowNo = index + 2;
+      var material = bomCheckRowValue(row, "Material Number");
+      var component = bomCheckRowValue(row, " BOM component", "BOM component");
+      var quantityText = bomCheckRowValue(row, " Quantity", "Quantity");
+      if (!material && !component && !quantityText) return;
+      itemRowsChecked += 1;
+      var bad = false;
+      if (!component) {
+        pushIssue("missing-component", { material: material, row: rowNo, detail: "Item row " + rowNo + " has no BOM component." });
+        bad = true;
+      }
+      var quantity = quantityText === "" ? NaN : Number(String(quantityText).replace(/,/g, ""));
+      if (quantityText === "" || !Number.isFinite(quantity) || quantity <= 0) {
+        pushIssue("bad-quantity", { material: material, component: component, quantity: quantityText, row: rowNo, detail: "Item row " + rowNo + " has a missing, non-numeric or zero Quantity" + (quantityText === "" ? "" : " (" + quantityText + ")") + "." });
+        bad = true;
+      }
+      if (material && !headerByMaterial.has(material)) {
+        pushIssue("orphan-item", { material: material, component: component, quantity: quantityText, row: rowNo, detail: "Material " + material + " has no row in Header_BOM." });
+        bad = true;
+      }
+      if (material && headerByMaterial.has(material)) headerByMaterial.get(material).items += 1;
+      if (material && component) {
+        var key = material + "||" + component;
+        if (seenItems.has(key)) {
+          pushIssue("duplicate-item", { material: material, component: component, quantity: quantityText, row: rowNo, detail: "Same material + component already on Item row " + seenItems.get(key) + "." });
+          bad = true;
+        } else {
+          seenItems.set(key, rowNo);
+        }
+      }
+      if (bad) itemIssueRows.add(rowNo);
+    });
+    headerByMaterial.forEach(function (info, material) {
+      if (info.items === 0) {
+        pushIssue("empty-bom", { material: material, row: info.row, detail: "Header material " + material + " has no Item rows." });
+      }
+    });
+    var issueCount = Object.values(counts).reduce(function (a, b) { return a + b; }, 0);
+    var truncated = BOM_CHECK_CATEGORIES.some(function (c) { return counts[c.id] > stored[c.id]; });
+    return {
+      headerRows: headerRowsChecked,
+      itemRows: itemRowsChecked,
+      issueCount: issueCount,
+      counts: counts,
+      issues: issues,
+      okItemRows: itemRowsChecked - itemIssueRows.size,
+      truncated: truncated,
+    };
+  }
+
+  var bomCheckSession = { check: null };
+
+  async function getBomCheckState() {
+    var lsmwState = lsmwSession.state;
+    return {
+      ready: Boolean(lsmwState.ready),
+      materialFile: lsmwState.materialFile || null,
+      generatedAt: lsmwState.generatedAt || null,
+      headerRowsCount: lsmwState.headerRowsCount || 0,
+      itemRowsCount: lsmwState.itemRowsCount || 0,
+      lastCheck: bomCheckSession.check,
+    };
+  }
+
+  async function runBomCheck() {
+    if (!lsmwSession.state.ready || !lsmwSession.headerRows || !lsmwSession.itemRows) {
+      return { ok: false, message: "No ready LSMW BOM files to check. Process a Material Code file in LSMW BOM Upload File first." };
+    }
+    var check = Object.assign(
+      runBomCheckOnRows(lsmwSession.headerRows, lsmwSession.itemRows),
+      { materialFile: lsmwSession.state.materialFile || null, checkedAt: new Date().toISOString() },
+    );
+    bomCheckSession.check = check;
+    return {
+      ok: true,
+      message: check.issueCount === 0
+        ? "BOM Check passed: " + check.itemRows + " Item rows, no issues found."
+        : "BOM Check found " + check.issueCount + " issue" + (check.issueCount === 1 ? "" : "s") + " in " + check.itemRows + " Item rows.",
+      check: check,
+    };
+  }
+
+  async function downloadBomCheckReport() {
+    var check = bomCheckSession.check;
+    if (!check) return { ok: false, message: "Run BOM Check first — there is no check result to download yet." };
+    var XLSXLib = requireSheetJS();
+    var summaryMatrix = [
+      ["BOM Check Report"],
+      ["Material file", check.materialFile || ""],
+      ["Checked at", check.checkedAt || ""],
+      ["Header rows", check.headerRows],
+      ["Item rows", check.itemRows],
+      ["Issues found", check.issueCount],
+      ["OK Item rows", check.okItemRows],
+      [],
+      ["Category", "Issues"],
+    ].concat(BOM_CHECK_CATEGORIES.map(function (c) { return [c.label, check.counts ? check.counts[c.id] || 0 : 0]; }));
+    var summarySheet = XLSXLib.utils.aoa_to_sheet(summaryMatrix);
+    summarySheet["!cols"] = [{ wch: 28 }, { wch: 14 }];
+    var issuesMatrix = [["Category", "Material Number", "BOM component", "Quantity", "File row", "Detail"]]
+      .concat((check.issues || []).map(function (i) {
+        var label = (BOM_CHECK_CATEGORIES.find(function (c) { return c.id === i.category; }) || {}).label || i.category;
+        return [label, i.material || "", i.component || "", i.quantity !== undefined && i.quantity !== null ? i.quantity : "", i.row !== undefined && i.row !== null ? i.row : "", i.detail || ""];
+      }));
+    var issuesSheet = XLSXLib.utils.aoa_to_sheet(issuesMatrix);
+    issuesSheet["!cols"] = [{ wch: 24 }, { wch: 16 }, { wch: 16 }, { wch: 12 }, { wch: 10 }, { wch: 70 }];
+    issuesSheet["!autofilter"] = { ref: "A1:F" + issuesMatrix.length };
+    var workbook = XLSXLib.utils.book_new();
+    XLSXLib.utils.book_append_sheet(workbook, summarySheet, "Summary");
+    XLSXLib.utils.book_append_sheet(workbook, issuesSheet, "Issues");
+    var fileName = "BOM-Check-Report-" + todayDateStr() + ".xlsx";
+    await downloadXlsxWorkbook(workbook, fileName);
+    return { ok: true, path: fileName, message: "Downloaded " + fileName + " to Downloads." };
+  }
+
   async function clearLsmwBomSession() {
     lsmwSession.state = initialLsmwState();
     lsmwSession.files = null;
+    lsmwSession.headerRows = null;
+    lsmwSession.itemRows = null;
+    bomCheckSession.check = null;
     return { ok: true, message: "LSMW BOM session cleared.", state: lsmwSession.state };
   }
 
@@ -1076,6 +1249,9 @@
     importLsmwBomMaterial,
     downloadLsmwBomReady,
     clearLsmwBomSession,
+    getBomCheckState,
+    runBomCheck,
+    downloadBomCheckReport,
     uploadRoutingMaster: async function () { return notAvailable(); },
     importRoutingMaterial,
     downloadRoutingReady,

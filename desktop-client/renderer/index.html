@@ -10,6 +10,10 @@
     .routing-download-card{grid-template-columns:110px minmax(260px,1fr) minmax(205px,auto);overflow:visible}
     .routing-download-card>div:nth-child(2){min-width:0;overflow:visible}
     .routing-download-card h3,.routing-download-card p,.routing-download-card small{white-space:normal;overflow-wrap:anywhere;line-height:1.45}
+    .bom-check-filters{display:flex;flex-wrap:wrap;gap:8px;padding:12px 13px 0}
+    .bom-check-filters button{height:28px;border:1px solid var(--blue);background:#fff;color:var(--blue);border-radius:999px;padding:0 12px;cursor:pointer;font-size:10px;font-weight:600}
+    .bom-check-filters button.active{background:var(--blue);color:#fff}
+    #bomCheck .routing-results{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
     @media(max-width:1100px){.routing-download-card{grid-template-columns:90px minmax(0,1fr)}.routing-download-card .routing-download-button{grid-column:1/-1;width:100%}}
     @media(max-width:900px){.routing-download-card{grid-template-columns:1fr}.routing-download-card .excel-file-icon{margin:auto;transform:none}.routing-download-card .routing-download-button{grid-column:1}}
   </style>
@@ -27,6 +31,7 @@
           <button class="submodule-nav" data-view="finishType"><i>└</i> Finish Type Short Name</button>
           <button class="submodule-nav" id="zkngMaterialUploadNav" data-view="zkngMaterialUpload"><i>└</i> ZKNG Material Upload File</button>
           <button class="submodule-nav" id="lsmwBomUploadNav" data-view="lsmwBomUpload"><i>└</i> LSMW BOM Upload File</button>
+          <button class="submodule-nav" id="bomCheckNav" data-view="bomCheck"><i>└</i> BOM Check</button>
           <button class="submodule-nav" data-view="routingUploadFormat"><i>└</i> Routing Upload File</button>
           <button class="submodule-nav" id="characteristicsUploadNav" data-view="characteristicsUpload"><i>└</i> Characteristics Upload File</button>
         </div>
@@ -237,6 +242,31 @@
               </div>
             </div>
           </div>
+        </div>
+      </section>
+
+      <section class="view" id="bomCheck">
+        <div class="routing-workspace lsmw-workspace">
+          <div class="routing-hero lsmw-hero">
+            <div>
+              <span>SAP · LSMW BOM CHECK</span>
+              <h2>BOM Check</h2>
+              <p>Verify the ready Header and Item BOM files before SAP upload — missing components, bad quantities, orphan items, empty BOMs and duplicates.</p>
+            </div>
+            <div class="routing-master-indicator">
+              <small>Checked file</small>
+              <strong id="bomCheckServiceStatus">No check yet</strong>
+              <em id="bomCheckServiceDate">Run a check on the latest LSMW result</em>
+            </div>
+          </div>
+          <div class="routing-step-card lsmw-input-card"><div class="routing-step-number">1</div><div class="routing-step-copy"><span>STEP 1 · RUN CHECK</span><h3>Check the latest LSMW result</h3><p>The check reads the Header_BOM and Item_BOM files already generated in LSMW BOM Upload File. It never changes those files.</p><small id="bomCheckMaterialInfo">No LSMW BOM files processed yet.</small></div><div class="routing-input-actions"><button class="primary routing-import-button" id="runBomCheck">Run BOM Check</button></div></div>
+          <div class="routing-results hidden lsmw-results" id="bomCheckResults"><article><small>Header Rows</small><strong id="bomCheckHeaderRows">0</strong></article><article><small>Item Rows</small><strong id="bomCheckItemRows">0</strong></article><article class="unmatched"><small>Issues Found</small><strong id="bomCheckIssueCount">0</strong></article><article class="matched"><small>OK Item Rows</small><strong id="bomCheckOkRows">0</strong></article></div>
+          <div class="table-card hidden" id="bomCheckIssuesCard" style="margin-top:12px">
+            <div class="table-meta"><b id="bomCheckIssuesTitle">Issues</b><span id="bomCheckIssuesMeta"></span></div>
+            <div class="bom-check-filters" id="bomCheckFilters"></div>
+            <div class="table-scroll"><table id="bomCheckIssuesTable"></table></div>
+          </div>
+          <div class="routing-download-card material-ready-card lsmw-output-card hidden" id="bomCheckDownloadCard"><div class="excel-file-icon" aria-hidden="true"><b>B</b><span></span></div><div><span>STEP 2 · CHECK REPORT</span><h3>BOM Check Report</h3><p>Download the summary and the full issue list as one Excel file.</p><small id="bomCheckReadyInfo">Run a check to enable the download.</small></div><div class="dual-download-actions"><button class="routing-download-button" id="downloadBomCheckReport" disabled><i>↓</i><span><b>Download Check Report</b><small>.xlsx</small></span></button></div></div>
         </div>
       </section>
 
