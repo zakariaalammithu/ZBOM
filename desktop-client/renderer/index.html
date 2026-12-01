@@ -249,24 +249,35 @@
         <div class="routing-workspace lsmw-workspace">
           <div class="routing-hero lsmw-hero">
             <div>
-              <span>SAP · LSMW BOM CHECK</span>
+              <span>SAP · BOM CHECK</span>
               <h2>BOM Check</h2>
-              <p>Verify the ready Header and Item BOM files before SAP upload — missing components, bad quantities, orphan items, empty BOMs and duplicates.</p>
+              <p>Check any BOM file against the Yarn for BOM Check master and the Fabric Material Code master — yarn count, fibre, treatment, color and description, row by row.</p>
             </div>
             <div class="routing-master-indicator">
-              <small>Checked file</small>
+              <small>Last check</small>
               <strong id="bomCheckServiceStatus">No check yet</strong>
-              <em id="bomCheckServiceDate">Run a check on the latest LSMW result</em>
+              <em id="bomCheckServiceDate">Upload a BOM file and run a check</em>
             </div>
           </div>
-          <div class="routing-step-card lsmw-input-card"><div class="routing-step-number">1</div><div class="routing-step-copy"><span>STEP 1 · RUN CHECK</span><h3>Check the latest LSMW result</h3><p>The check reads the Header_BOM and Item_BOM files already generated in LSMW BOM Upload File. It never changes those files.</p><small id="bomCheckMaterialInfo">No LSMW BOM files processed yet.</small></div><div class="routing-input-actions"><button class="primary routing-import-button" id="runBomCheck">Run BOM Check</button></div></div>
-          <div class="routing-results hidden lsmw-results" id="bomCheckResults"><article><small>Header Rows</small><strong id="bomCheckHeaderRows">0</strong></article><article><small>Item Rows</small><strong id="bomCheckItemRows">0</strong></article><article class="unmatched"><small>Issues Found</small><strong id="bomCheckIssueCount">0</strong></article><article class="matched"><small>OK Item Rows</small><strong id="bomCheckOkRows">0</strong></article></div>
-          <div class="table-card hidden" id="bomCheckIssuesCard" style="margin-top:12px">
-            <div class="table-meta"><b id="bomCheckIssuesTitle">Issues</b><span id="bomCheckIssuesMeta"></span></div>
-            <div class="bom-check-filters" id="bomCheckFilters"></div>
-            <div class="table-scroll"><table id="bomCheckIssuesTable"></table></div>
+          <div class="routing-step-card lsmw-input-card"><div class="routing-step-number">1</div><div class="routing-step-copy"><span>STEP 1 · YARN MASTER</span><h3>Yarn for BOM Check</h3><p>Admin-uploaded master file used for every check. Replacing it never merges old data — the new file becomes the whole master.</p><small id="bomCheckYarnMasterInfo">No Yarn master uploaded yet.</small></div><div class="routing-input-actions"><button class="primary routing-import-button hidden" id="uploadYarnMaster">Upload / Replace Master</button></div></div>
+          <div class="table-card hidden" id="bomCheckYarnHistoryCard" style="margin-top:12px">
+            <div class="table-meta"><b>Previous Yarn master uploads</b><span id="bomCheckYarnHistoryMeta"></span></div>
+            <div class="table-scroll"><table id="bomCheckYarnHistoryTable"></table></div>
           </div>
-          <div class="routing-download-card material-ready-card lsmw-output-card hidden" id="bomCheckDownloadCard"><div class="excel-file-icon" aria-hidden="true"><b>B</b><span></span></div><div><span>STEP 2 · CHECK REPORT</span><h3>BOM Check Report</h3><p>Download the summary and the full issue list as one Excel file.</p><small id="bomCheckReadyInfo">Run a check to enable the download.</small></div><div class="dual-download-actions"><button class="routing-download-button" id="downloadBomCheckReport" disabled><i>↓</i><span><b>Download Check Report</b><small>.xlsx</small></span></button></div></div>
+          <div class="routing-step-card lsmw-input-card"><div class="routing-step-number">2</div><div class="routing-step-copy"><span>STEP 2 · FABRIC MASTER</span><h3>Fabric Material Code</h3><p>The existing Fabric Material Code master on this computer. BOM Check reads it on every run — no separate upload is needed here.</p><small id="bomCheckFabricMasterInfo">Fabric master not loaded.</small></div></div>
+          <div class="routing-step-card lsmw-input-card"><div class="routing-step-number">3</div><div class="routing-step-copy"><span>STEP 3 · BOM FILE</span><h3>Upload BOM File</h3><p>Any BOM Excel file. Columns are found by header name, so their position can change; extra columns are kept in the report.</p><small id="bomCheckMaterialInfo">No BOM file selected.</small></div><div class="routing-input-actions"><button class="primary routing-import-button" id="uploadBomFileV2">Select BOM File</button></div></div>
+          <div class="routing-step-card lsmw-input-card"><div class="routing-step-number">4</div><div class="routing-step-copy"><span>STEP 4 · CHECK</span><h3>Check the BOM</h3><p>Recheck always re-runs the same BOM against the current masters — a new Yarn master can turn an earlier NOT OK into OK.</p><small id="bomCheckRunInfo">Upload a BOM file to enable the check.</small></div><div class="routing-input-actions"><button class="primary routing-import-button" id="runBomCheckV2" disabled>Check BOM</button><button class="secondary" id="recheckBomCheckV2" disabled>Recheck BOM</button></div></div>
+          <div class="routing-results hidden lsmw-results" id="bomCheckResults"><article><small>Total BOM Materials</small><strong id="bomCheckTotalRows">0</strong></article><article class="matched"><small>OK</small><strong id="bomCheckOkRows">0</strong></article><article class="unmatched"><small>NOT OK</small><strong id="bomCheckNotOkRows">0</strong></article><article><small>Skipped</small><strong id="bomCheckSkippedRows">0</strong></article></div>
+          <div class="table-card hidden" id="bomCheckResultsCard" style="margin-top:12px">
+            <div class="table-meta"><b id="bomCheckResultsTitle">Results</b><span id="bomCheckResultsMeta"></span></div>
+            <div class="bom-check-filters" id="bomCheckFilters"></div>
+            <div class="table-scroll"><table id="bomCheckResultsTable"></table></div>
+          </div>
+          <div class="routing-download-card material-ready-card lsmw-output-card hidden" id="bomCheckDownloadCard"><div class="excel-file-icon" aria-hidden="true"><b>B</b><span></span></div><div><span>STEP 5 · RESULT FILE</span><h3>BOM Check Result</h3><p>Original BOM columns unchanged, plus BOM Check Status and BOM Check Comment at the end.</p><small id="bomCheckReadyInfo">Run a check to enable the download.</small></div><div class="dual-download-actions"><button class="routing-download-button" id="downloadBomCheckV2Report" disabled><i>↓</i><span><b>Download Result Excel</b><small>.xlsx</small></span></button></div></div>
+          <div class="table-card hidden" id="bomCheckHistoryCard" style="margin-top:12px">
+            <div class="table-meta"><b>Check history</b><span id="bomCheckHistoryMeta"></span></div>
+            <div class="table-scroll"><table id="bomCheckHistoryTable"></table></div>
+          </div>
         </div>
       </section>
 

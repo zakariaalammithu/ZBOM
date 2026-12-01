@@ -3226,6 +3226,7 @@ const SHARED_MASTER_FILES = {
   routingUploadFormat: { local: ["routing", "Routing Master.xlsx"], file: "Routing Master.xlsx" },
   zkngMaterialUpload: { local: ["zkng", "ZKNG Master.xlsx"], file: "ZKNG Master.xlsx" },
   lsmwBomUpload: { local: ["lsmw-bom", "LSMW BOM Upload Master File.xlsx"], file: "LSMW BOM Upload Master File.xlsx" },
+  yarnBomCheck: { local: ["yarn-master", "Yarn for BOM Check.xlsx"], file: "Yarn for BOM Check.xlsx" },
 };
 
 async function publishSharedMasterFile(section, localPath) {
@@ -5349,8 +5350,6 @@ function summarizeUserActivity(events) {
       ready: true,
     };
     await writeJsonAtomic(sessionFile, nextState);
-    // A new LSMW result makes any earlier BOM Check result stale.
-    try { await fsp.unlink(path.join(targetDir, "bom-check.json")); } catch {}
     return { ok: true, message: `LSMW BOM processing complete: Generated 4 ready files (${headerRows.length} Header & ${itemRows.length} Item rows).`, state: nextState };
   });
   ipcMain.handle("erp:download-lsmw-bom-ready", async (event, fileType = "all") => {
@@ -5428,7 +5427,6 @@ function summarizeUserActivity(events) {
         try { await fsp.unlink(path.join(targetDir, safeName)); } catch {}
       }
     }
-    try { await fsp.unlink(path.join(targetDir, "bom-check.json")); } catch {}
     const nextState = {
       masterReady: true,
       canManageMaster: hasPermission(access, "system_control"),
@@ -5445,177 +5443,574 @@ function summarizeUserActivity(events) {
     return { ok: true, message: "LSMW BOM session cleared.", state: nextState };
   });
 
-  // ---- BOM Check: verify the ready LSMW Header/Item files before SAP upload ----
-  // The check only reads the files the LSMW module already generated and only
-  // reports — it never changes the ready files. It runs on the latest processed
-  // result on this computer.
-  const BOM_CHECK_MAX_ISSUES_PER_CATEGORY = 500;
-  const BOM_CHECK_CATEGORIES = [
-    { id: "missing-component", label: "Missing BOM component" },
-    { id: "bad-quantity", label: "Missing or invalid Quantity" },
-    { id: "orphan-item", label: "Item has no Header row" },
-    { id: "empty-bom", label: "Header has no Item rows" },
-    { id: "duplicate-item", label: "Duplicate item row" },
-    { id: "duplicate-header", label: "Duplicate Header row" },
+  // ---- BOM Check v2: check a BOM file against the Yarn master + Fabric Material Code master ----
+  // Replaces v1 (LSMW structural checks). Rules are the proven ones in
+  // bom-check-v2-design.md §1 — do not invent others. SOLID DYED matches on
+  // Yarn Count / Fibre / Treatment only (color ignored); YARN DYED also
+  // matches on Color. BOM Component description is checked against the yarn
+  // master's SAP Material Description (rule 7, corrected 2026-12-01).
+  // Base quantity / Quantity are informational only and never validated.
+  function normBomText(value) {
+    return String(value ?? "").toUpperCase().replace(/[\s.\-]/g, "");
+  }
+
+  function splitPlusRespectingParens(value) {
+    const parts = [];
+    let depth = 0;
+    let current = "";
+    for (const ch of String(value ?? "")) {
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth = Math.max(0, depth - 1);
+      if (ch === "+" && depth === 0) { parts.push(current); current = ""; continue; }
+      current += ch;
+    }
+    parts.push(current);
+    return parts;
+  }
+
+  // Fabric K ("YARN COUNT & PROCESS-1") is `+`-joined yarn specs; a `+`
+  // inside parentheses (e.g. (50C+50M)) must not split. Strips "(N PLY)"
+  // markers and dedupes identical specs, keeping order.
+  function extractYarnSpecs(kValue) {
+    const seen = new Set();
+    const out = [];
+    for (const part of splitPlusRespectingParens(kValue)) {
+      const cleaned = part.replace(/\(\s*\d+\s*PLY\s*\)/gi, "").trim();
+      if (!cleaned) continue;
+      const key = normBomText(cleaned);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(cleaned);
+    }
+    return out;
+  }
+
+  const BOM_CHECK_V2_TREATMENT_MAP = { "Y/S": "SINGING", "Y/SINGING": "SINGING", SINGING: "SINGING", MER: "MER", "D/M": "D/M", "F/S": "F/S" };
+  function bomCheckV2TreatmentTokens(value) {
+    return String(value ?? "").split("+").map((token) => {
+      const key = token.trim().toUpperCase().replace(/[\s.\-]/g, "");
+      return BOM_CHECK_V2_TREATMENT_MAP[key] || key;
+    }).filter(Boolean);
+  }
+
+  const BOM_CHECK_V2_REASON_ORDER = [
+    "Material Code Not Found",
+    "Yarn Combination Not Found",
+    "Yarn Count Not Matched",
+    "Yarn Description Not Matched",
+    "Fibre Type Not Matched",
+    "Special Treatment Not Matched",
+    "Color Not Matched",
+    "Material Description Not Matched",
+    "Not Found in Yarn Master File",
+    "Not Found in Fabric Material Code Master File",
+    "Required Master Data Missing",
   ];
-
-  function bomCheckRowValue(row, ...names) {
-    for (const name of names) {
-      const value = row?.[name];
-      if (value !== undefined && value !== null && String(value).trim() !== "") return String(value).trim();
-    }
-    return "";
+  function orderBomCheckV2Reasons(reasons) {
+    const set = new Set(reasons);
+    return BOM_CHECK_V2_REASON_ORDER.filter((reason) => set.has(reason));
   }
 
-  function runBomCheckOnRows(headerRows, itemRows) {
-    const counts = {};
-    const stored = {};
-    for (const category of BOM_CHECK_CATEGORIES) { counts[category.id] = 0; stored[category.id] = 0; }
-    const issues = [];
-    const pushIssue = (category, issue) => {
-      counts[category] += 1;
-      if (stored[category] < BOM_CHECK_MAX_ISSUES_PER_CATEGORY) {
-        stored[category] += 1;
-        issues.push({ category, ...issue });
-      }
-    };
-    const headerByMaterial = new Map();
-    let headerRowsChecked = 0;
-    (headerRows || []).forEach((row, index) => {
-      const material = bomCheckRowValue(row, "Material Number");
-      if (!material) return;
-      headerRowsChecked += 1;
-      const rowNo = index + 2;
-      if (headerByMaterial.has(material)) {
-        pushIssue("duplicate-header", { material, row: rowNo, detail: `Material ${material} appears more than once in Header_BOM.` });
-      } else {
-        headerByMaterial.set(material, { row: rowNo, items: 0 });
-      }
-    });
-    const seenItems = new Map();
-    const itemIssueRows = new Set();
-    let itemRowsChecked = 0;
-    (itemRows || []).forEach((row, index) => {
-      const rowNo = index + 2;
-      const material = bomCheckRowValue(row, "Material Number");
-      const component = bomCheckRowValue(row, " BOM component", "BOM component");
-      const quantityText = bomCheckRowValue(row, " Quantity", "Quantity");
-      if (!material && !component && !quantityText) return;
-      itemRowsChecked += 1;
-      let bad = false;
-      if (!component) {
-        pushIssue("missing-component", { material, row: rowNo, detail: `Item row ${rowNo} has no BOM component.` });
-        bad = true;
-      }
-      const quantity = quantityText === "" ? NaN : Number(String(quantityText).replace(/,/g, ""));
-      if (quantityText === "" || !Number.isFinite(quantity) || quantity <= 0) {
-        pushIssue("bad-quantity", { material, component, quantity: quantityText, row: rowNo, detail: `Item row ${rowNo} has a missing, non-numeric or zero Quantity${quantityText === "" ? "" : ` (${quantityText})`}.` });
-        bad = true;
-      }
-      if (material && !headerByMaterial.has(material)) {
-        pushIssue("orphan-item", { material, component, quantity: quantityText, row: rowNo, detail: `Material ${material} has no row in Header_BOM.` });
-        bad = true;
-      }
-      if (material && headerByMaterial.has(material)) headerByMaterial.get(material).items += 1;
-      if (material && component) {
-        const key = `${material}||${component}`;
-        if (seenItems.has(key)) {
-          pushIssue("duplicate-item", { material, component, quantity: quantityText, row: rowNo, detail: `Same material + component already on Item row ${seenItems.get(key)}.` });
-          bad = true;
-        } else {
-          seenItems.set(key, rowNo);
-        }
-      }
-      if (bad) itemIssueRows.add(rowNo);
-    });
-    for (const [material, info] of headerByMaterial) {
-      if (info.items === 0) {
-        pushIssue("empty-bom", { material, row: info.row, detail: `Header material ${material} has no Item rows.` });
-      }
-    }
-    const issueCount = Object.values(counts).reduce((a, b) => a + b, 0);
-    const truncated = BOM_CHECK_CATEGORIES.some((c) => counts[c.id] > stored[c.id]);
-    return {
-      headerRows: headerRowsChecked,
-      itemRows: itemRowsChecked,
-      issueCount,
-      counts,
-      issues,
-      okItemRows: itemRowsChecked - itemIssueRows.size,
-      truncated,
-    };
-  }
+  const BOM_CHECK_V2_HEADER_ALIASES = {
+    material: ["MATERIAL", "MATERIALCODE", "MATERIALNUMBER", "MATNR"],
+    materialDesc: ["MATERIALDESCRIPTION", "DESCRIPTION"],
+    component: ["COMPONENT", "BOMCOMPONENT", "YARNCODE", "YARN"],
+  };
 
-  async function readLsmwBomCheckInputs() {
-    const targetDir = userFile("lsmw-bom");
-    const session = await readJson(path.join(targetDir, "session.json"), {});
-    if (!session.ready || !Array.isArray(session.generatedFiles) || !session.generatedFiles.length) {
-      return { ok: false, message: "No ready LSMW BOM files to check. Process a Material Code file in LSMW BOM Upload File first." };
+  // Header-name based column detection (never position-based). Returns the
+  // parsed rows with their original sheet row numbers; values are trimmed
+  // strings for matching — the output report is rebuilt from the stored
+  // file copy, so original numbers/dates are never re-typed here.
+  function parseBomCheckV2Grid(aoa) {
+    let headerIdx = -1;
+    for (let i = 0; i < Math.min(5, aoa.length); i += 1) {
+      const cells = (aoa[i] || []).map((c) => normalizedMaterialHeader(c));
+      if (cells.some((c) => BOM_CHECK_V2_HEADER_ALIASES.material.includes(c))) { headerIdx = i; break; }
     }
-    const headerName = session.generatedFiles.find((f) => /^Header_BOM-.*\.xlsx$/i.test(f));
-    const itemName = session.generatedFiles.find((f) => /^Item_BOM-.*\.xlsx$/i.test(f));
-    if (!headerName || !itemName) {
-      return { ok: false, message: "Ready LSMW BOM files are missing. Process the file again in LSMW BOM Upload File." };
-    }
-    const headerPath = path.join(targetDir, headerName);
-    const itemPath = path.join(targetDir, itemName);
-    if (!fs.existsSync(headerPath) || !fs.existsSync(itemPath)) {
-      return { ok: false, message: "Ready LSMW BOM files are missing. Process the file again in LSMW BOM Upload File." };
-    }
-    return { ok: true, session, targetDir, headerPath, itemPath };
-  }
-
-  ipcMain.handle("erp:get-bom-check-state", async (event) => {
-    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
-    if (moduleDenied) return moduleDenied;
-    const targetDir = userFile("lsmw-bom");
-    const session = await readJson(path.join(targetDir, "session.json"), {});
-    const lastCheck = await readJson(path.join(targetDir, "bom-check.json"), null);
-    return {
-      ready: Boolean(session.ready),
-      materialFile: session.materialFile || null,
-      generatedAt: session.generatedAt || null,
-      headerRowsCount: session.headerRowsCount || 0,
-      itemRowsCount: session.itemRowsCount || 0,
-      lastCheck: lastCheck || null,
+    if (headerIdx < 0) return { ok: false, message: "Material column not found in the BOM file. The file needs a Material (or Material Code / Material Number) column." };
+    const headers = (aoa[headerIdx] || []).map((c) => String(c ?? "").trim());
+    const normed = headers.map((h) => normalizedMaterialHeader(h));
+    const findIdx = (aliases, from = 0) => {
+      for (let i = from; i < normed.length; i += 1) if (aliases.includes(normed[i])) return i;
+      return -1;
     };
-  });
-
-  ipcMain.handle("erp:run-bom-check", async (event) => {
-    const trialBlocked = trialGate();
-    if (trialBlocked) return trialBlocked;
-    const validityBlocked = await validityGate(event);
-    if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
-    if (moduleDenied) return moduleDenied;
-    const authorization = await requireSecuredProcessor(event);
-    if (!authorization.ok) return authorization;
-    const inputs = await readLsmwBomCheckInputs();
-    if (!inputs.ok) return inputs;
-    let headerRows;
-    let itemRows;
-    try {
-      headerRows = readWorkbook(inputs.headerPath);
-      itemRows = readWorkbook(inputs.itemPath);
-    } catch (error) {
-      return { ok: false, message: `Could not read the ready BOM files: ${error.message}` };
+    const materialIdx = findIdx(BOM_CHECK_V2_HEADER_ALIASES.material);
+    const componentIdx = findIdx(BOM_CHECK_V2_HEADER_ALIASES.component);
+    const descIdxs = [];
+    for (let i = 0; i < normed.length; i += 1) {
+      if (BOM_CHECK_V2_HEADER_ALIASES.materialDesc.includes(normed[i])) descIdxs.push(i);
     }
-    const check = {
-      ...runBomCheckOnRows(headerRows, itemRows),
-      materialFile: inputs.session.materialFile || null,
-      checkedAt: new Date().toISOString(),
-    };
-    await writeJsonAtomic(path.join(inputs.targetDir, "bom-check.json"), check);
+    let materialDescIdx = -1;
+    let componentDescIdx = -1;
+    for (const di of descIdxs) {
+      if (materialIdx >= 0 && di > materialIdx && (componentIdx < 0 || di < componentIdx) && materialDescIdx < 0) materialDescIdx = di;
+      else if (componentIdx >= 0 && di > componentIdx && componentDescIdx < 0) componentDescIdx = di;
+    }
+    if (materialDescIdx < 0 && descIdxs.length === 1 && materialIdx >= 0 && descIdxs[0] !== materialIdx) materialDescIdx = descIdxs[0];
+    const rows = [];
+    for (let r = headerIdx + 1; r < aoa.length; r += 1) {
+      const gridRow = aoa[r] || [];
+      const cell = (idx) => (idx >= 0 && idx < gridRow.length ? gridRow[idx] : "");
+      rows.push({
+        sheetRow: r + 1,
+        material: String(cell(materialIdx) ?? "").trim(),
+        materialDesc: materialDescIdx >= 0 ? String(cell(materialDescIdx) ?? "").trim() : "",
+        component: componentIdx >= 0 ? String(cell(componentIdx) ?? "").trim() : "",
+        componentDesc: componentDescIdx >= 0 ? String(cell(componentDescIdx) ?? "").trim() : "",
+      });
+    }
     return {
       ok: true,
-      message: check.issueCount === 0
-        ? `BOM Check passed: ${check.itemRows} Item rows, no issues found.`
-        : `BOM Check found ${check.issueCount} issue${check.issueCount === 1 ? "" : "s"} in ${check.itemRows} Item rows.`,
-      check,
+      headerRow: headerIdx + 1,
+      headers,
+      hasComponentCol: componentIdx >= 0,
+      hasMaterialDescCol: materialDescIdx >= 0,
+      hasComponentDescCol: componentDescIdx >= 0,
+      rows,
+    };
+  }
+
+  const BOM_CHECK_V2_YARN_REQUIRED = [
+    { key: "FABRICTYPE", label: "FABRIC TYPE" },
+    { key: "BOMCOMPONENT", label: "BOM COMPONENT" },
+    { key: "YARNCOUNT", label: "YARN COUNT" },
+    { key: "FIBRETYPE", label: "FIBRE TYPE" },
+    { key: "SPECIALTREATMENT", label: "SPECIAL TREATMENT" },
+    { key: "BOMCOLOR", label: "BOM COLOR" },
+  ];
+
+  function parseBomCheckV2YarnGrid(aoa) {
+    let headerIdx = -1;
+    for (let i = 0; i < Math.min(5, aoa.length); i += 1) {
+      if ((aoa[i] || []).some((c) => normalizedMaterialHeader(c) === "BOMCOMPONENT")) { headerIdx = i; break; }
+    }
+    if (headerIdx < 0) return { ok: false, message: "BOM COMPONENT header not found in the Yarn master file." };
+    const headers = (aoa[headerIdx] || []).map((c) => String(c ?? "").trim());
+    const normed = headers.map((h) => normalizedMaterialHeader(h));
+    const idx = {};
+    for (const req of [...BOM_CHECK_V2_YARN_REQUIRED, { key: "SAPMATERIALDESCRIPTION", label: "SAP Material Description" }]) {
+      const i = normed.indexOf(req.key);
+      if (i >= 0) idx[req.key] = i;
+    }
+    const missing = BOM_CHECK_V2_YARN_REQUIRED.filter((req) => !(req.key in idx));
+    if (missing.length) {
+      return { ok: false, message: `Yarn master file is missing required column(s): ${missing.map((m) => m.label).join(", ")}` };
+    }
+    const byComponent = new Map();
+    let rows = 0;
+    let duplicates = 0;
+    for (let r = headerIdx + 1; r < aoa.length; r += 1) {
+      const gridRow = aoa[r] || [];
+      const component = String(gridRow[idx.BOMCOMPONENT] ?? "").trim();
+      if (!component) continue;
+      rows += 1;
+      const key = normBomText(component);
+      if (byComponent.has(key)) { duplicates += 1; continue; }
+      byComponent.set(key, {
+        fabricType: String(gridRow[idx.FABRICTYPE] ?? "").trim(),
+        component,
+        count: String(gridRow[idx.YARNCOUNT] ?? "").trim(),
+        fibre: String(gridRow[idx.FIBRETYPE] ?? "").trim(),
+        treatment: String(gridRow[idx.SPECIALTREATMENT] ?? "").trim(),
+        color: String(gridRow[idx.BOMCOLOR] ?? "").trim(),
+        sapDesc: idx.SAPMATERIALDESCRIPTION !== undefined ? String(gridRow[idx.SAPMATERIALDESCRIPTION] ?? "").trim() : "",
+      });
+    }
+    if (!rows) return { ok: false, message: "Yarn master file has no data rows (no BOM COMPONENT values found)." };
+    return { ok: true, headerRow: headerIdx + 1, headers, byComponent, rows, components: byComponent.size, duplicates };
+  }
+
+  function buildBomCheckV2FabricMap(fabricRows) {
+    const map = new Map();
+    for (const row of fabricRows || []) {
+      const number = String(row["Material Number"] ?? "").trim();
+      if (!number) continue;
+      const key = normBomText(number);
+      if (!map.has(key)) map.set(key, row);
+    }
+    return map;
+  }
+
+  function runBomCheckV2OnRows(parsedBom, fabricByMaterial, yarnByComponent) {
+    const results = [];
+    let checked = 0;
+    let ok = 0;
+    let notOk = 0;
+    let skipped = 0;
+    const groups = new Map();
+    for (const row of parsedBom.rows) {
+      if (!row.material) { skipped += 1; results.push({ ...row, fabricK: "", fabricFibre: "", fabricTreatment: "", fabricColor: "", status: "", comment: "Skipped — no Material Code", reasons: [] }); continue; }
+      if (!groups.has(row.material)) groups.set(row.material, []);
+      groups.get(row.material).push(row);
+    }
+    for (const [material, groupRows] of groups) {
+      const fabricRow = fabricByMaterial.get(normBomText(material));
+      const fabricType = fabricRow ? String(fabricRow["FABRIC TYPE"] ?? "").trim().toUpperCase() : "";
+      const fabricK = fabricRow ? String(fabricRow["YARN COUNT & PROCESS-1"] ?? "").trim() : "";
+      const fabricFibre = fabricRow ? String(fabricRow["FIBRE TYPE"] ?? "").trim() : "";
+      const fabricTreatment = fabricRow ? String(fabricRow["SPECIAL TREATMENT"] ?? "").trim() : "";
+      const fabricColor = fabricRow ? String(fabricRow["COLOR CODE / COLOR"] ?? "").trim() : "";
+      const fabricDesc = fabricRow ? String(fabricRow["DESCRIPTION"] ?? "").trim() : "";
+      const specs = fabricRow ? extractYarnSpecs(fabricK) : [];
+      const fabricDataBlank = Boolean(fabricRow) && !fabricK && !fabricFibre && !fabricTreatment && !fabricColor;
+      const pushResult = (row, status, comment, reasons) => {
+        results.push({ ...row, fabricK, fabricFibre, fabricTreatment, fabricColor, status, comment, reasons });
+      };
+      let position = 0;
+      for (const row of groupRows) {
+        checked += 1;
+        const reasons = [];
+        if (!fabricRow) {
+          reasons.push("Material Code Not Found", "Not Found in Fabric Material Code Master File");
+          const ordered = orderBomCheckV2Reasons(reasons);
+          pushResult(row, "NOT OK", ordered.join("; "), ordered);
+          notOk += 1;
+          continue;
+        }
+        if (parsedBom.hasMaterialDescCol && row.materialDesc && fabricDesc && normBomText(row.materialDesc) !== normBomText(fabricDesc)) {
+          reasons.push("Material Description Not Matched");
+        }
+        if (fabricDataBlank) {
+          reasons.push("Required Master Data Missing");
+          const ordered = orderBomCheckV2Reasons(reasons);
+          pushResult(row, "NOT OK", ordered.join("; "), ordered);
+          notOk += 1;
+          continue;
+        }
+        if (!row.component) {
+          const ordered = orderBomCheckV2Reasons(reasons);
+          pushResult(row, ordered.length ? "NOT OK" : "OK", ordered.length ? ordered.join("; ") : "Matched", ordered);
+          if (ordered.length) notOk += 1; else ok += 1;
+          continue;
+        }
+        const pos = position;
+        position += 1;
+        const yarnRow = yarnByComponent.get(normBomText(row.component));
+        if (!yarnRow) {
+          reasons.push("Yarn Combination Not Found", "Not Found in Yarn Master File");
+          const ordered = orderBomCheckV2Reasons(reasons);
+          pushResult(row, "NOT OK", ordered.join("; "), ordered);
+          notOk += 1;
+          continue;
+        }
+        // Yarn Count / combination, positional against the fabric K specs.
+        // Only EXTRA component rows (past the end of the specs) are flagged:
+        // fewer component rows than specs is not an error — the user's own
+        // need file omits the 70D LY row for 1400116380 and is still correct.
+        if (!yarnRow.count) {
+          reasons.push("Required Master Data Missing");
+        } else if (pos >= specs.length) {
+          reasons.push("Yarn Combination Not Found");
+        } else if (normBomText(yarnRow.count) !== normBomText(specs[pos])) {
+          reasons.push("Yarn Count Not Matched");
+        }
+        // Yarn Description: BOM component description vs yarn master L.
+        if (parsedBom.hasComponentDescCol && row.componentDesc && yarnRow.sapDesc && normBomText(row.componentDesc) !== normBomText(yarnRow.sapDesc)) {
+          reasons.push("Yarn Description Not Matched");
+        }
+        // Fibre Type: only when both sides carry a value (blank yarn D for
+        // filament/lycra means "not applicable" — never flagged).
+        if (yarnRow.fibre && fabricFibre && normBomText(yarnRow.fibre) !== normBomText(fabricFibre)) {
+          reasons.push("Fibre Type Not Matched");
+        }
+        // Special Treatment + Color: YARN DYED fabrics only. SOLID DYED
+        // ignores both (its fabric M is a fabric process, its yarn F is blank).
+        if (fabricType === "YARN DYED") {
+          const required = bomCheckV2TreatmentTokens(yarnRow.treatment).filter((t) => ["MER", "SINGING", "D/M"].includes(t));
+          const fabricTokens = new Set(bomCheckV2TreatmentTokens(fabricTreatment));
+          if (required.some((t) => !fabricTokens.has(t))) reasons.push("Special Treatment Not Matched");
+          if (yarnRow.color) {
+            const colorParts = splitPlusRespectingParens(fabricColor).map((p) => normBomText(p.trim())).filter(Boolean);
+            if (!colorParts.includes(normBomText(yarnRow.color))) reasons.push("Color Not Matched");
+          }
+        }
+        const ordered = orderBomCheckV2Reasons(reasons);
+        pushResult(row, ordered.length ? "NOT OK" : "OK", ordered.length ? ordered.join("; ") : "Matched", ordered);
+        if (ordered.length) notOk += 1; else ok += 1;
+      }
+    }
+    results.sort((a, b) => a.sheetRow - b.sheetRow);
+    return { checked, ok, notOk, skipped, results };
+  }
+
+  function readBomCheckV2WorkbookGrid(filePath) {
+    const workbook = XLSX.readFile(filePath, { cellDates: true, dense: true, cellStyles: false, cellHTML: false, cellFormula: false });
+    const sheetName = workbook.SheetNames[0];
+    const sheet = workbook.Sheets[sheetName];
+    const aoa = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "", raw: true });
+    return { sheetName, aoa };
+  }
+
+  // ---- Yarn master storage (local) ----
+  const BOM_CHECK_V2_YARN_FILE = "Yarn for BOM Check.xlsx";
+  const BOM_CHECK_V2_YARN_DIR = userFile("yarn-master");
+  const BOM_CHECK_V2_YARN_PATH = path.join(BOM_CHECK_V2_YARN_DIR, BOM_CHECK_V2_YARN_FILE);
+  const BOM_CHECK_V2_YARN_META = path.join(BOM_CHECK_V2_YARN_DIR, "yarn-master.json");
+  const BOM_CHECK_V2_YARN_HISTORY_DIR = path.join(BOM_CHECK_V2_YARN_DIR, "history");
+  const BOM_CHECK_V2_YARN_HISTORY_FILE = path.join(BOM_CHECK_V2_YARN_DIR, "history.json");
+  const BOM_CHECK_V2_DIR = userFile("bom-check-v2");
+  const BOM_CHECK_V2_SESSION_FILE = path.join(BOM_CHECK_V2_DIR, "session.json");
+  const BOM_CHECK_V2_HISTORY_FILE = path.join(BOM_CHECK_V2_DIR, "history.json");
+  const BOM_CHECK_V2_YARN_HISTORY_KEEP = 10;
+
+  function bomCheckV2Timestamp(date = new Date()) {
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+  }
+
+  async function parseBomCheckV2YarnFile(filePath) {
+    try {
+      const grid = readBomCheckV2WorkbookGrid(filePath);
+      return parseBomCheckV2YarnGrid(grid.aoa);
+    } catch (error) {
+      return { ok: false, message: `Could not read the Yarn master file: ${error.message}` };
+    }
+  }
+
+  // Current yarn master status. Re-parses only when the stored meta no
+  // longer matches the file on disk (e.g. after a share sync replaced it).
+  async function getBomCheckV2YarnStatus() {
+    const meta = await readJson(BOM_CHECK_V2_YARN_META, null);
+    if (!fs.existsSync(BOM_CHECK_V2_YARN_PATH)) return { ready: false, meta: null };
+    const stat = await fsp.stat(BOM_CHECK_V2_YARN_PATH);
+    if (meta && meta.size === stat.size && meta.mtimeMs === stat.mtimeMs) return { ready: true, meta };
+    const parsed = await parseBomCheckV2YarnFile(BOM_CHECK_V2_YARN_PATH);
+    if (!parsed.ok) return { ready: false, meta, parseError: parsed.message };
+    const next = {
+      file: BOM_CHECK_V2_YARN_FILE,
+      uploadedAt: meta?.uploadedAt || new Date(stat.mtimeMs).toISOString(),
+      uploadedBy: meta?.uploadedBy || "",
+      rows: parsed.rows,
+      components: parsed.components,
+      duplicates: parsed.duplicates,
+      sourceFileName: meta?.sourceFileName || BOM_CHECK_V2_YARN_FILE,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    };
+    await writeJsonAtomic(BOM_CHECK_V2_YARN_META, next);
+    return { ready: true, meta: next };
+  }
+
+  async function readBomCheckV2Session() {
+    return readJson(BOM_CHECK_V2_SESSION_FILE, {});
+  }
+
+  async function readBomCheckV2History() {
+    const history = await readJson(BOM_CHECK_V2_HISTORY_FILE, []);
+    return Array.isArray(history) ? history : [];
+  }
+
+  async function appendBomCheckV2History(entry) {
+    const history = await readBomCheckV2History();
+    history.push(entry);
+    await writeJsonAtomic(BOM_CHECK_V2_HISTORY_FILE, history.slice(-50));
+  }
+
+  function bomCheckV2StateShape({ yarnStatus, fabricRows, fabricUpdatedAt, canUploadYarnMaster, session, history }) {
+    const lastRun = (session.runs || [])[(session.runs || []).length - 1] || null;
+    const bomRows = Array.isArray(session.rows) ? session.rows : [];
+    return {
+      yarnMaster: yarnStatus.ready ? yarnStatus.meta : null,
+      yarnMasterError: yarnStatus.ready ? null : (yarnStatus.parseError || null),
+      fabricMaster: { rows: fabricRows, updatedAt: fabricUpdatedAt || null },
+      canUploadYarnMaster: Boolean(canUploadYarnMaster),
+      bom: session.bomFile ? {
+        file: session.bomFile,
+        sheetName: session.bomSheetName || null,
+        uploadedAt: session.uploadedAt || null,
+        headers: session.headers || [],
+        rows: bomRows.length,
+        checkable: bomRows.filter((r) => r.material).length,
+        skipped: bomRows.filter((r) => !r.material).length,
+        hasComponentCol: Boolean(session.hasComponentCol),
+        hasMaterialDescCol: Boolean(session.hasMaterialDescCol),
+        hasComponentDescCol: Boolean(session.hasComponentDescCol),
+      } : null,
+      lastRun,
+      runCount: (session.runs || []).length,
+      history: history || [],
+    };
+  }
+
+  async function executeBomCheckV2(kind) {
+    const session = await readBomCheckV2Session();
+    if (!session.bomFile || !session.bomPath || !fs.existsSync(session.bomPath) || !Array.isArray(session.rows)) {
+      return { ok: false, message: "Upload a BOM file first." };
+    }
+    if (kind === "recheck" && !(session.runs || []).length) {
+      return { ok: false, message: "Run BOM Check first — there is no earlier check to recheck." };
+    }
+    const snapshot = await loadCache();
+    const fabricRows = snapshot.materials || [];
+    if (!fabricRows.length) {
+      return { ok: false, message: "Fabric Material Code master not loaded. Update the Fabric Material Code master first." };
+    }
+    const yarnStatus = await getBomCheckV2YarnStatus();
+    if (!yarnStatus.ready) {
+      return { ok: false, message: yarnStatus.parseError || "Yarn for BOM Check master is not uploaded yet. Upload the Yarn master file first." };
+    }
+    const yarnParsed = await parseBomCheckV2YarnFile(BOM_CHECK_V2_YARN_PATH);
+    if (!yarnParsed.ok) return { ok: false, message: yarnParsed.message };
+    const parsedBom = {
+      rows: session.rows,
+      hasMaterialDescCol: Boolean(session.hasMaterialDescCol),
+      hasComponentDescCol: Boolean(session.hasComponentDescCol),
+    };
+    const outcome = runBomCheckV2OnRows(parsedBom, buildBomCheckV2FabricMap(fabricRows), yarnParsed.byComponent);
+    const run = {
+      id: `run-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
+      at: new Date().toISOString(),
+      kind,
+      bomFile: session.bomFile,
+      yarnMasterAt: yarnStatus.meta.uploadedAt || null,
+      yarnMasterFile: yarnStatus.meta.file,
+      fabricRows: fabricRows.length,
+      fabricUpdatedAt: snapshot.updatedAt || null,
+      totals: { checked: outcome.checked, ok: outcome.ok, notOk: outcome.notOk, skipped: outcome.skipped },
+      results: outcome.results,
+    };
+    const runs = [...(session.runs || [])];
+    if (runs.length) delete runs[runs.length - 1].results;
+    runs.push(run);
+    await writeJsonAtomic(BOM_CHECK_V2_SESSION_FILE, { ...session, runs });
+    await appendBomCheckV2History({
+      id: run.id,
+      at: run.at,
+      kind,
+      bomFile: run.bomFile,
+      yarnMasterAt: run.yarnMasterAt,
+      totals: run.totals,
+    });
+    return {
+      ok: true,
+      message: `BOM Check complete: ${run.totals.ok} OK, ${run.totals.notOk} NOT OK out of ${run.totals.checked} materials (${run.totals.skipped} skipped).`,
+      run,
+    };
+  }
+
+  // Freeze the header row of a SheetJS-generated .xlsx via JSZip (SheetJS
+  // community edition cannot write freeze panes). Never breaks the file:
+  // on any failure the unmodified buffer is used.
+  async function bomCheckV2AddFreezePane(buffer, headerRow) {
+    try {
+      const zip = await JSZip.loadAsync(buffer);
+      const sheetFile = Object.keys(zip.files).find((name) => /^xl\/worksheets\/sheet\d+\.xml$/.test(name));
+      if (!sheetFile) return buffer;
+      let xml = await zip.file(sheetFile).async("string");
+      const ySplit = Math.max(1, headerRow || 1);
+      const topLeft = `A${ySplit + 1}`;
+      const paneXml = `<pane ySplit="${ySplit}" topLeftCell="${topLeft}" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="${topLeft}" sqref="${topLeft}"/>`;
+      if (/<sheetView[^>]*\/>/.test(xml)) {
+        xml = xml.replace(/<sheetView([^>]*)\/>/, `<sheetView$1>${paneXml}</sheetView>`);
+      } else if (/<sheetView[^>]*>/.test(xml) && !xml.includes("<pane ")) {
+        xml = xml.replace(/(<sheetView[^>]*>)/, `$1${paneXml}`);
+      } else if (!xml.includes("<pane ")) {
+        xml = xml.replace(/(<worksheet[^>]*>)/, `$1<sheetViews><sheetView workbookViewId="0">${paneXml}</sheetView></sheetViews>`);
+      } else {
+        return buffer;
+      }
+      zip.file(sheetFile, xml);
+      return await zip.generateAsync({ type: "nodebuffer" });
+    } catch {
+      return buffer;
+    }
+  }
+
+  ipcMain.handle("erp:get-bom-check-v2-state", async (event) => {
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const access = await accessForEvent(event);
+    const moduleAccess = await effectiveModuleAccessForAccess(access);
+    const snapshot = await loadCache();
+    const fabricRows = moduleAccess.materials === false ? 0 : (snapshot.materials || []).length;
+    const yarnStatus = await getBomCheckV2YarnStatus();
+    const session = await readBomCheckV2Session();
+    const history = await readBomCheckV2History();
+    return bomCheckV2StateShape({
+      yarnStatus,
+      fabricRows,
+      fabricUpdatedAt: snapshot.updatedAt,
+      canUploadYarnMaster: ["master_user", "admin", "main_admin"].includes(access.role),
+      session,
+      history,
+    });
+  });
+
+  ipcMain.handle("erp:upload-yarn-master", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const access = await accessForEvent(event);
+    if (!["master_user", "admin", "main_admin"].includes(access.role)) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: "Select Yarn for BOM Check Master File",
+      properties: ["openFile"],
+      filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
+    });
+    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
+    const source = result.filePaths[0];
+    const parsed = await parseBomCheckV2YarnFile(source);
+    if (!parsed.ok) return { ok: false, message: parsed.message };
+    await fsp.mkdir(BOM_CHECK_V2_YARN_DIR, { recursive: true });
+    await fsp.mkdir(BOM_CHECK_V2_YARN_HISTORY_DIR, { recursive: true });
+    await fsp.copyFile(source, BOM_CHECK_V2_YARN_PATH);
+    const stat = await fsp.stat(BOM_CHECK_V2_YARN_PATH);
+    const uploadedAt = new Date().toISOString();
+    const meta = {
+      file: BOM_CHECK_V2_YARN_FILE,
+      uploadedAt,
+      uploadedBy: access.username || "",
+      rows: parsed.rows,
+      components: parsed.components,
+      duplicates: parsed.duplicates,
+      sourceFileName: path.basename(source),
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+    };
+    await writeJsonAtomic(BOM_CHECK_V2_YARN_META, meta);
+    const historyCopy = path.join(BOM_CHECK_V2_YARN_HISTORY_DIR, `Yarn for BOM Check-${bomCheckV2Timestamp()}.xlsx`);
+    await fsp.copyFile(BOM_CHECK_V2_YARN_PATH, historyCopy);
+    const yarnHistory = await readJson(BOM_CHECK_V2_YARN_HISTORY_FILE, []);
+    yarnHistory.push({ file: path.basename(historyCopy), uploadedAt, uploadedBy: meta.uploadedBy, rows: meta.rows, components: meta.components, valid: true });
+    const kept = yarnHistory.slice(-BOM_CHECK_V2_YARN_HISTORY_KEEP);
+    for (const entry of yarnHistory.slice(0, Math.max(0, yarnHistory.length - BOM_CHECK_V2_YARN_HISTORY_KEEP))) {
+      try { await fsp.unlink(path.join(BOM_CHECK_V2_YARN_HISTORY_DIR, path.basename(entry.file))); } catch {}
+    }
+    await writeJsonAtomic(BOM_CHECK_V2_YARN_HISTORY_FILE, kept);
+    const published = await publishSharedMasterFile("yarnBomCheck", BOM_CHECK_V2_YARN_PATH);
+    const yarnStatus = { ready: true, meta };
+    const snapshot = await loadCache();
+    const moduleAccess = await effectiveModuleAccessForAccess(access);
+    const session = await readBomCheckV2Session();
+    const history = await readBomCheckV2History();
+    const state = bomCheckV2StateShape({
+      yarnStatus,
+      fabricRows: moduleAccess.materials === false ? 0 : (snapshot.materials || []).length,
+      fabricUpdatedAt: snapshot.updatedAt,
+      canUploadYarnMaster: true,
+      session,
+      history,
+    });
+    return {
+      ok: published.ok,
+      message: published.ok
+        ? `Yarn master replaced: ${meta.sourceFileName} (${meta.rows.toLocaleString()} rows, ${meta.components.toLocaleString()} components). BOM Check will use the new master.`
+        : published.message,
+      state,
     };
   });
 
-  ipcMain.handle("erp:download-bom-check-report", async (event) => {
+  ipcMain.handle("erp:get-yarn-master-history", async (event) => {
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const history = await readJson(BOM_CHECK_V2_YARN_HISTORY_FILE, []);
+    return { history: Array.isArray(history) ? history : [] };
+  });
+
+  ipcMain.handle("erp:upload-bom-file-v2", async (event) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
@@ -5624,55 +6019,161 @@ function summarizeUserActivity(events) {
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
-    const targetDir = userFile("lsmw-bom");
-    const check = await readJson(path.join(targetDir, "bom-check.json"), null);
-    if (!check) return { ok: false, message: "Run BOM Check first — there is no check result to download yet." };
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: "Select BOM File to Check",
+      properties: ["openFile"],
+      filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
+    });
+    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
+    const source = result.filePaths[0];
+    let grid;
+    try {
+      grid = readBomCheckV2WorkbookGrid(source);
+    } catch (error) {
+      return { ok: false, message: `Could not read the BOM file: ${error.message}` };
+    }
+    const parsed = parseBomCheckV2Grid(grid.aoa);
+    if (!parsed.ok) return { ok: false, message: parsed.message };
+    await fsp.mkdir(BOM_CHECK_V2_DIR, { recursive: true });
+    const storedName = `bom${path.extname(source).toLowerCase() || ".xlsx"}`;
+    const storedPath = path.join(BOM_CHECK_V2_DIR, storedName);
+    if (path.resolve(source).toLowerCase() !== path.resolve(storedPath).toLowerCase()) {
+      await fsp.copyFile(source, storedPath);
+    }
+    const checkable = parsed.rows.filter((r) => r.material).length;
+    const session = {
+      bomFile: path.basename(source),
+      bomPath: storedPath,
+      bomSheetName: grid.sheetName,
+      uploadedAt: new Date().toISOString(),
+      headerRow: parsed.headerRow,
+      headers: parsed.headers,
+      hasComponentCol: parsed.hasComponentCol,
+      hasMaterialDescCol: parsed.hasMaterialDescCol,
+      hasComponentDescCol: parsed.hasComponentDescCol,
+      rows: parsed.rows,
+      runs: [],
+    };
+    await writeJsonAtomic(BOM_CHECK_V2_SESSION_FILE, session);
+    const yarnStatus = await getBomCheckV2YarnStatus();
+    const snapshot = await loadCache();
+    const moduleAccess = await effectiveModuleAccessForAccess(authorization.access);
+    const history = await readBomCheckV2History();
+    const state = bomCheckV2StateShape({
+      yarnStatus,
+      fabricRows: moduleAccess.materials === false ? 0 : (snapshot.materials || []).length,
+      fabricUpdatedAt: snapshot.updatedAt,
+      canUploadYarnMaster: ["master_user", "admin", "main_admin"].includes(authorization.access.role),
+      session,
+      history,
+    });
+    return {
+      ok: true,
+      message: `BOM file ready: ${session.bomFile} — ${checkable} materials to check (${parsed.rows.length} rows, ${parsed.rows.length - checkable} skipped).`,
+      state,
+    };
+  });
+
+  ipcMain.handle("erp:run-bom-check-v2", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const result = await executeBomCheckV2("check");
+    return result;
+  });
+
+  ipcMain.handle("erp:recheck-bom-check-v2", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    return executeBomCheckV2("recheck");
+  });
+
+  ipcMain.handle("erp:download-bom-check-v2-report", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const session = await readBomCheckV2Session();
+    const lastRun = (session.runs || [])[(session.runs || []).length - 1] || null;
+    if (!lastRun || !Array.isArray(lastRun.results)) return { ok: false, message: "Run BOM Check first — there is no check result to download yet." };
+    if (!session.bomPath || !fs.existsSync(session.bomPath)) return { ok: false, message: "The uploaded BOM file is missing. Upload the BOM file again." };
+    let grid;
+    try {
+      grid = readBomCheckV2WorkbookGrid(session.bomPath);
+    } catch (error) {
+      return { ok: false, message: `Could not read the uploaded BOM file: ${error.message}` };
+    }
+    const headerIdx = (session.headerRow || 1) - 1;
+    const resultsByRow = new Map(lastRun.results.map((r) => [r.sheetRow, r]));
+    const outRows = grid.aoa.map((gridRow, i) => {
+      const out = [...(gridRow || [])];
+      if (i === headerIdx) { out.push("BOM Check Status", "BOM Check Comment", "YARN COUNT & PROCESS-1", "FIBRE TYPE", "SPECIAL TREATMENT", "COLOR CODE / COLOR"); }
+      else {
+        const found = resultsByRow.get(i + 1);
+        out.push(found ? found.status : "", found ? found.comment : "", found ? (found.fabricK || "") : "", found ? (found.fabricFibre || "") : "", found ? (found.fabricTreatment || "") : "", found ? (found.fabricColor || "") : "");
+      }
+      return out;
+    });
+    const columnCount = Math.max(...outRows.map((r) => r.length), 2);
+    const widths = [];
+    for (let c = 0; c < columnCount; c += 1) {
+      let max = 10;
+      for (let r = 0; r < Math.min(outRows.length, 201); r += 1) {
+        const value = outRows[r]?.[c];
+        const len = value === undefined || value === null ? 0 : String(value).length;
+        if (len > max) max = len;
+      }
+      widths.push({ wch: Math.min(50, Math.max(11, max + 2)) });
+    }
+    const sheetName = String(session.bomSheetName || "Sheet1").replace(/[\\/?*[\]:]/g, " ").slice(0, 31) || "Sheet1";
+    const sheet = XLSX.utils.aoa_to_sheet(outRows);
+    sheet["!cols"] = widths;
+    const lastCol = XLSX.utils.encode_col(columnCount - 1);
+    sheet["!autofilter"] = { ref: `A${headerIdx + 1}:${lastCol}${outRows.length}` };
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, sheet, sheetName);
     const now = new Date();
-    const dateStr = `${String(now.getDate()).padStart(2, "0")}.${String(now.getMonth() + 1).padStart(2, "0")}.${now.getFullYear()}`;
+    const pad = (n) => String(n).padStart(2, "0");
+    const stamp = `${pad(now.getDate())}.${pad(now.getMonth() + 1)}.${now.getFullYear()}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    const baseName = path.basename(session.bomFile || "BOM", path.extname(session.bomFile || ""));
     const downloadsFolder = app.getPath("downloads");
     await fsp.mkdir(downloadsFolder, { recursive: true });
-    let fileName = `BOM-Check-Report-${dateStr}.xlsx`;
+    let fileName = `BOM-Check-v2-${baseName}-${stamp}.xlsx`;
     let destPath = path.join(downloadsFolder, fileName);
     let copyNumber = 1;
     while (fs.existsSync(destPath)) {
-      fileName = `BOM-Check-Report-${dateStr}-${copyNumber}.xlsx`;
+      fileName = `BOM-Check-v2-${baseName}-${stamp}-${copyNumber}.xlsx`;
       destPath = path.join(downloadsFolder, fileName);
       copyNumber += 1;
     }
-    const summaryMatrix = [
-      ["BOM Check Report"],
-      ["Material file", check.materialFile || ""],
-      ["Checked at", check.checkedAt || ""],
-      ["Header rows", check.headerRows],
-      ["Item rows", check.itemRows],
-      ["Issues found", check.issueCount],
-      ["OK Item rows", check.okItemRows],
-      [],
-      ["Category", "Issues"],
-      ...BOM_CHECK_CATEGORIES.map((c) => [c.label, check.counts?.[c.id] || 0]),
-    ];
-    const summarySheet = XLSX.utils.aoa_to_sheet(summaryMatrix);
-    summarySheet["!cols"] = [{ wch: 28 }, { wch: 14 }];
-    const issuesMatrix = [
-      ["Category", "Material Number", "BOM component", "Quantity", "File row", "Detail"],
-      ...(check.issues || []).map((i) => [
-        BOM_CHECK_CATEGORIES.find((c) => c.id === i.category)?.label || i.category,
-        i.material || "",
-        i.component || "",
-        i.quantity !== undefined && i.quantity !== null ? i.quantity : "",
-        i.row ?? "",
-        i.detail || "",
-      ]),
-    ];
-    const issuesSheet = XLSX.utils.aoa_to_sheet(issuesMatrix);
-    issuesSheet["!cols"] = [{ wch: 24 }, { wch: 16 }, { wch: 16 }, { wch: 12 }, { wch: 10 }, { wch: 70 }];
-    issuesSheet["!autofilter"] = { ref: `A1:F${issuesMatrix.length}` };
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, summarySheet, "Summary");
-    XLSX.utils.book_append_sheet(workbook, issuesSheet, "Issues");
-    XLSX.writeFile(workbook, destPath);
+    let buffer = XLSX.write(workbook, { type: "buffer", bookType: "xlsx" });
+    buffer = await bomCheckV2AddFreezePane(buffer, headerIdx + 1);
+    await fsp.writeFile(destPath, buffer);
     return { ok: true, path: destPath, message: `Downloaded ${fileName} to Downloads.` };
   });
+
+  ipcMain.handle("erp:get-bom-check-v2-history", async (event) => {
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    return { history: await readBomCheckV2History() };
+  });
+
+
 
   createWindow();
 });

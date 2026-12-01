@@ -881,7 +881,6 @@
       lsmwSession.files = generated.files;
       lsmwSession.headerRows = generated.headerRows;
       lsmwSession.itemRows = generated.itemRows;
-      bomCheckSession.check = null;
       return { ok: true, message: "Processing completed: " + generated.itemRows.length + " rows added to the LSMW BOM Upload Ready files.", state: nextState };
     } catch (error) {
       return { ok: false, message: error && error.message ? error.message : String(error) };
@@ -915,171 +914,650 @@
     return { ok: true, path: downloaded[0], paths: downloaded, message: "Downloaded " + downloaded[0] + " to Downloads." };
   }
 
-  // ---- BOM Check ---------------------------------------------------
-  // Same six checks as the desktop BOM Check (erp:run-bom-check in
-  // desktop-client/main.cjs), run over the ready Header/Item rows held
-  // in memory by the LSMW session. The last check is kept in memory
-  // only — a page reload drops it, like the LSMW ready files.
-  var BOM_CHECK_MAX_ISSUES_PER_CATEGORY = 500;
-  var BOM_CHECK_CATEGORIES = [
-    { id: "missing-component", label: "Missing BOM component" },
-    { id: "bad-quantity", label: "Missing or invalid Quantity" },
-    { id: "orphan-item", label: "Item has no Header row" },
-    { id: "empty-bom", label: "Header has no Item rows" },
-    { id: "duplicate-item", label: "Duplicate item row" },
-    { id: "duplicate-header", label: "Duplicate Header row" },
+  // ---- BOM Check v2 ------------------------------------------------
+  // Replaces v1 (LSMW structural checks). Checks any BOM file against the
+  // Yarn for BOM Check master (admin-uploaded, kept in this browser
+  // session only — a reload drops it, like the LSMW ready files) and the
+  // Fabric Material Code master (via /api/materials). Rules are the proven
+  // ones in bom-check-v2-design.md §1 — do not invent others. SOLID DYED
+  // matches on Yarn Count / Fibre / Treatment only (color ignored);
+  // YARN DYED also matches on Color. BOM Component description is checked
+  // against the yarn master's SAP Material Description (rule 7).
+  // Base quantity / Quantity are informational only and never validated.
+  function normBomText(value) {
+    return String(value == null ? "" : value).toUpperCase().replace(/[\s.\-]/g, "");
+  }
+
+  function splitPlusRespectingParens(value) {
+    var parts = [];
+    var depth = 0;
+    var current = "";
+    var str = String(value == null ? "" : value);
+    for (var i = 0; i < str.length; i += 1) {
+      var ch = str[i];
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth = Math.max(0, depth - 1);
+      if (ch === "+" && depth === 0) { parts.push(current); current = ""; continue; }
+      current += ch;
+    }
+    parts.push(current);
+    return parts;
+  }
+
+  // Fabric K ("YARN COUNT & PROCESS-1") is `+`-joined yarn specs; a `+`
+  // inside parentheses (e.g. (50C+50M)) must not split. Strips "(N PLY)"
+  // markers and dedupes identical specs, keeping order.
+  function extractYarnSpecs(kValue) {
+    var seen = {};
+    var out = [];
+    var parts = splitPlusRespectingParens(kValue);
+    for (var i = 0; i < parts.length; i += 1) {
+      var cleaned = parts[i].replace(/\(\s*\d+\s*PLY\s*\)/gi, "").trim();
+      if (!cleaned) continue;
+      var key = normBomText(cleaned);
+      if (seen[key]) continue;
+      seen[key] = true;
+      out.push(cleaned);
+    }
+    return out;
+  }
+
+  var BOM_CHECK_V2_TREATMENT_MAP = { "Y/S": "SINGING", "Y/SINGING": "SINGING", SINGING: "SINGING", MER: "MER", "D/M": "D/M", "F/S": "F/S" };
+  function bomCheckV2TreatmentTokens(value) {
+    return String(value == null ? "" : value).split("+").map(function (token) {
+      var key = token.trim().toUpperCase().replace(/[\s.\-]/g, "");
+      return BOM_CHECK_V2_TREATMENT_MAP[key] || key;
+    }).filter(Boolean);
+  }
+
+  var BOM_CHECK_V2_REASON_ORDER = [
+    "Material Code Not Found",
+    "Yarn Combination Not Found",
+    "Yarn Count Not Matched",
+    "Yarn Description Not Matched",
+    "Fibre Type Not Matched",
+    "Special Treatment Not Matched",
+    "Color Not Matched",
+    "Material Description Not Matched",
+    "Not Found in Yarn Master File",
+    "Not Found in Fabric Material Code Master File",
+    "Required Master Data Missing",
   ];
-
-  function bomCheckRowValue(row) {
-    for (var i = 1; i < arguments.length; i++) {
-      var value = row ? row[arguments[i]] : undefined;
-      if (value !== undefined && value !== null && String(value).trim() !== "") return String(value).trim();
-    }
-    return "";
+  function orderBomCheckV2Reasons(reasons) {
+    var set = {};
+    reasons.forEach(function (r) { set[r] = true; });
+    return BOM_CHECK_V2_REASON_ORDER.filter(function (reason) { return set[reason]; });
   }
 
-  function runBomCheckOnRows(headerRows, itemRows) {
-    var counts = {};
-    var stored = {};
-    BOM_CHECK_CATEGORIES.forEach(function (c) { counts[c.id] = 0; stored[c.id] = 0; });
-    var issues = [];
-    function pushIssue(category, issue) {
-      counts[category] += 1;
-      if (stored[category] < BOM_CHECK_MAX_ISSUES_PER_CATEGORY) {
-        stored[category] += 1;
-        issues.push(Object.assign({ category: category }, issue));
-      }
+  // The desktop engine's normalizedMaterialHeader strips ALL non-alphanumeric
+  // characters (including spaces); the web's shared helper keeps spaces, so
+  // v2 header matching uses this spaceless variant to stay identical to the
+  // desktop keys ("BOMCOMPONENT", "MATERIALDESCRIPTION", ...). The shared
+  // helper is NOT changed — the rest of the web app relies on its
+  // space-preserving behavior.
+  function bomCheckV2NormHeader(value) {
+    return normalizedMaterialHeader(value).replace(/ /g, "");
+  }
+
+  var BOM_CHECK_V2_HEADER_ALIASES = {
+    material: ["MATERIAL", "MATERIALCODE", "MATERIALNUMBER", "MATNR"],
+    materialDesc: ["MATERIALDESCRIPTION", "DESCRIPTION"],
+    component: ["COMPONENT", "BOMCOMPONENT", "YARNCODE", "YARN"],
+  };
+
+  // Header-name based column detection (never position-based). Returns the
+  // parsed rows with their original sheet row numbers; values are trimmed
+  // strings for matching — the output report is rebuilt from the stored
+  // grid, so original numbers/dates are never re-typed here.
+  function parseBomCheckV2Grid(aoa) {
+    var headerIdx = -1;
+    var i;
+    for (i = 0; i < Math.min(5, aoa.length); i += 1) {
+      var cells = (aoa[i] || []).map(function (c) { return bomCheckV2NormHeader(c); });
+      if (cells.some(function (c) { return BOM_CHECK_V2_HEADER_ALIASES.material.indexOf(c) >= 0; })) { headerIdx = i; break; }
     }
-    var headerByMaterial = new Map();
-    var headerRowsChecked = 0;
-    (headerRows || []).forEach(function (row, index) {
-      var material = bomCheckRowValue(row, "Material Number");
-      if (!material) return;
-      headerRowsChecked += 1;
-      var rowNo = index + 2;
-      if (headerByMaterial.has(material)) {
-        pushIssue("duplicate-header", { material: material, row: rowNo, detail: "Material " + material + " appears more than once in Header_BOM." });
-      } else {
-        headerByMaterial.set(material, { row: rowNo, items: 0 });
-      }
-    });
-    var seenItems = new Map();
-    var itemIssueRows = new Set();
-    var itemRowsChecked = 0;
-    (itemRows || []).forEach(function (row, index) {
-      var rowNo = index + 2;
-      var material = bomCheckRowValue(row, "Material Number");
-      var component = bomCheckRowValue(row, " BOM component", "BOM component");
-      var quantityText = bomCheckRowValue(row, " Quantity", "Quantity");
-      if (!material && !component && !quantityText) return;
-      itemRowsChecked += 1;
-      var bad = false;
-      if (!component) {
-        pushIssue("missing-component", { material: material, row: rowNo, detail: "Item row " + rowNo + " has no BOM component." });
-        bad = true;
-      }
-      var quantity = quantityText === "" ? NaN : Number(String(quantityText).replace(/,/g, ""));
-      if (quantityText === "" || !Number.isFinite(quantity) || quantity <= 0) {
-        pushIssue("bad-quantity", { material: material, component: component, quantity: quantityText, row: rowNo, detail: "Item row " + rowNo + " has a missing, non-numeric or zero Quantity" + (quantityText === "" ? "" : " (" + quantityText + ")") + "." });
-        bad = true;
-      }
-      if (material && !headerByMaterial.has(material)) {
-        pushIssue("orphan-item", { material: material, component: component, quantity: quantityText, row: rowNo, detail: "Material " + material + " has no row in Header_BOM." });
-        bad = true;
-      }
-      if (material && headerByMaterial.has(material)) headerByMaterial.get(material).items += 1;
-      if (material && component) {
-        var key = material + "||" + component;
-        if (seenItems.has(key)) {
-          pushIssue("duplicate-item", { material: material, component: component, quantity: quantityText, row: rowNo, detail: "Same material + component already on Item row " + seenItems.get(key) + "." });
-          bad = true;
-        } else {
-          seenItems.set(key, rowNo);
-        }
-      }
-      if (bad) itemIssueRows.add(rowNo);
-    });
-    headerByMaterial.forEach(function (info, material) {
-      if (info.items === 0) {
-        pushIssue("empty-bom", { material: material, row: info.row, detail: "Header material " + material + " has no Item rows." });
-      }
-    });
-    var issueCount = Object.values(counts).reduce(function (a, b) { return a + b; }, 0);
-    var truncated = BOM_CHECK_CATEGORIES.some(function (c) { return counts[c.id] > stored[c.id]; });
-    return {
-      headerRows: headerRowsChecked,
-      itemRows: itemRowsChecked,
-      issueCount: issueCount,
-      counts: counts,
-      issues: issues,
-      okItemRows: itemRowsChecked - itemIssueRows.size,
-      truncated: truncated,
+    if (headerIdx < 0) return { ok: false, message: "Material column not found in the BOM file. The file needs a Material (or Material Code / Material Number) column." };
+    var headers = (aoa[headerIdx] || []).map(function (c) { return String(c == null ? "" : c).trim(); });
+    var normed = headers.map(function (h) { return bomCheckV2NormHeader(h); });
+    var findIdx = function (aliases, from) {
+      for (var j = (from || 0); j < normed.length; j += 1) if (aliases.indexOf(normed[j]) >= 0) return j;
+      return -1;
     };
-  }
-
-  var bomCheckSession = { check: null };
-
-  async function getBomCheckState() {
-    var lsmwState = lsmwSession.state;
-    return {
-      ready: Boolean(lsmwState.ready),
-      materialFile: lsmwState.materialFile || null,
-      generatedAt: lsmwState.generatedAt || null,
-      headerRowsCount: lsmwState.headerRowsCount || 0,
-      itemRowsCount: lsmwState.itemRowsCount || 0,
-      lastCheck: bomCheckSession.check,
-    };
-  }
-
-  async function runBomCheck() {
-    if (!lsmwSession.state.ready || !lsmwSession.headerRows || !lsmwSession.itemRows) {
-      return { ok: false, message: "No ready LSMW BOM files to check. Process a Material Code file in LSMW BOM Upload File first." };
+    var materialIdx = findIdx(BOM_CHECK_V2_HEADER_ALIASES.material);
+    var componentIdx = findIdx(BOM_CHECK_V2_HEADER_ALIASES.component);
+    var descIdxs = [];
+    for (i = 0; i < normed.length; i += 1) {
+      if (BOM_CHECK_V2_HEADER_ALIASES.materialDesc.indexOf(normed[i]) >= 0) descIdxs.push(i);
     }
-    var check = Object.assign(
-      runBomCheckOnRows(lsmwSession.headerRows, lsmwSession.itemRows),
-      { materialFile: lsmwSession.state.materialFile || null, checkedAt: new Date().toISOString() },
-    );
-    bomCheckSession.check = check;
+    var materialDescIdx = -1;
+    var componentDescIdx = -1;
+    descIdxs.forEach(function (di) {
+      if (materialIdx >= 0 && di > materialIdx && (componentIdx < 0 || di < componentIdx) && materialDescIdx < 0) materialDescIdx = di;
+      else if (componentIdx >= 0 && di > componentIdx && componentDescIdx < 0) componentDescIdx = di;
+    });
+    if (materialDescIdx < 0 && descIdxs.length === 1 && materialIdx >= 0 && descIdxs[0] !== materialIdx) materialDescIdx = descIdxs[0];
+    var rows = [];
+    for (var r = headerIdx + 1; r < aoa.length; r += 1) {
+      var gridRow = aoa[r] || [];
+      var cell = function (idx) { return (idx >= 0 && idx < gridRow.length ? gridRow[idx] : ""); };
+      rows.push({
+        sheetRow: r + 1,
+        material: String(cell(materialIdx) == null ? "" : cell(materialIdx)).trim(),
+        materialDesc: materialDescIdx >= 0 ? String(cell(materialDescIdx) == null ? "" : cell(materialDescIdx)).trim() : "",
+        component: componentIdx >= 0 ? String(cell(componentIdx) == null ? "" : cell(componentIdx)).trim() : "",
+        componentDesc: componentDescIdx >= 0 ? String(cell(componentDescIdx) == null ? "" : cell(componentDescIdx)).trim() : "",
+      });
+    }
     return {
       ok: true,
-      message: check.issueCount === 0
-        ? "BOM Check passed: " + check.itemRows + " Item rows, no issues found."
-        : "BOM Check found " + check.issueCount + " issue" + (check.issueCount === 1 ? "" : "s") + " in " + check.itemRows + " Item rows.",
-      check: check,
+      headerRow: headerIdx + 1,
+      headers: headers,
+      hasComponentCol: componentIdx >= 0,
+      hasMaterialDescCol: materialDescIdx >= 0,
+      hasComponentDescCol: componentDescIdx >= 0,
+      rows: rows,
     };
   }
 
-  async function downloadBomCheckReport() {
-    var check = bomCheckSession.check;
-    if (!check) return { ok: false, message: "Run BOM Check first — there is no check result to download yet." };
+  var BOM_CHECK_V2_YARN_REQUIRED = [
+    { key: "FABRICTYPE", label: "FABRIC TYPE" },
+    { key: "BOMCOMPONENT", label: "BOM COMPONENT" },
+    { key: "YARNCOUNT", label: "YARN COUNT" },
+    { key: "FIBRETYPE", label: "FIBRE TYPE" },
+    { key: "SPECIALTREATMENT", label: "SPECIAL TREATMENT" },
+    { key: "BOMCOLOR", label: "BOM COLOR" },
+  ];
+
+  function parseBomCheckV2YarnGrid(aoa) {
+    var headerIdx = -1;
+    var i;
+    for (i = 0; i < Math.min(5, aoa.length); i += 1) {
+      if ((aoa[i] || []).some(function (c) { return bomCheckV2NormHeader(c) === "BOMCOMPONENT"; })) { headerIdx = i; break; }
+    }
+    if (headerIdx < 0) return { ok: false, message: "BOM COMPONENT header not found in the Yarn master file." };
+    var headers = (aoa[headerIdx] || []).map(function (c) { return String(c == null ? "" : c).trim(); });
+    var normed = headers.map(function (h) { return bomCheckV2NormHeader(h); });
+    var idx = {};
+    BOM_CHECK_V2_YARN_REQUIRED.concat([{ key: "SAPMATERIALDESCRIPTION", label: "SAP Material Description" }]).forEach(function (req) {
+      var at = normed.indexOf(req.key);
+      if (at >= 0) idx[req.key] = at;
+    });
+    var missing = BOM_CHECK_V2_YARN_REQUIRED.filter(function (req) { return !(req.key in idx); });
+    if (missing.length) {
+      return { ok: false, message: "Yarn master file is missing required column(s): " + missing.map(function (m) { return m.label; }).join(", ") };
+    }
+    var byComponent = new Map();
+    var rows = 0;
+    var duplicates = 0;
+    for (var r = headerIdx + 1; r < aoa.length; r += 1) {
+      var gridRow = aoa[r] || [];
+      var component = String(gridRow[idx.BOMCOMPONENT] == null ? "" : gridRow[idx.BOMCOMPONENT]).trim();
+      if (!component) continue;
+      rows += 1;
+      var key = normBomText(component);
+      if (byComponent.has(key)) { duplicates += 1; continue; }
+      byComponent.set(key, {
+        fabricType: String(gridRow[idx.FABRICTYPE] == null ? "" : gridRow[idx.FABRICTYPE]).trim(),
+        component: component,
+        count: String(gridRow[idx.YARNCOUNT] == null ? "" : gridRow[idx.YARNCOUNT]).trim(),
+        fibre: String(gridRow[idx.FIBRETYPE] == null ? "" : gridRow[idx.FIBRETYPE]).trim(),
+        treatment: String(gridRow[idx.SPECIALTREATMENT] == null ? "" : gridRow[idx.SPECIALTREATMENT]).trim(),
+        color: String(gridRow[idx.BOMCOLOR] == null ? "" : gridRow[idx.BOMCOLOR]).trim(),
+        sapDesc: idx.SAPMATERIALDESCRIPTION !== undefined ? String(gridRow[idx.SAPMATERIALDESCRIPTION] == null ? "" : gridRow[idx.SAPMATERIALDESCRIPTION]).trim() : "",
+      });
+    }
+    if (!rows) return { ok: false, message: "Yarn master file has no data rows (no BOM COMPONENT values found)." };
+    return { ok: true, headerRow: headerIdx + 1, headers: headers, byComponent: byComponent, rows: rows, components: byComponent.size, duplicates: duplicates };
+  }
+
+  // The API rows carry the material number under "Grey Material" (the
+  // index's first column), so the key goes through the same alias list the
+  // desktop generators use — never a fixed column position.
+  var BOM_CHECK_V2_MATERIAL_ALIASES = ["Material Number", "MATERIAL NUMBER", "Material Code", "MATERIAL CODE", "MATNR", "GREY MATERIAL", "Grey Material", "Fabric Code", "FABRIC CODE", "CODE", "Code", "ITEM CODE", "Item Code", "MATERIAL"];
+  function buildBomCheckV2FabricMap(fabricRows) {
+    var map = new Map();
+    (fabricRows || []).forEach(function (row) {
+      var number = String(sourceMaterialValue(row, BOM_CHECK_V2_MATERIAL_ALIASES) || "").trim();
+      if (!number) return;
+      var key = normBomText(number);
+      if (!map.has(key)) map.set(key, row);
+    });
+    return map;
+  }
+
+  function bomCheckV2FabricValue(row, headings) {
+    return String(sourceMaterialValue(row, headings) == null ? "" : sourceMaterialValue(row, headings)).trim();
+  }
+
+  function runBomCheckV2OnRows(parsedBom, fabricByMaterial, yarnByComponent) {
+    var results = [];
+    var checked = 0;
+    var ok = 0;
+    var notOk = 0;
+    var skipped = 0;
+    var groups = new Map();
+    parsedBom.rows.forEach(function (row) {
+      if (!row.material) {
+        skipped += 1;
+        results.push(Object.assign({}, row, { fabricK: "", fabricFibre: "", fabricTreatment: "", fabricColor: "", status: "", comment: "Skipped — no Material Code", reasons: [] }));
+        return;
+      }
+      if (!groups.has(row.material)) groups.set(row.material, []);
+      groups.get(row.material).push(row);
+    });
+    groups.forEach(function (groupRows, material) {
+      var fabricRow = fabricByMaterial.get(normBomText(material));
+      var fabricType = fabricRow ? bomCheckV2FabricValue(fabricRow, ["FABRIC TYPE", "Fabric Type"]).toUpperCase() : "";
+      var fabricK = fabricRow ? bomCheckV2FabricValue(fabricRow, ["YARN COUNT & PROCESS-1", "YARN COUNT&PROCESS", "Yarn Count & Process-1"]) : "";
+      var fabricFibre = fabricRow ? bomCheckV2FabricValue(fabricRow, ["FIBRE TYPE", "Fibre Type"]) : "";
+      var fabricTreatment = fabricRow ? bomCheckV2FabricValue(fabricRow, ["SPECIAL TREATMENT", "Special Treatment"]) : "";
+      var fabricColor = fabricRow ? bomCheckV2FabricValue(fabricRow, ["COLOR/COLOR CODE", "COLOR CODE / COLOR", "COLOR CODE", "COLOR"]) : "";
+      var fabricDesc = fabricRow ? bomCheckV2FabricValue(fabricRow, ["DESCRIPTION", "Description"]) : "";
+      var specs = fabricRow ? extractYarnSpecs(fabricK) : [];
+      var fabricDataBlank = Boolean(fabricRow) && !fabricK && !fabricFibre && !fabricTreatment && !fabricColor;
+      var pushResult = function (row, status, comment, reasons) {
+        results.push(Object.assign({}, row, { fabricK: fabricK, fabricFibre: fabricFibre, fabricTreatment: fabricTreatment, fabricColor: fabricColor, status: status, comment: comment, reasons: reasons }));
+      };
+      var position = 0;
+      groupRows.forEach(function (row) {
+        checked += 1;
+        var reasons = [];
+        if (!fabricRow) {
+          reasons.push("Material Code Not Found", "Not Found in Fabric Material Code Master File");
+          var orderedNoFabric = orderBomCheckV2Reasons(reasons);
+          pushResult(row, "NOT OK", orderedNoFabric.join("; "), orderedNoFabric);
+          notOk += 1;
+          return;
+        }
+        if (parsedBom.hasMaterialDescCol && row.materialDesc && fabricDesc && normBomText(row.materialDesc) !== normBomText(fabricDesc)) {
+          reasons.push("Material Description Not Matched");
+        }
+        if (fabricDataBlank) {
+          reasons.push("Required Master Data Missing");
+          var orderedBlank = orderBomCheckV2Reasons(reasons);
+          pushResult(row, "NOT OK", orderedBlank.join("; "), orderedBlank);
+          notOk += 1;
+          return;
+        }
+        if (!row.component) {
+          var orderedNoComp = orderBomCheckV2Reasons(reasons);
+          pushResult(row, orderedNoComp.length ? "NOT OK" : "OK", orderedNoComp.length ? orderedNoComp.join("; ") : "Matched", orderedNoComp);
+          if (orderedNoComp.length) notOk += 1; else ok += 1;
+          return;
+        }
+        var pos = position;
+        position += 1;
+        var yarnRow = yarnByComponent.get(normBomText(row.component));
+        if (!yarnRow) {
+          reasons.push("Yarn Combination Not Found", "Not Found in Yarn Master File");
+          var orderedNoYarn = orderBomCheckV2Reasons(reasons);
+          pushResult(row, "NOT OK", orderedNoYarn.join("; "), orderedNoYarn);
+          notOk += 1;
+          return;
+        }
+        // Yarn Count / combination, positional against the fabric K specs.
+        // Only EXTRA component rows (past the end of the specs) are flagged:
+        // fewer component rows than specs is not an error — the user's own
+        // need file omits the 70D LY row for 1400116380 and is still correct.
+        if (!yarnRow.count) {
+          reasons.push("Required Master Data Missing");
+        } else if (pos >= specs.length) {
+          reasons.push("Yarn Combination Not Found");
+        } else if (normBomText(yarnRow.count) !== normBomText(specs[pos])) {
+          reasons.push("Yarn Count Not Matched");
+        }
+        // Yarn Description: BOM component description vs yarn master L.
+        if (parsedBom.hasComponentDescCol && row.componentDesc && yarnRow.sapDesc && normBomText(row.componentDesc) !== normBomText(yarnRow.sapDesc)) {
+          reasons.push("Yarn Description Not Matched");
+        }
+        // Fibre Type: only when both sides carry a value (blank yarn D for
+        // filament/lycra means "not applicable" — never flagged).
+        if (yarnRow.fibre && fabricFibre && normBomText(yarnRow.fibre) !== normBomText(fabricFibre)) {
+          reasons.push("Fibre Type Not Matched");
+        }
+        // Special Treatment + Color: YARN DYED fabrics only. SOLID DYED
+        // ignores both (its fabric M is a fabric process, its yarn F is blank).
+        if (fabricType === "YARN DYED") {
+          var required = bomCheckV2TreatmentTokens(yarnRow.treatment).filter(function (t) { return ["MER", "SINGING", "D/M"].indexOf(t) >= 0; });
+          var fabricTokens = {};
+          bomCheckV2TreatmentTokens(fabricTreatment).forEach(function (t) { fabricTokens[t] = true; });
+          if (required.some(function (t) { return !fabricTokens[t]; })) reasons.push("Special Treatment Not Matched");
+          if (yarnRow.color) {
+            var colorParts = splitPlusRespectingParens(fabricColor).map(function (p) { return normBomText(p.trim()); }).filter(Boolean);
+            if (colorParts.indexOf(normBomText(yarnRow.color)) < 0) reasons.push("Color Not Matched");
+          }
+        }
+        var ordered = orderBomCheckV2Reasons(reasons);
+        pushResult(row, ordered.length ? "NOT OK" : "OK", ordered.length ? ordered.join("; ") : "Matched", ordered);
+        if (ordered.length) notOk += 1; else ok += 1;
+      });
+    });
+    results.sort(function (a, b) { return a.sheetRow - b.sheetRow; });
+    return { checked: checked, ok: ok, notOk: notOk, skipped: skipped, results: results };
+  }
+
+  // Reads the first sheet of an .xlsx/.xls file as a raw grid (numbers
+  // stay numbers, dates stay date serials) — the v2 report is rebuilt
+  // from this grid, so original values are never re-typed.
+  function readInputWorkbookGrid(file) {
     var XLSXLib = requireSheetJS();
-    var summaryMatrix = [
-      ["BOM Check Report"],
-      ["Material file", check.materialFile || ""],
-      ["Checked at", check.checkedAt || ""],
-      ["Header rows", check.headerRows],
-      ["Item rows", check.itemRows],
-      ["Issues found", check.issueCount],
-      ["OK Item rows", check.okItemRows],
-      [],
-      ["Category", "Issues"],
-    ].concat(BOM_CHECK_CATEGORIES.map(function (c) { return [c.label, check.counts ? check.counts[c.id] || 0 : 0]; }));
-    var summarySheet = XLSXLib.utils.aoa_to_sheet(summaryMatrix);
-    summarySheet["!cols"] = [{ wch: 28 }, { wch: 14 }];
-    var issuesMatrix = [["Category", "Material Number", "BOM component", "Quantity", "File row", "Detail"]]
-      .concat((check.issues || []).map(function (i) {
-        var label = (BOM_CHECK_CATEGORIES.find(function (c) { return c.id === i.category; }) || {}).label || i.category;
-        return [label, i.material || "", i.component || "", i.quantity !== undefined && i.quantity !== null ? i.quantity : "", i.row !== undefined && i.row !== null ? i.row : "", i.detail || ""];
-      }));
-    var issuesSheet = XLSXLib.utils.aoa_to_sheet(issuesMatrix);
-    issuesSheet["!cols"] = [{ wch: 24 }, { wch: 16 }, { wch: 16 }, { wch: 12 }, { wch: 10 }, { wch: 70 }];
-    issuesSheet["!autofilter"] = { ref: "A1:F" + issuesMatrix.length };
+    return file.arrayBuffer().then(function (buf) {
+      var wb = XLSXLib.read(buf, { type: "array", cellDates: true });
+      var sheetName = wb.SheetNames[0];
+      var ws = wb.Sheets[sheetName];
+      var aoa = XLSXLib.utils.sheet_to_json(ws, { header: 1, defval: "", raw: true });
+      return { sheetName: sheetName, aoa: aoa };
+    });
+  }
+
+  // ---- BOM Check v2 sessions (in-memory only; a reload drops them) ----
+  var BOM_CHECK_V2_YARN_FILE = "Yarn for BOM Check.xlsx";
+  var BOM_CHECK_V2_YARN_HISTORY_KEEP = 10;
+  var BOM_CHECK_V2_HISTORY_KEEP = 50;
+  var yarnMasterSession = { meta: null, byComponent: null, history: [] };
+  var bomCheckV2Session = {
+    bomFile: null, bomSheetName: null, uploadedAt: null, headerRow: null,
+    headers: [], hasComponentCol: false, hasMaterialDescCol: false,
+    hasComponentDescCol: false, grid: null, rows: [], runs: [], history: [],
+  };
+
+  function bomCheckV2Stamp(date) {
+    var now = date || new Date();
+    var pad = function (n) { return String(n).padStart(2, "0"); };
+    return pad(now.getDate()) + "." + pad(now.getMonth() + 1) + "." + now.getFullYear() + "-" + pad(now.getHours()) + pad(now.getMinutes());
+  }
+
+  // Signed-in admin (role admin / main_admin) only — the yarn master is
+  // an admin job, same as master replacement on the desktop.
+  async function bomCheckV2IsAdmin() {
+    try {
+      var accessState = await getAccessState();
+      var role = accessState && accessState.access && accessState.access.role;
+      return role === "admin" || role === "main_admin";
+    } catch (error) {
+      return false;
+    }
+  }
+
+  async function bomCheckV2AdminName() {
+    try {
+      var accessState = await getAccessState();
+      var access = accessState && accessState.access;
+      return (access && (access.username || access.email || access.employeeId)) || "";
+    } catch (error) {
+      return "";
+    }
+  }
+
+  // One fabric row by material number, via /api/materials (server-side
+  // search over the whole master). The query is the bare material number;
+  // the row whose MATERIAL NUMBER (or Grey Material) equals it wins.
+  // `cache` is a per-run Map so a material is fetched at most once.
+  async function fetchBomCheckV2FabricRow(material, cache) {
+    var key = normBomText(material);
+    if (cache.has(key)) return cache.get(key);
+    var found = null;
+    try {
+      var data = await apiJson("/api/materials?q=" + encodeURIComponent(material) + "&limit=100");
+      var rows = Array.isArray(data.rows) ? data.rows : [];
+      for (var i = 0; i < rows.length; i += 1) {
+        if (normBomText(sourceMaterialValue(rows[i], BOM_CHECK_V2_MATERIAL_ALIASES)) === key) { found = rows[i]; break; }
+      }
+    } catch (error) {
+      found = null;
+    }
+    cache.set(key, found);
+    return found;
+  }
+
+  async function getBomCheckV2FabricStatus() {
+    try {
+      var data = await apiJson("/api/materials?q=&limit=1");
+      return {
+        rows: Number(data.total || 0),
+        updatedAt: (data.source && data.source.indexGeneratedAt) || null,
+      };
+    } catch (error) {
+      return { rows: 0, updatedAt: null };
+    }
+  }
+
+  function bomCheckV2StateShape(state) {
+    var lastRun = (state.runs || [])[(state.runs || []).length - 1] || null;
+    var bomRows = Array.isArray(state.rows) ? state.rows : [];
+    return {
+      yarnMaster: yarnMasterSession.meta,
+      yarnMasterError: null,
+      fabricMaster: state.fabricMaster || { rows: 0, updatedAt: null },
+      canUploadYarnMaster: Boolean(state.canUploadYarnMaster),
+      bom: state.bomFile ? {
+        file: state.bomFile,
+        sheetName: state.bomSheetName || null,
+        uploadedAt: state.uploadedAt || null,
+        headers: state.headers || [],
+        rows: bomRows.length,
+        checkable: bomRows.filter(function (r) { return r.material; }).length,
+        skipped: bomRows.filter(function (r) { return !r.material; }).length,
+        hasComponentCol: Boolean(state.hasComponentCol),
+        hasMaterialDescCol: Boolean(state.hasMaterialDescCol),
+        hasComponentDescCol: Boolean(state.hasComponentDescCol),
+      } : null,
+      lastRun: lastRun,
+      runCount: (state.runs || []).length,
+      history: state.history || [],
+    };
+  }
+
+  async function executeBomCheckV2(kind) {
+    var session = bomCheckV2Session;
+    if (!session.bomFile || !session.grid || !Array.isArray(session.rows)) {
+      return { ok: false, message: "Upload a BOM file first." };
+    }
+    if (kind === "recheck" && !(session.runs || []).length) {
+      return { ok: false, message: "Run BOM Check first — there is no earlier check to recheck." };
+    }
+    var fabricStatus = await getBomCheckV2FabricStatus();
+    if (!fabricStatus.rows) {
+      return { ok: false, message: "Fabric Material Code master not loaded. Update the Fabric Material Code master first." };
+    }
+    if (!yarnMasterSession.meta || !yarnMasterSession.byComponent) {
+      return { ok: false, message: "Yarn for BOM Check master is not uploaded yet. Upload the Yarn master file first." };
+    }
+    var materials = [];
+    var seenMaterials = {};
+    session.rows.forEach(function (row) {
+      if (row.material && !seenMaterials[row.material]) { seenMaterials[row.material] = true; materials.push(row.material); }
+    });
+    var cache = new Map();
+    var fetched = await Promise.all(materials.map(function (material) {
+      return fetchBomCheckV2FabricRow(material, cache);
+    }));
+    var fabricRows = fetched.filter(function (row) { return !!row; });
+    var parsedBom = {
+      rows: session.rows,
+      hasMaterialDescCol: Boolean(session.hasMaterialDescCol),
+      hasComponentDescCol: Boolean(session.hasComponentDescCol),
+    };
+    var outcome = runBomCheckV2OnRows(parsedBom, buildBomCheckV2FabricMap(fabricRows), yarnMasterSession.byComponent);
+    var run = {
+      id: "run-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8),
+      at: new Date().toISOString(),
+      kind: kind,
+      bomFile: session.bomFile,
+      yarnMasterAt: yarnMasterSession.meta.uploadedAt || null,
+      yarnMasterFile: yarnMasterSession.meta.file,
+      fabricRows: fabricStatus.rows,
+      fabricUpdatedAt: fabricStatus.updatedAt,
+      totals: { checked: outcome.checked, ok: outcome.ok, notOk: outcome.notOk, skipped: outcome.skipped },
+      results: outcome.results,
+    };
+    var runs = (session.runs || []).slice();
+    if (runs.length) delete runs[runs.length - 1].results;
+    runs.push(run);
+    session.runs = runs;
+    session.history = (session.history || []).concat([{
+      id: run.id, at: run.at, kind: kind, bomFile: run.bomFile,
+      yarnMasterAt: run.yarnMasterAt, totals: run.totals,
+    }]).slice(-BOM_CHECK_V2_HISTORY_KEEP);
+    return {
+      ok: true,
+      message: "BOM Check complete: " + run.totals.ok + " OK, " + run.totals.notOk + " NOT OK out of " + run.totals.checked + " materials (" + run.totals.skipped + " skipped).",
+      run: run,
+    };
+  }
+
+  async function getBomCheckV2State() {
+    var canUpload = await bomCheckV2IsAdmin();
+    var fabricMaster = await getBomCheckV2FabricStatus();
+    return bomCheckV2StateShape({
+      canUploadYarnMaster: canUpload,
+      fabricMaster: fabricMaster,
+      bomFile: bomCheckV2Session.bomFile,
+      bomSheetName: bomCheckV2Session.bomSheetName,
+      uploadedAt: bomCheckV2Session.uploadedAt,
+      headerRow: bomCheckV2Session.headerRow,
+      headers: bomCheckV2Session.headers,
+      hasComponentCol: bomCheckV2Session.hasComponentCol,
+      hasMaterialDescCol: bomCheckV2Session.hasMaterialDescCol,
+      hasComponentDescCol: bomCheckV2Session.hasComponentDescCol,
+      rows: bomCheckV2Session.rows,
+      runs: bomCheckV2Session.runs,
+      history: bomCheckV2Session.history,
+    });
+  }
+
+  async function uploadYarnMaster() {
+    try {
+      requireSheetJS();
+      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload the Yarn master." };
+      var file = await pickFile(".xlsx,.xls");
+      if (!file) return { ok: false, canceled: true };
+      var grid = await readInputWorkbookGrid(file);
+      var parsed = parseBomCheckV2YarnGrid(grid.aoa);
+      if (!parsed.ok) return { ok: false, message: parsed.message };
+      var uploadedAt = new Date().toISOString();
+      var uploadedBy = await bomCheckV2AdminName();
+      yarnMasterSession.meta = {
+        file: BOM_CHECK_V2_YARN_FILE,
+        uploadedAt: uploadedAt,
+        uploadedBy: uploadedBy,
+        rows: parsed.rows,
+        components: parsed.components,
+        duplicates: parsed.duplicates,
+        sourceFileName: file.name,
+      };
+      yarnMasterSession.byComponent = parsed.byComponent;
+      yarnMasterSession.history = yarnMasterSession.history.concat([{
+        file: file.name, uploadedAt: uploadedAt, uploadedBy: uploadedBy,
+        rows: parsed.rows, components: parsed.components, valid: true,
+      }]).slice(-BOM_CHECK_V2_YARN_HISTORY_KEEP);
+      return {
+        ok: true,
+        message: "Yarn master replaced: " + file.name + " (" + Number(parsed.rows).toLocaleString() + " rows, " + Number(parsed.components).toLocaleString() + " components). BOM Check will use the new master. The master is kept in this browser session only.",
+        state: await getBomCheckV2State(),
+      };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+
+  async function getYarnMasterHistory() {
+    return { history: yarnMasterSession.history || [] };
+  }
+
+  async function uploadBomFileV2() {
+    try {
+      requireSheetJS();
+      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload a BOM file." };
+      var file = await pickFile(".xlsx,.xls");
+      if (!file) return { ok: false, canceled: true };
+      var grid = await readInputWorkbookGrid(file);
+      var parsed = parseBomCheckV2Grid(grid.aoa);
+      if (!parsed.ok) return { ok: false, message: parsed.message };
+      var checkable = parsed.rows.filter(function (r) { return r.material; }).length;
+      bomCheckV2Session.bomFile = file.name;
+      bomCheckV2Session.bomSheetName = grid.sheetName;
+      bomCheckV2Session.uploadedAt = new Date().toISOString();
+      bomCheckV2Session.headerRow = parsed.headerRow;
+      bomCheckV2Session.headers = parsed.headers;
+      bomCheckV2Session.hasComponentCol = parsed.hasComponentCol;
+      bomCheckV2Session.hasMaterialDescCol = parsed.hasMaterialDescCol;
+      bomCheckV2Session.hasComponentDescCol = parsed.hasComponentDescCol;
+      bomCheckV2Session.grid = grid.aoa;
+      bomCheckV2Session.rows = parsed.rows;
+      bomCheckV2Session.runs = [];
+      return {
+        ok: true,
+        message: "BOM file ready: " + file.name + " — " + checkable + " materials to check (" + parsed.rows.length + " rows, " + (parsed.rows.length - checkable) + " skipped).",
+        state: await getBomCheckV2State(),
+      };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+
+  async function runBomCheckV2() {
+    if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to run BOM Check." };
+    return executeBomCheckV2("check");
+  }
+
+  async function recheckBomCheckV2() {
+    if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to recheck." };
+    return executeBomCheckV2("recheck");
+  }
+
+  async function downloadBomCheckV2Report() {
+    if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to download the report." };
+    var session = bomCheckV2Session;
+    var lastRun = (session.runs || [])[(session.runs || []).length - 1] || null;
+    if (!lastRun || !Array.isArray(lastRun.results)) return { ok: false, message: "Run BOM Check first — there is no check result to download yet." };
+    if (!session.grid) return { ok: false, message: "The uploaded BOM file is missing. Upload the BOM file again." };
+    var XLSXLib = requireSheetJS();
+    var headerIdx = (session.headerRow || 1) - 1;
+    var resultsByRow = new Map(lastRun.results.map(function (r) { return [r.sheetRow, r]; }));
+    var outRows = session.grid.map(function (gridRow, i) {
+      var out = (gridRow || []).slice();
+      if (i === headerIdx) {
+        out.push("BOM Check Status", "BOM Check Comment", "YARN COUNT & PROCESS-1", "FIBRE TYPE", "SPECIAL TREATMENT", "COLOR CODE / COLOR");
+      } else {
+        var found = resultsByRow.get(i + 1);
+        out.push(
+          found ? found.status : "",
+          found ? found.comment : "",
+          found ? (found.fabricK || "") : "",
+          found ? (found.fabricFibre || "") : "",
+          found ? (found.fabricTreatment || "") : "",
+          found ? (found.fabricColor || "") : "",
+        );
+      }
+      return out;
+    });
+    var columnCount = Math.max.apply(null, outRows.map(function (r) { return r.length; }).concat([2]));
+    var widths = [];
+    for (var c = 0; c < columnCount; c += 1) {
+      var max = 10;
+      for (var r = 0; r < Math.min(outRows.length, 201); r += 1) {
+        var value = outRows[r] ? outRows[r][c] : undefined;
+        var len = value === undefined || value === null ? 0 : String(value).length;
+        if (len > max) max = len;
+      }
+      widths.push({ wch: Math.min(50, Math.max(11, max + 2)) });
+    }
+    var sheetName = String(session.bomSheetName || "Sheet1").replace(/[\\/?*[\]:]/g, " ").slice(0, 31) || "Sheet1";
+    var sheet = XLSXLib.utils.aoa_to_sheet(outRows);
+    sheet["!cols"] = widths;
+    var lastCol = XLSXLib.utils.encode_col(columnCount - 1);
+    sheet["!autofilter"] = { ref: "A" + (headerIdx + 1) + ":" + lastCol + outRows.length };
     var workbook = XLSXLib.utils.book_new();
-    XLSXLib.utils.book_append_sheet(workbook, summarySheet, "Summary");
-    XLSXLib.utils.book_append_sheet(workbook, issuesSheet, "Issues");
-    var fileName = "BOM-Check-Report-" + todayDateStr() + ".xlsx";
+    XLSXLib.utils.book_append_sheet(workbook, sheet, sheetName);
+    var baseName = String(session.bomFile || "BOM").replace(/\.[^.]*$/, "");
+    var fileName = "BOM-Check-v2-" + baseName + "-" + bomCheckV2Stamp() + ".xlsx";
     await downloadXlsxWorkbook(workbook, fileName);
     return { ok: true, path: fileName, message: "Downloaded " + fileName + " to Downloads." };
+  }
+
+  async function getBomCheckV2History() {
+    return { history: bomCheckV2Session.history || [] };
   }
 
   async function clearLsmwBomSession() {
@@ -1087,7 +1565,6 @@
     lsmwSession.files = null;
     lsmwSession.headerRows = null;
     lsmwSession.itemRows = null;
-    bomCheckSession.check = null;
     return { ok: true, message: "LSMW BOM session cleared.", state: lsmwSession.state };
   }
 
@@ -1249,9 +1726,14 @@
     importLsmwBomMaterial,
     downloadLsmwBomReady,
     clearLsmwBomSession,
-    getBomCheckState,
-    runBomCheck,
-    downloadBomCheckReport,
+    getBomCheckV2State,
+    uploadYarnMaster,
+    getYarnMasterHistory,
+    uploadBomFileV2,
+    runBomCheckV2,
+    recheckBomCheckV2,
+    downloadBomCheckV2Report,
+    getBomCheckV2History,
     uploadRoutingMaster: async function () { return notAvailable(); },
     importRoutingMaterial,
     downloadRoutingReady,
