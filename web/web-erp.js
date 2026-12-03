@@ -1003,7 +1003,17 @@
     material: ["MATERIAL", "MATERIALCODE", "MATERIALNUMBER", "MATNR"],
     materialDesc: ["MATERIALDESCRIPTION", "DESCRIPTION"],
     component: ["COMPONENT", "BOMCOMPONENT", "YARNCODE", "YARN"],
+    item: ["ITEM"],
   };
+
+  // BOM Item numbers ("0020", 10, 30) order the yarns within a material:
+  // Item 10 -> 1st K spec, 20 -> 2nd, 30 -> 3rd. Blank or non-numeric
+  // Items sort as missing (file order is kept for them).
+  function bomCheckV2ItemNum(value) {
+    if (value == null) return null;
+    var n = parseInt(String(value).trim(), 10);
+    return isFinite(n) ? n : null;
+  }
 
   // Header-name based column detection (never position-based). Returns the
   // parsed rows with their original sheet row numbers; values are trimmed
@@ -1025,6 +1035,7 @@
     };
     var materialIdx = findIdx(BOM_CHECK_V2_HEADER_ALIASES.material);
     var componentIdx = findIdx(BOM_CHECK_V2_HEADER_ALIASES.component);
+    var itemIdx = findIdx(BOM_CHECK_V2_HEADER_ALIASES.item);
     var descIdxs = [];
     for (i = 0; i < normed.length; i += 1) {
       if (BOM_CHECK_V2_HEADER_ALIASES.materialDesc.indexOf(normed[i]) >= 0) descIdxs.push(i);
@@ -1046,6 +1057,8 @@
         materialDesc: materialDescIdx >= 0 ? String(cell(materialDescIdx) == null ? "" : cell(materialDescIdx)).trim() : "",
         component: componentIdx >= 0 ? String(cell(componentIdx) == null ? "" : cell(componentIdx)).trim() : "",
         componentDesc: componentDescIdx >= 0 ? String(cell(componentDescIdx) == null ? "" : cell(componentDescIdx)).trim() : "",
+        item: itemIdx >= 0 ? String(cell(itemIdx) == null ? "" : cell(itemIdx)).trim() : "",
+        itemNum: itemIdx >= 0 ? bomCheckV2ItemNum(cell(itemIdx)) : null,
       });
     }
     return {
@@ -1154,6 +1167,22 @@
       var fabricColor = fabricRow ? bomCheckV2FabricValue(fabricRow, ["COLOR/COLOR CODE", "COLOR CODE / COLOR", "COLOR CODE", "COLOR"]) : "";
       var fabricDesc = fabricRow ? bomCheckV2FabricValue(fabricRow, ["DESCRIPTION", "Description"]) : "";
       var specs = fabricRow ? extractYarnSpecs(fabricK) : [];
+      // Item order is the true yarn order (Item 10 -> 1st K spec, 20 -> 2nd,
+      // 30 -> 3rd). BOM files do not always list rows in Item order — e.g.
+      // bom_3.12.26.xlsx lists material 1400000000 as Item 20, 10, 30, so
+      // file-order mapping flagged the first two rows "Yarn Count Not
+      // Matched" even though the yarns are correct. Sort each material
+      // group by Item before the positional mapping. Rows without a numeric
+      // Item keep file order after the numbered rows; files with no Item
+      // column behave exactly as before (file order). The report itself
+      // stays in file order (results are re-sorted by sheetRow below).
+      groupRows.sort(function (a, b) {
+        var an = a.itemNum, bn = b.itemNum;
+        if (an != null && bn != null) return an - bn;
+        if (an != null) return -1;
+        if (bn != null) return 1;
+        return 0;
+      });
       var fabricDataBlank = Boolean(fabricRow) && !fabricK && !fabricFibre && !fabricTreatment && !fabricColor;
       var pushResult = function (row, status, comment, reasons) {
         results.push(Object.assign({}, row, { fabricK: fabricK, fabricFibre: fabricFibre, fabricTreatment: fabricTreatment, fabricColor: fabricColor, status: status, comment: comment, reasons: reasons }));
