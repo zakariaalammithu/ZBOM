@@ -246,10 +246,13 @@
               <h2>BOM Check</h2>
               <p>Check any BOM file against the Yarn for BOM Check master and the Fabric Material Code master — yarn count, fibre, treatment, color and description, row by row.</p>
             </div>
-            <div class="routing-master-indicator">
-              <small>Last check</small>
-              <strong id="bomCheckServiceStatus">No check yet</strong>
-              <em id="bomCheckServiceDate">Upload a BOM file and run a check</em>
+            <div class="bom-check-hero-actions">
+              <div class="routing-master-indicator">
+                <small>Last check</small>
+                <strong id="bomCheckServiceStatus">No check yet</strong>
+                <em id="bomCheckServiceDate">Upload a BOM file and run a check</em>
+              </div>
+              <button class="secondary" id="newBomCheckBatch">↺ New Batch Check</button>
             </div>
           </div>
           <div class="routing-step-card lsmw-input-card"><div class="routing-step-number">1</div><div class="routing-step-copy"><span>STEP 1 · YARN MASTER</span><h3>Yarn for BOM Check</h3><p>Admin-uploaded master file used for every check. Replacing it never merges old data — the new file becomes the whole master. Yarn master is kept in this browser session — upload it again after a reload.</p><small id="bomCheckYarnMasterInfo">No Yarn master uploaded yet.</small></div><div class="routing-input-actions"><button class="primary routing-import-button hidden" id="uploadYarnMaster">Upload / Replace Master</button></div></div>
@@ -266,7 +269,7 @@
             <div class="bom-check-filters" id="bomCheckFilters"></div>
             <div class="table-scroll"><table id="bomCheckResultsTable"></table></div>
           </div>
-          <div class="routing-download-card material-ready-card lsmw-output-card hidden" id="bomCheckDownloadCard"><div class="excel-file-icon" aria-hidden="true"><b>B</b><span></span></div><div><span>STEP 5 · RESULT FILE</span><h3>BOM Check Result</h3><p>Original BOM columns unchanged, plus BOM Check Status, BOM Check Comment and the four Fabric Material Code columns (YARN COUNT &amp; PROCESS-1, FIBRE TYPE, SPECIAL TREATMENT, COLOR CODE / COLOR) at the end.</p><small id="bomCheckReadyInfo">Run a check to enable the download.</small></div><div class="dual-download-actions"><button class="routing-download-button" id="downloadBomCheckV2Report" disabled><i>↓</i><span><b>Download Result Excel</b><small>.xlsx</small></span></button></div></div>
+          <div class="routing-download-card material-ready-card lsmw-output-card hidden" id="bomCheckDownloadCard"><div class="excel-file-icon" aria-hidden="true"><b>B</b><span></span></div><div><span>STEP 5 · RESULT FILE</span><h3>BOM Check Result</h3><p>Original BOM columns unchanged, plus BOM Check Status, BOM Check Comment and the four Fabric Material Code columns (YARN COUNT &amp; PROCESS-1, FIBRE TYPE, SPECIAL TREATMENT, COLOR CODE / COLOR) at the end.</p><small id="bomCheckReadyInfo">Run a check to enable the download.</small></div><div class="dual-download-actions"><button class="routing-download-button" id="downloadBomCheckV2Report" disabled><i>↓</i><span><b>Download Result Excel</b><small>.xlsx</small></span></button><button class="secondary bom-check-new-batch" id="newBomCheckBatchResult">↺ Check New Batch</button></div></div>
           <div class="table-card hidden" id="bomCheckHistoryCard" style="margin-top:12px">
             <div class="table-meta"><b>Check history</b><span id="bomCheckHistoryMeta"></span></div>
             <div class="table-scroll"><table id="bomCheckHistoryTable"></table></div>

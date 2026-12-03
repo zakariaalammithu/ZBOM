@@ -79,6 +79,7 @@ contextBridge.exposeInMainWorld("erp", {
   recheckBomCheckV2: () => ipcRenderer.invoke("erp:recheck-bom-check-v2"),
   downloadBomCheckV2Report: () => ipcRenderer.invoke("erp:download-bom-check-v2-report"),
   getBomCheckV2History: () => ipcRenderer.invoke("erp:get-bom-check-v2-history"),
+  clearBomCheckV2Batch: () => ipcRenderer.invoke("erp:clear-bom-check-v2-batch"),
   recordUsage: (payload) => ipcRenderer.invoke("erp:record-usage", payload),
   getCharacteristicsState: () => ipcRenderer.invoke("erp:get-characteristics-state"),
   uploadCharacteristicsMaster: () => ipcRenderer.invoke("erp:upload-characteristics-master"),

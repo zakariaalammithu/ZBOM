@@ -1672,6 +1672,8 @@ function renderBomCheckState() {
   const lastRun = bomCheck.lastRun || null;
   const totals = lastRun?.totals || null;
   if ($("#bomCheckServiceStatus")) $("#bomCheckServiceStatus").textContent = lastRun ? (totals.notOk === 0 ? "Passed" : `${totals.notOk} NOT OK`) : "No check yet";
+  if ($("#bomCheckServiceStatus")) $("#bomCheckServiceStatus").classList.toggle("not-ready", Boolean(lastRun && totals.notOk > 0));
+  if ($("#bomCheckServiceStatus")) $("#bomCheckServiceStatus").classList.toggle("idle", !lastRun);
   if ($("#bomCheckServiceDate")) $("#bomCheckServiceDate").textContent = lastRun ? `Checked ${formatDate(lastRun.at)} · ${lastRun.bomFile || ""}` : "Upload a BOM file and run a check";
   if ($("#bomCheckYarnMasterInfo")) {
     $("#bomCheckYarnMasterInfo").textContent = yarn
@@ -7853,6 +7855,38 @@ async function handleBomCheckV2Run(kind) {
 }
 $("#runBomCheckV2")?.addEventListener("click", () => handleBomCheckV2Run("check"));
 $("#recheckBomCheckV2")?.addEventListener("click", () => handleBomCheckV2Run("recheck"));
+
+// New Batch Check: clear the current BOM file and its last result, then
+// take the user to Step 3 and open the file picker for the next batch.
+// The yarn master, fabric master and check history are kept.
+async function startNewBomCheckBatch() {
+  const buttons = ["#newBomCheckBatch", "#newBomCheckBatchResult"].map((selector) => $(selector)).filter(Boolean);
+  buttons.forEach((button) => { button.disabled = true; });
+  try {
+    if (typeof window.erp.clearBomCheckV2Batch === "function") {
+      const result = await window.erp.clearBomCheckV2Batch();
+      if (result.state) { state.bomCheck = result.state; renderBomCheckState(); }
+      showNotice(result.message, result.ok ? "success" : "warning");
+      if (!result.ok) return;
+    } else {
+      showNotice("New batch check is not available.", "warning");
+      return;
+    }
+  } catch (error) {
+    showNotice(`Could not start a new batch: ${error.message}`, "warning");
+    return;
+  } finally {
+    buttons.forEach((button) => { button.disabled = false; });
+  }
+  const step3 = $("#uploadBomFileV2");
+  if (step3) {
+    step3.scrollIntoView({ behavior: "smooth", block: "center" });
+    step3.focus();
+    step3.click();
+  }
+}
+$("#newBomCheckBatch")?.addEventListener("click", startNewBomCheckBatch);
+$("#newBomCheckBatchResult")?.addEventListener("click", startNewBomCheckBatch);
 $("#downloadBomCheckV2Report")?.addEventListener("click", async () => {
   if (typeof window.erp.downloadBomCheckV2Report === "function") {
     const result = await window.erp.downloadBomCheckV2Report();

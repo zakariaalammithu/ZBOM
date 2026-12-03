@@ -1548,6 +1548,26 @@
     }
   }
 
+  async function clearBomCheckV2Batch() {
+    if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to start a new batch." };
+    bomCheckV2Session.bomFile = null;
+    bomCheckV2Session.bomSheetName = null;
+    bomCheckV2Session.uploadedAt = null;
+    bomCheckV2Session.headerRow = null;
+    bomCheckV2Session.headers = [];
+    bomCheckV2Session.hasComponentCol = false;
+    bomCheckV2Session.hasMaterialDescCol = false;
+    bomCheckV2Session.hasComponentDescCol = false;
+    bomCheckV2Session.grid = null;
+    bomCheckV2Session.rows = [];
+    bomCheckV2Session.runs = [];
+    return {
+      ok: true,
+      message: "Ready for a new batch — select a BOM file.",
+      state: await getBomCheckV2State(),
+    };
+  }
+
   async function runBomCheckV2() {
     if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to run BOM Check." };
     return executeBomCheckV2("check");
@@ -1782,6 +1802,7 @@
     uploadYarnMaster,
     getYarnMasterHistory,
     uploadBomFileV2,
+    clearBomCheckV2Batch,
     runBomCheckV2,
     recheckBomCheckV2,
     downloadBomCheckV2Report,

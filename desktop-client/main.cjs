@@ -6225,7 +6225,41 @@ function summarizeUserActivity(events) {
     return { history: await readBomCheckV2History() };
   });
 
-
+  // New Batch Check: clear the current BOM file and its last result so the
+  // next file starts clean. The yarn master, fabric master and check
+  // history are NOT touched — only the in-progress batch is cleared.
+  ipcMain.handle("erp:clear-bom-check-v2-batch", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const access = await accessForEvent(event);
+    const session = await readBomCheckV2Session();
+    if (session.bomPath) {
+      const stored = path.resolve(session.bomPath);
+      if (stored.startsWith(path.resolve(BOM_CHECK_V2_DIR) + path.sep)) {
+        try { await fsp.unlink(stored); } catch {}
+      }
+    }
+    await writeJsonAtomic(BOM_CHECK_V2_SESSION_FILE, {});
+    const yarnStatus = await getBomCheckV2YarnStatus();
+    const snapshot = await loadCache();
+    const moduleAccess = await effectiveModuleAccessForAccess(access);
+    const history = await readBomCheckV2History();
+    const state = bomCheckV2StateShape({
+      yarnStatus,
+      fabricRows: moduleAccess.materials === false ? 0 : (snapshot.materials || []).length,
+      fabricUpdatedAt: snapshot.updatedAt,
+      canUploadYarnMaster: ["master_user", "admin", "main_admin"].includes(access.role),
+      session: {},
+      history,
+    });
+    return { ok: true, message: "Ready for a new batch — select a BOM file.", state };
+  });
 
   createWindow();
 });
