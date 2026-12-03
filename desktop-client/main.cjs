@@ -5686,6 +5686,10 @@ function summarizeUserActivity(events) {
         results.push({ ...row, fabricK, fabricFibre, fabricTreatment, fabricColor, status, comment, reasons });
       };
       let position = 0;
+      // K specs already claimed by an earlier row (by count, not by
+      // position): a yarn matched to any unused spec is right, however
+      // jumbled the Item order is.
+      const usedSpecs = new Set();
       for (const row of groupRows) {
         checked += 1;
         const reasons = [];
@@ -5722,16 +5726,35 @@ function summarizeUserActivity(events) {
           notOk += 1;
           continue;
         }
-        // Yarn Count / combination, positional against the fabric K specs.
-        // Only EXTRA component rows (past the end of the specs) are flagged:
-        // fewer component rows than specs is not an error — the user's own
-        // need file omits the 70D LY row for 1400116380 and is still correct.
+        // Yarn Count / combination: match by yarn COUNT, not by row order.
+        // The row's count is first tried against its positional K spec
+        // (Item order), then against any other K spec not yet used by an
+        // earlier row. A correct set of yarns is OK however jumbled the
+        // Items are — only the Item number is wrong, not the yarn. A count
+        // matching NO spec of this fabric is an error; fewer component
+        // rows than specs is not (the user's need file omits the 70D LY
+        // row for 1400116380 and is still correct).
         if (!yarnRow.count) {
           reasons.push("Required Master Data Missing");
-        } else if (pos >= specs.length) {
-          reasons.push("Yarn Combination Not Found");
-        } else if (normBomText(yarnRow.count) !== normBomText(specs[pos])) {
-          reasons.push("Yarn Count Not Matched");
+        } else {
+          const countKey = normBomText(yarnRow.count);
+          let countMatched = false;
+          if (pos < specs.length && !usedSpecs.has(pos) && normBomText(specs[pos]) === countKey) {
+            usedSpecs.add(pos);
+            countMatched = true;
+          } else {
+            for (let j = 0; j < specs.length; j += 1) {
+              if (!usedSpecs.has(j) && normBomText(specs[j]) === countKey) {
+                usedSpecs.add(j);
+                countMatched = true;
+                break;
+              }
+            }
+          }
+          if (!countMatched) {
+            if (pos >= specs.length) reasons.push("Yarn Combination Not Found");
+            else reasons.push("Yarn Count Not Matched");
+          }
         }
         // Yarn Description: BOM component description vs yarn master L.
         if (parsedBom.hasComponentDescCol && row.componentDesc && yarnRow.sapDesc && normBomText(row.componentDesc) !== normBomText(yarnRow.sapDesc)) {
