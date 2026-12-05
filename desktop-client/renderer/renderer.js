@@ -6809,6 +6809,7 @@ async function initialize() {
     state.moduleAccess = initial.moduleAccess || state.moduleAccess || {};
     state.lockedModules = Array.isArray(initial.lockedModules) ? initial.lockedModules : (state.lockedModules || []);
     if ($("#currentAppVersion")) $("#currentAppVersion").textContent = `Current version ${initial.appVersion || "1.0.0"}`;
+    if ($("#settingsCurrentVersion")) $("#settingsCurrentVersion").textContent = `Current version ${initial.appVersion || "1.0.0"}`;
     if ($("#autoUpdate")) $("#autoUpdate").checked = initial.config?.autoUpdate !== false;
 
     renderAccess();

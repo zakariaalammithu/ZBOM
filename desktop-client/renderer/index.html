@@ -66,7 +66,7 @@
     <main>
       <header>
         <div><small>ZBOM</small><div class="page-title-row"><h1 id="pageTitle">Overview</h1><span class="header-last-updated hidden" id="headerLastUpdated">Last updated: <strong>Not updated yet</strong></span></div></div>
-        <div class="actions"><span class="preview-badge hidden" id="previewBadge">PREVIEW MODE · AUTO REFRESH</span><span class="connection" id="connection">● Checking</span><button class="secondary" id="calculatorBtn" title="Calculator">🧮 Calculator</button><button class="secondary" id="reloadApp" title="Reload ZBOM Desktop Software (F5 / Ctrl+R)">↻ Reload App</button><button class="primary" id="updateNow">Update Now</button>
+        <div class="actions"><span class="preview-badge hidden" id="previewBadge">PREVIEW MODE · AUTO REFRESH</span><span class="connection" id="connection">● Checking</span><button class="secondary" id="calculatorBtn" title="Calculator">🧮 Calculator</button><button class="secondary" id="reloadApp" title="Reload ZBOM Desktop Software (F5 / Ctrl+R)">↻ Reload App</button>
           <div class="header-profile" id="headerProfile">
             <button type="button" class="header-profile-name-btn" id="headerProfileNameBtn" aria-haspopup="true" aria-expanded="false" title="Account settings"><span class="header-profile-name" id="profileName">Guest User</span></button>
             <button type="button" class="header-profile-avatar-btn" id="headerProfileBtn" aria-haspopup="true" aria-expanded="false" title="Account settings"><span class="header-profile-photo"><span id="profileInitials">GU</span><img class="hidden" id="profileImage" alt="Profile"></span><span class="header-profile-chevron">▾</span></button>
@@ -703,6 +703,11 @@
           <p class="module-access-note">The office network location is managed by the app and is not shown here. Use Browse only if the Admin asks you to point the app at a different office folder.</p>
           <div class="settings-actions"><button class="secondary" id="browseFolder">Browse</button><span class="module-access-note" id="networkFolderNote"></span><button class="secondary" id="reloadAppSettings">↻ Reload Software Window</button><button class="secondary" id="forceUpdate">Force full update</button><button class="primary" id="saveSettings">Save Settings</button></div>
           <label class="check"><input type="checkbox" id="autoUpdate" checked><span>Automatically check every 5 minutes while LAN is available</span></label>
+        </div>
+        <div class="panel settings">
+          <div class="panel-title"><div><h3>Update</h3><p>Download the latest data and install the newest ZBOM version.</p></div><span id="settingsCurrentVersion">Current version</span></div>
+          <p class="module-access-note">The Main Admin publishes approved versions to the office network (ZBOM-Updates). Update Now first downloads the latest data, then checks for a new version and installs it if one is available.</p>
+          <div class="settings-actions"><button class="primary" id="updateNow">Update Now</button></div>
         </div>
         <div class="panel software-admin main-admin-only">
           <div class="panel-title"><div><h3>Software Auto Update</h3><p>Main Admin publishes an approved installer; every ZBOM client detects it automatically.</p></div><span id="currentAppVersion">Current version</span></div>
