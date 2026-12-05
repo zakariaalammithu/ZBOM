@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld("erp", {
   getUserConversation: (payload) => ipcRenderer.invoke("erp:get-user-conversation", payload),
   sendUserMessage: (payload) => ipcRenderer.invoke("erp:send-user-message", payload),
   markUserConversationRead: (payload) => ipcRenderer.invoke("erp:mark-user-conversation-read", payload),
+  getUserMessageAttachment: (payload) => ipcRenderer.invoke("erp:get-user-message-attachment", payload),
+  openUserMessageAttachment: (payload) => ipcRenderer.invoke("erp:open-user-message-attachment", payload),
   submitReview: (payload) => ipcRenderer.invoke("erp:submit-review", payload),
   getReviews: () => ipcRenderer.invoke("erp:get-reviews"),
   moderateReview: (payload) => ipcRenderer.invoke("erp:moderate-review", payload),

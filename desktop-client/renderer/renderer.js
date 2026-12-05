@@ -33,6 +33,8 @@ const state = {
   userMessagesSelectedId: "",
   userMessagesSelectedPeer: null,
   userMessagesThread: [],
+  userMessagesPendingFiles: [],
+  userMessageAttachmentUrls: {},
   reviewsData: null,
   reviewsSelectedStars: 0,
   profileImageDataUrl: "",
@@ -844,6 +846,10 @@ async function loadUserMessagesView() {
     state.userMessagesThread = [];
     state.userMessagesConversations = [];
     state.userMessagesTotalUnread = 0;
+    state.userMessagesPendingFiles = [];
+    state.userMessageAttachmentUrls = {};
+    renderUserMessagesFileChips();
+    toggleUserMessagesEmojiPanel(false);
     renderUserMessagesBadge();
   }
   if (!userMessagesCanChat()) {
@@ -923,6 +929,106 @@ async function loadUserMessagesConversation() {
     showNotice(`The conversation could not be opened: ${error.message}`, "warning");
   }
 }
+// Messages composer: auto-growing box, emoji picker, file attachments.
+// Same limits as Support: up to 5 files per message, 10 MB per file
+// (enforced by supportFilesFromInput on pick, and again in main).
+const USER_MESSAGE_EMOJIS = ["😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇", "🙂", "🙃", "😉", "😌", "😍", "🥰", "😘", "😗", "😙", "😚", "😋", "😛", "😝", "😜", "🤪", "🤨", "🧐", "🤓", "😎", "🤩", "🥳", "😏", "😒", "😞", "😔", "😟", "😕", "🙁", "☹️", "😣", "😖", "😫", "😩", "🥺", "😢", "😭", "😤", "😠", "😡", "🤯", "😳", "🥵", "🥶", "😱", "😨", "😰", "😥", "😓", "🤗", "🤔", "🤭", "🤫", "🤥", "😶", "😐", "😑", "😬", "🙄", "😯", "😦", "😧", "😮", "😲", "🥱", "😴", "🤤", "😪", "😷", "🤒", "🤕", "🤢", "🤮", "🤧", "🥴", "😵", "🤐", "🤠", "👍", "👎", "👏", "🙌", "🙏", "💪", "❤️", "💛", "💚", "💙", "💜", "💯", "✨", "🎉", "🎊", "🎁", "🌹", "🌸", "🌻", "🌞", "🌙", "⭐", "🔥", "👋", "✌️", "🤞", "👌"];
+function userMessagesAutoGrow() {
+  const input = $("#userMessagesInput");
+  if (!input) return;
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 120)}px`;
+}
+function renderUserMessagesEmojiPanel() {
+  const panel = $("#userMessagesEmojiPanel");
+  if (!panel) return;
+  panel.innerHTML = USER_MESSAGE_EMOJIS.map((e) => `<button type="button" data-user-message-emoji="${e}">${e}</button>`).join("");
+}
+function toggleUserMessagesEmojiPanel(show) {
+  const panel = $("#userMessagesEmojiPanel");
+  if (!panel) return;
+  const willShow = typeof show === "boolean" ? show : panel.classList.contains("hidden");
+  if (willShow && !panel.innerHTML) renderUserMessagesEmojiPanel();
+  panel.classList.toggle("hidden", !willShow);
+}
+function insertUserMessageEmoji(emoji) {
+  const input = $("#userMessagesInput");
+  if (!input) return;
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  input.value = input.value.slice(0, start) + emoji + input.value.slice(end);
+  const caret = start + emoji.length;
+  input.focus();
+  input.setSelectionRange(caret, caret);
+  userMessagesAutoGrow();
+}
+function userMessageIsImage(attachment) {
+  return String(attachment?.mime || "").startsWith("image/") || /\.(png|jpe?g|gif|bmp|webp)$/i.test(attachment?.name || "");
+}
+function userMessageAttachmentsHtml(message) {
+  const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+  if (!attachments.length) return "";
+  const peerId = String(state.userMessagesSelectedId || "").toLowerCase();
+  return `<div class="message-attachments">` + attachments.map((a) => {
+    const key = `${peerId}|${a.id}`;
+    if (userMessageIsImage(a)) {
+      const cached = state.userMessageAttachmentUrls[key];
+      if (cached) {
+        return `<button type="button" class="message-attachment-image-btn" data-message-open-file="${escapeHtml(key)}" title="${escapeHtml(a.name || "")} — click to open"><img class="message-attachment-image" src="${cached}" alt="${escapeHtml(a.name || "")}"></button>`;
+      }
+      return `<button type="button" class="message-attachment-loading" data-message-attachment="${escapeHtml(key)}">📷 ${escapeHtml(a.name || "")} · ${supportFormatBytes(a.size)}</button>`;
+    }
+    const icon = /\.(xlsx?|csv)$/i.test(a.name || "") ? "📊" : /\.pdf$/i.test(a.name || "") ? "📄" : /\.(docx?|txt)$/i.test(a.name || "") ? "📝" : "📎";
+    return `<button type="button" class="message-attachment-file" data-message-open-file="${escapeHtml(key)}"><span class="message-attachment-icon">${icon}</span><span class="message-attachment-name">${escapeHtml(a.name || "")}</span><span class="message-attachment-size">${supportFormatBytes(a.size)}</span><span class="message-attachment-open">Open</span></button>`;
+  }).join("") + `</div>`;
+}
+async function loadUserMessageAttachmentImages(scope) {
+  const root = scope || document;
+  const placeholders = [...root.querySelectorAll("[data-message-attachment]")];
+  for (const el of placeholders) {
+    const key = el.dataset.messageAttachment || "";
+    const [peerId, attachmentId] = key.split("|");
+    if (!peerId || !attachmentId || state.userMessageAttachmentUrls[key]) continue;
+    try {
+      const result = await window.erp.getUserMessageAttachment({ with: peerId, attachmentId });
+      if (result && result.ok && result.dataUrl) {
+        state.userMessageAttachmentUrls[key] = result.dataUrl;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "message-attachment-image-btn";
+        btn.dataset.messageOpenFile = key;
+        btn.title = "Click to open";
+        const img = document.createElement("img");
+        img.className = "message-attachment-image";
+        img.src = result.dataUrl;
+        img.alt = "";
+        btn.appendChild(img);
+        el.replaceWith(btn);
+      } else {
+        el.textContent = "📷 Attachment unavailable";
+      }
+    } catch {
+      el.textContent = "📷 Attachment unavailable";
+    }
+  }
+}
+async function openUserMessageAttachment(key) {
+  const [peerId, attachmentId] = String(key || "").split("|");
+  if (!peerId || !attachmentId) return;
+  try {
+    const result = await window.erp.openUserMessageAttachment({ with: peerId, attachmentId });
+    if (!result || !result.ok) showNotice(result?.message || "The attachment could not be opened.", "warning");
+  } catch (error) {
+    showNotice(`The attachment could not be opened: ${error.message}`, "warning");
+  }
+}
+function renderUserMessagesFileChips() {
+  const wrap = $("#userMessagesFileChips");
+  if (!wrap) return;
+  wrap.innerHTML = state.userMessagesPendingFiles.map((f, i) =>
+    `<span class="user-messages-file-chip">${escapeHtml(f.name)} · ${supportFormatBytes(f.size)}<button type="button" data-user-message-remove-file="${i}" title="Remove">×</button></span>`).join("");
+  wrap.classList.toggle("hidden", !state.userMessagesPendingFiles.length);
+}
 // WhatsApp-style thread rendering for user-to-user Messages: no avatars,
 // own bubbles right (green) with sent/read ticks, theirs left (white),
 // one date pill per day ("Today" / "Yesterday" / "5 Dec 2026").
@@ -981,9 +1087,11 @@ function renderUserMessagesThread() {
     const mine = m.from === me;
     const read = mine && (m.readBy || []).includes(peerId);
     const ticks = mine ? `<span class="message-ticks${read ? " read" : ""}">${read ? "✓✓" : "✓"}</span>` : "";
-    html += `<div class="message-row ${mine ? "mine" : "theirs"}"><div class="message-bubble ${mine ? "mine" : "theirs"}"><div class="message-bubble-body">${escapeHtml(m.text || "")}</div><span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}${ticks}</span></div></div>`;
+    const body = m.text ? `<div class="message-bubble-body">${escapeHtml(m.text)}</div>` : "";
+    html += `<div class="message-row ${mine ? "mine" : "theirs"}"><div class="message-bubble ${mine ? "mine" : "theirs"}">${body}${userMessageAttachmentsHtml(m)}<span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}${ticks}</span></div></div>`;
   }
   thread.innerHTML = html;
+  loadUserMessageAttachmentImages(thread);
   thread.scrollTop = thread.scrollHeight;
 }
 function renderUserMessagesBadge() {
@@ -1025,13 +1133,17 @@ async function sendUserMessage() {
   const peerId = state.userMessagesSelectedId;
   if (!peerId) { showNotice("Choose a user to message first.", "warning"); return; }
   const text = (input?.value || "").trim();
-  if (!text) { showNotice("Write a message first.", "warning"); return; }
+  const attachments = state.userMessagesPendingFiles.slice();
+  if (!text && !attachments.length) { showNotice("Write a message or attach a file first.", "warning"); return; }
   const btn = $("#userMessagesSendBtn");
   if (btn) btn.disabled = true;
   try {
-    const result = await window.erp.sendUserMessage({ to: peerId, text });
+    const result = await window.erp.sendUserMessage({ to: peerId, text, attachments });
     if (!result || !result.ok) { showNotice(result?.message || "The message could not be sent.", "warning"); return; }
-    if (input) input.value = "";
+    if (input) { input.value = ""; userMessagesAutoGrow(); }
+    state.userMessagesPendingFiles = [];
+    renderUserMessagesFileChips();
+    toggleUserMessagesEmojiPanel(false);
     state.userMessagesThread = (result.conversation?.messages || []).slice();
     renderUserMessagesThread();
     await refreshUserMessagesBadge(true);
@@ -7557,10 +7669,37 @@ $("#networkRetryBtn")?.addEventListener("click", async () => {
 $("#networkCloseBtn")?.addEventListener("click", hideNetworkOverlay);
 // Support chat: floating button, send, and the Admin inbox.
 $("#supportFab")?.addEventListener("click", toggleSupportPanel);
-// User-to-User Messages: send, Enter to send, search, and user selection.
+// User-to-User Messages: send, Enter to send, auto-growing box, emoji
+// picker, file attachments, search, and user selection.
 $("#userMessagesSendBtn")?.addEventListener("click", sendUserMessage);
 $("#userMessagesInput")?.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendUserMessage(); }
+});
+$("#userMessagesInput")?.addEventListener("input", userMessagesAutoGrow);
+$("#userMessagesEmojiBtn")?.addEventListener("click", (event) => { event.stopPropagation(); toggleUserMessagesEmojiPanel(); });
+$("#userMessagesEmojiPanel")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-user-message-emoji]");
+  if (btn) insertUserMessageEmoji(btn.dataset.userMessageEmoji || "");
+});
+$("#userMessagesAttachBtn")?.addEventListener("click", () => $("#userMessagesFileInput")?.click());
+$("#userMessagesFileInput")?.addEventListener("change", (event) => supportFilesFromInput(event.target, "userMessagesPendingFiles", renderUserMessagesFileChips));
+$("#userMessagesFileChips")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-user-message-remove-file]");
+  if (!btn) return;
+  state.userMessagesPendingFiles.splice(Number(btn.dataset.userMessageRemoveFile), 1);
+  renderUserMessagesFileChips();
+});
+$("#userMessagesThread")?.addEventListener("click", (event) => {
+  const openBtn = event.target.closest("[data-message-open-file]");
+  if (openBtn) openUserMessageAttachment(openBtn.dataset.messageOpenFile);
+});
+document.addEventListener("click", (event) => {
+  const panel = $("#userMessagesEmojiPanel");
+  if (panel && !panel.classList.contains("hidden")
+    && !event.target.closest("#userMessagesEmojiPanel")
+    && !event.target.closest("#userMessagesEmojiBtn")) {
+    toggleUserMessagesEmojiPanel(false);
+  }
 });
 $("#userMessagesSearch")?.addEventListener("input", () => renderUserMessagesList());
 $("#userMessagesList")?.addEventListener("click", (event) => {

@@ -4001,6 +4001,71 @@ app.whenReady().then(async () => {
     const fresh = await loadUserMessages(config);
     return saveUserMessages(config, mergeUserMessageStores(fresh, store));
   }
+  // User-message attachments: files / images sent with a message, mirroring
+  // Support attachments exactly (same 5 files per message, same 10 MB per
+  // file). Files live under ZBOM-Admin/user-message-attachments/<key>/ on
+  // the office network, with a local-cache copy when the network is down.
+  // Only metadata (name, size, type) is stored in user-messages.json.
+  const USER_MESSAGE_ATTACHMENTS_FOLDER = "user-message-attachments";
+  function userMessageAttachmentIsImage(attachment) {
+    return String(attachment?.mime || "").startsWith("image/") || /\.(png|jpe?g|gif|bmp|webp)$/i.test(attachment?.name || "");
+  }
+  function userMessageAttachmentLabel(attachment) {
+    if (userMessageAttachmentIsImage(attachment)) return "📷 Photo";
+    return `📎 ${attachment?.name || "File"}`;
+  }
+  function userMessagePreviewText(m) {
+    if (!m) return "";
+    if (m.text) return m.text;
+    const atts = m.attachments || [];
+    if (!atts.length) return "";
+    if (atts.length === 1) return userMessageAttachmentLabel(atts[0]);
+    return `📎 ${atts.length} files`;
+  }
+  function userMessageAttachmentPaths(config, conversationKey, storedName) {
+    const safeConv = String(conversationKey || "").replace(/[^A-Za-z0-9-]+/g, "_");
+    const shared = sharePathUsable(config?.sharePath)
+      ? path.join(config.sharePath, "ZBOM-Admin", USER_MESSAGE_ATTACHMENTS_FOLDER, safeConv, storedName) : null;
+    const local = path.join(app.getPath("userData"), `${USER_MESSAGE_ATTACHMENTS_FOLDER}-cache`, safeConv, storedName);
+    return { shared, local };
+  }
+  async function saveUserMessageAttachment(config, conversationKey, file) {
+    const buffer = Buffer.from(String(file.data || ""), "base64");
+    if (!buffer.length) throw new Error(`"${file.name}" is empty.`);
+    if (buffer.length > SUPPORT_ATTACHMENT_MAX_BYTES) throw new Error(`"${file.name}" is larger than 10 MB.`);
+    const id = `att-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+    const storedName = supportAttachmentStoredName(id, file.name);
+    const { shared, local } = userMessageAttachmentPaths(config, conversationKey, storedName);
+    let stored = "local";
+    if (shared) {
+      try {
+        await fsp.mkdir(path.dirname(shared), { recursive: true });
+        await fsp.writeFile(shared, buffer);
+        stored = "share";
+      } catch {}
+    }
+    if (stored !== "share") {
+      await fsp.mkdir(path.dirname(local), { recursive: true });
+      await fsp.writeFile(local, buffer);
+    }
+    return { id, name: file.name, size: buffer.length, mime: file.mime || "", stored, file: storedName };
+  }
+  async function readUserMessageAttachmentFile(config, conversationKey, attachment) {
+    // Path guard: the resolved file must stay inside the conversation's
+    // attachments folder — never serve a path outside it.
+    const { shared, local } = userMessageAttachmentPaths(config, conversationKey, String(attachment.file || ""));
+    for (const candidate of [shared, local]) {
+      if (!candidate) continue;
+      const base = path.dirname(candidate);
+      const resolved = path.resolve(candidate);
+      if (resolved !== candidate && !resolved.startsWith(base + path.sep)) continue;
+      try {
+        const data = await fsp.readFile(resolved);
+        return { data, mime: attachment.mime || "", name: attachment.name || "", path: resolved };
+      } catch {}
+    }
+    return null;
+  }
   function chatUserRequired(access) {
     if (!access || access.role === "guest" || !access.employeeId) {
       return { ok: false, message: "Please sign in to message other users." };
@@ -4064,9 +4129,10 @@ app.whenReady().then(async () => {
       conversations.push({
         key, peer, unread: userMessageUnreadFor(conv, me),
         messageCount: (conv.messages || []).length,
-        lastMessage: last ? (last.text || "") : "",
+        lastMessage: userMessagePreviewText(last),
         lastMessageFrom: last ? last.from : "",
         lastMessageAt: last ? last.at : "",
+        lastMessageHasAttachments: Boolean((last?.attachments || []).length),
       });
     }
     conversations.sort((a, b) => String(b.lastMessageAt || "").localeCompare(String(a.lastMessageAt || "")));
@@ -4108,7 +4174,13 @@ app.whenReady().then(async () => {
     const me = String(access.employeeId).toLowerCase();
     const to = String(payload?.to || "").trim().toLowerCase();
     const text = String(payload?.text || "").trim();
-    if (!text) return { ok: false, message: "Write a message first." };
+    let attachmentsIn = [];
+    try {
+      attachmentsIn = validateSupportAttachmentList(payload?.attachments || []);
+    } catch (error) {
+      return { ok: false, message: error.message || String(error) };
+    }
+    if (!text && !attachmentsIn.length) return { ok: false, message: "Write a message or attach a file first." };
     if (text.length > USER_MESSAGE_MAX_CHARS) return { ok: false, message: "Please keep the message under 2000 characters." };
     if (!to) return { ok: false, message: "Choose a user to message." };
     if (to === me) return { ok: false, message: "You cannot message yourself." };
@@ -4123,6 +4195,14 @@ app.whenReady().then(async () => {
       conversation = { participants: [me, to].sort(), messages: [] };
       store.conversations[key] = conversation;
     }
+    const attachments = [];
+    for (const file of attachmentsIn) {
+      try {
+        attachments.push(await saveUserMessageAttachment(config, key, file));
+      } catch (error) {
+        return { ok: false, message: error.message || String(error) };
+      }
+    }
     conversation.messages.push({
       id: `umsg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
       from: me,
@@ -4130,6 +4210,7 @@ app.whenReady().then(async () => {
       text,
       at: new Date().toISOString(),
       readBy: [me],
+      attachments,
     });
     if (conversation.messages.length > USER_MESSAGES_MAX) {
       conversation.messages = conversation.messages.slice(-USER_MESSAGES_MAX);
@@ -4157,6 +4238,55 @@ app.whenReady().then(async () => {
     }
     if (changed) await saveUserMessagesMerged(config, store);
     return { ok: true, unread: userMessageUnreadFor(conversation, me) };
+  });
+  // User-message attachments: read one (image preview) or open it with the
+  // system's default app. Only the two participants of the conversation
+  // can open its files; the path guard in readUserMessageAttachmentFile
+  // keeps every read inside the conversation's attachments folder.
+  ipcMain.handle("erp:get-user-message-attachment", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const key = userMessageKey(me, String(payload?.with || ""));
+    const config = await getConfig();
+    const store = await loadUserMessages(config);
+    const conversation = store.conversations[key];
+    if (!conversation || !(conversation.participants || []).includes(me)) {
+      return { ok: false, message: "This attachment is not available." };
+    }
+    const attachment = (conversation.messages || [])
+      .flatMap((m) => m.attachments || [])
+      .find((a) => a.id === String(payload?.attachmentId || ""));
+    if (!attachment) return { ok: false, message: "This attachment is not available." };
+    const file = await readUserMessageAttachmentFile(config, key, attachment);
+    if (!file) return { ok: false, message: "The attachment file could not be found." };
+    return {
+      ok: true, name: file.name, mime: file.mime, size: file.data.length,
+      dataUrl: `data:${file.mime || "application/octet-stream"};base64,${file.data.toString("base64")}`,
+    };
+  });
+  ipcMain.handle("erp:open-user-message-attachment", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const key = userMessageKey(me, String(payload?.with || ""));
+    const config = await getConfig();
+    const store = await loadUserMessages(config);
+    const conversation = store.conversations[key];
+    if (!conversation || !(conversation.participants || []).includes(me)) {
+      return { ok: false, message: "This attachment is not available." };
+    }
+    const attachment = (conversation.messages || [])
+      .flatMap((m) => m.attachments || [])
+      .find((a) => a.id === String(payload?.attachmentId || ""));
+    if (!attachment) return { ok: false, message: "This attachment is not available." };
+    const file = await readUserMessageAttachmentFile(config, key, attachment);
+    if (!file) return { ok: false, message: "The attachment file could not be found." };
+    const opened = await shell.openPath(file.path);
+    if (opened) return { ok: false, message: opened };
+    return { ok: true };
   });
   // Genuine User Reviews: submit/update, list, and Admin moderation.
   ipcMain.handle("erp:submit-review", async (event, payload) => {

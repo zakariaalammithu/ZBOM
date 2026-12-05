@@ -709,8 +709,28 @@ header .actions{display:flex;margin-left:auto}header .actions>:not(#updateNow):n
 .user-messages-send-btn{flex:none;width:42px;height:42px;border-radius:50%;border:0;background:#00a884;color:#fff;font-size:16px;cursor:pointer;display:grid;place-items:center;padding:0}
 .user-messages-send-btn:hover{background:#008f73}
 .user-messages-send-btn:disabled{background:#a8b3bd;cursor:default}
-.user-messages-composer{border-top:1px solid var(--line);padding:10px;display:flex;gap:8px;align-items:flex-end}
-.user-messages-composer textarea{flex:1;min-height:40px;border:1px solid #a8b3bd;padding:8px;font-size:11px;outline:0;resize:vertical}
+.user-messages-composer{border-top:1px solid var(--line);padding:10px;display:flex;flex-direction:column;gap:8px;position:relative}
+.user-messages-composer-row{display:flex;gap:8px;align-items:flex-end}
+.user-messages-composer textarea{flex:1;min-height:40px;max-height:120px;border:1px solid #a8b3bd;padding:8px 12px;font-size:11px;line-height:1.45;outline:0;resize:none;overflow-y:auto}
+.user-messages-icon-btn{flex:none;width:42px;height:42px;border:0;border-radius:50%;background:transparent;font-size:18px;cursor:pointer;display:grid;place-items:center;padding:0}
+.user-messages-icon-btn:hover{background:#f0f2f5}
+.user-messages-emoji-panel{position:absolute;left:10px;bottom:calc(100% - 6px);z-index:30;width:300px;max-height:220px;overflow-y:auto;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 24px rgba(34,53,72,.25);padding:8px;display:grid;grid-template-columns:repeat(8,1fr);gap:2px}
+.user-messages-emoji-panel button{border:0;background:transparent;font-size:19px;line-height:1.4;padding:4px 2px;cursor:pointer;border-radius:8px}
+.user-messages-emoji-panel button:hover{background:#f0f2f5}
+.user-messages-chips{display:flex;flex-wrap:wrap;gap:6px}
+.user-messages-file-chip{display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:4px 6px 4px 10px;background:#e5f0fa;border:1px solid #b7d3ea;border-radius:12px;font-size:9px;color:#0a4a8a}
+.user-messages-file-chip button{border:0;background:transparent;color:#0a4a8a;font-size:13px;line-height:1;cursor:pointer;padding:0 2px}
+.message-attachments{display:grid;gap:6px}
+.message-bubble-body + .message-attachments{margin-top:6px}
+.message-attachment-image-btn{border:0;background:transparent;padding:0;cursor:pointer;text-align:left}
+.message-attachment-image{display:block;max-width:220px;max-height:180px;width:100%;height:auto;border-radius:8px;object-fit:cover}
+.message-attachment-loading{border:1px dashed #9fc4e6;background:#f5fafe;border-radius:8px;padding:10px;font-size:10px;color:#0a4a8a;cursor:default;text-align:left}
+.message-attachment-file{display:flex;gap:8px;align-items:center;width:100%;text-align:left;background:#fff;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:10px;cursor:pointer}
+.message-attachment-file:hover{border-color:var(--blue)}
+.message-attachment-icon{font-size:15px}
+.message-attachment-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;color:#0a4a8a}
+.message-attachment-size{color:#6a6d70;font-size:9px;flex:none}
+.message-attachment-open{color:var(--blue);font-weight:700;font-size:9px;flex:none}
 .user-messages-composer textarea:focus{border-color:var(--blue);box-shadow:0 0 0 1px var(--blue)}
 .user-messages-empty{margin:auto;text-align:center;color:#6a6d70;font-size:11px;line-height:1.6}
 .user-messages-empty b{display:block;font-size:12px;color:#354a5f;margin-bottom:4px}
