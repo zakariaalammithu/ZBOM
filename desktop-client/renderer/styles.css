@@ -781,12 +781,14 @@ nav button.nav-locked span{color:var(--muted)}
 
 /* Header profile (1.0.18): round avatar + name in the top-right header,
    click opens the user-settings dropdown. */
-.header-profile{position:relative}
-.header-profile-btn{display:flex;align-items:center;gap:8px;height:34px;padding:0 10px;border:1px solid #d9d9d9;border-radius:17px;background:#fff;cursor:pointer;max-width:230px}
-.header-profile-btn:hover{background:#f0f7ff;border-color:#0a6ed1}
-.header-profile-photo{width:26px;height:26px;min-width:26px;border-radius:50%;overflow:hidden;background:#d1e8ff;color:var(--deep);display:grid;place-items:center;font-size:10px;font-weight:700}
+.header-profile{position:relative;display:flex;align-items:center;gap:12px}
+.header-profile-name-btn{border:0;background:transparent;padding:0 2px;cursor:pointer;max-width:180px;font-size:12px;font-weight:600;color:#223548;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.header-profile-name-btn:hover{color:#0a6ed1}
+.header-profile-avatar-btn{display:flex;align-items:center;gap:4px;border:0;background:transparent;padding:2px;cursor:pointer;border-radius:17px}
+.header-profile-avatar-btn:hover{background:#f0f7ff}
+.header-profile-photo{width:30px;height:30px;min-width:30px;border-radius:50%;overflow:hidden;background:#d1e8ff;color:var(--deep);display:grid;place-items:center;font-size:11px;font-weight:700}
 .header-profile-photo img{width:100%;height:100%;object-fit:cover}
-.header-profile-name{font-size:11px;font-weight:600;color:#223548;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.header-profile-name{font-size:12px;font-weight:600;color:#223548;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .header-profile-chevron{font-size:9px;color:var(--muted)}
 .header-profile-dropdown{position:absolute;top:40px;right:0;width:250px;background:#fff;border:1px solid #d9d9d9;border-radius:6px;box-shadow:0 8px 24px #1d2d3e33;z-index:1200;overflow:hidden}
 .header-profile-info{padding:12px 14px;border-bottom:1px solid #e5e5e5;background:#f7fafc}

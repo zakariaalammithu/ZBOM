@@ -8026,12 +8026,20 @@ async function selectProfilePhoto() {
 function toggleHeaderProfileDropdown(show) {
   const drop = $("#headerProfileDropdown");
   const btn = $("#headerProfileBtn");
+  const nameBtn = $("#headerProfileNameBtn");
   if (!drop || !btn) return;
   const willShow = typeof show === "boolean" ? show : drop.classList.contains("hidden");
   drop.classList.toggle("hidden", !willShow);
   btn.setAttribute("aria-expanded", String(willShow));
+  nameBtn?.setAttribute("aria-expanded", String(willShow));
 }
 $("#headerProfileBtn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleHeaderProfileDropdown();
+});
+// 1.0.20: the name is a separate element left of the avatar (ManyReach
+// style); clicking either one opens the same dropdown.
+$("#headerProfileNameBtn")?.addEventListener("click", (e) => {
   e.stopPropagation();
   toggleHeaderProfileDropdown();
 });
