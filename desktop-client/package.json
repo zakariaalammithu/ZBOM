@@ -1,6 +1,6 @@
 {
   "name": "zbom",
-  "version": "1.0.16",
+  "version": "1.0.17",
   "private": true,
   "description": "ZBOM offline Windows ERP client for knitting material and ZSummary data.",
   "main": "main.cjs",

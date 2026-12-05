@@ -18,14 +18,6 @@ const state = {
   validityAdmin: null,
   networkReachable: null,
   networkOverlayShown: false,
-  supportConversation: null,
-  supportUnread: 0,
-  supportSelectedId: "",
-  supportInbox: null,
-  supportSuggestion: "",
-  supportPendingFiles: [],
-  supportReplyPendingFiles: [],
-  supportAttachmentUrls: {},
   userMessagesUsers: [],
   userMessagesConversations: [],
   userMessagesGroups: [],
@@ -469,11 +461,6 @@ function hideNetworkOverlay() {
   $("#networkUnavailableOverlay")?.classList.add("hidden");
 }
 
-// ---- Support Chat ----
-// A persistent Support button (bottom-right) opens a chat window. The
-// user writes a problem, bug report, suggestion or feature request; the
-// Main Admin answers from the Support Messages inbox. Guests chat as
-// "Guest" from this computer.
 // ---------------------------------------------------------------------------
 // Professional Calculator (header button): a floating ERP-style panel.
 // It never changes the current module or page. Keyboard works while it is
@@ -649,38 +636,21 @@ function closeCalculator() {
   $("#calculatorBtn")?.classList.remove("active");
 }
 
-function toggleSupportPanel() {
-  const panel = $("#supportPanel");
-  if (!panel) return;
-  const opening = panel.classList.contains("hidden");
-  panel.classList.toggle("hidden", !opening);
-  if (opening) loadSupportConversation();
-}
-
-async function loadSupportConversation() {
-  try {
-    const result = await window.erp.getSupportConversation({ markRead: true });
-    if (!result || !result.ok) return;
-    state.supportConversation = result.conversation || null;
-    state.supportUnread = result.unreadUser || 0;
-    renderSupportConversation();
-    renderSupportBadge();
-  } catch {}
-}
-
-function supportFormatBytes(bytes) {
+// Shared message helpers (used by user-to-user Messages): byte sizes,
+// initials avatars, short times, and picking attachment files.
+function messageFormatBytes(bytes) {
   const n = Number(bytes) || 0;
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
-function supportInitials(name) {
+function messageInitials(name) {
   const parts = String(name || "?").trim().split(/\s+/).filter(Boolean);
   const first = (parts[0] || "?")[0] || "?";
   const second = parts.length > 1 ? (parts[parts.length - 1][0] || "") : "";
   return (first + second).toUpperCase();
 }
-function supportTimeShort(at) {
+function messageTimeShort(at) {
   const d = new Date(at);
   if (isNaN(d.getTime())) return "";
   const now = new Date();
@@ -690,65 +660,6 @@ function supportTimeShort(at) {
   if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
   return d.toLocaleDateString([], { day: "2-digit", month: "short" });
 }
-function supportIsImage(attachment) {
-  return String(attachment?.mime || "").startsWith("image/") || /\.(png|jpe?g|gif|bmp|webp)$/i.test(attachment?.name || "");
-}
-function supportAttachmentsHtml(message, conversationId) {
-  const attachments = Array.isArray(message.attachments) ? message.attachments : [];
-  if (!attachments.length) return "";
-  return `<div class="support-attachments">` + attachments.map((a) => {
-    const key = `${conversationId}|${a.id}`;
-    if (supportIsImage(a)) {
-      const cached = state.supportAttachmentUrls[key];
-      if (cached) {
-        return `<button type="button" class="support-attachment-image-btn" data-support-open-file="${escapeHtml(key)}" title="${escapeHtml(a.name || "")} — click to open"><img class="support-attachment-image" src="${cached}" alt="${escapeHtml(a.name || "")}"></button>`;
-      }
-      return `<button type="button" class="support-attachment-loading" data-support-attachment="${escapeHtml(key)}">📷 ${escapeHtml(a.name || "")} · ${supportFormatBytes(a.size)}</button>`;
-    }
-    const icon = /\.(xlsx?|csv)$/i.test(a.name || "") ? "📊" : /\.pdf$/i.test(a.name || "") ? "📄" : /\.(docx?|txt)$/i.test(a.name || "") ? "📝" : "📎";
-    return `<button type="button" class="support-attachment-file" data-support-open-file="${escapeHtml(key)}"><span class="support-attachment-icon">${icon}</span><span class="support-attachment-name">${escapeHtml(a.name || "")}</span><span class="support-attachment-size">${supportFormatBytes(a.size)}</span><span class="support-attachment-open">Open</span></button>`;
-  }).join("") + `</div>`;
-}
-async function loadSupportAttachmentImages(scope) {
-  const root = scope || document;
-  const placeholders = [...root.querySelectorAll("[data-support-attachment]")];
-  for (const el of placeholders) {
-    const key = el.dataset.supportAttachment || "";
-    const [conversationId, attachmentId] = key.split("|");
-    if (!conversationId || !attachmentId || state.supportAttachmentUrls[key]) continue;
-    try {
-      const result = await window.erp.getSupportAttachment({ conversationId, attachmentId });
-      if (result && result.ok && result.dataUrl) {
-        state.supportAttachmentUrls[key] = result.dataUrl;
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "support-attachment-image-btn";
-        btn.dataset.supportOpenFile = key;
-        btn.title = "Click to open";
-        const img = document.createElement("img");
-        img.className = "support-attachment-image";
-        img.src = result.dataUrl;
-        img.alt = "";
-        btn.appendChild(img);
-        el.replaceWith(btn);
-      } else {
-        el.textContent = "📷 Attachment unavailable";
-      }
-    } catch {
-      el.textContent = "📷 Attachment unavailable";
-    }
-  }
-}
-async function openSupportAttachment(key) {
-  const [conversationId, attachmentId] = String(key || "").split("|");
-  if (!conversationId || !attachmentId) return;
-  try {
-    const result = await window.erp.openSupportAttachment({ conversationId, attachmentId });
-    if (!result || !result.ok) showNotice(result?.message || "The attachment could not be opened.", "warning");
-  } catch (error) {
-    showNotice(`The attachment could not be opened: ${error.message}`, "warning");
-  }
-}
 function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
   let binary = "";
@@ -756,7 +667,7 @@ function arrayBufferToBase64(buffer) {
   for (let i = 0; i < bytes.length; i += chunk) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
   return btoa(binary);
 }
-async function supportFilesFromInput(input, target, renderChips) {
+async function messageFilesFromInput(input, target, renderChips) {
   const files = [...(input.files || [])];
   input.value = "";
   for (const file of files) {
@@ -767,72 +678,10 @@ async function supportFilesFromInput(input, target, renderChips) {
   }
   renderChips();
 }
-function renderSupportFileChips() {
-  const wrap = $("#supportFileChips");
-  if (!wrap) return;
-  wrap.innerHTML = state.supportPendingFiles.map((f, i) =>
-    `<span class="support-file-chip">${escapeHtml(f.name)} · ${supportFormatBytes(f.size)}<button type="button" data-support-remove-file="${i}" title="Remove">×</button></span>`).join("");
-  wrap.classList.toggle("hidden", !state.supportPendingFiles.length);
-}
-function renderSupportReplyFileChips() {
-  const wrap = $("#supportReplyFileChips");
-  if (!wrap) return;
-  wrap.innerHTML = state.supportReplyPendingFiles.map((f, i) =>
-    `<span class="support-file-chip">${escapeHtml(f.name)} · ${supportFormatBytes(f.size)}<button type="button" data-support-remove-reply-file="${i}" title="Remove">×</button></span>`).join("");
-  wrap.classList.toggle("hidden", !state.supportReplyPendingFiles.length);
-}
 
-function renderSupportConversation() {
-  const list = $("#supportMessages");
-  const statusEl = $("#supportStatus");
-  const conv = state.supportConversation;
-  const statusLabel = { new: "New", pending: "Pending", in_progress: "In Progress", resolved: "Resolved" };
-  if (statusEl) {
-    statusEl.textContent = conv ? (statusLabel[conv.status] || conv.status) : "No conversation yet";
-    statusEl.className = `support-status-pill${conv ? ` ${conv.status}` : ""}`;
-  }
-  if (!list) return;
-  if (!conv || !conv.messages.length) {
-    list.innerHTML = `<div class="support-empty"><div class="support-empty-icon">💬</div><b>How can we help?</b><p>Describe your problem, bug report, suggestion or new feature request — attach a screenshot or file if it helps. Support will reply here.</p></div>`;
-    return;
-  }
-  list.innerHTML = conv.messages.map((m) => {
-    const mine = m.from === "user";
-    const avatar = mine
-      ? `<span class="support-avatar user">${escapeHtml(supportInitials(m.authorName || "You"))}</span>`
-      : `<span class="support-avatar admin">ZB</span>`;
-    return `<div class="support-message-row ${mine ? "mine" : "theirs"}">${avatar}<div class="support-message ${mine ? "mine" : "theirs"}">${m.text ? `<div class="support-message-body">${escapeHtml(m.text)}</div>` : ""}${supportAttachmentsHtml(m, conv.id)}<small>${escapeHtml(mine ? "You" : (m.authorName || "Support"))} · ${formatDate(m.at)}</small></div></div>`;
-  }).join("");
-  list.scrollTop = list.scrollHeight;
-  loadSupportAttachmentImages(list);
-}
-
-function renderSupportBadge() {
-  const badge = $("#supportBadge");
-  if (!badge) return;
-  const n = state.supportUnread || 0;
-  badge.textContent = n > 0 ? String(n) : "";
-  badge.classList.toggle("hidden", n <= 0);
-}
-
-async function refreshSupportBadge() {
-  try {
-    const result = await window.erp.getSupportConversation();
-    if (!result || !result.ok) return;
-    const unread = result.unreadUser || 0;
-    if (unread !== state.supportUnread) {
-      state.supportUnread = unread;
-      if (result.conversation) state.supportConversation = result.conversation;
-      renderSupportBadge();
-      if (!$("#supportPanel")?.classList.contains("hidden")) renderSupportConversation();
-    }
-  } catch {}
-}
-
-// User-to-User Messages: any signed-in user <-> any other user (text only).
-// Same WhatsApp-style bubbles as Support, but the conversation is with a
-// peer user, not the Main Admin. Unread counts come from the 60s poll
-// (refreshUserMessagesBadge), like the Support badge.
+// User-to-User Messages: any signed-in user <-> any other user.
+// WhatsApp-style bubbles for a conversation with a peer user. Unread
+// counts come from the 60s poll (refreshUserMessagesBadge).
 function userMessagesMyId() {
   return String(state.access?.employeeId || "").toLowerCase();
 }
@@ -913,7 +762,7 @@ function renderUserMessagesList() {
     items.push({
       kind: "chat", id: u.employeeId, name: u.fullName || u.employeeId,
       unread: conv?.unread || 0, lastMessageAt: conv?.lastMessageAt || "",
-      preview, when: conv?.lastMessageAt ? supportTimeShort(conv.lastMessageAt) : "",
+      preview, when: conv?.lastMessageAt ? messageTimeShort(conv.lastMessageAt) : "",
       meta: [u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "),
     });
   }
@@ -927,7 +776,7 @@ function renderUserMessagesList() {
     items.push({
       kind: "group", id: g.id, name: g.name || "Group",
       unread: g.unread || 0, lastMessageAt: g.lastMessageAt || "",
-      preview, when: g.lastMessageAt ? supportTimeShort(g.lastMessageAt) : "",
+      preview, when: g.lastMessageAt ? messageTimeShort(g.lastMessageAt) : "",
       meta: `${g.memberCount || (g.members || []).length} member${(g.memberCount || (g.members || []).length) === 1 ? "" : "s"}`,
     });
   }
@@ -948,7 +797,7 @@ function renderUserMessagesList() {
     }
     const selected = item.id === state.userMessagesSelectedId;
     return `<div class="user-messages-user-row ${selected ? "selected" : ""}" data-user-messages-open="${escapeHtml(item.id)}">`
-      + `<span class="message-avatar">${escapeHtml(supportInitials(item.name))}</span>`
+      + `<span class="message-avatar">${escapeHtml(messageInitials(item.name))}</span>`
       + `<div class="user-messages-user-row-main"><div class="user-messages-user-row-top"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.when)}</small></div>`
       + `<small class="preview${item.unread ? " unread" : ""}">${escapeHtml(item.preview)}</small>`
       + `<small>${escapeHtml(item.meta)}${item.unread ? ` <span class="message-unread-count">${item.unread}</span>` : ""}</small></div></div>`;
@@ -1018,8 +867,8 @@ async function loadUserMessagesConversation() {
   }
 }
 // Messages composer: auto-growing box, emoji picker, file attachments.
-// Same limits as Support: up to 5 files per message, 10 MB per file
-// (enforced by supportFilesFromInput on pick, and again in main).
+// Limits: up to 5 files per message, 10 MB per file (enforced by
+// messageFilesFromInput on pick, and again in main).
 const USER_MESSAGE_EMOJIS = ["😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇", "🙂", "🙃", "😉", "😌", "😍", "🥰", "😘", "😗", "😙", "😚", "😋", "😛", "😝", "😜", "🤪", "🤨", "🧐", "🤓", "😎", "🤩", "🥳", "😏", "😒", "😞", "😔", "😟", "😕", "🙁", "☹️", "😣", "😖", "😫", "😩", "🥺", "😢", "😭", "😤", "😠", "😡", "🤯", "😳", "🥵", "🥶", "😱", "😨", "😰", "😥", "😓", "🤗", "🤔", "🤭", "🤫", "🤥", "😶", "😐", "😑", "😬", "🙄", "😯", "😦", "😧", "😮", "😲", "🥱", "😴", "🤤", "😪", "😷", "🤒", "🤕", "🤢", "🤮", "🤧", "🥴", "😵", "🤐", "🤠", "👍", "👎", "👏", "🙌", "🙏", "💪", "❤️", "💛", "💚", "💙", "💜", "💯", "✨", "🎉", "🎊", "🎁", "🌹", "🌸", "🌻", "🌞", "🌙", "⭐", "🔥", "👋", "✌️", "🤞", "👌"];
 function userMessagesAutoGrow() {
   const input = $("#userMessagesInput");
@@ -1064,10 +913,10 @@ function userMessageAttachmentsHtml(message, contextKey) {
       if (cached) {
         return `<button type="button" class="message-attachment-image-btn" data-message-open-file="${escapeHtml(key)}" title="${escapeHtml(a.name || "")} — click to open"><img class="message-attachment-image" src="${cached}" alt="${escapeHtml(a.name || "")}"></button>`;
       }
-      return `<button type="button" class="message-attachment-loading" data-message-attachment="${escapeHtml(key)}">📷 ${escapeHtml(a.name || "")} · ${supportFormatBytes(a.size)}</button>`;
+      return `<button type="button" class="message-attachment-loading" data-message-attachment="${escapeHtml(key)}">📷 ${escapeHtml(a.name || "")} · ${messageFormatBytes(a.size)}</button>`;
     }
     const icon = /\.(xlsx?|csv)$/i.test(a.name || "") ? "📊" : /\.pdf$/i.test(a.name || "") ? "📄" : /\.(docx?|txt)$/i.test(a.name || "") ? "📝" : "📎";
-    return `<button type="button" class="message-attachment-file" data-message-open-file="${escapeHtml(key)}"><span class="message-attachment-icon">${icon}</span><span class="message-attachment-name">${escapeHtml(a.name || "")}</span><span class="message-attachment-size">${supportFormatBytes(a.size)}</span><span class="message-attachment-open">Open</span></button>`;
+    return `<button type="button" class="message-attachment-file" data-message-open-file="${escapeHtml(key)}"><span class="message-attachment-icon">${icon}</span><span class="message-attachment-name">${escapeHtml(a.name || "")}</span><span class="message-attachment-size">${messageFormatBytes(a.size)}</span><span class="message-attachment-open">Open</span></button>`;
   }).join("") + `</div>`;
 }
 async function loadUserMessageAttachmentImages(scope) {
@@ -1114,7 +963,7 @@ function renderUserMessagesFileChips() {
   const wrap = $("#userMessagesFileChips");
   if (!wrap) return;
   wrap.innerHTML = state.userMessagesPendingFiles.map((f, i) =>
-    `<span class="user-messages-file-chip">${escapeHtml(f.name)} · ${supportFormatBytes(f.size)}<button type="button" data-user-message-remove-file="${i}" title="Remove">×</button></span>`).join("");
+    `<span class="user-messages-file-chip">${escapeHtml(f.name)} · ${messageFormatBytes(f.size)}<button type="button" data-user-message-remove-file="${i}" title="Remove">×</button></span>`).join("");
   wrap.classList.toggle("hidden", !state.userMessagesPendingFiles.length);
 }
 // WhatsApp-style thread rendering for user-to-user Messages: no avatars,
@@ -1160,7 +1009,7 @@ function renderUserMessagesThread() {
   $("#userMessagesGroupActions")?.classList.add("hidden");
   if (head) head.textContent = peer ? (peer.fullName || peer.employeeId || "") : "Select a user to start messaging";
   if (meta) meta.textContent = peer ? ([peer.designation, peer.department, peer.employeeId ? `ID ${peer.employeeId}` : ""].filter(Boolean).join(" · ") || peer.employeeId || "") : "Messages are saved on the office network — the other user sees them when they open ZBOM.";
-  if (avatar) avatar.textContent = peer ? supportInitials(peer.fullName || "?") : "?";
+  if (avatar) avatar.textContent = peer ? messageInitials(peer.fullName || "?") : "?";
   if (!thread) return;
   const me = userMessagesMyId();
   if (!userMessagesCanChat()) {
@@ -1392,7 +1241,7 @@ function renderUserMessagesGroupPanel() {
   });
   body.innerHTML = `<label class="message-group-field">Group name<input id="userMessagesGroupName" maxlength="50" placeholder="e.g. Knitting Team" value="${escapeHtml(body.querySelector("#userMessagesGroupName")?.value || "")}"></label>`
     + `<label class="message-group-field">Add members<input id="userMessagesGroupSearch" placeholder="Search name, ID, department…" value="${escapeHtml(search)}"></label>`
-    + `<div class="message-group-members">${users.length ? users.map((u) => `<label class="message-group-member-row"><input type="checkbox" data-user-message-group-member="${escapeHtml(u.employeeId)}" ${picked.has(u.employeeId) ? "checked" : ""}><span class="message-avatar">${escapeHtml(supportInitials(u.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(u.fullName || "")}</b><small>${escapeHtml([u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "))}</small></span></label>`).join("") : `<p class="module-access-note">No users found.</p>`}</div>`
+    + `<div class="message-group-members">${users.length ? users.map((u) => `<label class="message-group-member-row"><input type="checkbox" data-user-message-group-member="${escapeHtml(u.employeeId)}" ${picked.has(u.employeeId) ? "checked" : ""}><span class="message-avatar">${escapeHtml(messageInitials(u.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(u.fullName || "")}</b><small>${escapeHtml([u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "))}</small></span></label>`).join("") : `<p class="module-access-note">No users found.</p>`}</div>`
     + `<div class="message-group-actions"><button type="button" class="primary" id="userMessagesGroupCreateBtn">Create Group</button><button type="button" class="secondary" id="userMessagesGroupCancelBtn">Cancel</button></div>`;
   const searchInput = body.querySelector("#userMessagesGroupSearch");
   searchInput?.addEventListener("input", () => {
@@ -1412,9 +1261,9 @@ function renderUserMessagesGroupManage(body) {
   const picked = new Set([...body.querySelectorAll("[data-user-message-group-member]:checked")].map((el) => el.dataset.userMessageGroupMember));
   const nonMembers = state.userMessagesUsers.filter((u) => !memberIds.has(u.employeeId) && (!search || `${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search)));
   body.innerHTML = `<div class="message-group-section"><b>Members (${memberIds.size})</b>`
-    + (group.members || []).map((m) => `<div class="message-group-member-row"><span class="message-avatar">${escapeHtml(supportInitials(m.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(m.fullName || "")}</b><small>${escapeHtml([m.designation, m.department, m.employeeId ? `ID ${m.employeeId}` : ""].filter(Boolean).join(" · "))}${m.employeeId === group.createdBy ? " · Creator" : ""}</small></span>${canManage && m.employeeId !== me ? `<button type="button" class="message-head-btn" data-user-message-group-remove="${escapeHtml(m.employeeId)}">Remove</button>` : ""}</div>`).join("")
+    + (group.members || []).map((m) => `<div class="message-group-member-row"><span class="message-avatar">${escapeHtml(messageInitials(m.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(m.fullName || "")}</b><small>${escapeHtml([m.designation, m.department, m.employeeId ? `ID ${m.employeeId}` : ""].filter(Boolean).join(" · "))}${m.employeeId === group.createdBy ? " · Creator" : ""}</small></span>${canManage && m.employeeId !== me ? `<button type="button" class="message-head-btn" data-user-message-group-remove="${escapeHtml(m.employeeId)}">Remove</button>` : ""}</div>`).join("")
     + `</div>`
-    + (canManage ? `<div class="message-group-section"><b>Add members</b><label class="message-group-field"><input id="userMessagesGroupSearch" placeholder="Search name, ID, department…" value="${escapeHtml(search)}"></label><div class="message-group-members">${nonMembers.length ? nonMembers.map((u) => `<label class="message-group-member-row"><input type="checkbox" data-user-message-group-member="${escapeHtml(u.employeeId)}" ${picked.has(u.employeeId) ? "checked" : ""}><span class="message-avatar">${escapeHtml(supportInitials(u.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(u.fullName || "")}</b><small>${escapeHtml([u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "))}</small></span></label>`).join("") : `<p class="module-access-note">Everyone is already a member.</p>`}</div><div class="message-group-actions"><button type="button" class="primary" id="userMessagesGroupAddMembersBtn">Add Selected</button><button type="button" class="secondary" id="userMessagesGroupCancelBtn">Done</button></div></div>`
+    + (canManage ? `<div class="message-group-section"><b>Add members</b><label class="message-group-field"><input id="userMessagesGroupSearch" placeholder="Search name, ID, department…" value="${escapeHtml(search)}"></label><div class="message-group-members">${nonMembers.length ? nonMembers.map((u) => `<label class="message-group-member-row"><input type="checkbox" data-user-message-group-member="${escapeHtml(u.employeeId)}" ${picked.has(u.employeeId) ? "checked" : ""}><span class="message-avatar">${escapeHtml(messageInitials(u.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(u.fullName || "")}</b><small>${escapeHtml([u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "))}</small></span></label>`).join("") : `<p class="module-access-note">Everyone is already a member.</p>`}</div><div class="message-group-actions"><button type="button" class="primary" id="userMessagesGroupAddMembersBtn">Add Selected</button><button type="button" class="secondary" id="userMessagesGroupCancelBtn">Done</button></div></div>`
       : `<div class="message-group-actions"><button type="button" class="secondary" id="userMessagesGroupCancelBtn">Done</button></div>`);
   const searchInput = body.querySelector("#userMessagesGroupSearch");
   searchInput?.addEventListener("input", () => {
@@ -1492,156 +1341,6 @@ async function leaveUserMessagesGroup() {
     showNotice("You left the group.", "success");
   } catch (error) {
     showNotice(`You could not leave the group: ${error.message}`, "warning");
-  }
-}
-
-async function sendSupportMessage() {
-  const input = $("#supportInput");
-  const category = $("#supportCategory")?.value || "Problem";
-  const text = (input?.value || "").trim();
-  const attachments = state.supportPendingFiles.slice();
-  if (!text && !attachments.length) { showNotice("Write a message or attach a file first.", "warning"); return; }
-  const btn = $("#supportSendBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
-  try {
-    const result = await window.erp.sendSupportMessage({ text, category, module: state.view || "", attachments });
-    if (!result || !result.ok) { showNotice(result?.message || "The message could not be sent.", "warning"); return; }
-    if (input) input.value = "";
-    state.supportPendingFiles = [];
-    renderSupportFileChips();
-    state.supportConversation = result.conversation || state.supportConversation;
-    renderSupportConversation();
-    showNotice(result.message || "Your message was sent to Support.", "success");
-  } catch (error) {
-    showNotice(`The message could not be sent: ${error.message}`, "warning");
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "Send"; }
-  }
-}
-
-// Main Admin panel: Support Messages inbox.
-let supportInboxLoaded = false;
-async function loadSupportInboxPanel(force = false) {
-  if (!force && supportInboxLoaded) return;
-  if (typeof window.erp?.getSupportInbox !== "function") return;
-  try {
-    const result = await window.erp.getSupportInbox({ conversationId: state.supportSelectedId || "" });
-    if (!result || !result.ok) return;
-    state.supportInbox = result;
-    supportInboxLoaded = true;
-    renderSupportInbox();
-  } catch (e) {}
-}
-
-function renderSupportInbox() {
-  const panel = $("#supportInboxPanel");
-  if (!panel || state.access.role !== "main_admin") return;
-  const data = state.supportInbox || { conversations: [], selected: null, totalUnread: 0 };
-  const count = $("#supportInboxCount");
-  if (count) count.textContent = `${data.totalUnread || 0} UNREAD`;
-  const search = ($("#supportInboxSearch")?.value || "").trim().toLowerCase();
-  const list = $("#supportInboxList");
-  if (list) {
-    const filtered = (data.conversations || []).filter((c) => {
-      if (!search) return true;
-      return `${c.userName} ${c.userId} ${c.category} ${c.module} ${c.lastMessage}`.toLowerCase().includes(search);
-    });
-    list.innerHTML = filtered.length ? filtered.map((c) => {
-      let preview = c.lastMessage || "";
-      if (c.lastMessageHasAttachments) {
-        preview = preview ? `${preview} 📎` : (c.lastMessageAttachmentCount > 1 ? `📎 ${c.lastMessageAttachmentCount} files` : "📎 File attached");
-      }
-      if (!preview) preview = "No messages yet";
-      const who = c.lastMessageFrom === "admin" ? "You: " : "";
-      return `<div class="support-inbox-row ${c.id === state.supportSelectedId ? "selected" : ""} ${c.unreadAdmin ? "unread" : ""}" data-support-open="${escapeHtml(c.id)}">`
-        + `<span class="support-avatar">${escapeHtml(supportInitials(c.userName || "?"))}</span>`
-        + `<div class="support-inbox-row-main"><div class="support-inbox-row-top"><b>${escapeHtml(c.userName || "")}</b><small>${escapeHtml(supportTimeShort(c.lastMessageAt || c.updatedAt))}</small></div>`
-        + `<div class="support-inbox-row-preview"><span>${escapeHtml(who + preview)}</span>${c.unreadAdmin ? `<span class="support-unread-count">${c.unreadAdmin}</span>` : ""}</div>`
-        + `<div class="support-inbox-row-meta"><small>${escapeHtml(c.userId || "")} · ${escapeHtml(c.category || "")}${c.module ? ` · ${escapeHtml(c.module)}` : ""}</small><span class="support-status-chip ${c.status}">${c.status.replace("_", " ")}</span></div></div></div>`;
-    }).join("")
-      : `<p class="module-access-note">No support messages yet.</p>`;
-  }
-  const detail = $("#supportInboxDetail");
-  if (detail) {
-    const sel = data.selected;
-    if (!sel) {
-      detail.innerHTML = `<div class="support-thread-empty"><div class="support-empty-icon">💬</div><b>Select a conversation</b><p>Choose a user on the left to read their messages and reply — just like WhatsApp.</p></div>`;
-    } else {
-      detail.innerHTML = `<div class="support-thread-head"><span class="support-avatar">${escapeHtml(supportInitials(sel.userName || "?"))}</span><div class="support-thread-head-main"><b>${escapeHtml(sel.userName || "")}</b><small>${escapeHtml(sel.userId || "")} · ${escapeHtml(sel.category || "")}${sel.module ? ` · ${escapeHtml(sel.module)}` : ""} · since ${formatDate(sel.createdAt)}</small></div><span class="support-status-chip ${sel.status}">${sel.status.replace("_", " ")}</span></div>`
-        + `<div class="support-inbox-messages">` + sel.messages.map((m) => {
-          const mine = m.from === "admin";
-          const avatar = mine
-            ? `<span class="support-avatar admin">ZB</span>`
-            : `<span class="support-avatar">${escapeHtml(supportInitials(m.authorName || "?"))}</span>`;
-          return `<div class="support-message-row ${mine ? "mine" : "theirs"}">${avatar}<div class="support-message ${mine ? "mine" : "theirs"}">${m.text ? `<div class="support-message-body">${escapeHtml(m.text)}</div>` : ""}${supportAttachmentsHtml(m, sel.id)}<small>${escapeHtml(mine ? "You" : (m.authorName || ""))} · ${formatDate(m.at)}</small></div></div>`;
-        }).join("") + `</div>`
-        + `<div class="support-suggestion" id="supportSuggestionBox"><p class="module-access-note">Loading a suggested reply…</p></div>`
-        + `<div class="support-reply-composer"><div class="support-reply-chips hidden" id="supportReplyFileChips"></div><div class="support-reply-row"><button type="button" class="support-attach-btn" id="supportReplyAttachBtn" title="Attach a file or image">📎</button><input type="file" id="supportReplyFileInput" class="hidden" multiple><textarea id="supportReplyInput" placeholder="Write your reply…" rows="2"></textarea><button class="primary" id="supportReplyBtn">Send</button></div>`
-        + `<div class="support-reply-actions"><label>Status <select id="supportStatusSelect">${["new", "pending", "in_progress", "resolved"].map((s) => `<option value="${s}" ${sel.status === s ? "selected" : ""}>${s.replace("_", " ")}</option>`).join("")}</select></label><button class="secondary" id="supportStatusBtn">Set Status</button></div></div>`;
-      const messagesEl = detail.querySelector(".support-inbox-messages");
-      if (messagesEl) { messagesEl.scrollTop = messagesEl.scrollHeight; loadSupportAttachmentImages(detail); }
-      renderSupportReplyFileChips();
-      $("#supportReplyFileInput")?.addEventListener("change", (event) => supportFilesFromInput(event.target, "supportReplyPendingFiles", renderSupportReplyFileChips));
-      loadSupportSuggestion(sel.id);
-    }
-  }
-}
-
-async function loadSupportSuggestion(conversationId) {
-  const box = $("#supportSuggestionBox");
-  if (!box) return;
-  try {
-    const result = await window.erp.getSupportSuggestion({ conversationId });
-    if (!result || !result.ok) { box.innerHTML = `<p class="module-access-note">No suggestion available.</p>`; return; }
-    if (!result.matched) {
-      state.supportSuggestion = "";
-      box.innerHTML = `<p class="module-access-note"><b>AI suggestion:</b> ${escapeHtml(result.reason || "No matching known issue — please reply yourself.")}</p>`;
-      return;
-    }
-    state.supportSuggestion = result.suggestion || "";
-    box.innerHTML = `<p><b>AI suggested reply</b> <small>(${escapeHtml(result.topic || "")} · confidence ${escapeHtml(result.confidence || "low")})</small></p>`
-      + `<p>${escapeHtml(result.suggestion || "")}</p>`
-      + `<p class="module-access-note">${escapeHtml(result.note || "")}</p>`
-      + `<button class="secondary" id="supportUseSuggestionBtn">Use Suggestion</button>`;
-  } catch {
-    box.innerHTML = `<p class="module-access-note">No suggestion available.</p>`;
-  }
-}
-
-async function replySupportMessage() {
-  const conversationId = state.supportSelectedId || "";
-  const text = ($("#supportReplyInput")?.value || "").trim();
-  const attachments = state.supportReplyPendingFiles.slice();
-  if (!conversationId) { showNotice("Select a conversation first.", "warning"); return; }
-  if (!text && !attachments.length) { showNotice("Write a reply or attach a file first.", "warning"); return; }
-  const btn = $("#supportReplyBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
-  try {
-    const result = await window.erp.replySupportMessage({ conversationId, text, attachments });
-    if (!result || !result.ok) { showNotice(result?.message || "The reply could not be sent.", "warning"); return; }
-    showNotice(result.message || "Your reply was sent.", "success");
-    state.supportReplyPendingFiles = [];
-    supportInboxLoaded = false;
-    await loadSupportInboxPanel(true);
-  } catch (error) {
-    showNotice(`The reply could not be sent: ${error.message}`, "warning");
-  } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "Send Reply"; }
-  }
-}
-
-async function setSupportStatus() {
-  const conversationId = state.supportSelectedId || "";
-  const status = $("#supportStatusSelect")?.value || "";
-  if (!conversationId) { showNotice("Select a conversation first.", "warning"); return; }
-  try {
-    const result = await window.erp.setSupportStatus({ conversationId, status });
-    if (!result || !result.ok) { showNotice(result?.message || "The status could not be changed.", "warning"); return; }
-    showNotice("Status updated.", "success");
-    supportInboxLoaded = false;
-    await loadSupportInboxPanel(true);
-  } catch (error) {
-    showNotice(`The status could not be changed: ${error.message}`, "warning");
   }
 }
 
@@ -6195,7 +5894,6 @@ function renderAccess() {
   if (isMainAdmin) loadModuleGrantsPanel();
   if (isMainAdmin) loadUserActivityPanel();
   if (isMainAdmin) loadValidityPanel();
-  if (isMainAdmin) loadSupportInboxPanel();
   renderSubAdmins();
   renderDepartmentFiles();
   if (isFullAdmin) renderPasswordAccounts();
@@ -6770,9 +6468,6 @@ async function refreshAccess() {
   // Same for account validity: the sidebar line and the file-operation
   // gate follow the signed-in account.
   refreshValidityStatus().catch(() => {});
-  // Same for support replies: the badge must follow the signed-in
-  // account at once, not wait for the 60-second poll.
-  refreshSupportBadge().catch(() => {});
   refreshUserMessagesBadge().catch(() => {});
 }
 
@@ -6971,7 +6666,6 @@ async function initialize() {
   // recovery notice) + office-network check at startup.
   refreshValidityStatus(true).catch(() => {});
   refreshNetworkStatus(true).catch(() => {});
-  refreshSupportBadge().catch(() => {});
   refreshUserMessagesBadge().catch(() => {});
   // Remember Me: if this computer has a saved login, restore the session
   // without asking for the password again. The main process re-validates
@@ -6996,10 +6690,8 @@ async function initialize() {
       updateData(false, true).catch(() => {});
       checkSoftwareUpdate(true).catch(() => {});
     }
-    // Re-validate the office network and look for new support replies
-    // even when automatic updates are off.
+    // Re-validate the office network even when automatic updates are off.
     refreshNetworkStatus().catch(() => {});
-    refreshSupportBadge().catch(() => {});
     refreshUserMessagesBadge().catch(() => {});
   }, 60 * 1000);
 }
@@ -8008,8 +7700,6 @@ $("#networkRetryBtn")?.addEventListener("click", async () => {
   }
 });
 $("#networkCloseBtn")?.addEventListener("click", hideNetworkOverlay);
-// Support chat: floating button, send, and the Admin inbox.
-$("#supportFab")?.addEventListener("click", toggleSupportPanel);
 // User-to-User Messages: send, Enter to send, auto-growing box, emoji
 // picker, file attachments, search, and user selection.
 $("#userMessagesSendBtn")?.addEventListener("click", sendUserMessage);
@@ -8023,7 +7713,7 @@ $("#userMessagesEmojiPanel")?.addEventListener("click", (event) => {
   if (btn) insertUserMessageEmoji(btn.dataset.userMessageEmoji || "");
 });
 $("#userMessagesAttachBtn")?.addEventListener("click", () => $("#userMessagesFileInput")?.click());
-$("#userMessagesFileInput")?.addEventListener("change", (event) => supportFilesFromInput(event.target, "userMessagesPendingFiles", renderUserMessagesFileChips));
+$("#userMessagesFileInput")?.addEventListener("change", (event) => messageFilesFromInput(event.target, "userMessagesPendingFiles", renderUserMessagesFileChips));
 $("#userMessagesFileChips")?.addEventListener("click", (event) => {
   const btn = event.target.closest("[data-user-message-remove-file]");
   if (!btn) return;
@@ -8080,50 +7770,6 @@ document.addEventListener("keydown", (event) => {
   else if (key === "Backspace") { calcInput("⌫"); event.preventDefault(); }
   else if (key === "Escape") { closeCalculator(); }
   else if (key.toLowerCase() === "c") { calcInput("C"); }
-});
-$("#supportCloseBtn")?.addEventListener("click", toggleSupportPanel);
-$("#supportSendBtn")?.addEventListener("click", sendSupportMessage);
-$("#supportAttachBtn")?.addEventListener("click", () => $("#supportFileInput")?.click());
-$("#supportFileInput")?.addEventListener("change", (event) => supportFilesFromInput(event.target, "supportPendingFiles", renderSupportFileChips));
-$("#supportFileChips")?.addEventListener("click", (event) => {
-  const btn = event.target.closest("[data-support-remove-file]");
-  if (!btn) return;
-  state.supportPendingFiles.splice(Number(btn.dataset.supportRemoveFile), 1);
-  renderSupportFileChips();
-});
-$("#supportMessages")?.addEventListener("click", (event) => {
-  const openBtn = event.target.closest("[data-support-open-file]");
-  if (openBtn) openSupportAttachment(openBtn.dataset.supportOpenFile);
-});
-$("#supportInput")?.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendSupportMessage(); }
-});
-$("#supportInboxSearch")?.addEventListener("input", debounce(() => renderSupportInbox(), 200));
-$("#supportInboxRefresh")?.addEventListener("click", () => { state.supportInboxLoaded = false; loadSupportInboxPanel(true); });
-$("#supportInboxList")?.addEventListener("click", (event) => {
-  const row = event.target.closest("[data-support-open]");
-  if (!row) return;
-  state.supportSelectedId = row.dataset.supportOpen;
-  supportInboxLoaded = false;
-  loadSupportInboxPanel(true);
-});
-$("#supportInboxDetail")?.addEventListener("click", (event) => {
-  const openBtn = event.target.closest("[data-support-open-file]");
-  if (openBtn) { openSupportAttachment(openBtn.dataset.supportOpenFile); return; }
-  if (event.target.closest("#supportReplyAttachBtn")) { $("#supportReplyFileInput")?.click(); return; }
-  const removeReply = event.target.closest("[data-support-remove-reply-file]");
-  if (removeReply) {
-    state.supportReplyPendingFiles.splice(Number(removeReply.dataset.supportRemoveReplyFile), 1);
-    renderSupportReplyFileChips();
-    return;
-  }
-  if (event.target.closest("#supportUseSuggestionBtn")) {
-    const input = $("#supportReplyInput");
-    if (input && state.supportSuggestion) { input.value = state.supportSuggestion; input.focus(); }
-    return;
-  }
-  if (event.target.closest("#supportReplyBtn")) replySupportMessage();
-  else if (event.target.closest("#supportStatusBtn")) setSupportStatus();
 });
 // User reviews: floating button, star choice, submit, Admin moderation.
 $("#reviewFab")?.addEventListener("click", toggleReviewPanel);

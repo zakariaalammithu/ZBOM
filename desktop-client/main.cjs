@@ -576,192 +576,26 @@ async function renewAccountValidity(config, registry, account, spec, by) {
 }
 
 // ---------------------------------------------------------------------------
-// Support Chat (users <-> Main Admin)
+// Message attachments (shared limits for user-to-user Messages)
 // ---------------------------------------------------------------------------
-// Conversations live on the office network (support-messages.json) with
-// a local cache fallback. A user only ever sees their own conversation;
-// the Main Admin sees every conversation in the Support Messages inbox.
-// Messages store the user id + name, date/time, category and module.
-const SUPPORT_FILE = "support-messages.json";
-const SUPPORT_STATUSES = ["new", "pending", "in_progress", "resolved"];
-const SUPPORT_CATEGORIES = ["Problem", "Bug Report", "Suggestion", "New Feature"];
-
-function emptySupportStore() { return { version: 1, conversations: [] }; }
-async function loadSupportMessages(config) {
-  const raw = await loadSharedJson(config, SUPPORT_FILE, emptySupportStore());
-  if (raw && Array.isArray(raw.conversations)) return raw;
-  return emptySupportStore();
-}
-async function saveSupportMessages(config, store) {
-  store.version = 1;
-  return saveSharedJson(config, SUPPORT_FILE, store);
-}
-
-// Support attachments (files / images sent with a message): the files
-// live under ZBOM-Admin/support-attachments/<conversation>/ on the
-// office network, with a local-cache copy on this computer when the
-// network is down. Only the file metadata (name, size, type) is stored
-// in support-messages.json — never the file content itself.
-const SUPPORT_ATTACHMENTS_FOLDER = "support-attachments";
-const SUPPORT_ATTACHMENT_MAX_FILES = 5;
-const SUPPORT_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB per file
-function supportAttachmentStoredName(attachmentId, originalName) {
+// Up to 5 files per message, 10 MB per file. The stored name is
+// "<attachmentId>-<safe original name>"; only the file metadata (name,
+// size, type) is stored in the message JSON — never the file content.
+const MESSAGE_ATTACHMENT_MAX_FILES = 5;
+const MESSAGE_ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB per file
+function messageAttachmentStoredName(attachmentId, originalName) {
   const safe = String(originalName || "file").replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "").slice(0, 120) || "file";
   return `${attachmentId}-${safe}`;
 }
-function supportAttachmentPaths(config, conversationId, storedName) {
-  const safeConv = String(conversationId || "").replace(/[^A-Za-z0-9-]+/g, "_");
-  const shared = sharePathUsable(config?.sharePath)
-    ? path.join(config.sharePath, "ZBOM-Admin", SUPPORT_ATTACHMENTS_FOLDER, safeConv, storedName) : null;
-  const local = path.join(app.getPath("userData"), `${SUPPORT_ATTACHMENTS_FOLDER}-cache`, safeConv, storedName);
-  return { shared, local };
-}
-function validateSupportAttachmentList(list) {
+function validateMessageAttachmentList(list) {
   if (!Array.isArray(list) || !list.length) return [];
-  if (list.length > SUPPORT_ATTACHMENT_MAX_FILES) throw new Error("Attach up to 5 files per message.");
+  if (list.length > MESSAGE_ATTACHMENT_MAX_FILES) throw new Error("Attach up to 5 files per message.");
   return list.map((file) => {
     if (!file || typeof file.name !== "string" || !file.name.trim() || !file.data) {
       throw new Error("An attachment is incomplete.");
     }
     return { name: file.name.slice(0, 200), size: Number(file.size) || 0, mime: String(file.mime || ""), data: String(file.data) };
   });
-}
-async function saveSupportAttachment(config, conversationId, file) {
-  const buffer = Buffer.from(String(file.data || ""), "base64");
-  if (!buffer.length) throw new Error(`"${file.name}" is empty.`);
-  if (buffer.length > SUPPORT_ATTACHMENT_MAX_BYTES) throw new Error(`"${file.name}" is larger than 10 MB.`);
-  const id = `att-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
-  const storedName = supportAttachmentStoredName(id, file.name);
-  const { shared, local } = supportAttachmentPaths(config, conversationId, storedName);
-  let stored = "local";
-  if (shared) {
-    try {
-      await fsp.mkdir(path.dirname(shared), { recursive: true });
-      await fsp.writeFile(shared, buffer);
-      stored = "share";
-    } catch {}
-  }
-  if (stored !== "share") {
-    await fsp.mkdir(path.dirname(local), { recursive: true });
-    await fsp.writeFile(local, buffer);
-  }
-  return { id, name: file.name, size: buffer.length, mime: file.mime || "", stored, file: storedName };
-}
-async function readSupportAttachmentFile(config, conversationId, attachment) {
-  const { shared, local } = supportAttachmentPaths(config, conversationId, attachment.file);
-  for (const candidate of [shared, local]) {
-    if (!candidate) continue;
-    try {
-      const data = await fsp.readFile(candidate);
-      return { data, mime: attachment.mime || "", name: attachment.name || "", path: candidate };
-    } catch {}
-  }
-  return null;
-}
-function supportAttachmentAllowed(access, identity, conversation) {
-  if (!conversation) return false;
-  if (access && access.role === "main_admin") return true;
-  return conversation.userId === identity.userId;
-}
-function supportCallerIdentity(access) {
-  // Signed-in users are identified by their account; guests by this
-  // computer (the same machine id the trial uses), so a guest's
-  // conversation stays private to this computer.
-  if (access && access.role !== "guest" && (access.employeeId || access.username)) {
-    return {
-      userId: String(access.employeeId || access.username).toLowerCase(),
-      userName: String(access.fullName || access.username || ""),
-      role: access.role,
-    };
-  }
-  return { userId: `guest:${trialMachineId()}`, userName: "Guest", role: "guest" };
-}
-function findOpenConversation(store, userId) {
-  return store.conversations.find((c) => c.userId === userId && c.status !== "resolved");
-}
-
-// AI-assisted replies: a local knowledge base of verified ZBOM answers.
-// This is NOT a live language model — the desktop app is offline and has
-// no AI service — so suggestions come only from these checked answers.
-// The AI never sends anything itself and never changes accounts,
-// permissions, settings or data: it only proposes reply text for the
-// Admin to review, edit or ignore. When no entry matches, it escalates
-// to the Admin instead of guessing.
-const SUPPORT_KB = [
-  {
-    id: "signin", category: "Problem", title: "Sign-in / password",
-    keywords: ["sign in", "signin", "sign-in", "log in", "login", "password", "incorrect username", "cannot sign", "can't sign", "forgot password", "wrong password"],
-    reply: "If your sign-in is not working, please check that you are using your Employee ID and the password the Admin set for you. If you forgot your password, please contact the Main Admin (Zakaria Alam Mithu) — only the Admin can reset a password. Please never share your password with anyone.",
-  },
-  {
-    id: "excel-blank", category: "Bug Report", title: "Excel file opens blank / repair message",
-    keywords: ["excel", "blank", "corrupt", "repair", "empty file", "cannot open", "won't open", "file is empty", "opens blank"],
-    reply: "If a downloaded Excel file opens blank or Excel shows a repair message, please update to the newest ZBOM version (the download in the latest message from the Admin) and download the file again. If it still does not open, please tell Support the exact file name and the message Excel shows.",
-  },
-  {
-    id: "download", category: "Problem", title: "Download File button / download fails",
-    keywords: ["download", "download file", "download button", "no download", "can't download", "failed download", "download failed"],
-    reply: "After a file is imported and processed, the Download File button appears above the result table. If you do not see it, please update to the newest ZBOM version and try the import again. If the download itself fails, the button stays available — please try once more and tell Support the exact message you see.",
-  },
-  {
-    id: "trial", category: "Problem", title: "Free trial ended",
-    keywords: ["trial", "free trial", "7 day", "7-day", "trial expired", "trial ended"],
-    reply: "The 7-day free trial starts on the first launch on a computer and is for users without an account. When it ends, please create a free account from the trial message — signing in restores full access. If you already have an account, please sign in instead.",
-  },
-  {
-    id: "network", category: "Problem", title: "Office network not available",
-    keywords: ["network", "lan", "office network", "offline", "connection", "not available", "cannot connect", "no network", "network connection"],
-    reply: "ZBOM needs the office network for shared files and accounts. Please check that this computer is connected to the office network and try again. If the problem continues, please contact Zakaria Alam Mithu from Support.",
-  },
-  {
-    id: "validity", category: "Problem", title: "Account validity expired",
-    keywords: ["account expired", "validity", "expired account", "renew", "renewal", "recovery", "account validity", "validity expired"],
-    reply: "When an account's validity ends, you can still sign in, but file work stays blocked until the Admin renews the account. Please use the Request Account Recovery button on the expiry message — the Admin will renew your account and your access will return on your next sign-in.",
-  },
-  {
-    id: "upload", category: "Problem", title: "Upload / import does nothing",
-    keywords: ["upload", "import", "nothing happens", "not working", "won't upload", "stuck", "does nothing"],
-    reply: "If an upload seems to do nothing, please check that the file is an Excel (.xlsx) file in the expected format and try again. If it still does not respond, please tell Support the file name and which module you were using (for example ZKNG, LSMW BOM or Routing).",
-  },
-  {
-    id: "production", category: "Problem", title: "Production Calculation result looks wrong",
-    keywords: ["production", "calculation", "wrong number", "wrong result", "formula", "production calculation"],
-    reply: "Production is calculated from the machine settings you enter (Count, Stitch Length, Dia, Gauge, Feeders, RPM). Please double-check those values against the machine — a wrong Dia or Gauge changes the result. If the numbers still look wrong, please tell Support the fabric, the machine values, and the result you expected.",
-  },
-  {
-    id: "upload-modules", category: "Problem", title: "ZKNG / LSMW / Routing / Characteristics ready file",
-    keywords: ["routing", "lsmw", "zkng", "characteristics", "ready file", "bom", "skipped"],
-    reply: "For ZKNG, LSMW BOM, Routing or Characteristics, please upload the Material Code workbook and wait for the Ready file. If a row is skipped, the list on screen shows which rows need attention. If every row is skipped, please tell Support which file you uploaded.",
-  },
-  {
-    id: "feature", category: "Suggestion", title: "New feature request",
-    keywords: ["feature", "suggestion", "new feature", "request", "idea", "improve", "add"],
-    reply: "Thank you for the suggestion. The Admin will review new feature requests and decide whether to add them. If you can, please describe what the feature should do and which module it belongs to.",
-  },
-];
-function supportSuggestionFor(text, category) {
-  const lower = String(text || "").toLowerCase();
-  let best = null;
-  let bestScore = 0;
-  for (const entry of SUPPORT_KB) {
-    let hits = 0;
-    for (const keyword of entry.keywords) {
-      if (keyword && lower.includes(keyword.toLowerCase())) hits += 1;
-    }
-    if (hits === 0) continue;
-    let score = hits;
-    if (category && entry.category && entry.category === category) score += 1;
-    if (score > bestScore) { bestScore = score; best = { entry, hits }; }
-  }
-  if (!best) return { matched: false, escalate: true, suggestion: null, reason: "No matching known issue — please reply yourself." };
-  return {
-    matched: true,
-    escalate: false,
-    suggestion: best.entry.reply,
-    topic: best.entry.title,
-    confidence: best.hits >= 2 ? "high" : "low",
-    note: "Suggestion only — review it before sending. It never changes accounts, permissions or settings.",
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -3701,253 +3535,15 @@ app.whenReady().then(async () => {
     });
     return { ok: true, newValidUntil: renewed.newValidUntil, message: `${account.fullName || request.employeeId}'s account is valid until ${formatDDMMYYYY(renewed.newValidUntil)}.` };
   });
-  // Support Chat: the user's own conversation, and the Admin inbox.
-  ipcMain.handle("erp:send-support-message", async (event, payload) => {
-    const access = await accessForEvent(event);
-    const identity = supportCallerIdentity(access);
-    const text = String(payload?.text || "").trim();
-    let attachmentsIn = [];
-    try {
-      attachmentsIn = validateSupportAttachmentList(payload?.attachments || []);
-    } catch (error) {
-      return { ok: false, message: error.message || String(error) };
-    }
-    if (!text && !attachmentsIn.length) return { ok: false, message: "Write a message or attach a file first." };
-    if (text.length > 2000) return { ok: false, message: "Please keep the message under 2000 characters." };
-    const category = SUPPORT_CATEGORIES.includes(payload?.category) ? payload.category : "Problem";
-    const module = String(payload?.module || "").trim();
-    const config = await getConfig();
-    const store = await loadSupportMessages(config);
-    let conversation = findOpenConversation(store, identity.userId);
-    if (!conversation) {
-      conversation = {
-        id: `sup-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
-        userId: identity.userId,
-        userName: identity.userName,
-        userRole: identity.role,
-        status: "new",
-        category,
-        module,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-        unreadAdmin: 0,
-        unreadUser: 0,
-        messages: [],
-      };
-      store.conversations.unshift(conversation);
-    }
-    const attachments = [];
-    for (const file of attachmentsIn) {
-      try {
-        attachments.push(await saveSupportAttachment(config, conversation.id, file));
-      } catch (error) {
-        return { ok: false, message: error.message || String(error) };
-      }
-    }
-    conversation.messages.push({
-      id: `msg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
-      from: "user",
-      authorId: identity.userId,
-      authorName: identity.userName,
-      text,
-      category,
-      module,
-      at: new Date().toISOString(),
-      readByAdmin: false,
-      attachments,
-    });
-    conversation.category = category;
-    if (module) conversation.module = module;
-    conversation.updatedAt = new Date().toISOString();
-    conversation.unreadAdmin = (conversation.unreadAdmin || 0) + 1;
-    if (conversation.status === "resolved") conversation.status = "pending";
-    await saveSupportMessages(config, store);
-    return { ok: true, conversation, message: "Your message was sent to Support." };
-  });
-  ipcMain.handle("erp:get-support-conversation", async (event, payload) => {
-    const access = await accessForEvent(event);
-    const identity = supportCallerIdentity(access);
-    const config = await getConfig();
-    const store = await loadSupportMessages(config);
-    const conversation = store.conversations.find((c) => c.userId === identity.userId)
-      || store.conversations.filter((c) => c.userId === identity.userId).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0]
-      || null;
-    if (!conversation) return { ok: true, conversation: null, unreadUser: 0 };
-    // Opening the chat marks the Admin's replies as read for this user.
-    // A plain status check (the unread badge poll) must NOT do that, or
-    // the badge would clear itself before the user ever opens the chat.
-    if (!payload?.markRead) return { ok: true, conversation, unreadUser: conversation.unreadUser || 0 };
-    let changed = false;
-    for (const m of conversation.messages) {
-      if (m.from === "admin" && !m.readByUser) { m.readByUser = true; changed = true; }
-    }
-    if (changed) {
-      conversation.unreadUser = 0;
-      await saveSupportMessages(config, store);
-    }
-    return { ok: true, conversation, unreadUser: conversation.unreadUser || 0 };
-  });
-  ipcMain.handle("erp:get-support-inbox", async (event, payload) => {
-    const access = await accessForEvent(event);
-    if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can read support messages." };
-    const config = await getConfig();
-    const store = await loadSupportMessages(config);
-    const selectedId = String(payload?.conversationId || "");
-    const conversations = [...store.conversations].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-    let selected = selectedId ? conversations.find((c) => c.id === selectedId) || null : null;
-    if (selected) {
-      // Opening a conversation marks the user's messages as read for the Admin.
-      let changed = false;
-      for (const m of selected.messages) {
-        if (m.from === "user" && !m.readByAdmin) { m.readByAdmin = true; changed = true; }
-      }
-      if (changed) {
-        selected.unreadAdmin = 0;
-        await saveSupportMessages(config, store);
-      }
-    }
-    return {
-      ok: true,
-      conversations: conversations.map((c) => {
-        const last = c.messages.length ? c.messages[c.messages.length - 1] : null;
-        return {
-          id: c.id, userId: c.userId, userName: c.userName, userRole: c.userRole,
-          status: c.status, category: c.category, module: c.module,
-          createdAt: c.createdAt, updatedAt: c.updatedAt,
-          unreadAdmin: c.unreadAdmin || 0, messageCount: c.messages.length,
-          lastMessage: last ? (last.text || "") : "",
-          lastMessageFrom: last ? last.from : "",
-          lastMessageAt: last ? last.at : c.updatedAt,
-          lastMessageHasAttachments: Boolean(last && Array.isArray(last.attachments) && last.attachments.length),
-          lastMessageAttachmentCount: last && Array.isArray(last.attachments) ? last.attachments.length : 0,
-        };
-      }),
-      selected,
-      totalUnread: conversations.reduce((sum, c) => sum + (c.unreadAdmin || 0), 0),
-    };
-  });
-  ipcMain.handle("erp:reply-support-message", async (event, payload) => {
-    const access = await accessForEvent(event);
-    if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can reply to support messages." };
-    const conversationId = String(payload?.conversationId || "");
-    const text = String(payload?.text || "").trim();
-    let attachmentsIn = [];
-    try {
-      attachmentsIn = validateSupportAttachmentList(payload?.attachments || []);
-    } catch (error) {
-      return { ok: false, message: error.message || String(error) };
-    }
-    if (!text && !attachmentsIn.length) return { ok: false, message: "Write a reply or attach a file first." };
-    if (text.length > 2000) return { ok: false, message: "Please keep the reply under 2000 characters." };
-    const config = await getConfig();
-    const store = await loadSupportMessages(config);
-    const conversation = store.conversations.find((c) => c.id === conversationId);
-    if (!conversation) return { ok: false, message: "No support conversation was found." };
-    const attachments = [];
-    for (const file of attachmentsIn) {
-      try {
-        attachments.push(await saveSupportAttachment(config, conversation.id, file));
-      } catch (error) {
-        return { ok: false, message: error.message || String(error) };
-      }
-    }
-    conversation.messages.push({
-      id: `msg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
-      from: "admin",
-      authorId: String(access.employeeId || access.username || "31001625").toLowerCase(),
-      authorName: access.fullName || "Admin",
-      text,
-      category: conversation.category,
-      module: conversation.module,
-      at: new Date().toISOString(),
-      readByUser: false,
-      attachments,
-    });
-    conversation.updatedAt = new Date().toISOString();
-    conversation.unreadUser = (conversation.unreadUser || 0) + 1;
-    if (conversation.status === "new" || conversation.status === "resolved") conversation.status = "in_progress";
-    await saveSupportMessages(config, store);
-    return { ok: true, conversation, message: "Your reply was sent." };
-  });
-  ipcMain.handle("erp:set-support-status", async (event, payload) => {
-    const access = await accessForEvent(event);
-    if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can change a support status." };
-    const conversationId = String(payload?.conversationId || "");
-    const status = String(payload?.status || "");
-    if (!SUPPORT_STATUSES.includes(status)) return { ok: false, message: "Choose a valid status." };
-    const config = await getConfig();
-    const store = await loadSupportMessages(config);
-    const conversation = store.conversations.find((c) => c.id === conversationId);
-    if (!conversation) return { ok: false, message: "No support conversation was found." };
-    conversation.status = status;
-    conversation.updatedAt = new Date().toISOString();
-    await saveSupportMessages(config, store);
-    return { ok: true, conversation };
-  });
-  // Support attachments: read one (image preview) or open it with the
-  // system's default app. A user can only open attachments from their
-  // own conversation; the Main Admin can open any conversation's files.
-  ipcMain.handle("erp:get-support-attachment", async (event, payload) => {
-    const access = await accessForEvent(event);
-    const identity = supportCallerIdentity(access);
-    const config = await getConfig();
-    const store = await loadSupportMessages(config);
-    const conversation = store.conversations.find((c) => c.id === String(payload?.conversationId || ""));
-    if (!conversation || !supportAttachmentAllowed(access, identity, conversation)) {
-      return { ok: false, message: "This attachment is not available." };
-    }
-    const attachment = (conversation.messages || [])
-      .flatMap((m) => m.attachments || [])
-      .find((a) => a.id === String(payload?.attachmentId || ""));
-    if (!attachment) return { ok: false, message: "This attachment is not available." };
-    const file = await readSupportAttachmentFile(config, conversation.id, attachment);
-    if (!file) return { ok: false, message: "The attachment file could not be found." };
-    return {
-      ok: true, name: file.name, mime: file.mime, size: file.data.length,
-      dataUrl: `data:${file.mime || "application/octet-stream"};base64,${file.data.toString("base64")}`,
-    };
-  });
-  ipcMain.handle("erp:open-support-attachment", async (event, payload) => {
-    const access = await accessForEvent(event);
-    const identity = supportCallerIdentity(access);
-    const config = await getConfig();
-    const store = await loadSupportMessages(config);
-    const conversation = store.conversations.find((c) => c.id === String(payload?.conversationId || ""));
-    if (!conversation || !supportAttachmentAllowed(access, identity, conversation)) {
-      return { ok: false, message: "This attachment is not available." };
-    }
-    const attachment = (conversation.messages || [])
-      .flatMap((m) => m.attachments || [])
-      .find((a) => a.id === String(payload?.attachmentId || ""));
-    if (!attachment) return { ok: false, message: "This attachment is not available." };
-    const file = await readSupportAttachmentFile(config, conversation.id, attachment);
-    if (!file) return { ok: false, message: "The attachment file could not be found." };
-    const opened = await shell.openPath(file.path);
-    if (opened) return { ok: false, message: opened };
-    return { ok: true };
-  });
-  ipcMain.handle("erp:get-support-suggestion", async (event, payload) => {
-    const access = await accessForEvent(event);
-    if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can use suggested replies." };
-    const conversationId = String(payload?.conversationId || "");
-    const config = await getConfig();
-    const store = await loadSupportMessages(config);
-    const conversation = store.conversations.find((c) => c.id === conversationId);
-    if (!conversation) return { ok: false, message: "No support conversation was found." };
-    const lastUserMessage = [...conversation.messages].reverse().find((m) => m.from === "user");
-    if (!lastUserMessage) return { ok: true, matched: false, escalate: true, suggestion: null, reason: "The user has not written anything yet." };
-    return { ok: true, ...supportSuggestionFor(lastUserMessage.text, lastUserMessage.category || conversation.category) };
-  });
-
   // ---------------------------------------------------------------------------
   // User-to-User Messages (any signed-in user <-> any other user, text only)
   // ---------------------------------------------------------------------------
   // Conversations live on the office network (user-messages.json) with a
-  // local cache fallback, exactly like support-messages.json. One
+  // local cache fallback. One
   // conversation per pair of users, keyed by the two employeeIds sorted
   // alphabetically and joined with "|". Messages carry readBy (employeeIds
   // that have read them), so unread counts work on every computer.
-  // Messaging is a communication channel like Support: it has NO trial,
+  // Messaging is a communication channel: it has NO trial,
   // validity or module-access gates — an expired user must still be able
   // to reach people. Only a signed-in, non-guest user (employeeId) can
   // use it; the Main Admin is a normal participant.
@@ -4017,9 +3613,9 @@ app.whenReady().then(async () => {
     const fresh = await loadUserMessages(config);
     return saveUserMessages(config, mergeUserMessageStores(fresh, store));
   }
-  // User-message attachments: files / images sent with a message, mirroring
-  // Support attachments exactly (same 5 files per message, same 10 MB per
-  // file). Files live under ZBOM-Admin/user-message-attachments/<key>/ on
+  // User-message attachments: files / images sent with a message (up to
+  // 5 files per message, 10 MB per file). Files live under
+  // ZBOM-Admin/user-message-attachments/<key>/ on
   // the office network, with a local-cache copy when the network is down.
   // Only metadata (name, size, type) is stored in user-messages.json.
   const USER_MESSAGE_ATTACHMENTS_FOLDER = "user-message-attachments";
@@ -4048,9 +3644,9 @@ app.whenReady().then(async () => {
   async function saveUserMessageAttachment(config, conversationKey, file) {
     const buffer = Buffer.from(String(file.data || ""), "base64");
     if (!buffer.length) throw new Error(`"${file.name}" is empty.`);
-    if (buffer.length > SUPPORT_ATTACHMENT_MAX_BYTES) throw new Error(`"${file.name}" is larger than 10 MB.`);
+    if (buffer.length > MESSAGE_ATTACHMENT_MAX_BYTES) throw new Error(`"${file.name}" is larger than 10 MB.`);
     const id = `att-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
-    const storedName = supportAttachmentStoredName(id, file.name);
+    const storedName = messageAttachmentStoredName(id, file.name);
     const { shared, local } = userMessageAttachmentPaths(config, conversationKey, storedName);
     let stored = "local";
     if (shared) {
@@ -4236,7 +3832,7 @@ app.whenReady().then(async () => {
     const text = String(payload?.text || "").trim();
     let attachmentsIn = [];
     try {
-      attachmentsIn = validateSupportAttachmentList(payload?.attachments || []);
+      attachmentsIn = validateMessageAttachmentList(payload?.attachments || []);
     } catch (error) {
       return { ok: false, message: error.message || String(error) };
     }
@@ -4382,7 +3978,7 @@ app.whenReady().then(async () => {
     const text = String(payload?.text || "").trim();
     let attachmentsIn = [];
     try {
-      attachmentsIn = validateSupportAttachmentList(payload?.attachments || []);
+      attachmentsIn = validateMessageAttachmentList(payload?.attachments || []);
     } catch (error) {
       return { ok: false, message: error.message || String(error) };
     }

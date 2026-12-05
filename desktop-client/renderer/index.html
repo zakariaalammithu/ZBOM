@@ -54,7 +54,6 @@
           <button class="submodule-nav" data-view="administration" data-admin-section="userActivityPanel"><i>└</i> User Activity Summary</button>
           <button class="submodule-nav" data-view="administration" data-admin-section="trialManagementPanel"><i>└</i> Free Trial Management</button>
           <button class="submodule-nav" data-view="administration" data-admin-section="validityManagementPanel"><i>└</i> Account Validity</button>
-          <button class="submodule-nav" data-view="administration" data-admin-section="supportInboxPanel"><i>└</i> Support Messages</button>
         </div>
         <button data-view="userMessages" id="userMessagesNav" class="hidden"><i>✉</i> Messages <span class="message-unread-count hidden" id="userMessagesNavBadge"></span></button>
         <button data-view="settings"><i>⚙</i> Settings</button>
@@ -673,17 +672,6 @@
               <div class="admin-user-table-wrap"><table class="department-file-table"><thead><tr><th>Date &amp; Time</th><th>Changed By</th><th>User</th><th>Action</th><th>Previous Expiry</th><th>New Expiry</th></tr></thead><tbody id="validityAuditTable"></tbody></table></div>
             </div>
           </div>
-          <div class="panel main-admin-only" id="supportInboxPanel">
-            <div class="panel-title"><div><h3>Support Messages</h3><p>Every user's support conversation. Open one to read it, reply, or change its status. Suggested replies come from verified ZBOM answers — review them before sending.</p></div><span class="role-chip" id="supportInboxCount">0 UNREAD</span></div>
-            <div class="user-activity-filters">
-              <input id="supportInboxSearch" placeholder="Search user, category or message…">
-              <button class="secondary" id="supportInboxRefresh">Refresh</button>
-            </div>
-            <div class="support-inbox-grid">
-              <div class="support-inbox-list" id="supportInboxList"></div>
-              <div class="support-inbox-detail" id="supportInboxDetail"><p class="module-access-note">Select a conversation to read it and reply.</p></div>
-            </div>
-          </div>
         </div>
       </section>
 
@@ -718,7 +706,6 @@
       <footer>ZBOM · Offline ERP Workspace</footer>
     </main>
   </div>
-  <button type="button" class="support-fab" id="supportFab" title="Support — ask a question or report a problem">💬 Support <span class="support-badge hidden" id="supportBadge"></span></button>
   <button type="button" class="review-fab" id="reviewFab" title="Review ZBOM — share your experience">★ Review</button>
   <div class="calculator-panel hidden" id="calculatorPanel">
     <div class="calculator-head"><b>Calculator</b><button type="button" class="calculator-close" id="calculatorCloseBtn" title="Close (Esc)">✕</button></div>
@@ -745,17 +732,8 @@
       <button type="button" data-calc-key="=" class="calc-eq">=</button>
     </div>
   </div>
-  <div class="support-panel hidden" id="supportPanel">
-    <div class="support-panel-head"><span class="support-avatar admin">ZB</span><div class="support-panel-head-main"><b>ZBOM Support</b><small>Chat with the Main Admin</small></div><span class="support-status-pill" id="supportStatus">No conversation yet</span><button type="button" class="support-close" id="supportCloseBtn" title="Close">×</button></div>
-    <div class="support-messages" id="supportMessages"></div>
-    <div class="support-composer">
-      <div class="support-composer-top"><label>Category <select id="supportCategory"><option>Problem</option><option>Bug Report</option><option>Suggestion</option><option>New Feature</option></select></label><span class="support-composer-hint">Enter to send · Shift+Enter for a new line</span></div>
-      <div class="support-file-chips hidden" id="supportFileChips"></div>
-      <div class="support-composer-row"><button type="button" class="support-attach-btn" id="supportAttachBtn" title="Attach a file or image">📎</button><input type="file" id="supportFileInput" class="hidden" multiple><textarea id="supportInput" placeholder="Describe your problem, bug report, suggestion or new feature request…" rows="2"></textarea><button type="button" class="primary" id="supportSendBtn">Send</button></div>
-    </div>
-  </div>
   <div class="review-panel hidden" id="reviewPanel">
-    <div class="support-panel-head"><b>Review ZBOM</b><span>Only 4 or 5 stars — your honest experience</span><button type="button" class="support-close" id="reviewCloseBtn" title="Close">×</button></div>
+    <div class="review-panel-head"><b>Review ZBOM</b><span>Only 4 or 5 stars — your honest experience</span><button type="button" class="review-close" id="reviewCloseBtn" title="Close">×</button></div>
     <div class="review-summary" id="reviewSummary"></div>
     <div class="review-list" id="reviewList"></div>
     <div class="review-form" id="reviewForm"></div>
@@ -839,8 +817,8 @@
     <div class="admin-login-card">
       <img class="login-logo" src="assets/zb-logo.png" alt="ZBOM logo">
       <b>Office Network Connection Not Available!</b>
-      <p>Please connect to the office network and try again. If you need assistance, please contact Support.</p>
-      <p class="network-support-name">If you need further assistance, please contact Zakaria Alam Mithu from Support.</p>
+      <p>Please connect to the office network and try again. If you need assistance, please contact the Main Admin.</p>
+      <p class="network-admin-name">If you need further assistance, please contact Zakaria Alam Mithu, the Main Admin.</p>
       <div><button class="secondary" id="networkCloseBtn">Close</button><button class="primary" id="networkRetryBtn">Retry Connection</button></div>
     </div>
   </div>
