@@ -31,6 +31,7 @@ const DEPARTMENTS = [
   "Fabric Processing",
   "Fabric Finishing",
   "Fabric Quality",
+  "Marketing Department",
 ];
 
 // main_admin permission set, copied from desktop-client/main.cjs

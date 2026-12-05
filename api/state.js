@@ -24,6 +24,7 @@ const DEPARTMENTS = [
   "Fabric Processing",
   "Fabric Finishing",
   "Fabric Quality",
+  "Marketing Department",
 ];
 
 const GUEST_ACCESS = {

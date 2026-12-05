@@ -35,6 +35,7 @@ const DEFAULT_DEPARTMENTS = [
   "Fabric Processing",
   "Fabric Finishing",
   "Fabric Quality",
+  "Marketing Department",
 ];
 const MAIN_ADMIN_USERS = new Set(["zakaria-sflfu", "zakaria", "31001625"]);
 
@@ -1300,6 +1301,37 @@ async function guardSharedRulesSave(config, fileName, freshKeys, saveKeys, remov
 let cachedAccessRegistry = null;
 let cachedAccessRegistryTime = 0;
 
+// Department list migrations for the access registry. Every copy of the
+// registry — local cache, forced share read, background share refresh —
+// must pass through here, because the background refresh replaces the
+// in-memory registry with the share copy: a migration applied only to the
+// local copy would be lost as soon as the share read lands, and the new
+// department would not appear until some account save persisted it.
+// Migrations are idempotent. The migrated list is saved to the local
+// cache with the registry below, and to the network copy the next time
+// any account is saved.
+function migrateRegistryDepartments(registry) {
+  registry.departments = registry.departments?.length ? registry.departments : DEFAULT_DEPARTMENTS;
+  if (!registry.departmentSchemaVersion || registry.departmentSchemaVersion < 2) {
+    registry.departments = registry.departments.map((name) => name === "Knitting" ? "Circular Knitting" : name);
+    if (!registry.departments.includes("Flat Knitting")) registry.departments.splice(1, 0, "Flat Knitting");
+    (registry.subAdmins || []).forEach((admin) => {
+      if (admin.department === "Knitting") admin.department = "Circular Knitting";
+    });
+    registry.departmentSchemaVersion = 2;
+  }
+  if (!registry.departmentSchemaVersion || registry.departmentSchemaVersion < 3) {
+    // Marketing Department (1.0.22): a new department workspace below
+    // Fabric Quality.
+    if (!registry.departments.includes("Marketing Department")) {
+      const qualityIndex = registry.departments.indexOf("Fabric Quality");
+      if (qualityIndex >= 0) registry.departments.splice(qualityIndex + 1, 0, "Marketing Department");
+      else registry.departments.push("Marketing Department");
+    }
+    registry.departmentSchemaVersion = 3;
+  }
+}
+
 async function loadAccessRegistry(config, force = false) {
   const now = Date.now();
   if (!force && cachedAccessRegistry && (now - cachedAccessRegistryTime < 30000)) {
@@ -1337,6 +1369,7 @@ async function loadAccessRegistry(config, force = false) {
     const remote = await readShared();
     if (remote) {
       registry = remote;
+      migrateRegistryDepartments(registry);
       cachedAccessRegistry = remote;
       cachedAccessRegistryTime = Date.now();
       writeJsonAtomic(userFile("access-cache.json"), remote).catch(() => {});
@@ -1345,6 +1378,7 @@ async function loadAccessRegistry(config, force = false) {
     // Background refresh for the normal fast path.
     readShared().then((remote) => {
       if (remote) {
+        migrateRegistryDepartments(remote);
         cachedAccessRegistry = remote;
         cachedAccessRegistryTime = Date.now();
         writeJsonAtomic(userFile("access-cache.json"), remote).catch(() => {});
@@ -1352,15 +1386,7 @@ async function loadAccessRegistry(config, force = false) {
     });
   }
 
-  registry.departments = registry.departments?.length ? registry.departments : DEFAULT_DEPARTMENTS;
-  if (!registry.departmentSchemaVersion || registry.departmentSchemaVersion < 2) {
-    registry.departments = registry.departments.map((name) => name === "Knitting" ? "Circular Knitting" : name);
-    if (!registry.departments.includes("Flat Knitting")) registry.departments.splice(1, 0, "Flat Knitting");
-    (registry.subAdmins || []).forEach((admin) => {
-      if (admin.department === "Knitting") admin.department = "Circular Knitting";
-    });
-    registry.departmentSchemaVersion = 2;
-  }
+  migrateRegistryDepartments(registry);
   registry.subAdmins ||= [];
   if (!registry.roleSchemaVersion || registry.roleSchemaVersion < 2) {
     registry.subAdmins.forEach((admin) => {
