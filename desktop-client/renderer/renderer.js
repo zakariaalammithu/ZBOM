@@ -28,10 +28,14 @@ const state = {
   supportAttachmentUrls: {},
   userMessagesUsers: [],
   userMessagesConversations: [],
+  userMessagesGroups: [],
   userMessagesTotalUnread: 0,
   userMessagesOwnerId: "",
   userMessagesSelectedId: "",
   userMessagesSelectedPeer: null,
+  userMessagesSelectedGroupId: "",
+  userMessagesSelectedGroup: null,
+  userMessagesGroupPanelMode: "",
   userMessagesThread: [],
   userMessagesPendingFiles: [],
   userMessageAttachmentUrls: {},
@@ -843,25 +847,32 @@ async function loadUserMessagesView() {
     state.userMessagesOwnerId = userMessagesMyId();
     state.userMessagesSelectedId = "";
     state.userMessagesSelectedPeer = null;
+    state.userMessagesSelectedGroupId = "";
+    state.userMessagesSelectedGroup = null;
+    state.userMessagesGroupPanelMode = "";
     state.userMessagesThread = [];
     state.userMessagesConversations = [];
+    state.userMessagesGroups = [];
     state.userMessagesTotalUnread = 0;
     state.userMessagesPendingFiles = [];
     state.userMessageAttachmentUrls = {};
     renderUserMessagesFileChips();
     toggleUserMessagesEmojiPanel(false);
+    closeUserMessagesGroupPanel();
     renderUserMessagesBadge();
   }
   if (!userMessagesCanChat()) {
     state.userMessagesUsers = [];
     state.userMessagesConversations = [];
+    state.userMessagesGroups = [];
     state.userMessagesTotalUnread = 0;
     renderUserMessagesList();
     renderUserMessagesThread();
     return;
   }
   await Promise.all([loadUserMessagesDirectory(), refreshUserMessagesBadge(true)]);
-  if (state.userMessagesSelectedId) await loadUserMessagesConversation();
+  if (state.userMessagesSelectedGroupId) await loadUserMessagesGroup();
+  else if (state.userMessagesSelectedId) await loadUserMessagesConversation();
 }
 async function loadUserMessagesDirectory() {
   try {
@@ -874,6 +885,12 @@ async function loadUserMessagesDirectory() {
 function userMessagesConversationFor(peerId) {
   return (state.userMessagesConversations || []).find((c) => c.peer?.employeeId === peerId) || null;
 }
+function userMessagesGroupFor(groupId) {
+  return (state.userMessagesGroups || []).find((g) => g.id === groupId) || null;
+}
+function userMessagesFirstName(fullName) {
+  return String(fullName || "").trim().split(/\s+/)[0] || "";
+}
 function renderUserMessagesList() {
   const list = $("#userMessagesList");
   const countEl = $("#userMessagesCount");
@@ -884,35 +901,106 @@ function renderUserMessagesList() {
     return;
   }
   const search = ($("#userMessagesSearch")?.value || "").trim().toLowerCase();
-  const users = state.userMessagesUsers.filter((u) => {
-    if (!search) return true;
-    return `${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search);
-  });
-  if (!users.length) {
+  const me = userMessagesMyId();
+  // Unified list: 1:1 chats + groups, most recent message first (users
+  // with no conversation yet sort last, by name).
+  const items = [];
+  for (const u of state.userMessagesUsers) {
+    if (search && !`${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search)) continue;
+    const conv = userMessagesConversationFor(u.employeeId);
+    const last = conv?.lastMessage || "";
+    const preview = last ? `${conv.lastMessageFrom === me ? "You: " : ""}${last}` : (u.designation || u.department || u.employeeId || "");
+    items.push({
+      kind: "chat", id: u.employeeId, name: u.fullName || u.employeeId,
+      unread: conv?.unread || 0, lastMessageAt: conv?.lastMessageAt || "",
+      preview, when: conv?.lastMessageAt ? supportTimeShort(conv.lastMessageAt) : "",
+      meta: [u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "),
+    });
+  }
+  for (const g of state.userMessagesGroups || []) {
+    const memberText = (g.members || []).map((m) => `${m.fullName || ""} ${m.employeeId || ""}`).join(" ");
+    if (search && !`${g.name || ""} ${memberText}`.toLowerCase().includes(search)) continue;
+    let preview = g.lastMessage || "";
+    if (g.lastMessageFrom === "system") preview = g.lastMessage || "";
+    else if (g.lastMessageFrom === me) preview = `You: ${preview}`;
+    else if (g.lastMessageFromName) preview = `${userMessagesFirstName(g.lastMessageFromName)}: ${preview}`;
+    items.push({
+      kind: "group", id: g.id, name: g.name || "Group",
+      unread: g.unread || 0, lastMessageAt: g.lastMessageAt || "",
+      preview, when: g.lastMessageAt ? supportTimeShort(g.lastMessageAt) : "",
+      meta: `${g.memberCount || (g.members || []).length} member${(g.memberCount || (g.members || []).length) === 1 ? "" : "s"}`,
+    });
+  }
+  items.sort((a, b) => String(b.lastMessageAt || "").localeCompare(String(a.lastMessageAt || ""))
+    || String(a.name || "").localeCompare(String(b.name || ""), undefined, { sensitivity: "base" }));
+  if (!items.length) {
     list.innerHTML = `<div class="user-messages-empty" style="padding:20px"><b>No users found</b><p>${search ? "Try a different search." : "No other users yet."}</p></div>`;
     return;
   }
-  list.innerHTML = users.map((u) => {
-    const conv = userMessagesConversationFor(u.employeeId);
-    const unread = conv?.unread || 0;
-    const last = conv?.lastMessage || "";
-    const when = conv?.lastMessageAt ? supportTimeShort(conv.lastMessageAt) : "";
-    const preview = last ? `${conv.lastMessageFrom === userMessagesMyId() ? "You: " : ""}${last}` : (u.designation || u.department || u.employeeId || "");
-    return `<div class="user-messages-user-row ${u.employeeId === state.userMessagesSelectedId ? "selected" : ""}" data-user-messages-open="${escapeHtml(u.employeeId)}">`
-      + `<span class="message-avatar">${escapeHtml(supportInitials(u.fullName || "?"))}</span>`
-      + `<div class="user-messages-user-row-main"><div class="user-messages-user-row-top"><b>${escapeHtml(u.fullName || "")}</b><small>${escapeHtml(when)}</small></div>`
-      + `<small class="preview${unread ? " unread" : ""}">${escapeHtml(preview)}</small>`
-      + `<small>${escapeHtml([u.designation, u.department].filter(Boolean).join(" · ") || u.employeeId || "")}${unread ? ` <span class="message-unread-count">${unread}</span>` : ""}</small></div></div>`;
+  list.innerHTML = items.map((item) => {
+    if (item.kind === "group") {
+      const selected = item.id === state.userMessagesSelectedGroupId;
+      return `<div class="user-messages-user-row ${selected ? "selected" : ""}" data-user-messages-open-group="${escapeHtml(item.id)}">`
+        + `<span class="message-group-icon">👥</span>`
+        + `<div class="user-messages-user-row-main"><div class="user-messages-user-row-top"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.when)}</small></div>`
+        + `<small class="preview${item.unread ? " unread" : ""}">${escapeHtml(item.preview)}</small>`
+        + `<small>${escapeHtml(item.meta)}${item.unread ? ` <span class="message-unread-count">${item.unread}</span>` : ""}</small></div></div>`;
+    }
+    const selected = item.id === state.userMessagesSelectedId;
+    return `<div class="user-messages-user-row ${selected ? "selected" : ""}" data-user-messages-open="${escapeHtml(item.id)}">`
+      + `<span class="message-avatar">${escapeHtml(supportInitials(item.name))}</span>`
+      + `<div class="user-messages-user-row-main"><div class="user-messages-user-row-top"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.when)}</small></div>`
+      + `<small class="preview${item.unread ? " unread" : ""}">${escapeHtml(item.preview)}</small>`
+      + `<small>${escapeHtml(item.meta)}${item.unread ? ` <span class="message-unread-count">${item.unread}</span>` : ""}</small></div></div>`;
   }).join("");
+}
+function clearUserMessagesComposer() {
+  const input = $("#userMessagesInput");
+  if (input) { input.value = ""; userMessagesAutoGrow(); }
+  state.userMessagesPendingFiles = [];
+  renderUserMessagesFileChips();
+  toggleUserMessagesEmojiPanel(false);
 }
 async function selectUserMessagesPeer(employeeId) {
   const peer = (state.userMessagesUsers || []).find((u) => u.employeeId === employeeId);
   if (!peer) return;
   state.userMessagesSelectedId = employeeId;
   state.userMessagesSelectedPeer = peer;
+  state.userMessagesSelectedGroupId = "";
+  state.userMessagesSelectedGroup = null;
+  closeUserMessagesGroupPanel();
+  clearUserMessagesComposer();
   renderUserMessagesList();
   await loadUserMessagesConversation();
   $("#userMessagesInput")?.focus();
+}
+async function selectUserMessagesGroup(groupId) {
+  const group = userMessagesGroupFor(groupId);
+  if (!group) return;
+  state.userMessagesSelectedGroupId = groupId;
+  state.userMessagesSelectedGroup = group;
+  state.userMessagesSelectedId = "";
+  state.userMessagesSelectedPeer = null;
+  closeUserMessagesGroupPanel();
+  clearUserMessagesComposer();
+  renderUserMessagesList();
+  await loadUserMessagesGroup();
+  $("#userMessagesInput")?.focus();
+}
+async function loadUserMessagesGroup() {
+  const groupId = state.userMessagesSelectedGroupId;
+  if (!groupId) { renderUserMessagesThread(); return; }
+  try {
+    const result = await window.erp.getUserGroup({ id: groupId });
+    if (!result || !result.ok) { showNotice(result?.message || "The group could not be opened.", "warning"); return; }
+    state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
+    state.userMessagesThread = (result.group?.messages || []).slice();
+    renderUserMessagesThread();
+    // Opening the group cleared its unread count — refresh the list.
+    await refreshUserMessagesBadge(true);
+  } catch (error) {
+    showNotice(`The group could not be opened: ${error.message}`, "warning");
+  }
 }
 async function loadUserMessagesConversation() {
   const peerId = state.userMessagesSelectedId;
@@ -965,12 +1053,12 @@ function insertUserMessageEmoji(emoji) {
 function userMessageIsImage(attachment) {
   return String(attachment?.mime || "").startsWith("image/") || /\.(png|jpe?g|gif|bmp|webp)$/i.test(attachment?.name || "");
 }
-function userMessageAttachmentsHtml(message) {
+function userMessageAttachmentsHtml(message, contextKey) {
   const attachments = Array.isArray(message.attachments) ? message.attachments : [];
   if (!attachments.length) return "";
-  const peerId = String(state.userMessagesSelectedId || "").toLowerCase();
+  const context = String(contextKey || "").toLowerCase();
   return `<div class="message-attachments">` + attachments.map((a) => {
-    const key = `${peerId}|${a.id}`;
+    const key = `${context}|${a.id}`;
     if (userMessageIsImage(a)) {
       const cached = state.userMessageAttachmentUrls[key];
       if (cached) {
@@ -1051,14 +1139,27 @@ function userMessageTime(iso) {
   if (isNaN(d.getTime())) return "";
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
+// WhatsApp-style group thread: sender names above bubbles (one stable
+// colour per member), system events as centred pills, ticks: single grey
+// = sent, double grey = read by at least one other member, double blue =
+// read by every other member.
+const USER_MESSAGE_SENDER_COLORS = ["#00a884", "#027eb5", "#7c3aed", "#d97706", "#dc2626", "#db2777", "#4d7c0f", "#0891b2"];
+function userMessageSenderColor(employeeId) {
+  let h = 0;
+  const s = String(employeeId || "");
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return USER_MESSAGE_SENDER_COLORS[h % USER_MESSAGE_SENDER_COLORS.length];
+}
 function renderUserMessagesThread() {
+  if (state.userMessagesSelectedGroupId) { renderUserMessagesGroupThread(); return; }
   const head = $("#userMessagesPeerName");
   const meta = $("#userMessagesPeerMeta");
   const avatar = $("#userMessagesPeerAvatar");
   const thread = $("#userMessagesThread");
   const peer = state.userMessagesSelectedPeer;
+  $("#userMessagesGroupActions")?.classList.add("hidden");
   if (head) head.textContent = peer ? (peer.fullName || peer.employeeId || "") : "Select a user to start messaging";
-  if (meta) meta.textContent = peer ? ([peer.designation, peer.department].filter(Boolean).join(" · ") || peer.employeeId || "") : "Messages are saved on the office network — the other user sees them when they open ZBOM.";
+  if (meta) meta.textContent = peer ? ([peer.designation, peer.department, peer.employeeId ? `ID ${peer.employeeId}` : ""].filter(Boolean).join(" · ") || peer.employeeId || "") : "Messages are saved on the office network — the other user sees them when they open ZBOM.";
   if (avatar) avatar.textContent = peer ? supportInitials(peer.fullName || "?") : "?";
   if (!thread) return;
   const me = userMessagesMyId();
@@ -1088,7 +1189,74 @@ function renderUserMessagesThread() {
     const read = mine && (m.readBy || []).includes(peerId);
     const ticks = mine ? `<span class="message-ticks${read ? " read" : ""}">${read ? "✓✓" : "✓"}</span>` : "";
     const body = m.text ? `<div class="message-bubble-body">${escapeHtml(m.text)}</div>` : "";
-    html += `<div class="message-row ${mine ? "mine" : "theirs"}"><div class="message-bubble ${mine ? "mine" : "theirs"}">${body}${userMessageAttachmentsHtml(m)}<span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}${ticks}</span></div></div>`;
+    html += `<div class="message-row ${mine ? "mine" : "theirs"}"><div class="message-bubble ${mine ? "mine" : "theirs"}">${body}${userMessageAttachmentsHtml(m, peerId)}<span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}${ticks}</span></div></div>`;
+  }
+  thread.innerHTML = html;
+  loadUserMessageAttachmentImages(thread);
+  thread.scrollTop = thread.scrollHeight;
+}
+function renderUserMessagesGroupThread() {
+  const head = $("#userMessagesPeerName");
+  const meta = $("#userMessagesPeerMeta");
+  const avatar = $("#userMessagesPeerAvatar");
+  const thread = $("#userMessagesThread");
+  const actions = $("#userMessagesGroupActions");
+  const addBtn = $("#userMessagesGroupAddBtn");
+  const group = state.userMessagesSelectedGroup;
+  const me = userMessagesMyId();
+  if (head) head.textContent = group ? (group.name || "Group") : "Select a user to start messaging";
+  if (meta) {
+    if (!group) {
+      meta.textContent = "Messages are saved on the office network — the other user sees them when they open ZBOM.";
+    } else {
+      const names = (group.members || []).map((m) => userMessagesFirstName(m.fullName || m.employeeId)).filter(Boolean);
+      meta.textContent = `${names.join(", ")} · ${group.memberCount || (group.members || []).length} members`;
+    }
+  }
+  if (avatar) avatar.textContent = group ? "👥" : "?";
+  if (actions) actions.classList.toggle("hidden", !group);
+  if (addBtn && group) {
+    const canManage = group.createdBy === me || state.access?.role === "main_admin";
+    addBtn.classList.toggle("hidden", !canManage);
+  }
+  if (!thread) return;
+  if (!userMessagesCanChat()) {
+    thread.innerHTML = `<div class="user-messages-empty"><b>Sign in to message other users</b><p>Messages are only available to signed-in users.</p></div>`;
+    return;
+  }
+  if (!group) {
+    thread.innerHTML = `<div class="user-messages-empty"><b>No conversation selected</b><p>Choose a user on the left to start messaging.</p></div>`;
+    return;
+  }
+  const messages = state.userMessagesThread || [];
+  if (!messages.length) {
+    thread.innerHTML = `<div class="user-messages-empty"><b>No messages yet</b><p>Write the first message to the group below.</p></div>`;
+    return;
+  }
+  const others = (group.members || []).map((m) => String(m.employeeId || "").toLowerCase()).filter((id) => id && id !== me);
+  let html = "";
+  let lastDay = "";
+  for (const m of messages) {
+    const day = userMessageDayKey(m.at);
+    if (day && day !== lastDay) {
+      html += `<div class="message-date-sep">${escapeHtml(userMessageDayLabel(m.at))}</div>`;
+      lastDay = day;
+    }
+    if (m.type === "system") {
+      html += `<div class="message-system">${escapeHtml(m.text || "")}</div>`;
+      continue;
+    }
+    const mine = m.from === me;
+    let ticks = "";
+    if (mine) {
+      const readCount = others.filter((id) => (m.readBy || []).includes(id)).length;
+      const readAll = others.length > 0 && readCount === others.length;
+      const readSome = readCount > 0;
+      ticks = `<span class="message-ticks${readAll ? " read" : ""}">${readSome ? "✓✓" : "✓"}</span>`;
+    }
+    const sender = mine ? "" : `<div class="message-sender-name" style="color:${userMessageSenderColor(m.from)}">${escapeHtml(userMessagesFirstName(m.authorName || m.from))}</div>`;
+    const body = m.text ? `<div class="message-bubble-body">${escapeHtml(m.text)}</div>` : "";
+    html += `<div class="message-row ${mine ? "mine" : "theirs"}"><div class="message-bubble ${mine ? "mine" : "theirs"}">${sender}${body}${userMessageAttachmentsHtml(m, group.id)}<span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}${ticks}</span></div></div>`;
   }
   thread.innerHTML = html;
   loadUserMessageAttachmentImages(thread);
@@ -1113,14 +1281,22 @@ async function refreshUserMessagesBadge(refreshList = false) {
     return;
   }
   try {
-    const result = await window.erp.getUserConversations();
-    if (!result || !result.ok) return;
-    state.userMessagesConversations = result.conversations || [];
-    state.userMessagesTotalUnread = result.totalUnread || 0;
+    const [convResult, groupResult] = await Promise.all([
+      window.erp.getUserConversations(),
+      window.erp.getUserGroups(),
+    ]);
+    if (convResult && convResult.ok) state.userMessagesConversations = convResult.conversations || [];
+    if (groupResult && groupResult.ok) state.userMessagesGroups = groupResult.groups || [];
+    state.userMessagesTotalUnread = (convResult?.totalUnread || 0) + (groupResult?.totalUnread || 0);
     renderUserMessagesBadge();
     if (refreshList || state.view === "userMessages") renderUserMessagesList();
-    // A new reply in the open conversation appears without re-opening it.
-    if (state.view === "userMessages" && state.userMessagesSelectedId) {
+    // A new reply in the open chat appears without re-opening it.
+    if (state.view === "userMessages" && state.userMessagesSelectedGroupId) {
+      const group = userMessagesGroupFor(state.userMessagesSelectedGroupId);
+      if (group && (group.messageCount || 0) !== (state.userMessagesThread || []).length) {
+        await loadUserMessagesGroup();
+      }
+    } else if (state.view === "userMessages" && state.userMessagesSelectedId) {
       const conv = userMessagesConversationFor(state.userMessagesSelectedId);
       if (conv && (conv.messageCount || 0) !== (state.userMessagesThread || []).length) {
         await loadUserMessagesConversation();
@@ -1129,6 +1305,7 @@ async function refreshUserMessagesBadge(refreshList = false) {
   } catch {}
 }
 async function sendUserMessage() {
+  if (state.userMessagesSelectedGroupId) { await sendUserGroupMessage(); return; }
   const input = $("#userMessagesInput");
   const peerId = state.userMessagesSelectedId;
   if (!peerId) { showNotice("Choose a user to message first.", "warning"); return; }
@@ -1151,6 +1328,170 @@ async function sendUserMessage() {
     showNotice(`The message could not be sent: ${error.message}`, "warning");
   } finally {
     if (btn) btn.disabled = false;
+  }
+}
+
+async function sendUserGroupMessage() {
+  const input = $("#userMessagesInput");
+  const groupId = state.userMessagesSelectedGroupId;
+  if (!groupId) { showNotice("Choose a group to message first.", "warning"); return; }
+  const text = (input?.value || "").trim();
+  const attachments = state.userMessagesPendingFiles.slice();
+  if (!text && !attachments.length) { showNotice("Write a message or attach a file first.", "warning"); return; }
+  const btn = $("#userMessagesSendBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const result = await window.erp.sendUserGroupMessage({ groupId, text, attachments });
+    if (!result || !result.ok) { showNotice(result?.message || "The message could not be sent.", "warning"); return; }
+    if (input) { input.value = ""; userMessagesAutoGrow(); }
+    state.userMessagesPendingFiles = [];
+    renderUserMessagesFileChips();
+    toggleUserMessagesEmojiPanel(false);
+    state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
+    state.userMessagesThread = (result.group?.messages || []).slice();
+    renderUserMessagesThread();
+    await refreshUserMessagesBadge(true);
+  } catch (error) {
+    showNotice(`The message could not be sent: ${error.message}`, "warning");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ---- User-message groups: New Group panel (create) + Manage panel ----
+function openUserMessagesGroupPanel(mode) {
+  const panel = $("#userMessagesGroupPanel");
+  const chat = panel?.closest(".user-messages-chat");
+  if (!panel || !chat) return;
+  state.userMessagesGroupPanelMode = mode;
+  $("#userMessagesGroupPanelTitle").textContent = mode === "manage" ? "Manage Group" : "New Group";
+  chat.classList.add("message-group-panel-open");
+  panel.classList.remove("hidden");
+  renderUserMessagesGroupPanel();
+  $("#userMessagesGroupName")?.focus();
+}
+function closeUserMessagesGroupPanel() {
+  const panel = $("#userMessagesGroupPanel");
+  const chat = panel?.closest(".user-messages-chat");
+  if (!panel || !chat) return;
+  state.userMessagesGroupPanelMode = "";
+  chat.classList.remove("message-group-panel-open");
+  panel.classList.add("hidden");
+  renderUserMessagesThread();
+}
+function renderUserMessagesGroupPanel() {
+  const body = $("#userMessagesGroupPanelBody");
+  if (!body) return;
+  if (state.userMessagesGroupPanelMode === "manage") { renderUserMessagesGroupManage(body); return; }
+  // Create mode: name + member picker over the recognizable directory.
+  const search = ($("#userMessagesGroupSearch")?.value || "").trim().toLowerCase();
+  const picked = new Set([...body.querySelectorAll("[data-user-message-group-member]:checked")].map((el) => el.dataset.userMessageGroupMember));
+  const users = state.userMessagesUsers.filter((u) => {
+    if (!search) return true;
+    return `${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search);
+  });
+  body.innerHTML = `<label class="message-group-field">Group name<input id="userMessagesGroupName" maxlength="50" placeholder="e.g. Knitting Team" value="${escapeHtml(body.querySelector("#userMessagesGroupName")?.value || "")}"></label>`
+    + `<label class="message-group-field">Add members<input id="userMessagesGroupSearch" placeholder="Search name, ID, department…" value="${escapeHtml(search)}"></label>`
+    + `<div class="message-group-members">${users.length ? users.map((u) => `<label class="message-group-member-row"><input type="checkbox" data-user-message-group-member="${escapeHtml(u.employeeId)}" ${picked.has(u.employeeId) ? "checked" : ""}><span class="message-avatar">${escapeHtml(supportInitials(u.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(u.fullName || "")}</b><small>${escapeHtml([u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "))}</small></span></label>`).join("") : `<p class="module-access-note">No users found.</p>`}</div>`
+    + `<div class="message-group-actions"><button type="button" class="primary" id="userMessagesGroupCreateBtn">Create Group</button><button type="button" class="secondary" id="userMessagesGroupCancelBtn">Cancel</button></div>`;
+  const searchInput = body.querySelector("#userMessagesGroupSearch");
+  searchInput?.addEventListener("input", () => {
+    const caret = searchInput.selectionStart ?? searchInput.value.length;
+    renderUserMessagesGroupPanel();
+    const next = body.querySelector("#userMessagesGroupSearch");
+    if (next) { next.focus(); next.setSelectionRange(caret, caret); }
+  });
+}
+function renderUserMessagesGroupManage(body) {
+  const group = state.userMessagesSelectedGroup;
+  if (!group) { body.innerHTML = `<p class="module-access-note">Open a group first.</p>`; return; }
+  const me = userMessagesMyId();
+  const canManage = group.createdBy === me || state.access?.role === "main_admin";
+  const memberIds = new Set((group.members || []).map((m) => String(m.employeeId || "").toLowerCase()));
+  const search = ($("#userMessagesGroupSearch")?.value || "").trim().toLowerCase();
+  const picked = new Set([...body.querySelectorAll("[data-user-message-group-member]:checked")].map((el) => el.dataset.userMessageGroupMember));
+  const nonMembers = state.userMessagesUsers.filter((u) => !memberIds.has(u.employeeId) && (!search || `${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search)));
+  body.innerHTML = `<div class="message-group-section"><b>Members (${memberIds.size})</b>`
+    + (group.members || []).map((m) => `<div class="message-group-member-row"><span class="message-avatar">${escapeHtml(supportInitials(m.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(m.fullName || "")}</b><small>${escapeHtml([m.designation, m.department, m.employeeId ? `ID ${m.employeeId}` : ""].filter(Boolean).join(" · "))}${m.employeeId === group.createdBy ? " · Creator" : ""}</small></span>${canManage && m.employeeId !== me ? `<button type="button" class="message-head-btn" data-user-message-group-remove="${escapeHtml(m.employeeId)}">Remove</button>` : ""}</div>`).join("")
+    + `</div>`
+    + (canManage ? `<div class="message-group-section"><b>Add members</b><label class="message-group-field"><input id="userMessagesGroupSearch" placeholder="Search name, ID, department…" value="${escapeHtml(search)}"></label><div class="message-group-members">${nonMembers.length ? nonMembers.map((u) => `<label class="message-group-member-row"><input type="checkbox" data-user-message-group-member="${escapeHtml(u.employeeId)}" ${picked.has(u.employeeId) ? "checked" : ""}><span class="message-avatar">${escapeHtml(supportInitials(u.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(u.fullName || "")}</b><small>${escapeHtml([u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "))}</small></span></label>`).join("") : `<p class="module-access-note">Everyone is already a member.</p>`}</div><div class="message-group-actions"><button type="button" class="primary" id="userMessagesGroupAddMembersBtn">Add Selected</button><button type="button" class="secondary" id="userMessagesGroupCancelBtn">Done</button></div></div>`
+      : `<div class="message-group-actions"><button type="button" class="secondary" id="userMessagesGroupCancelBtn">Done</button></div>`);
+  const searchInput = body.querySelector("#userMessagesGroupSearch");
+  searchInput?.addEventListener("input", () => {
+    const caret = searchInput.selectionStart ?? searchInput.value.length;
+    renderUserMessagesGroupPanel();
+    const next = body.querySelector("#userMessagesGroupSearch");
+    if (next) { next.focus(); next.setSelectionRange(caret, caret); }
+  });
+}
+async function submitUserMessagesGroupCreate() {
+  const body = $("#userMessagesGroupPanelBody");
+  if (!body) return;
+  const name = (body.querySelector("#userMessagesGroupName")?.value || "").trim();
+  const members = [...body.querySelectorAll("[data-user-message-group-member]:checked")].map((el) => el.dataset.userMessageGroupMember);
+  if (!name) { showNotice("Give the group a name.", "warning"); return; }
+  if (!members.length) { showNotice("Choose at least one member.", "warning"); return; }
+  try {
+    const result = await window.erp.createUserGroup({ name, members });
+    if (!result || !result.ok) { showNotice(result?.message || "The group could not be created.", "warning"); return; }
+    const groupId = result.group?.id || "";
+    closeUserMessagesGroupPanel();
+    await refreshUserMessagesBadge(true);
+    if (groupId) await selectUserMessagesGroup(groupId);
+    showNotice("Group created.", "success");
+  } catch (error) {
+    showNotice(`The group could not be created: ${error.message}`, "warning");
+  }
+}
+async function submitUserMessagesGroupAdd() {
+  const body = $("#userMessagesGroupPanelBody");
+  const groupId = state.userMessagesSelectedGroupId;
+  if (!body || !groupId) return;
+  const members = [...body.querySelectorAll("[data-user-message-group-member]:checked")].map((el) => el.dataset.userMessageGroupMember);
+  if (!members.length) { showNotice("Choose at least one user to add.", "warning"); return; }
+  try {
+    const result = await window.erp.addUserGroupMembers({ id: groupId, members });
+    if (!result || !result.ok) { showNotice(result?.message || "Members could not be added.", "warning"); return; }
+    state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
+    state.userMessagesThread = (result.group?.messages || []).slice();
+    closeUserMessagesGroupPanel();
+    renderUserMessagesThread();
+    await refreshUserMessagesBadge(true);
+    showNotice("Members added.", "success");
+  } catch (error) {
+    showNotice(`Members could not be added: ${error.message}`, "warning");
+  }
+}
+async function removeUserMessagesGroupMember(memberId) {
+  const groupId = state.userMessagesSelectedGroupId;
+  if (!groupId || !memberId) return;
+  try {
+    const result = await window.erp.removeUserGroupMember({ id: groupId, member: memberId });
+    if (!result || !result.ok) { showNotice(result?.message || "That member could not be removed.", "warning"); return; }
+    state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
+    state.userMessagesThread = (result.group?.messages || []).slice();
+    renderUserMessagesGroupPanel();
+    renderUserMessagesThread();
+    await refreshUserMessagesBadge(true);
+    showNotice("Member removed.", "success");
+  } catch (error) {
+    showNotice(`That member could not be removed: ${error.message}`, "warning");
+  }
+}
+async function leaveUserMessagesGroup() {
+  const groupId = state.userMessagesSelectedGroupId;
+  if (!groupId) return;
+  try {
+    const result = await window.erp.leaveUserGroup({ id: groupId });
+    if (!result || !result.ok) { showNotice(result?.message || "You could not leave the group.", "warning"); return; }
+    state.userMessagesSelectedGroupId = "";
+    state.userMessagesSelectedGroup = null;
+    state.userMessagesThread = [];
+    renderUserMessagesThread();
+    await refreshUserMessagesBadge(true);
+    showNotice("You left the group.", "success");
+  } catch (error) {
+    showNotice(`You could not leave the group: ${error.message}`, "warning");
   }
 }
 
@@ -7702,7 +8043,20 @@ document.addEventListener("click", (event) => {
   }
 });
 $("#userMessagesSearch")?.addEventListener("input", () => renderUserMessagesList());
+$("#userMessagesNewGroupBtn")?.addEventListener("click", () => openUserMessagesGroupPanel("create"));
+$("#userMessagesGroupPanelClose")?.addEventListener("click", closeUserMessagesGroupPanel);
+$("#userMessagesGroupAddBtn")?.addEventListener("click", () => openUserMessagesGroupPanel("manage"));
+$("#userMessagesGroupLeaveBtn")?.addEventListener("click", leaveUserMessagesGroup);
+$("#userMessagesGroupPanelBody")?.addEventListener("click", (event) => {
+  if (event.target.closest("#userMessagesGroupCreateBtn")) { submitUserMessagesGroupCreate(); return; }
+  if (event.target.closest("#userMessagesGroupAddMembersBtn")) { submitUserMessagesGroupAdd(); return; }
+  if (event.target.closest("#userMessagesGroupCancelBtn")) { closeUserMessagesGroupPanel(); return; }
+  const removeBtn = event.target.closest("[data-user-message-group-remove]");
+  if (removeBtn) removeUserMessagesGroupMember(removeBtn.dataset.userMessageGroupRemove);
+});
 $("#userMessagesList")?.addEventListener("click", (event) => {
+  const groupRow = event.target.closest("[data-user-messages-open-group]");
+  if (groupRow) { selectUserMessagesGroup(groupRow.dataset.userMessagesOpenGroup); return; }
   const row = event.target.closest("[data-user-messages-open]");
   if (row) selectUserMessagesPeer(row.dataset.userMessagesOpen);
 });

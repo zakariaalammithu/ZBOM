@@ -290,10 +290,15 @@
           <div class="user-messages-users">
             <div class="user-messages-users-head"><div><h3>Messages</h3><p>Message any user — replies arrive here.</p></div><span class="message-unread-count hidden" id="userMessagesTotalBadge"></span></div>
             <div class="user-messages-search"><input id="userMessagesSearch" placeholder="Search users…"></div>
+            <div class="user-messages-new-group"><button type="button" class="secondary user-messages-new-group-btn" id="userMessagesNewGroupBtn">+ New Group</button></div>
             <div class="user-messages-list" id="userMessagesList"></div>
           </div>
           <div class="user-messages-chat">
-            <div class="user-messages-chat-head"><span class="message-avatar" id="userMessagesPeerAvatar">?</span><div><b id="userMessagesPeerName">Select a user to start messaging</b><small id="userMessagesPeerMeta">Messages are saved on the office network — the other user sees them when they open ZBOM.</small></div></div>
+            <div class="user-messages-chat-head"><span class="message-avatar" id="userMessagesPeerAvatar">?</span><div class="message-head-title"><b id="userMessagesPeerName">Select a user to start messaging</b><small id="userMessagesPeerMeta">Messages are saved on the office network — the other user sees them when they open ZBOM.</small></div><span class="message-head-actions hidden" id="userMessagesGroupActions"><button type="button" class="message-head-btn" id="userMessagesGroupAddBtn">+ Add</button><button type="button" class="message-head-btn" id="userMessagesGroupLeaveBtn">Leave</button></span></div>
+            <div class="user-messages-group-panel hidden" id="userMessagesGroupPanel">
+              <div class="user-messages-group-panel-head"><b id="userMessagesGroupPanelTitle">New Group</b><button type="button" class="user-messages-group-close" id="userMessagesGroupPanelClose" aria-label="Close">×</button></div>
+              <div class="user-messages-group-panel-body" id="userMessagesGroupPanelBody"></div>
+            </div>
             <div class="user-messages-thread" id="userMessagesThread"></div>
             <div class="user-messages-composer"><div class="user-messages-chips hidden" id="userMessagesFileChips"></div><div class="user-messages-emoji-panel hidden" id="userMessagesEmojiPanel"></div><div class="user-messages-composer-row"><button type="button" class="user-messages-icon-btn" id="userMessagesEmojiBtn" title="Add emoji" aria-label="Add emoji">😊</button><button type="button" class="user-messages-icon-btn" id="userMessagesAttachBtn" title="Attach a file or image" aria-label="Attach a file or image">📎</button><input type="file" id="userMessagesFileInput" class="hidden" multiple><textarea id="userMessagesInput" placeholder="Write a message…" rows="1"></textarea><button type="button" class="user-messages-send-btn" id="userMessagesSendBtn" aria-label="Send">➤</button></div></div>
           </div>

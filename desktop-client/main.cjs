@@ -3958,13 +3958,17 @@ app.whenReady().then(async () => {
   const USER_MESSAGES_FILE = "user-messages.json";
   const USER_MESSAGES_MAX = 500;
   const USER_MESSAGE_MAX_CHARS = 2000;
-  function emptyUserMessageStore() { return { version: 1, conversations: {} }; }
+  const USER_GROUP_NAME_MAX = 50;
+  function emptyUserMessageStore() { return { version: 1, conversations: {}, groups: {} }; }
   function userMessageKey(a, b) {
     return [String(a || "").trim().toLowerCase(), String(b || "").trim().toLowerCase()].sort().join("|");
   }
   async function loadUserMessages(config) {
     const raw = await loadSharedJson(config, USER_MESSAGES_FILE, emptyUserMessageStore());
-    if (raw && raw.conversations && typeof raw.conversations === "object") return raw;
+    if (raw && raw.conversations && typeof raw.conversations === "object") {
+      if (!raw.groups || typeof raw.groups !== "object") raw.groups = {};
+      return raw;
+    }
     return emptyUserMessageStore();
   }
   async function saveUserMessages(config, store) {
@@ -3974,13 +3978,10 @@ app.whenReady().then(async () => {
   function mergeUserMessageStores(base, incoming) {
     // Union the two stores by conversation key and message id. readBy is
     // unioned too, so a read marker made on another computer survives.
-    const out = { version: 1, conversations: {} };
-    const keys = new Set([...Object.keys(base?.conversations || {}), ...Object.keys(incoming?.conversations || {})]);
-    for (const key of keys) {
-      const b = base?.conversations?.[key];
-      const inc = incoming?.conversations?.[key];
+    const out = { version: 1, conversations: {}, groups: {} };
+    const mergeMessages = (a, b) => {
       const byId = new Map();
-      for (const m of [...(b?.messages || []), ...(inc?.messages || [])]) {
+      for (const m of [...(a || []), ...(b || [])]) {
         if (!m || !m.id) continue;
         const prev = byId.get(m.id);
         if (prev) {
@@ -3989,10 +3990,25 @@ app.whenReady().then(async () => {
           byId.set(m.id, { ...m, readBy: [...(m.readBy || [])] });
         }
       }
-      const messages = [...byId.values()]
+      return [...byId.values()]
         .sort((x, y) => String(x.at || "").localeCompare(String(y.at || "")))
         .slice(-USER_MESSAGES_MAX);
-      out.conversations[key] = { participants: (inc || b).participants, messages };
+    };
+    const keys = new Set([...Object.keys(base?.conversations || {}), ...Object.keys(incoming?.conversations || {})]);
+    for (const key of keys) {
+      const b = base?.conversations?.[key];
+      const inc = incoming?.conversations?.[key];
+      out.conversations[key] = { participants: (inc || b).participants, messages: mergeMessages(b?.messages, inc?.messages) };
+    }
+    // Groups merge the same way for messages, but membership is
+    // last-writer-wins by updatedAt — unioning members would resurrect a
+    // member another computer just removed.
+    const groupIds = new Set([...Object.keys(base?.groups || {}), ...Object.keys(incoming?.groups || {})]);
+    for (const gid of groupIds) {
+      const b = base?.groups?.[gid];
+      const inc = incoming?.groups?.[gid];
+      const newer = (inc && (!b || String(inc.updatedAt || "") >= String(b.updatedAt || ""))) ? inc : b;
+      out.groups[gid] = { ...(newer || {}), id: gid, messages: mergeMessages(b?.messages, inc?.messages) };
     }
     return out;
   }
@@ -4099,6 +4115,50 @@ app.whenReady().then(async () => {
   }
   function userMessageUnreadFor(conversation, me) {
     return (conversation?.messages || []).filter((m) => m.from !== me && !(m.readBy || []).includes(me)).length;
+  }
+  // ---- User-message groups (WhatsApp-style) ----
+  // Same user-messages.json file, new top-level `groups` map. A group
+  // message reuses the 1:1 message shape; a `type: "system"` entry is a
+  // centred event pill ("X added Y"), never a bubble, and never counts
+  // toward unread. New members see the full group history (office
+  // catch-up). Only members can read or send; only the creator or the
+  // Main Admin can add/remove members.
+  function userGroupId() {
+    return `ugrp-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  }
+  function userGroupIsMember(group, me) {
+    return (group?.members || []).includes(me);
+  }
+  function userGroupCanManage(group, me) {
+    return group?.createdBy === me || MAIN_ADMIN_USERS.has(me);
+  }
+  function userGroupUnreadFor(group, me) {
+    return (group?.messages || []).filter((m) => m.type !== "system" && m.from !== me && !(m.readBy || []).includes(me)).length;
+  }
+  function userGroupSystemMessage(actorName, text) {
+    return {
+      id: `umsg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+      type: "system", from: "system", authorName: actorName || "", text,
+      at: new Date().toISOString(), readBy: [], attachments: [],
+    };
+  }
+  function userGroupSummary(group, directory, me) {
+    const members = (group.members || []).map((id) => directory.get(id) || { employeeId: id, fullName: id, department: "", designation: "", role: "standard_user" });
+    const last = (group.messages || []).length ? group.messages[group.messages.length - 1] : null;
+    return {
+      id: group.id, name: group.name, members, memberCount: members.length,
+      createdBy: group.createdBy, createdAt: group.createdAt,
+      unread: userGroupUnreadFor(group, me),
+      messageCount: (group.messages || []).length,
+      lastMessage: userMessagePreviewText(last),
+      lastMessageFrom: last ? last.from : "",
+      lastMessageFromName: last ? (last.authorName || "") : "",
+      lastMessageAt: last ? last.at : "",
+      lastMessageHasAttachments: Boolean((last?.attachments || []).length),
+    };
+  }
+  function userGroupDetail(group, directory, me) {
+    return { ...userGroupSummary(group, directory, me), messages: group.messages || [] };
   }
   ipcMain.handle("erp:list-chat-users", async (event) => {
     const access = await accessForEvent(event);
@@ -4239,23 +4299,234 @@ app.whenReady().then(async () => {
     if (changed) await saveUserMessagesMerged(config, store);
     return { ok: true, unread: userMessageUnreadFor(conversation, me) };
   });
+  // ---- User-message groups: create / list / open / send / leave /
+  // add / remove. Only members can read or send; only the creator or
+  // the Main Admin can add or remove members.
+  ipcMain.handle("erp:create-user-group", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const actorName = access.fullName || access.username || me;
+    const name = String(payload?.name || "").trim();
+    if (!name) return { ok: false, message: "Give the group a name." };
+    if (name.length > USER_GROUP_NAME_MAX) return { ok: false, message: "Keep the group name under 50 characters." };
+    const memberIds = [...new Set((payload?.members || []).map((m) => String(m || "").trim().toLowerCase()).filter(Boolean))].filter((m) => m !== me);
+    if (!memberIds.length) return { ok: false, message: "Choose at least one other member." };
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
+    const unknown = memberIds.filter((m) => !directory.has(m));
+    if (unknown.length) return { ok: false, message: "That user was not found." };
+    const store = await loadUserMessages(config);
+    const now = new Date().toISOString();
+    const group = {
+      id: userGroupId(), name, members: [me, ...memberIds].sort(),
+      createdBy: me, createdAt: now, updatedAt: now,
+      messages: [userGroupSystemMessage(actorName, `${actorName} created the group`)],
+    };
+    store.groups[group.id] = group;
+    await saveUserMessagesMerged(config, store);
+    return { ok: true, group: userGroupDetail(group, directory, me) };
+  });
+  ipcMain.handle("erp:get-user-groups", async (event) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
+    const store = await loadUserMessages(config);
+    const groups = [];
+    for (const group of Object.values(store.groups || {})) {
+      if (!userGroupIsMember(group, me)) continue;
+      groups.push(userGroupSummary(group, directory, me));
+    }
+    groups.sort((a, b) => String(b.lastMessageAt || "").localeCompare(String(a.lastMessageAt || "")));
+    return { ok: true, groups, totalUnread: groups.reduce((sum, g) => sum + g.unread, 0) };
+  });
+  ipcMain.handle("erp:get-user-group", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const groupId = String(payload?.id || "").trim().toLowerCase();
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
+    const store = await loadUserMessages(config);
+    const group = store.groups?.[groupId];
+    if (!group || !userGroupIsMember(group, me)) return { ok: false, message: "That group was not found." };
+    // Opening the group marks the others' messages as read for me.
+    let changed = false;
+    for (const m of group.messages) {
+      if (m.type === "system") continue;
+      if (m.from !== me && !(m.readBy || []).includes(me)) {
+        m.readBy = [...(m.readBy || []), me];
+        changed = true;
+      }
+    }
+    if (changed) {
+      group.updatedAt = new Date().toISOString();
+      await saveUserMessagesMerged(config, store);
+    }
+    return { ok: true, group: userGroupDetail(group, directory, me) };
+  });
+  ipcMain.handle("erp:send-user-group-message", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const groupId = String(payload?.groupId || "").trim().toLowerCase();
+    const text = String(payload?.text || "").trim();
+    let attachmentsIn = [];
+    try {
+      attachmentsIn = validateSupportAttachmentList(payload?.attachments || []);
+    } catch (error) {
+      return { ok: false, message: error.message || String(error) };
+    }
+    if (!text && !attachmentsIn.length) return { ok: false, message: "Write a message or attach a file first." };
+    if (text.length > USER_MESSAGE_MAX_CHARS) return { ok: false, message: "Please keep the message under 2000 characters." };
+    if (!groupId) return { ok: false, message: "Choose a group to message." };
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
+    const store = await loadUserMessages(config);
+    const group = store.groups?.[groupId];
+    if (!group || !userGroupIsMember(group, me)) return { ok: false, message: "That group was not found." };
+    const attachments = [];
+    for (const file of attachmentsIn) {
+      try {
+        attachments.push(await saveUserMessageAttachment(config, groupId, file));
+      } catch (error) {
+        return { ok: false, message: error.message || String(error) };
+      }
+    }
+    group.messages.push({
+      id: `umsg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+      from: me,
+      authorName: access.fullName || access.username || "",
+      text,
+      at: new Date().toISOString(),
+      readBy: [me],
+      attachments,
+    });
+    if (group.messages.length > USER_MESSAGES_MAX) {
+      group.messages = group.messages.slice(-USER_MESSAGES_MAX);
+    }
+    group.updatedAt = new Date().toISOString();
+    await saveUserMessagesMerged(config, store);
+    return { ok: true, group: userGroupDetail(group, directory, me), message: "Message sent." };
+  });
+  ipcMain.handle("erp:leave-user-group", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const actorName = access.fullName || access.username || me;
+    const groupId = String(payload?.id || "").trim().toLowerCase();
+    const config = await getConfig();
+    const store = await loadUserMessages(config);
+    const group = store.groups?.[groupId];
+    if (!group || !userGroupIsMember(group, me)) return { ok: false, message: "That group was not found." };
+    group.members = (group.members || []).filter((m) => m !== me);
+    group.messages.push(userGroupSystemMessage(actorName, `${actorName} left the group`));
+    if (group.messages.length > USER_MESSAGES_MAX) {
+      group.messages = group.messages.slice(-USER_MESSAGES_MAX);
+    }
+    group.updatedAt = new Date().toISOString();
+    await saveUserMessagesMerged(config, store);
+    return { ok: true };
+  });
+  ipcMain.handle("erp:add-user-group-members", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const actorName = access.fullName || access.username || me;
+    const groupId = String(payload?.id || "").trim().toLowerCase();
+    const memberIds = [...new Set((payload?.members || []).map((m) => String(m || "").trim().toLowerCase()).filter(Boolean))].filter((m) => m !== me);
+    if (!memberIds.length) return { ok: false, message: "Choose at least one user to add." };
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
+    const unknown = memberIds.filter((m) => !directory.has(m));
+    if (unknown.length) return { ok: false, message: "That user was not found." };
+    const store = await loadUserMessages(config);
+    const group = store.groups?.[groupId];
+    if (!group || !userGroupIsMember(group, me)) return { ok: false, message: "That group was not found." };
+    if (!userGroupCanManage(group, me)) return { ok: false, message: "Only the group creator or the Main Admin can add members." };
+    const added = memberIds.filter((m) => !(group.members || []).includes(m));
+    if (!added.length) return { ok: false, message: "Those users are already members." };
+    group.members = [...(group.members || []), ...added].sort();
+    const names = added.map((m) => directory.get(m)?.fullName || m).join(", ");
+    group.messages.push(userGroupSystemMessage(actorName, `${actorName} added ${names}`));
+    if (group.messages.length > USER_MESSAGES_MAX) {
+      group.messages = group.messages.slice(-USER_MESSAGES_MAX);
+    }
+    group.updatedAt = new Date().toISOString();
+    await saveUserMessagesMerged(config, store);
+    return { ok: true, group: userGroupDetail(group, directory, me) };
+  });
+  ipcMain.handle("erp:remove-user-group-member", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const actorName = access.fullName || access.username || me;
+    const groupId = String(payload?.id || "").trim().toLowerCase();
+    const target = String(payload?.member || "").trim().toLowerCase();
+    if (!target) return { ok: false, message: "Choose a member to remove." };
+    if (target === me) return { ok: false, message: "Use Leave group to remove yourself." };
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
+    const store = await loadUserMessages(config);
+    const group = store.groups?.[groupId];
+    if (!group || !userGroupIsMember(group, me)) return { ok: false, message: "That group was not found." };
+    if (!userGroupCanManage(group, me)) return { ok: false, message: "Only the group creator or the Main Admin can remove members." };
+    if (!(group.members || []).includes(target)) return { ok: false, message: "That user is not a member." };
+    const targetName = directory.get(target)?.fullName || target;
+    group.members = (group.members || []).filter((m) => m !== target);
+    group.messages.push(userGroupSystemMessage(actorName, `${actorName} removed ${targetName}`));
+    if (group.messages.length > USER_MESSAGES_MAX) {
+      group.messages = group.messages.slice(-USER_MESSAGES_MAX);
+    }
+    group.updatedAt = new Date().toISOString();
+    await saveUserMessagesMerged(config, store);
+    return { ok: true, group: userGroupDetail(group, directory, me) };
+  });
   // User-message attachments: read one (image preview) or open it with the
   // system's default app. Only the two participants of the conversation
   // can open its files; the path guard in readUserMessageAttachmentFile
-  // keeps every read inside the conversation's attachments folder.
+  // keeps every read inside the conversation's attachments folder. A
+  // group id (ugrp-…) resolves to the group instead — members only.
+  function userMessageAttachmentContainer(store, me, withParam) {
+    const withValue = String(withParam || "").trim().toLowerCase();
+    if (withValue.startsWith("ugrp-")) {
+      const group = store.groups?.[withValue];
+      if (!group || !userGroupIsMember(group, me)) return null;
+      return { key: withValue, container: group };
+    }
+    const key = userMessageKey(me, withValue);
+    const conversation = store.conversations[key];
+    if (!conversation || !(conversation.participants || []).includes(me)) return null;
+    return { key, container: conversation };
+  }
   ipcMain.handle("erp:get-user-message-attachment", async (event, payload) => {
     const access = await accessForEvent(event);
     const blocked = chatUserRequired(access);
     if (blocked) return blocked;
     const me = String(access.employeeId).toLowerCase();
-    const key = userMessageKey(me, String(payload?.with || ""));
     const config = await getConfig();
     const store = await loadUserMessages(config);
-    const conversation = store.conversations[key];
-    if (!conversation || !(conversation.participants || []).includes(me)) {
+    const found = userMessageAttachmentContainer(store, me, payload?.with);
+    if (!found) {
       return { ok: false, message: "This attachment is not available." };
     }
-    const attachment = (conversation.messages || [])
+    const { key, container } = found;
+    const attachment = (container.messages || [])
       .flatMap((m) => m.attachments || [])
       .find((a) => a.id === String(payload?.attachmentId || ""));
     if (!attachment) return { ok: false, message: "This attachment is not available." };
@@ -4271,14 +4542,14 @@ app.whenReady().then(async () => {
     const blocked = chatUserRequired(access);
     if (blocked) return blocked;
     const me = String(access.employeeId).toLowerCase();
-    const key = userMessageKey(me, String(payload?.with || ""));
     const config = await getConfig();
     const store = await loadUserMessages(config);
-    const conversation = store.conversations[key];
-    if (!conversation || !(conversation.participants || []).includes(me)) {
+    const found = userMessageAttachmentContainer(store, me, payload?.with);
+    if (!found) {
       return { ok: false, message: "This attachment is not available." };
     }
-    const attachment = (conversation.messages || [])
+    const { key, container } = found;
+    const attachment = (container.messages || [])
       .flatMap((m) => m.attachments || [])
       .find((a) => a.id === String(payload?.attachmentId || ""));
     if (!attachment) return { ok: false, message: "This attachment is not available." };
