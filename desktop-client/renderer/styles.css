@@ -818,3 +818,12 @@ nav button.nav-locked span{color:var(--muted)}
    already fixed (228px) and is untouched. */
 header{position:fixed;top:0;left:228px;right:0;z-index:60;margin:0}
 main{padding-top:76px}
+
+/* Sidebar Lucide icons (1.0.23): inline SVG inside the existing <i> slot.
+   Main-module icons 18px in the 20px slot, submenu icons 13px; the active
+   module's icon takes the deeper active blue as a subtle highlight. */
+nav button i{display:inline-flex;align-items:center;justify-content:center}
+nav button i svg{width:18px;height:18px;flex:none}
+.submodule-nav i svg{width:13px;height:13px}
+nav button.active i{color:#0a4a8a}
+nav button.submodule-nav.active i{color:#0a4a8a!important}
