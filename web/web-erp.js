@@ -946,13 +946,18 @@
 
   // Fabric K ("YARN COUNT & PROCESS-1") is `+`-joined yarn specs; a `+`
   // inside parentheses (e.g. (50C+50M)) must not split. Strips "(N PLY)"
-  // markers and dedupes identical specs, keeping order.
+  // markers and feeder-note markers such as (FULL FITTER) / (FUFF FEEDER),
+  // and dedupes identical specs, keeping order. Blend and shade parens
+  // such as (60C+40P), (TW), (NIM), (S-212RBK/W1) ARE yarn identity and
+  // are never stripped. To ignore a new note word, add it to the
+  // FITTER|FEEDER group in BOM_CHECK_V2_SPEC_NOTE.
+  var BOM_CHECK_V2_SPEC_NOTE = /\(\s*\d+\s*PLY\s*\)|\([^()]*\b(?:FITTER|FEEDER)\b[^()]*\)/gi;
   function extractYarnSpecs(kValue) {
     var seen = {};
     var out = [];
     var parts = splitPlusRespectingParens(kValue);
     for (var i = 0; i < parts.length; i += 1) {
-      var cleaned = parts[i].replace(/\(\s*\d+\s*PLY\s*\)/gi, "").trim();
+      var cleaned = parts[i].replace(BOM_CHECK_V2_SPEC_NOTE, "").trim();
       if (!cleaned) continue;
       var key = normBomText(cleaned);
       if (seen[key]) continue;
