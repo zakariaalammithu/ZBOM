@@ -1,6 +1,6 @@
 {
   "name": "zbom",
-  "version": "1.0.23",
+  "version": "1.0.24",
   "private": true,
   "description": "ZBOM – Smart ERP Solution for Knitting & Fabric Management.",
   "main": "main.cjs",

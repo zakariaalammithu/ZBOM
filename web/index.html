@@ -54,13 +54,22 @@
         <button data-view="settings"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" /><circle cx="12" cy="12" r="3" /></svg></i> Settings</button>
       </nav>
       <div class="side-status hidden" id="sideStatus"><i></i><span><b>Checking LAN…</b><small id="sideUpdated">No local update</small></span></div>
-      <div class="profile"><button class="profile-photo" id="changeProfilePhoto" title="Change your profile photo"><span id="profileInitials">GU</span><img class="hidden" id="profileImage" alt="Profile"></button><div><b id="profileName">Guest User</b><small id="profileRole">Guest User</small><div class="profile-links"><button class="change-photo-button" id="changeProfilePhotoButton">Change Photo</button><button class="logout-button" id="logoutUser">Sign In / Create Account</button></div></div></div>
     </aside>
 
     <main>
       <header>
         <div><small>ZBOM</small><div class="page-title-row"><h1 id="pageTitle">Overview</h1><span class="header-last-updated hidden" id="headerLastUpdated">Last updated: <strong>Not updated yet</strong></span></div></div>
-        <div class="actions"><span class="preview-badge hidden" id="previewBadge">PREVIEW MODE · AUTO REFRESH</span><span class="connection" id="connection">● Checking</span><button class="secondary" id="openShare">Open Shared Folder</button><button class="secondary" id="reloadApp" title="Reload ZBOM Desktop Software (F5 / Ctrl+R)">↻ Reload App</button><button class="primary" id="updateNow">Update Now</button></div>
+        <div class="actions"><span class="preview-badge hidden" id="previewBadge">PREVIEW MODE · AUTO REFRESH</span><span class="connection" id="connection">● Checking</span><button class="secondary" id="openShare">Open Shared Folder</button><button class="secondary" id="reloadApp" title="Reload ZBOM Desktop Software (F5 / Ctrl+R)">↻ Reload App</button>
+          <div class="header-profile" id="headerProfile">
+            <button type="button" class="header-profile-name-btn" id="headerProfileNameBtn" aria-haspopup="true" aria-expanded="false" title="Account settings"><span class="header-profile-name" id="profileName">Guest User</span></button>
+            <button type="button" class="header-profile-avatar-btn" id="headerProfileBtn" aria-haspopup="true" aria-expanded="false" title="Account settings"><span class="header-profile-photo"><span id="profileInitials">GU</span><img class="hidden" id="profileImage" alt="Profile"></span><span class="header-profile-chevron">▾</span></button>
+            <div class="header-profile-dropdown hidden" id="headerProfileDropdown" role="menu">
+              <div class="header-profile-info"><b id="profileFullName">Guest User</b><small id="profileRole">Guest User</small></div>
+              <div class="header-profile-divider"></div>
+              <button type="button" class="header-profile-item header-profile-logout" id="logoutUser">Sign In / Create Account</button>
+            </div>
+          </div>
+        </div>
       </header>
       <div class="notice hidden" id="notice"></div>
       <div class="download-complete hidden" id="downloadComplete">
@@ -566,6 +575,11 @@
           <label>Network shared folder<div class="path-input"><input id="sharePath"><button class="secondary" id="browseFolder">Browse</button></div></label>
           <label class="check"><input type="checkbox" id="autoUpdate" checked><span>Automatically check every 5 minutes while LAN is available</span></label>
           <div class="settings-actions"><button class="secondary" id="reloadAppSettings">↻ Reload Software Window</button><button class="secondary" id="forceUpdate">Force full update</button><button class="primary" id="saveSettings">Save Settings</button></div>
+        </div>
+        <div class="panel settings">
+          <div class="panel-title"><div><h3>Update</h3><p>Download the latest data and reload the newest version of this website.</p></div><span id="settingsCurrentVersion">Current version</span></div>
+          <p class="module-access-note">Update Now first downloads the latest data, then reloads the page with the newest deployed version. On the website there is no installer to run.</p>
+          <div class="settings-actions"><button class="primary" id="updateNow">Update Now</button></div>
         </div>
         <div class="panel software-admin main-admin-only">
           <div class="panel-title"><div><h3>Software Auto Update</h3><p>Main Admin publishes an approved installer; every ZBOM client detects it automatically.</p></div><span id="currentAppVersion">Current version</span></div>

@@ -4407,6 +4407,7 @@ function renderAccess() {
     main_admin: "Admin",
   };
   if ($("#profileName")) $("#profileName").textContent = state.access.fullName || state.access.username || "ZBOM User";
+  if ($("#profileFullName")) $("#profileFullName").textContent = state.access.fullName || state.access.username || "ZBOM User";
   if ($("#profileInitials")) $("#profileInitials").textContent = initials(state.access.fullName || state.access.username);
   if ($("#overviewUserName")) $("#overviewUserName").textContent = state.access.fullName || state.access.username || "User";
   const roleLabel = roleLabels[state.access.role] || "Standard User";
@@ -4420,7 +4421,6 @@ function renderAccess() {
     logoutBtn.textContent = state.authenticated ? "Logout" : "Sign In / Create Account";
     logoutBtn.classList.toggle("signin-btn", !state.authenticated);
   }
-  $("#changeProfilePhotoButton")?.classList.toggle("hidden", !state.authenticated);
   $("#administrationNav")?.classList.toggle("hidden", !(canUpload || isFullAdmin));
   if (!(canUpload || isFullAdmin)) {
     $("#administrationSubmodules")?.classList.add("hidden");
@@ -4639,6 +4639,7 @@ async function initialize() {
     if (state.access?.username) state.profileImagesByUser[state.access.username] = state.profileImageDataUrl;
     state.codeRequirementPreview = initial.codeRequirementPreview || state.codeRequirementPreview;
     if ($("#currentAppVersion")) $("#currentAppVersion").textContent = `Current version ${initial.appVersion || "1.0.0"}`;
+    if ($("#settingsCurrentVersion")) $("#settingsCurrentVersion").textContent = `Current version ${initial.appVersion || "1.0.0"}`;
     if ($("#sharePath")) $("#sharePath").value = initial.config?.sharePath || "";
     if ($("#autoUpdate")) $("#autoUpdate").checked = initial.config?.autoUpdate !== false;
 
@@ -5555,31 +5556,35 @@ $("#changeOwnPassword")?.addEventListener("click", async () => {
     $(`#${id}`).value = "";
   });
 });
-async function selectProfilePhoto() {
-  const result = await window.erp.chooseProfileImage();
-  if (result.canceled) return;
-  showNotice(result.message, result.ok ? "success" : "warning");
-  if (result.ok) {
-    state.profileImageDataUrl = result.imageDataUrl;
-    state.profileImagesByUser[state.access.username] = result.imageDataUrl;
-    renderProfileImage();
-  }
+// Header profile dropdown (1.0.24, web parity batch 1): same as desktop —
+// the name (left) and the avatar (right) open the same dropdown; it closes
+// on outside click, Escape, or after choosing an action. The web dropdown
+// holds account info + Sign In / Logout only: Change Photo does not work
+// on web (chooseProfileImage is a desktop-only no-op returning null —
+// see web-desktop-parity.md B1), and there is no Messages/Support online.
+function toggleHeaderProfileDropdown(show) {
+  const drop = $("#headerProfileDropdown");
+  const btn = $("#headerProfileBtn");
+  const nameBtn = $("#headerProfileNameBtn");
+  if (!drop || !btn) return;
+  const willShow = typeof show === "boolean" ? show : drop.classList.contains("hidden");
+  drop.classList.toggle("hidden", !willShow);
+  btn.setAttribute("aria-expanded", String(willShow));
+  nameBtn?.setAttribute("aria-expanded", String(willShow));
 }
-$("#changeProfilePhoto")?.addEventListener("click", (e) => {
+$("#headerProfileBtn")?.addEventListener("click", (e) => {
   e.stopPropagation();
-  if (!state.authenticated) {
-    openAdminLogin();
-  } else {
-    selectProfilePhoto();
-  }
+  toggleHeaderProfileDropdown();
 });
-$("#changeProfilePhotoButton")?.addEventListener("click", (e) => {
+$("#headerProfileNameBtn")?.addEventListener("click", (e) => {
   e.stopPropagation();
-  if (!state.authenticated) {
-    openAdminLogin();
-  } else {
-    selectProfilePhoto();
-  }
+  toggleHeaderProfileDropdown();
+});
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#headerProfile")) toggleHeaderProfileDropdown(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") toggleHeaderProfileDropdown(false);
 });
 async function performLogoutAndSwitchUser() {
   // Logout must never transition into the sign-in flow. The user can choose
@@ -5612,6 +5617,7 @@ $("#logoutUser")?.addEventListener("click", async (event) => {
   event?.stopPropagation();
   event?.stopImmediatePropagation();
   event?.preventDefault();
+  toggleHeaderProfileDropdown(false);
   if (state.authenticated) {
     const logoutButton = $("#logoutUser");
     logoutButton.disabled = true;
@@ -5626,12 +5632,6 @@ $("#logoutUser")?.addEventListener("click", async (event) => {
   }
 });
 
-$(".profile")?.addEventListener("click", async (event) => {
-  if (event.target.closest("#changeProfilePhoto, #changeProfilePhotoButton, #logoutUser")) return;
-  if (!state.authenticated) {
-    openAdminLogin();
-  }
-});
 $("#downloadCodeRequirement")?.addEventListener("click", () => downloadResource("codeRequirement"));
 $("#uploadRoutingMaster")?.addEventListener("click", async () => {
   const button = $("#uploadRoutingMaster");

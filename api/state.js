@@ -69,7 +69,7 @@ module.exports = (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.1",
+    appVersion: "1.0.24",
     phase: 1,
     online: true,
     config: { sharePath: "", autoUpdate: false },
