@@ -1321,7 +1321,7 @@
   function bomCheckV2Stamp(date) {
     var now = date || new Date();
     var pad = function (n) { return String(n).padStart(2, "0"); };
-    return pad(now.getDate()) + "." + pad(now.getMonth() + 1) + "." + now.getFullYear() + "-" + pad(now.getHours()) + pad(now.getMinutes());
+    return pad(now.getDate()) + "." + pad(now.getMonth() + 1) + "." + now.getFullYear() + "_" + pad(now.getHours()) + "-" + pad(now.getMinutes());
   }
 
   // Signed-in admin (role admin / main_admin) only — the yarn master is
@@ -1628,7 +1628,7 @@
     var workbook = XLSXLib.utils.book_new();
     XLSXLib.utils.book_append_sheet(workbook, sheet, sheetName);
     var baseName = String(session.bomFile || "BOM").replace(/\.[^.]*$/, "");
-    var fileName = "BOM-Check-v2-" + baseName + "-" + bomCheckV2Stamp() + ".xlsx";
+    var fileName = "ZBOM_BOM-Check-" + baseName + "_" + bomCheckV2Stamp() + ".xlsx";
     await downloadXlsxWorkbook(workbook, fileName);
     return { ok: true, path: fileName, message: "Downloaded " + fileName + " to Downloads." };
   }

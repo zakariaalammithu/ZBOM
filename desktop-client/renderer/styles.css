@@ -802,3 +802,17 @@ nav button.nav-locked span{color:var(--muted)}
 .user-messages-sound-btn{border:0;background:transparent;font-size:16px;line-height:1;padding:4px;cursor:pointer;border-radius:50%}
 .user-messages-sound-btn:hover{background:#e5f0fa}
 .user-messages-sound-btn.muted{opacity:.55}
+
+/* Profile dropdown divider above the Support row (1.0.19). */
+.header-profile-divider{height:1px;background:#e5e5e5;margin:4px 0}
+
+/* BOM Check history action buttons (1.0.19). */
+.bom-check-history-btn{height:26px;padding:0 9px;font-size:9px}
+
+/* Sticky header (1.0.19): the top bar stays pinned while page content
+   scrolls. position:sticky cannot work here because main has
+   overflow-x:hidden (which computes overflow-y to auto) while the WINDOW
+   scrolls, so the header is position:fixed instead. The sidebar is
+   already fixed (228px) and is untouched. */
+header{position:fixed;top:0;left:228px;right:0;z-index:60;margin:0}
+main{padding-top:76px}

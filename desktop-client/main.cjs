@@ -1144,7 +1144,7 @@ const DATA_BACKUP_MIN_INTERVAL_MS = 60 * 60 * 1000;
 const SHARED_DATA_FILES = [
   "access.json", "module-access.json", "module-grants.json",
   "module-access-audit.json", "user-activity.json", "support-messages.json",
-  "user-messages.json",
+  "user-messages.json", "bom-check-history.json",
   "reviews.json", "account-recovery-requests.json", "account-validity-audit.json",
 ];
 function backupTimestamp(date = new Date()) {
@@ -2929,8 +2929,25 @@ function readWorkbook(filePath, kind = "") {
   return kind === "materials" ? normalizeMaterialRows(rows) : rows;
 }
 
+// Memoized snapshot cache (1.0.19): normalizeMaterialRows costs ~2.5 s on
+// the real 106,722-row master, and loadCache() runs on every state refresh
+// and every check. Cache by file (mtimeMs, size) and return a SHALLOW COPY
+// each time — two call sites mutate the returned object (clearMasterSection
+// clears fields before rewriting the file; erp:get-state blanks materials
+// when the module is denied), and a shared object would poison the cache.
+// Any rewrite changes mtime/size, so the cache re-reads.
+let cachedSnapshot = null; // { key, value }
 async function loadCache() {
-  const snapshot = await readJson(userFile("snapshot.json"), {
+  const snapshotPath = userFile("snapshot.json");
+  let key = null;
+  try {
+    const stat = await fsp.stat(snapshotPath);
+    key = `${stat.size}:${stat.mtimeMs}`;
+  } catch {}
+  if (key && cachedSnapshot && cachedSnapshot.key === key) {
+    return { ...cachedSnapshot.value };
+  }
+  const snapshot = await readJson(snapshotPath, {
     version: "0",
     updatedAt: null,
     materials: [],
@@ -2951,7 +2968,8 @@ async function loadCache() {
       snapshot.diaWiseSummary ||= [];
     }
   }
-  return snapshot;
+  if (key) cachedSnapshot = { key, value: snapshot };
+  return { ...snapshot };
 }
 
 async function updateFromShare(force = false) {
@@ -6016,6 +6034,168 @@ function summarizeUserActivity(events) {
     return { sheetName, aoa };
   }
 
+  // BOM Check progress events (1.0.19): the main process reports real
+  // stages to the renderer over `erp:bom-check-v2-progress` so the
+  // loading overlay shows what is actually happening (never a timer).
+  function bomCheckV2Progress(event, stage, percent, label) {
+    try { event?.sender?.send("erp:bom-check-v2-progress", { stage, percent, label }); } catch {}
+  }
+
+  // BOM Check history on the share (1.0.19): one file,
+  // ZBOM-Admin/bom-check-history.json — { yarnUploads: [...], checks: [...] }
+  // — via loadSharedJson/saveSharedJson (local-cache fallback), added to
+  // SHARED_DATA_FILES so it is backed up. No caps: every upload/check
+  // APPENDS, never deletes or replaces. History copies (past yarn masters
+  // + past result files) live under ZBOM-Admin/bom-check-history/<yarn|results>/;
+  // when the share is unreachable they fall back to the local userFile dirs.
+  const BOM_CHECK_HISTORY_NAME = "bom-check-history.json";
+  function bomCheckHistoryDir(config, kind) {
+    const base = sharePathUsable(config?.sharePath)
+      ? path.join(config.sharePath, "ZBOM-Admin", "bom-check-history", kind)
+      : null;
+    return base || userFile(path.join("bom-check-v2", "history-files", kind));
+  }
+  function bomCheckHistoryFileLocation(config, kind, file) {
+    // Finds a stored history file, preferring the share copy.
+    const sharedDir = sharePathUsable(config?.sharePath)
+      ? path.join(config.sharePath, "ZBOM-Admin", "bom-check-history", kind)
+      : null;
+    const sharedFull = sharedDir ? path.join(sharedDir, path.basename(file)) : null;
+    if (sharedFull && fs.existsSync(sharedFull)) return { dir: sharedDir, full: sharedFull, location: "share" };
+    const localDir = userFile(path.join("bom-check-v2", "history-files", kind));
+    return { dir: localDir, full: path.join(localDir, path.basename(file)), location: "local" };
+  }
+  async function readBomCheckHistoryShared() {
+    await migrateBomCheckHistoryToShare();
+    const config = await getConfig();
+    const data = await loadSharedJson(config, BOM_CHECK_HISTORY_NAME, { yarnUploads: [], checks: [] });
+    return {
+      yarnUploads: Array.isArray(data?.yarnUploads) ? data.yarnUploads : [],
+      checks: Array.isArray(data?.checks) ? data.checks : [],
+    };
+  }
+  async function appendBomCheckHistoryShared(kind, entry) {
+    const config = await getConfig();
+    const data = await readBomCheckHistoryShared();
+    data[kind].push(entry);
+    await saveSharedJson(config, BOM_CHECK_HISTORY_NAME, data);
+    return data;
+  }
+  // One-time migration (1.0.19): import the old local-only history files
+  // into the share file, deduplicated by (file, uploadedAt) / id. Runs at
+  // most once per process; after that the local files are read-only legacy.
+  let bomCheckHistoryMigrated = false;
+  async function migrateBomCheckHistoryToShare() {
+    if (bomCheckHistoryMigrated) return;
+    bomCheckHistoryMigrated = true;
+    try {
+      const config = await getConfig();
+      if (!sharedJsonFile(config, BOM_CHECK_HISTORY_NAME)) return;
+      const data = await loadSharedJson(config, BOM_CHECK_HISTORY_NAME, { yarnUploads: [], checks: [] });
+      const yarnUploads = Array.isArray(data?.yarnUploads) ? data.yarnUploads : [];
+      const checks = Array.isArray(data?.checks) ? data.checks : [];
+      const localYarn = await readJson(BOM_CHECK_V2_YARN_HISTORY_FILE, []);
+      const localChecks = await readBomCheckV2History();
+      const yarnSeen = new Set(yarnUploads.map((e) => `${e.file}|${e.uploadedAt}`));
+      const checkSeen = new Set(checks.map((e) => e.id));
+      let added = 0;
+      for (const e of Array.isArray(localYarn) ? localYarn : []) {
+        const key = `${e.file}|${e.uploadedAt}`;
+        if (yarnSeen.has(key)) continue;
+        yarnSeen.add(key);
+        // Move the stored copy into the share history dir (local fallback
+        // if the share cannot be written) so the record stays downloadable.
+        let location = "local";
+        const base = path.basename(String(e.file || ""));
+        const localOld = base ? path.join(BOM_CHECK_V2_YARN_HISTORY_DIR, base) : "";
+        if (localOld && fs.existsSync(localOld)) {
+          try {
+            const target = bomCheckHistoryFileLocation(config, "yarn", base);
+            fs.mkdirSync(target.dir, { recursive: true });
+            if (!fs.existsSync(target.full)) fs.copyFileSync(localOld, target.full);
+            if (fs.existsSync(target.full)) location = target.location;
+          } catch {}
+        }
+        yarnUploads.push({ ...e, location });
+        added += 1;
+      }
+      for (const e of localChecks) {
+        if (!e.id || checkSeen.has(e.id)) continue;
+        checkSeen.add(e.id);
+        checks.push({ ...e, resultFile: null, resultLocation: null });
+        added += 1;
+      }
+      if (added) await saveSharedJson(config, BOM_CHECK_HISTORY_NAME, { yarnUploads, checks });
+    } catch {}
+  }
+  async function getBomCheckV2YarnHistory() {
+    const data = await readBomCheckHistoryShared();
+    return data.yarnUploads;
+  }
+
+  // Builds the BOM Check result workbook (original columns + 6 appended
+  // check columns) from the stored BOM file and a run's results. Shared by
+  // the download handler and executeBomCheckV2 (which saves one copy per
+  // run into the history results dir). Returns { buffer, headerIdx } with
+  // the freeze pane already applied.
+  async function buildBomCheckV2ReportBuffer({ bomPath, headerRow, bomSheetName, results }) {
+    const grid = readBomCheckV2WorkbookGrid(bomPath);
+    const headerIdx = (headerRow || 1) - 1;
+    const resultsByRow = new Map((results || []).map((r) => [r.sheetRow, r]));
+    const outRows = grid.aoa.map((gridRow, i) => {
+      const out = [...(gridRow || [])];
+      if (i === headerIdx) { out.push("BOM Check Status", "BOM Check Comment", "YARN COUNT & PROCESS-1", "FIBRE TYPE", "SPECIAL TREATMENT", "COLOR CODE / COLOR"); }
+      else {
+        const found = resultsByRow.get(i + 1);
+        out.push(found ? found.status : "", found ? found.comment : "", found ? (found.fabricK || "") : "", found ? (found.fabricFibre || "") : "", found ? (found.fabricTreatment || "") : "", found ? (found.fabricColor || "") : "");
+      }
+      return out;
+    });
+    const columnCount = Math.max(...outRows.map((r) => r.length), 2);
+    const widths = [];
+    for (let c = 0; c < columnCount; c += 1) {
+      let max = 10;
+      for (let r = 0; r < Math.min(outRows.length, 201); r += 1) {
+        const value = outRows[r]?.[c];
+        const len = value === undefined || value === null ? 0 : String(value).length;
+        if (len > max) max = len;
+      }
+      widths.push({ wch: Math.min(50, Math.max(11, max + 2)) });
+    }
+    const sheetName = String(bomSheetName || "Sheet1").replace(/[\\/?*[\]:]/g, " ").slice(0, 31) || "Sheet1";
+    const sheet = XLSX.utils.aoa_to_sheet(outRows);
+    sheet["!cols"] = widths;
+    const lastCol = XLSX.utils.encode_col(columnCount - 1);
+    sheet["!autofilter"] = { ref: `A${headerIdx + 1}:${lastCol}${outRows.length}` };
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, sheet, sheetName);
+    let buffer = XLSX.write(workbook, { type: "buffer", bookType: "xlsx" });
+    buffer = await bomCheckV2AddFreezePane(buffer, headerIdx + 1);
+    return { buffer, headerIdx };
+  }
+
+  // New export file name (1.0.19):
+  // ZBOM_BOM-Check-<original>_<DD.MM.YYYY>_<HH-mm>.xlsx with _1/_2/...
+  // dedup until the name is unique in the folder.
+  function bomCheckV2ExportFileName(bomFile, date = new Date()) {
+    const pad = (n) => String(n).padStart(2, "0");
+    const baseName = path.basename(bomFile || "BOM", path.extname(bomFile || ""));
+    const stamp = `${pad(date.getDate())}.${pad(date.getMonth() + 1)}.${date.getFullYear()}_${pad(date.getHours())}-${pad(date.getMinutes())}`;
+    return { base: `ZBOM_BOM-Check-${baseName}_${stamp}`, ext: ".xlsx" };
+  }
+  function bomCheckV2UniqueExportPath(folder, bomFile, date = new Date()) {
+    const { base, ext } = bomCheckV2ExportFileName(bomFile, date);
+    let fileName = `${base}${ext}`;
+    let destPath = path.join(folder, fileName);
+    let n = 1;
+    while (fs.existsSync(destPath)) {
+      fileName = `${base}_${n}${ext}`;
+      destPath = path.join(folder, fileName);
+      n += 1;
+    }
+    return { fileName, destPath };
+  }
+
   // ---- Yarn master storage (local) ----
   const BOM_CHECK_V2_YARN_FILE = "Yarn for BOM Check.xlsx";
   const BOM_CHECK_V2_YARN_DIR = userFile("yarn-master");
@@ -6026,17 +6206,27 @@ function summarizeUserActivity(events) {
   const BOM_CHECK_V2_DIR = userFile("bom-check-v2");
   const BOM_CHECK_V2_SESSION_FILE = path.join(BOM_CHECK_V2_DIR, "session.json");
   const BOM_CHECK_V2_HISTORY_FILE = path.join(BOM_CHECK_V2_DIR, "history.json");
-  const BOM_CHECK_V2_YARN_HISTORY_KEEP = 10;
 
   function bomCheckV2Timestamp(date = new Date()) {
     const pad = (n) => String(n).padStart(2, "0");
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
   }
 
+  // Parsed yarn master cache (1.0.19): the XLSX parse costs ~2 s on the
+  // real 36,231-row file and executeBomCheckV2 re-parsed it on every
+  // check. Cache by (path, size, mtimeMs); the parsed object (incl. the
+  // byComponent Map) is read-only downstream. A replaced master changes
+  // size/mtime, so the cache re-parses.
+  let bomCheckV2YarnParseCache = null; // { key, value }
   async function parseBomCheckV2YarnFile(filePath) {
     try {
+      const stat = await fsp.stat(filePath);
+      const key = `${filePath}:${stat.size}:${stat.mtimeMs}`;
+      if (bomCheckV2YarnParseCache && bomCheckV2YarnParseCache.key === key) return bomCheckV2YarnParseCache.value;
       const grid = readBomCheckV2WorkbookGrid(filePath);
-      return parseBomCheckV2YarnGrid(grid.aoa);
+      const parsed = parseBomCheckV2YarnGrid(grid.aoa);
+      if (parsed.ok) bomCheckV2YarnParseCache = { key, value: parsed };
+      return parsed;
     } catch (error) {
       return { ok: false, message: `Could not read the Yarn master file: ${error.message}` };
     }
@@ -6071,17 +6261,13 @@ function summarizeUserActivity(events) {
   }
 
   async function readBomCheckV2History() {
+    // Legacy local-only check history (pre-1.0.19). Kept as the migration
+    // source only; new runs append to the share file instead.
     const history = await readJson(BOM_CHECK_V2_HISTORY_FILE, []);
     return Array.isArray(history) ? history : [];
   }
 
-  async function appendBomCheckV2History(entry) {
-    const history = await readBomCheckV2History();
-    history.push(entry);
-    await writeJsonAtomic(BOM_CHECK_V2_HISTORY_FILE, history.slice(-50));
-  }
-
-  function bomCheckV2StateShape({ yarnStatus, fabricRows, fabricUpdatedAt, canUploadYarnMaster, session, history }) {
+  function bomCheckV2StateShape({ yarnStatus, fabricRows, fabricUpdatedAt, canUploadYarnMaster, session, history, yarnHistory }) {
     const lastRun = (session.runs || [])[(session.runs || []).length - 1] || null;
     const bomRows = Array.isArray(session.rows) ? session.rows : [];
     return {
@@ -6104,10 +6290,11 @@ function summarizeUserActivity(events) {
       lastRun,
       runCount: (session.runs || []).length,
       history: history || [],
+      yarnHistory: yarnHistory || [],
     };
   }
 
-  async function executeBomCheckV2(kind) {
+  async function executeBomCheckV2(kind, event) {
     const session = await readBomCheckV2Session();
     if (!session.bomFile || !session.bomPath || !fs.existsSync(session.bomPath) || !Array.isArray(session.rows)) {
       return { ok: false, message: "Upload a BOM file first." };
@@ -6115,11 +6302,13 @@ function summarizeUserActivity(events) {
     if (kind === "recheck" && !(session.runs || []).length) {
       return { ok: false, message: "Run BOM Check first — there is no earlier check to recheck." };
     }
+    bomCheckV2Progress(event, "loading", 20, "Loading Fabric master…");
     const snapshot = await loadCache();
     const fabricRows = snapshot.materials || [];
     if (!fabricRows.length) {
       return { ok: false, message: "Fabric Material Code master not loaded. Update the Fabric Material Code master first." };
     }
+    bomCheckV2Progress(event, "loading", 40, "Loading Yarn master…");
     const yarnStatus = await getBomCheckV2YarnStatus();
     if (!yarnStatus.ready) {
       return { ok: false, message: yarnStatus.parseError || "Yarn for BOM Check master is not uploaded yet. Upload the Yarn master file first." };
@@ -6131,6 +6320,7 @@ function summarizeUserActivity(events) {
       hasMaterialDescCol: Boolean(session.hasMaterialDescCol),
       hasComponentDescCol: Boolean(session.hasComponentDescCol),
     };
+    bomCheckV2Progress(event, "checking", 65, "Checking BOM rows…");
     const outcome = runBomCheckV2OnRows(parsedBom, buildBomCheckV2FabricMap(fabricRows), yarnParsed.byComponent);
     const run = {
       id: `run-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`,
@@ -6144,18 +6334,37 @@ function summarizeUserActivity(events) {
       totals: { checked: outcome.checked, ok: outcome.ok, notOk: outcome.notOk, skipped: outcome.skipped },
       results: outcome.results,
     };
+    bomCheckV2Progress(event, "saving", 85, "Saving check result…");
+    // Save one result-file copy per run into the history results dir, so
+    // any past check can be viewed/downloaded later (1.0.19).
+    let resultFile = null;
+    let resultLocation = null;
+    try {
+      const built = await buildBomCheckV2ReportBuffer({ bomPath: session.bomPath, headerRow: session.headerRow, bomSheetName: session.bomSheetName, results: outcome.results });
+      const config = await getConfig();
+      const dir = bomCheckHistoryDir(config, "results");
+      await fsp.mkdir(dir, { recursive: true });
+      resultFile = `${run.id}.xlsx`;
+      await fsp.writeFile(path.join(dir, resultFile), built.buffer);
+      resultLocation = sharePathUsable(config?.sharePath) ? "share" : "local";
+    } catch {}
+    run.resultFile = resultFile;
+    run.resultLocation = resultLocation;
     const runs = [...(session.runs || [])];
     if (runs.length) delete runs[runs.length - 1].results;
     runs.push(run);
     await writeJsonAtomic(BOM_CHECK_V2_SESSION_FILE, { ...session, runs });
-    await appendBomCheckV2History({
+    await appendBomCheckHistoryShared("checks", {
       id: run.id,
       at: run.at,
       kind,
       bomFile: run.bomFile,
       yarnMasterAt: run.yarnMasterAt,
       totals: run.totals,
+      resultFile,
+      resultLocation,
     });
+    bomCheckV2Progress(event, "done", 100, "Check complete.");
     return {
       ok: true,
       message: `BOM Check complete: ${run.totals.ok} OK, ${run.totals.notOk} NOT OK out of ${run.totals.checked} materials (${run.totals.skipped} skipped).`,
@@ -6200,14 +6409,15 @@ function summarizeUserActivity(events) {
     const fabricRows = moduleAccess.materials === false ? 0 : (snapshot.materials || []).length;
     const yarnStatus = await getBomCheckV2YarnStatus();
     const session = await readBomCheckV2Session();
-    const history = await readBomCheckV2History();
+    const sharedHistory = await readBomCheckHistoryShared();
     return bomCheckV2StateShape({
       yarnStatus,
       fabricRows,
       fabricUpdatedAt: snapshot.updatedAt,
       canUploadYarnMaster: ["master_user", "admin", "main_admin"].includes(access.role),
       session,
-      history,
+      history: sharedHistory.checks,
+      yarnHistory: sharedHistory.yarnUploads,
     });
   });
 
@@ -6227,10 +6437,11 @@ function summarizeUserActivity(events) {
     });
     if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
     const source = result.filePaths[0];
+    bomCheckV2Progress(event, "reading", 20, "Reading Yarn master file…");
     const parsed = await parseBomCheckV2YarnFile(source);
     if (!parsed.ok) return { ok: false, message: parsed.message };
+    bomCheckV2Progress(event, "validating", 45, "Validating headers…");
     await fsp.mkdir(BOM_CHECK_V2_YARN_DIR, { recursive: true });
-    await fsp.mkdir(BOM_CHECK_V2_YARN_HISTORY_DIR, { recursive: true });
     await fsp.copyFile(source, BOM_CHECK_V2_YARN_PATH);
     const stat = await fsp.stat(BOM_CHECK_V2_YARN_PATH);
     const uploadedAt = new Date().toISOString();
@@ -6246,28 +6457,38 @@ function summarizeUserActivity(events) {
       mtimeMs: stat.mtimeMs,
     };
     await writeJsonAtomic(BOM_CHECK_V2_YARN_META, meta);
-    const historyCopy = path.join(BOM_CHECK_V2_YARN_HISTORY_DIR, `Yarn for BOM Check-${bomCheckV2Timestamp()}.xlsx`);
-    await fsp.copyFile(BOM_CHECK_V2_YARN_PATH, historyCopy);
-    const yarnHistory = await readJson(BOM_CHECK_V2_YARN_HISTORY_FILE, []);
-    yarnHistory.push({ file: path.basename(historyCopy), uploadedAt, uploadedBy: meta.uploadedBy, rows: meta.rows, components: meta.components, valid: true });
-    const kept = yarnHistory.slice(-BOM_CHECK_V2_YARN_HISTORY_KEEP);
-    for (const entry of yarnHistory.slice(0, Math.max(0, yarnHistory.length - BOM_CHECK_V2_YARN_HISTORY_KEEP))) {
-      try { await fsp.unlink(path.join(BOM_CHECK_V2_YARN_HISTORY_DIR, path.basename(entry.file))); } catch {}
+    bomCheckV2Progress(event, "saving", 70, "Saving master and history…");
+    // History copy on the share (local fallback when the share is
+    // unreachable). No cap: every upload is kept, never deleted.
+    const config = await getConfig();
+    const historyDir = bomCheckHistoryDir(config, "yarn");
+    await fsp.mkdir(historyDir, { recursive: true });
+    const historyFileName = `Yarn for BOM Check-${bomCheckV2Timestamp()}.xlsx`;
+    let historyLocation = sharePathUsable(config?.sharePath) ? "share" : "local";
+    try {
+      await fsp.copyFile(BOM_CHECK_V2_YARN_PATH, path.join(historyDir, historyFileName));
+    } catch {
+      const localDir = userFile(path.join("bom-check-v2", "history-files", "yarn"));
+      await fsp.mkdir(localDir, { recursive: true });
+      await fsp.copyFile(BOM_CHECK_V2_YARN_PATH, path.join(localDir, historyFileName));
+      historyLocation = "local";
     }
-    await writeJsonAtomic(BOM_CHECK_V2_YARN_HISTORY_FILE, kept);
+    await appendBomCheckHistoryShared("yarnUploads", { file: historyFileName, sourceFileName: meta.sourceFileName, uploadedAt, uploadedBy: meta.uploadedBy, rows: meta.rows, components: meta.components, valid: true, location: historyLocation });
     const published = await publishSharedMasterFile("yarnBomCheck", BOM_CHECK_V2_YARN_PATH);
+    bomCheckV2Progress(event, "done", 100, "Yarn master ready.");
     const yarnStatus = { ready: true, meta };
     const snapshot = await loadCache();
     const moduleAccess = await effectiveModuleAccessForAccess(access);
     const session = await readBomCheckV2Session();
-    const history = await readBomCheckV2History();
+    const sharedHistory = await readBomCheckHistoryShared();
     const state = bomCheckV2StateShape({
       yarnStatus,
       fabricRows: moduleAccess.materials === false ? 0 : (snapshot.materials || []).length,
       fabricUpdatedAt: snapshot.updatedAt,
       canUploadYarnMaster: true,
       session,
-      history,
+      history: sharedHistory.checks,
+      yarnHistory: sharedHistory.yarnUploads,
     });
     return {
       ok: published.ok,
@@ -6281,8 +6502,37 @@ function summarizeUserActivity(events) {
   ipcMain.handle("erp:get-yarn-master-history", async (event) => {
     const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
     if (moduleDenied) return moduleDenied;
-    const history = await readJson(BOM_CHECK_V2_YARN_HISTORY_FILE, []);
-    return { history: Array.isArray(history) ? history : [] };
+    return { history: await getBomCheckV2YarnHistory() };
+  });
+
+  // Download one stored past yarn-master copy (1.0.19). Admin-only, like
+  // the upload. The file name is already timestamped; dedup with _1/_2.
+  ipcMain.handle("erp:download-yarn-master-history", async (event, payload) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const access = await accessForEvent(event);
+    if (!["master_user", "admin", "main_admin"].includes(access.role)) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
+    const file = String(payload?.file || "");
+    if (!file || file.includes("/") || file.includes("\\") || file.includes("..")) return { ok: false, message: "Unknown history file." };
+    const config = await getConfig();
+    const found = bomCheckHistoryFileLocation(config, "yarn", file);
+    if (!fs.existsSync(found.full)) return { ok: false, message: "That history file is no longer available." };
+    const downloadsFolder = app.getPath("downloads");
+    await fsp.mkdir(downloadsFolder, { recursive: true });
+    let destName = file;
+    let destPath = path.join(downloadsFolder, destName);
+    let n = 1;
+    while (fs.existsSync(destPath)) {
+      destName = `${path.basename(file, ".xlsx")}_${n}.xlsx`;
+      destPath = path.join(downloadsFolder, destName);
+      n += 1;
+    }
+    await fsp.copyFile(found.full, destPath);
+    return { ok: true, path: destPath, message: `Downloaded ${destName} to Downloads.` };
   });
 
   ipcMain.handle("erp:upload-bom-file-v2", async (event) => {
@@ -6301,12 +6551,14 @@ function summarizeUserActivity(events) {
     });
     if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
     const source = result.filePaths[0];
+    bomCheckV2Progress(event, "reading", 25, "Reading BOM file…");
     let grid;
     try {
       grid = readBomCheckV2WorkbookGrid(source);
     } catch (error) {
       return { ok: false, message: `Could not read the BOM file: ${error.message}` };
     }
+    bomCheckV2Progress(event, "validating", 55, "Detecting columns…");
     const parsed = parseBomCheckV2Grid(grid.aoa);
     if (!parsed.ok) return { ok: false, message: parsed.message };
     await fsp.mkdir(BOM_CHECK_V2_DIR, { recursive: true });
@@ -6330,18 +6582,21 @@ function summarizeUserActivity(events) {
       runs: [],
     };
     await writeJsonAtomic(BOM_CHECK_V2_SESSION_FILE, session);
+    bomCheckV2Progress(event, "saving", 80, "Saving BOM session…");
     const yarnStatus = await getBomCheckV2YarnStatus();
     const snapshot = await loadCache();
     const moduleAccess = await effectiveModuleAccessForAccess(authorization.access);
-    const history = await readBomCheckV2History();
+    const sharedHistory = await readBomCheckHistoryShared();
     const state = bomCheckV2StateShape({
       yarnStatus,
       fabricRows: moduleAccess.materials === false ? 0 : (snapshot.materials || []).length,
       fabricUpdatedAt: snapshot.updatedAt,
       canUploadYarnMaster: ["master_user", "admin", "main_admin"].includes(authorization.access.role),
       session,
-      history,
+      history: sharedHistory.checks,
+      yarnHistory: sharedHistory.yarnUploads,
     });
+    bomCheckV2Progress(event, "done", 100, "BOM file ready.");
     return {
       ok: true,
       message: `BOM file ready: ${session.bomFile} — ${checkable} materials to check (${parsed.rows.length} rows, ${parsed.rows.length - checkable} skipped).`,
@@ -6358,7 +6613,7 @@ function summarizeUserActivity(events) {
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
-    const result = await executeBomCheckV2("check");
+    const result = await executeBomCheckV2("check", event);
     return result;
   });
 
@@ -6371,7 +6626,7 @@ function summarizeUserActivity(events) {
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
-    return executeBomCheckV2("recheck");
+    return executeBomCheckV2("recheck", event);
   });
 
   ipcMain.handle("erp:download-bom-check-v2-report", async (event) => {
@@ -6387,65 +6642,121 @@ function summarizeUserActivity(events) {
     const lastRun = (session.runs || [])[(session.runs || []).length - 1] || null;
     if (!lastRun || !Array.isArray(lastRun.results)) return { ok: false, message: "Run BOM Check first — there is no check result to download yet." };
     if (!session.bomPath || !fs.existsSync(session.bomPath)) return { ok: false, message: "The uploaded BOM file is missing. Upload the BOM file again." };
-    let grid;
+    const downloadsFolder = app.getPath("downloads");
+    await fsp.mkdir(downloadsFolder, { recursive: true });
+    const { fileName, destPath } = bomCheckV2UniqueExportPath(downloadsFolder, session.bomFile);
+    // Prefer the copy saved at check time (identical bytes, no rebuild).
+    const config = await getConfig();
+    const saved = lastRun.resultFile ? bomCheckHistoryFileLocation(config, "results", lastRun.resultFile) : null;
+    if (saved && fs.existsSync(saved.full)) {
+      bomCheckV2Progress(event, "writing", 75, "Writing to Downloads…");
+      await fsp.copyFile(saved.full, destPath);
+      bomCheckV2Progress(event, "done", 100, "Download ready.");
+      return { ok: true, path: destPath, message: `Downloaded ${fileName} to Downloads.` };
+    }
+    bomCheckV2Progress(event, "building", 40, "Building result file…");
+    let built;
     try {
-      grid = readBomCheckV2WorkbookGrid(session.bomPath);
+      built = await buildBomCheckV2ReportBuffer({ bomPath: session.bomPath, headerRow: session.headerRow, bomSheetName: session.bomSheetName, results: lastRun.results });
     } catch (error) {
       return { ok: false, message: `Could not read the uploaded BOM file: ${error.message}` };
     }
-    const headerIdx = (session.headerRow || 1) - 1;
-    const resultsByRow = new Map(lastRun.results.map((r) => [r.sheetRow, r]));
-    const outRows = grid.aoa.map((gridRow, i) => {
-      const out = [...(gridRow || [])];
-      if (i === headerIdx) { out.push("BOM Check Status", "BOM Check Comment", "YARN COUNT & PROCESS-1", "FIBRE TYPE", "SPECIAL TREATMENT", "COLOR CODE / COLOR"); }
-      else {
-        const found = resultsByRow.get(i + 1);
-        out.push(found ? found.status : "", found ? found.comment : "", found ? (found.fabricK || "") : "", found ? (found.fabricFibre || "") : "", found ? (found.fabricTreatment || "") : "", found ? (found.fabricColor || "") : "");
-      }
-      return out;
-    });
-    const columnCount = Math.max(...outRows.map((r) => r.length), 2);
-    const widths = [];
-    for (let c = 0; c < columnCount; c += 1) {
-      let max = 10;
-      for (let r = 0; r < Math.min(outRows.length, 201); r += 1) {
-        const value = outRows[r]?.[c];
-        const len = value === undefined || value === null ? 0 : String(value).length;
-        if (len > max) max = len;
-      }
-      widths.push({ wch: Math.min(50, Math.max(11, max + 2)) });
-    }
-    const sheetName = String(session.bomSheetName || "Sheet1").replace(/[\\/?*[\]:]/g, " ").slice(0, 31) || "Sheet1";
-    const sheet = XLSX.utils.aoa_to_sheet(outRows);
-    sheet["!cols"] = widths;
-    const lastCol = XLSX.utils.encode_col(columnCount - 1);
-    sheet["!autofilter"] = { ref: `A${headerIdx + 1}:${lastCol}${outRows.length}` };
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, sheet, sheetName);
-    const now = new Date();
-    const pad = (n) => String(n).padStart(2, "0");
-    const stamp = `${pad(now.getDate())}.${pad(now.getMonth() + 1)}.${now.getFullYear()}-${pad(now.getHours())}${pad(now.getMinutes())}`;
-    const baseName = path.basename(session.bomFile || "BOM", path.extname(session.bomFile || ""));
+    bomCheckV2Progress(event, "writing", 75, "Writing to Downloads…");
+    await fsp.writeFile(destPath, built.buffer);
+    bomCheckV2Progress(event, "done", 100, "Download ready.");
+    return { ok: true, path: destPath, message: `Downloaded ${fileName} to Downloads.` };
+  });
+
+  // Download one stored past check result (1.0.19). The file is copied
+  // out under the NEW export name (with _1/_2 dedup).
+  ipcMain.handle("erp:download-bom-check-v2-history", async (event, payload) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const data = await readBomCheckHistoryShared();
+    const entry = data.checks.find((e) => e.id === String(payload?.id || ""));
+    if (!entry) return { ok: false, message: "Unknown check history record." };
+    if (!entry.resultFile) return { ok: false, message: "No result file was saved for this check (it ran before result files were kept)." };
+    const config = await getConfig();
+    const found = bomCheckHistoryFileLocation(config, "results", entry.resultFile);
+    if (!fs.existsSync(found.full)) return { ok: false, message: "That result file is no longer available." };
     const downloadsFolder = app.getPath("downloads");
     await fsp.mkdir(downloadsFolder, { recursive: true });
-    let fileName = `BOM-Check-v2-${baseName}-${stamp}.xlsx`;
-    let destPath = path.join(downloadsFolder, fileName);
-    let copyNumber = 1;
-    while (fs.existsSync(destPath)) {
-      fileName = `BOM-Check-v2-${baseName}-${stamp}-${copyNumber}.xlsx`;
-      destPath = path.join(downloadsFolder, fileName);
-      copyNumber += 1;
-    }
-    let buffer = XLSX.write(workbook, { type: "buffer", bookType: "xlsx" });
-    buffer = await bomCheckV2AddFreezePane(buffer, headerIdx + 1);
-    await fsp.writeFile(destPath, buffer);
+    const { fileName, destPath } = bomCheckV2UniqueExportPath(downloadsFolder, entry.bomFile);
+    await fsp.copyFile(found.full, destPath);
     return { ok: true, path: destPath, message: `Downloaded ${fileName} to Downloads.` };
+  });
+
+  // View one stored past check result in the results table (1.0.19):
+  // reads the stored result file and maps its columns back to rows.
+  ipcMain.handle("erp:get-bom-check-v2-history-result", async (event, payload) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const data = await readBomCheckHistoryShared();
+    const entry = data.checks.find((e) => e.id === String(payload?.id || ""));
+    if (!entry) return { ok: false, message: "Unknown check history record." };
+    if (!entry.resultFile) return { ok: false, message: "No result file was saved for this check (it ran before result files were kept)." };
+    const config = await getConfig();
+    const found = bomCheckHistoryFileLocation(config, "results", entry.resultFile);
+    if (!fs.existsSync(found.full)) return { ok: false, message: "That result file is no longer available." };
+    let grid;
+    try {
+      grid = readBomCheckV2WorkbookGrid(found.full);
+    } catch (error) {
+      return { ok: false, message: `Could not read the result file: ${error.message}` };
+    }
+    const headerIdx = grid.aoa.findIndex((r) => (r || []).some((c) => String(c || "").trim() === "BOM Check Status"));
+    if (headerIdx < 0) return { ok: false, message: "This result file has no BOM Check columns." };
+    const headerRow = grid.aoa[headerIdx] || [];
+    const colIdx = (name) => headerRow.findIndex((c) => String(c || "").trim().toLowerCase() === name.toLowerCase());
+    const materialIdx = colIdx("Material");
+    const componentIdx = colIdx("Component");
+    const descCandidates = headerRow.map((c, i) => i).filter((i) => /material description/i.test(String(headerRow[i] || "")));
+    const descIdx = descCandidates.find((i) => i > componentIdx) ?? descCandidates[0] ?? -1;
+    const statusIdx = colIdx("BOM Check Status");
+    const commentIdx = colIdx("BOM Check Comment");
+    const kIdx = colIdx("YARN COUNT & PROCESS-1");
+    const fibreIdx = colIdx("FIBRE TYPE");
+    const treatIdx = colIdx("SPECIAL TREATMENT");
+    const colorIdx = colIdx("COLOR CODE / COLOR");
+    const rows = [];
+    for (let i = headerIdx + 1; i < grid.aoa.length; i += 1) {
+      const r = grid.aoa[i] || [];
+      const status = statusIdx >= 0 ? String(r[statusIdx] ?? "") : "";
+      const hasAny = r.some((c) => c !== "" && c !== null && c !== undefined);
+      if (!hasAny && !status) continue;
+      rows.push({
+        sheetRow: i + 1,
+        material: materialIdx >= 0 ? String(r[materialIdx] ?? "") : "",
+        component: componentIdx >= 0 ? String(r[componentIdx] ?? "") : "",
+        componentDesc: descIdx >= 0 ? String(r[descIdx] ?? "") : "",
+        status,
+        comment: commentIdx >= 0 ? String(r[commentIdx] ?? "") : "",
+        fabricK: kIdx >= 0 ? String(r[kIdx] ?? "") : "",
+        fabricFibre: fibreIdx >= 0 ? String(r[fibreIdx] ?? "") : "",
+        fabricTreatment: treatIdx >= 0 ? String(r[treatIdx] ?? "") : "",
+        fabricColor: colorIdx >= 0 ? String(r[colorIdx] ?? "") : "",
+      });
+    }
+    return { ok: true, entry, rows };
   });
 
   ipcMain.handle("erp:get-bom-check-v2-history", async (event) => {
     const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
     if (moduleDenied) return moduleDenied;
-    return { history: await readBomCheckV2History() };
+    const data = await readBomCheckHistoryShared();
+    return { history: data.checks };
   });
 
   // New Batch Check: clear the current BOM file and its last result so the
@@ -6472,14 +6783,15 @@ function summarizeUserActivity(events) {
     const yarnStatus = await getBomCheckV2YarnStatus();
     const snapshot = await loadCache();
     const moduleAccess = await effectiveModuleAccessForAccess(access);
-    const history = await readBomCheckV2History();
+    const sharedHistory = await readBomCheckHistoryShared();
     const state = bomCheckV2StateShape({
       yarnStatus,
       fabricRows: moduleAccess.materials === false ? 0 : (snapshot.materials || []).length,
       fabricUpdatedAt: snapshot.updatedAt,
       canUploadYarnMaster: ["master_user", "admin", "main_admin"].includes(access.role),
       session: {},
-      history,
+      history: sharedHistory.checks,
+      yarnHistory: sharedHistory.yarnUploads,
     });
     return { ok: true, message: "Ready for a new batch — select a BOM file.", state };
   });
