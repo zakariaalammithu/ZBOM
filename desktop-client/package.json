@@ -1,8 +1,8 @@
 {
   "name": "zbom",
-  "version": "1.0.20",
+  "version": "1.0.21",
   "private": true,
-  "description": "ZBOM offline Windows ERP client for knitting material and ZSummary data.",
+  "description": "ZBOM – Smart ERP Solution for Knitting & Fabric Management.",
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
