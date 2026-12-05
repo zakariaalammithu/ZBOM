@@ -61,13 +61,22 @@
       <div class="side-status hidden" id="sideStatus"><i></i><span><b>Checking LAN…</b><small id="sideUpdated">No local update</small></span></div>
       <div class="trial-status hidden" id="trialStatus"></div>
       <div class="trial-status hidden" id="validityStatus"></div>
-      <div class="profile"><button class="profile-photo" id="changeProfilePhoto" title="Change your profile photo"><span id="profileInitials">GU</span><img class="hidden" id="profileImage" alt="Profile"></button><div><b id="profileName">Guest User</b><small id="profileRole">Guest User</small><div class="profile-links"><button class="change-photo-button" id="changeProfilePhotoButton">Change Photo</button><button class="logout-button" id="logoutUser">Sign In / Create Account</button></div></div></div>
     </aside>
 
     <main>
       <header>
         <div><small>ZBOM</small><div class="page-title-row"><h1 id="pageTitle">Overview</h1><span class="header-last-updated hidden" id="headerLastUpdated">Last updated: <strong>Not updated yet</strong></span></div></div>
-        <div class="actions"><span class="preview-badge hidden" id="previewBadge">PREVIEW MODE · AUTO REFRESH</span><span class="connection" id="connection">● Checking</span><button class="secondary" id="calculatorBtn" title="Calculator">🧮 Calculator</button><button class="secondary" id="reloadApp" title="Reload ZBOM Desktop Software (F5 / Ctrl+R)">↻ Reload App</button><button class="primary" id="updateNow">Update Now</button></div>
+        <div class="actions"><span class="preview-badge hidden" id="previewBadge">PREVIEW MODE · AUTO REFRESH</span><span class="connection" id="connection">● Checking</span><button class="secondary" id="calculatorBtn" title="Calculator">🧮 Calculator</button><button class="secondary" id="reloadApp" title="Reload ZBOM Desktop Software (F5 / Ctrl+R)">↻ Reload App</button><button class="primary" id="updateNow">Update Now</button>
+          <div class="header-profile" id="headerProfile">
+            <button type="button" class="header-profile-btn" id="headerProfileBtn" aria-haspopup="true" aria-expanded="false" title="Account settings"><span class="header-profile-photo"><span id="profileInitials">GU</span><img class="hidden" id="profileImage" alt="Profile"></span><span class="header-profile-name" id="profileName">Guest User</span><span class="header-profile-chevron">▾</span></button>
+            <div class="header-profile-dropdown hidden" id="headerProfileDropdown" role="menu">
+              <div class="header-profile-info"><b id="profileFullName">Guest User</b><small id="profileRole">Guest User</small><small id="profileEmployeeId" class="hidden"></small></div>
+              <button type="button" class="header-profile-item hidden" id="changeProfilePhotoButton">Change Photo</button>
+              <button type="button" class="header-profile-item hidden" id="headerProfileSoundBtn">🔊 Message sound: On</button>
+              <button type="button" class="header-profile-item header-profile-logout" id="logoutUser">Sign In / Create Account</button>
+            </div>
+          </div>
+        </div>
       </header>
       <div class="notice hidden" id="notice"></div>
       <div class="download-complete hidden" id="downloadComplete">
@@ -287,7 +296,7 @@
       <section class="view" id="userMessages">
         <div class="user-messages-layout">
           <div class="user-messages-users">
-            <div class="user-messages-users-head"><div><h3>Messages</h3><p>Message any user — replies arrive here.</p></div><span class="message-unread-count hidden" id="userMessagesTotalBadge"></span></div>
+            <div class="user-messages-users-head"><div><h3>Messages</h3><p>Message any user — replies arrive here.</p></div><div class="user-messages-head-actions"><button type="button" class="user-messages-sound-btn" id="userMessagesSoundBtn" title="Message sound on — click to mute" aria-label="Message sound on or off">🔊</button><span class="message-unread-count hidden" id="userMessagesTotalBadge"></span></div></div>
             <div class="user-messages-search"><input id="userMessagesSearch" placeholder="Search users…"></div>
             <div class="user-messages-new-group"><button type="button" class="secondary user-messages-new-group-btn" id="userMessagesNewGroupBtn">+ New Group</button></div>
             <div class="user-messages-list" id="userMessagesList"></div>

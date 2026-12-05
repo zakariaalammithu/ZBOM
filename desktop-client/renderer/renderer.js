@@ -31,6 +31,14 @@ const state = {
   userMessagesThread: [],
   userMessagesPendingFiles: [],
   userMessageAttachmentUrls: {},
+  // Message notification sound (1.0.18): on by default, persisted in
+  // localStorage so a mute survives an app restart.
+  messageSoundEnabled: (() => {
+    try { return localStorage.getItem("zbom-message-sound") !== "0"; } catch { return true; }
+  })(),
+  // Unread total at the last badge refresh; the first reading after a
+  // sign-in is the baseline, so old unread messages never ding.
+  messageSoundLastUnreadTotal: null,
   reviewsData: null,
   reviewsSelectedStars: 0,
   profileImageDataUrl: "",
@@ -688,6 +696,81 @@ function userMessagesMyId() {
 function userMessagesCanChat() {
   return state.authenticated && Boolean(userMessagesMyId());
 }
+
+// Message notification sound (1.0.18): a short offline "ding" when a new
+// message arrives from someone else. Plays the shipped WAV
+// (renderer/assets/message-notification.wav — no network, no dependency);
+// if the file cannot play (e.g. audio is unavailable in this session), a
+// Web Audio two-tone beep is the fallback, so the user is never left in
+// silence by a missing file. `window.__zbomMessageSoundPlays` counts every
+// attempted play so the CDP tests can observe the sound path without
+// needing to hear audio in the test VM.
+const MESSAGE_SOUND_KEY = "zbom-message-sound";
+window.__zbomMessageSoundPlays = 0;
+function userMessageSoundEnabled() {
+  return state.messageSoundEnabled !== false;
+}
+function renderUserMessageSoundButtons() {
+  const on = userMessageSoundEnabled();
+  const headBtn = $("#userMessagesSoundBtn");
+  if (headBtn) {
+    headBtn.textContent = on ? "🔊" : "🔇";
+    headBtn.title = on ? "Message sound on — click to mute" : "Message sound off — click to unmute";
+    headBtn.classList.toggle("muted", !on);
+  }
+  const dropBtn = $("#headerProfileSoundBtn");
+  if (dropBtn) dropBtn.textContent = `${on ? "🔊" : "🔇"} Message sound: ${on ? "On" : "Off"}`;
+}
+function setUserMessageSoundEnabled(on) {
+  state.messageSoundEnabled = Boolean(on);
+  try { localStorage.setItem(MESSAGE_SOUND_KEY, state.messageSoundEnabled ? "1" : "0"); } catch {}
+  renderUserMessageSoundButtons();
+}
+function toggleUserMessageSound() {
+  setUserMessageSoundEnabled(!userMessageSoundEnabled());
+}
+function userMessageSoundFallbackBeep() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return false;
+    const ctx = new Ctx();
+    for (const [freq, delay] of [[880, 0], [1318.5, 0.2]]) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      const t = ctx.currentTime + delay;
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(0.25, t + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.25);
+    }
+    return true;
+  } catch { return false; }
+}
+async function playUserMessageSound() {
+  if (!userMessageSoundEnabled()) return false;
+  window.__zbomMessageSoundPlays = (window.__zbomMessageSoundPlays || 0) + 1;
+  try {
+    const audio = new Audio("assets/message-notification.wav");
+    audio.volume = 0.7;
+    await audio.play();
+    return true;
+  } catch {
+    return userMessageSoundFallbackBeep();
+  }
+}
+// The unread total only grows when a message arrives from someone else:
+// own messages and system pills never count as unread (see main.cjs).
+// Called with the fresh total from refreshUserMessagesBadge.
+function userMessageSoundMaybePlay(totalUnread) {
+  const prev = state.messageSoundLastUnreadTotal;
+  state.messageSoundLastUnreadTotal = totalUnread;
+  if (prev !== null && totalUnread > prev) playUserMessageSound();
+}
 async function loadUserMessagesView() {
   // The renderer state survives sign-in switches in one Electron session:
   // when the signed-in user changes, drop the previous user's open thread
@@ -705,6 +788,7 @@ async function loadUserMessagesView() {
     state.userMessagesTotalUnread = 0;
     state.userMessagesPendingFiles = [];
     state.userMessageAttachmentUrls = {};
+    state.messageSoundLastUnreadTotal = null;
     renderUserMessagesFileChips();
     toggleUserMessagesEmojiPanel(false);
     closeUserMessagesGroupPanel();
@@ -1127,6 +1211,7 @@ function renderUserMessagesBadge() {
 async function refreshUserMessagesBadge(refreshList = false) {
   if (!userMessagesCanChat()) {
     if (state.userMessagesTotalUnread !== 0) { state.userMessagesTotalUnread = 0; renderUserMessagesBadge(); }
+    state.messageSoundLastUnreadTotal = null;
     return;
   }
   try {
@@ -1137,6 +1222,11 @@ async function refreshUserMessagesBadge(refreshList = false) {
     if (convResult && convResult.ok) state.userMessagesConversations = convResult.conversations || [];
     if (groupResult && groupResult.ok) state.userMessagesGroups = groupResult.groups || [];
     state.userMessagesTotalUnread = (convResult?.totalUnread || 0) + (groupResult?.totalUnread || 0);
+    // A new message from someone else grows the unread total — ding once.
+    // The first reading after sign-in is the baseline, so old unread
+    // messages never sound. This runs before the open thread reloads (and
+    // marks its messages read), so a reply in the open chat still dings.
+    userMessageSoundMaybePlay(state.userMessagesTotalUnread);
     renderUserMessagesBadge();
     if (refreshList || state.view === "userMessages") renderUserMessagesList();
     // A new reply in the open chat appears without re-opening it.
@@ -5818,7 +5908,10 @@ function renderAccess() {
     admin: "Admin",
     main_admin: "Admin",
   };
+  // Header profile (1.0.18): the name sits beside the round avatar in the
+  // top-right header; the dropdown carries the account details.
   if ($("#profileName")) $("#profileName").textContent = state.access.fullName || state.access.username || "ZBOM User";
+  if ($("#profileFullName")) $("#profileFullName").textContent = state.access.fullName || state.access.username || "ZBOM User";
   if ($("#profileInitials")) $("#profileInitials").textContent = initials(state.access.fullName || state.access.username);
   if ($("#overviewUserName")) $("#overviewUserName").textContent = state.access.fullName || state.access.username || "User";
   const roleLabel = roleLabels[state.access.role] || "Standard User";
@@ -5827,12 +5920,21 @@ function renderAccess() {
     : state.access.departments?.[0] || "Not signed in";
   if ($("#profileRole")) $("#profileRole").textContent = `${roleLabel} · ${departmentLabel}`;
   if ($("#overviewUserRole")) $("#overviewUserRole").textContent = roleLabel;
+  const employeeId = state.access.employeeId || "";
+  const employeeIdEl = $("#profileEmployeeId");
+  if (employeeIdEl) {
+    employeeIdEl.textContent = employeeId ? `Employee ID: ${employeeId}` : "";
+    employeeIdEl.classList.toggle("hidden", !employeeId);
+  }
   const logoutBtn = $("#logoutUser");
   if (logoutBtn) {
     logoutBtn.textContent = state.authenticated ? "Logout" : "Sign In / Create Account";
     logoutBtn.classList.toggle("signin-btn", !state.authenticated);
   }
   $("#changeProfilePhotoButton")?.classList.toggle("hidden", !state.authenticated);
+  // Guests have no Messages, so the sound row is hidden for them.
+  $("#headerProfileSoundBtn")?.classList.toggle("hidden", !state.authenticated);
+  renderUserMessageSoundButtons();
   $("#administrationNav")?.classList.toggle("hidden", !(canUpload || isFullAdmin));
   // Messages is for signed-in users only — guests have no account to
   // message from, so the entry stays hidden until sign-in.
@@ -7856,16 +7958,35 @@ async function selectProfilePhoto() {
     renderProfileImage();
   }
 }
-$("#changeProfilePhoto")?.addEventListener("click", (e) => {
+// Header profile dropdown (1.0.18): click the avatar + name in the
+// top-right header to open the user settings; closes on outside click,
+// Escape, or after choosing an action.
+function toggleHeaderProfileDropdown(show) {
+  const drop = $("#headerProfileDropdown");
+  const btn = $("#headerProfileBtn");
+  if (!drop || !btn) return;
+  const willShow = typeof show === "boolean" ? show : drop.classList.contains("hidden");
+  drop.classList.toggle("hidden", !willShow);
+  btn.setAttribute("aria-expanded", String(willShow));
+}
+$("#headerProfileBtn")?.addEventListener("click", (e) => {
   e.stopPropagation();
-  if (!state.authenticated) {
-    openAdminLogin();
-  } else {
-    selectProfilePhoto();
-  }
+  toggleHeaderProfileDropdown();
 });
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#headerProfile")) toggleHeaderProfileDropdown(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") toggleHeaderProfileDropdown(false);
+});
+$("#headerProfileSoundBtn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleUserMessageSound();
+});
+$("#userMessagesSoundBtn")?.addEventListener("click", () => toggleUserMessageSound());
 $("#changeProfilePhotoButton")?.addEventListener("click", (e) => {
   e.stopPropagation();
+  toggleHeaderProfileDropdown(false);
   if (!state.authenticated) {
     openAdminLogin();
   } else {
@@ -7875,6 +7996,7 @@ $("#changeProfilePhotoButton")?.addEventListener("click", (e) => {
 async function performLogoutAndSwitchUser() {
   // Logout must never transition into the sign-in flow. The user can choose
   // Sign In / Create Account afterward from Guest mode.
+  toggleHeaderProfileDropdown(false);
   state.logoutCompletedAt = Date.now();
   $("#adminLoginOverlay")?.classList.add("hidden");
   state.authenticated = false;
@@ -7910,6 +8032,7 @@ $("#logoutUser")?.addEventListener("click", async (event) => {
   event?.stopPropagation();
   event?.stopImmediatePropagation();
   event?.preventDefault();
+  toggleHeaderProfileDropdown(false);
   if (state.authenticated) {
     const logoutButton = $("#logoutUser");
     logoutButton.disabled = true;
@@ -7924,12 +8047,6 @@ $("#logoutUser")?.addEventListener("click", async (event) => {
   }
 });
 
-$(".profile")?.addEventListener("click", async (event) => {
-  if (event.target.closest("#changeProfilePhoto, #changeProfilePhotoButton, #logoutUser")) return;
-  if (!state.authenticated) {
-    openAdminLogin();
-  }
-});
 $("#downloadCodeRequirement")?.addEventListener("click", () => downloadResource("codeRequirement"));
 $("#uploadRoutingMaster")?.addEventListener("click", async () => {
   const button = $("#uploadRoutingMaster");
