@@ -893,10 +893,10 @@ function renderUserMessagesList() {
     const when = conv?.lastMessageAt ? supportTimeShort(conv.lastMessageAt) : "";
     const preview = last ? `${conv.lastMessageFrom === userMessagesMyId() ? "You: " : ""}${last}` : (u.designation || u.department || u.employeeId || "");
     return `<div class="user-messages-user-row ${u.employeeId === state.userMessagesSelectedId ? "selected" : ""}" data-user-messages-open="${escapeHtml(u.employeeId)}">`
-      + `<span class="support-avatar">${escapeHtml(supportInitials(u.fullName || "?"))}</span>`
+      + `<span class="message-avatar">${escapeHtml(supportInitials(u.fullName || "?"))}</span>`
       + `<div class="user-messages-user-row-main"><div class="user-messages-user-row-top"><b>${escapeHtml(u.fullName || "")}</b><small>${escapeHtml(when)}</small></div>`
       + `<small class="preview${unread ? " unread" : ""}">${escapeHtml(preview)}</small>`
-      + `<small>${escapeHtml([u.designation, u.department].filter(Boolean).join(" · ") || u.employeeId || "")}${unread ? ` <span class="support-unread-count">${unread}</span>` : ""}</small></div></div>`;
+      + `<small>${escapeHtml([u.designation, u.department].filter(Boolean).join(" · ") || u.employeeId || "")}${unread ? ` <span class="message-unread-count">${unread}</span>` : ""}</small></div></div>`;
   }).join("");
 }
 async function selectUserMessagesPeer(employeeId) {
@@ -923,6 +923,28 @@ async function loadUserMessagesConversation() {
     showNotice(`The conversation could not be opened: ${error.message}`, "warning");
   }
 }
+// WhatsApp-style thread rendering for user-to-user Messages: no avatars,
+// own bubbles right (green) with sent/read ticks, theirs left (white),
+// one date pill per day ("Today" / "Yesterday" / "5 Dec 2026").
+function userMessageDayKey(iso) {
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? "" : d.toDateString();
+}
+function userMessageDayLabel(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return "Today";
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return `${d.getDate()} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]} ${d.getFullYear()}`;
+}
+function userMessageTime(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
 function renderUserMessagesThread() {
   const head = $("#userMessagesPeerName");
   const meta = $("#userMessagesPeerMeta");
@@ -947,10 +969,21 @@ function renderUserMessagesThread() {
     thread.innerHTML = `<div class="user-messages-empty"><b>No messages yet</b><p>Write the first message to ${escapeHtml(peer.fullName || peer.employeeId || "")} below.</p></div>`;
     return;
   }
-  thread.innerHTML = messages.map((m) => {
+  const peerId = String(state.userMessagesSelectedId || "").toLowerCase();
+  let html = "";
+  let lastDay = "";
+  for (const m of messages) {
+    const day = userMessageDayKey(m.at);
+    if (day && day !== lastDay) {
+      html += `<div class="message-date-sep">${escapeHtml(userMessageDayLabel(m.at))}</div>`;
+      lastDay = day;
+    }
     const mine = m.from === me;
-    return `<div class="support-message-row ${mine ? "mine" : "theirs"}"><span class="support-avatar ${mine ? "user" : ""}">${escapeHtml(supportInitials(mine ? (state.access.fullName || "You") : (peer.fullName || "?")))}</span><div class="support-message ${mine ? "mine" : "theirs"}"><div class="support-message-body">${escapeHtml(m.text || "")}</div><small>${escapeHtml(mine ? "You" : (peer.fullName || ""))} · ${formatDate(m.at)}</small></div></div>`;
-  }).join("");
+    const read = mine && (m.readBy || []).includes(peerId);
+    const ticks = mine ? `<span class="message-ticks${read ? " read" : ""}">${read ? "✓✓" : "✓"}</span>` : "";
+    html += `<div class="message-row ${mine ? "mine" : "theirs"}"><div class="message-bubble ${mine ? "mine" : "theirs"}"><div class="message-bubble-body">${escapeHtml(m.text || "")}</div><span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}${ticks}</span></div></div>`;
+  }
+  thread.innerHTML = html;
   thread.scrollTop = thread.scrollHeight;
 }
 function renderUserMessagesBadge() {
@@ -994,7 +1027,7 @@ async function sendUserMessage() {
   const text = (input?.value || "").trim();
   if (!text) { showNotice("Write a message first.", "warning"); return; }
   const btn = $("#userMessagesSendBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
+  if (btn) btn.disabled = true;
   try {
     const result = await window.erp.sendUserMessage({ to: peerId, text });
     if (!result || !result.ok) { showNotice(result?.message || "The message could not be sent.", "warning"); return; }
@@ -1005,7 +1038,7 @@ async function sendUserMessage() {
   } catch (error) {
     showNotice(`The message could not be sent: ${error.message}`, "warning");
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "Send"; }
+    if (btn) btn.disabled = false;
   }
 }
 
