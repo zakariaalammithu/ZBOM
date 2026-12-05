@@ -666,6 +666,36 @@ header .actions{display:flex;margin-left:auto}header .actions>:not(#updateNow):n
 .support-reply-row textarea:focus{border-color:var(--blue);box-shadow:0 0 0 1px var(--blue)}
 .support-reply-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .support-reply-actions select{height:32px;border:1px solid #a8b3bd;padding:0 8px;font-size:9px}
+/* ---- User-to-User Messages ---- */
+.user-messages-layout{display:grid;grid-template-columns:300px 1fr;gap:12px;align-items:start}
+.user-messages-users{background:#fff;border:1px solid var(--line);display:flex;flex-direction:column;max-height:calc(100vh - 160px)}
+.user-messages-users-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px;border-bottom:1px solid var(--line)}
+.user-messages-users-head h3{margin:0;font-size:13px;color:var(--deep)}
+.user-messages-users-head p{margin:3px 0 0;font-size:9px;color:#6a6d70}
+.user-messages-search{padding:10px 12px;border-bottom:1px solid var(--line)}
+.user-messages-search input{width:100%;height:32px;border:1px solid #a8b3bd;padding:0 9px;font-size:10px;outline:0}
+.user-messages-search input:focus{border-color:var(--blue);box-shadow:0 0 0 1px var(--blue)}
+.user-messages-list{overflow-y:auto;flex:1}
+.user-messages-user-row{display:flex;gap:10px;align-items:flex-start;padding:11px 12px;border-bottom:1px solid #eef1f2;cursor:pointer}
+.user-messages-user-row:hover{background:#edf5fc}
+.user-messages-user-row.selected{background:#e5f0fa;box-shadow:inset 3px 0 var(--blue)}
+.user-messages-user-row-main{flex:1;min-width:0}
+.user-messages-user-row-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.user-messages-user-row-top b{font-size:11px}
+.user-messages-user-row-top small{font-size:8px;color:#6a6d70;white-space:nowrap}
+.user-messages-user-row-main small{display:block;font-size:9px;color:#6a6d70;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.user-messages-user-row-main small.preview{color:#354a5f}
+.user-messages-user-row-main small.preview.unread{font-weight:700;color:#0a4a8a}
+.user-messages-chat{background:#fff;border:1px solid var(--line);display:flex;flex-direction:column;height:calc(100vh - 160px)}
+.user-messages-chat-head{display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid var(--line);background:#e5f0fa}
+.user-messages-chat-head b{font-size:12px;color:#0a4a8a;display:block}
+.user-messages-chat-head small{font-size:9px;color:#52616e}
+.user-messages-thread{flex:1}
+.user-messages-composer{border-top:1px solid var(--line);padding:10px;display:flex;gap:8px;align-items:flex-end}
+.user-messages-composer textarea{flex:1;min-height:40px;border:1px solid #a8b3bd;padding:8px;font-size:11px;outline:0;resize:vertical}
+.user-messages-composer textarea:focus{border-color:var(--blue);box-shadow:0 0 0 1px var(--blue)}
+.user-messages-empty{margin:auto;text-align:center;color:#6a6d70;font-size:11px;line-height:1.6}
+.user-messages-empty b{display:block;font-size:12px;color:#354a5f;margin-bottom:4px}
 /* ---- Reviews ---- */
 .review-summary{display:flex;gap:10px;flex-wrap:wrap;padding:12px 0;border-bottom:1px solid var(--line)}
 .review-summary span{font-size:10px;color:#52616e}

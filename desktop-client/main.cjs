@@ -1310,6 +1310,7 @@ const DATA_BACKUP_MIN_INTERVAL_MS = 60 * 60 * 1000;
 const SHARED_DATA_FILES = [
   "access.json", "module-access.json", "module-grants.json",
   "module-access-audit.json", "user-activity.json", "support-messages.json",
+  "user-messages.json",
   "reviews.json", "account-recovery-requests.json", "account-validity-audit.json",
 ];
 function backupTimestamp(date = new Date()) {
@@ -3936,6 +3937,226 @@ app.whenReady().then(async () => {
     const lastUserMessage = [...conversation.messages].reverse().find((m) => m.from === "user");
     if (!lastUserMessage) return { ok: true, matched: false, escalate: true, suggestion: null, reason: "The user has not written anything yet." };
     return { ok: true, ...supportSuggestionFor(lastUserMessage.text, lastUserMessage.category || conversation.category) };
+  });
+
+  // ---------------------------------------------------------------------------
+  // User-to-User Messages (any signed-in user <-> any other user, text only)
+  // ---------------------------------------------------------------------------
+  // Conversations live on the office network (user-messages.json) with a
+  // local cache fallback, exactly like support-messages.json. One
+  // conversation per pair of users, keyed by the two employeeIds sorted
+  // alphabetically and joined with "|". Messages carry readBy (employeeIds
+  // that have read them), so unread counts work on every computer.
+  // Messaging is a communication channel like Support: it has NO trial,
+  // validity or module-access gates — an expired user must still be able
+  // to reach people. Only a signed-in, non-guest user (employeeId) can
+  // use it; the Main Admin is a normal participant.
+  // Concurrency: two computers can write at once. A write re-reads the
+  // share fresh first and merges message arrays by id (union of readBy),
+  // so the other side's message is never overwritten — the same
+  // append-only merge idea as mergeAppendLists for the logs.
+  const USER_MESSAGES_FILE = "user-messages.json";
+  const USER_MESSAGES_MAX = 500;
+  const USER_MESSAGE_MAX_CHARS = 2000;
+  function emptyUserMessageStore() { return { version: 1, conversations: {} }; }
+  function userMessageKey(a, b) {
+    return [String(a || "").trim().toLowerCase(), String(b || "").trim().toLowerCase()].sort().join("|");
+  }
+  async function loadUserMessages(config) {
+    const raw = await loadSharedJson(config, USER_MESSAGES_FILE, emptyUserMessageStore());
+    if (raw && raw.conversations && typeof raw.conversations === "object") return raw;
+    return emptyUserMessageStore();
+  }
+  async function saveUserMessages(config, store) {
+    store.version = 1;
+    return saveSharedJson(config, USER_MESSAGES_FILE, store);
+  }
+  function mergeUserMessageStores(base, incoming) {
+    // Union the two stores by conversation key and message id. readBy is
+    // unioned too, so a read marker made on another computer survives.
+    const out = { version: 1, conversations: {} };
+    const keys = new Set([...Object.keys(base?.conversations || {}), ...Object.keys(incoming?.conversations || {})]);
+    for (const key of keys) {
+      const b = base?.conversations?.[key];
+      const inc = incoming?.conversations?.[key];
+      const byId = new Map();
+      for (const m of [...(b?.messages || []), ...(inc?.messages || [])]) {
+        if (!m || !m.id) continue;
+        const prev = byId.get(m.id);
+        if (prev) {
+          prev.readBy = [...new Set([...(prev.readBy || []), ...(m.readBy || [])])];
+        } else {
+          byId.set(m.id, { ...m, readBy: [...(m.readBy || [])] });
+        }
+      }
+      const messages = [...byId.values()]
+        .sort((x, y) => String(x.at || "").localeCompare(String(y.at || "")))
+        .slice(-USER_MESSAGES_MAX);
+      out.conversations[key] = { participants: (inc || b).participants, messages };
+    }
+    return out;
+  }
+  async function saveUserMessagesMerged(config, store) {
+    // Re-read fresh, merge, then save — never a blind overwrite.
+    const fresh = await loadUserMessages(config);
+    return saveUserMessages(config, mergeUserMessageStores(fresh, store));
+  }
+  function chatUserRequired(access) {
+    if (!access || access.role === "guest" || !access.employeeId) {
+      return { ok: false, message: "Please sign in to message other users." };
+    }
+    return null;
+  }
+  function listChatUsersFromRegistry(registry) {
+    // Main Admin + every active account, sorted by name. Guests have no
+    // employeeId, so they never appear. No credentials are ever returned.
+    const users = [{
+      employeeId: "31001625",
+      fullName: "Zakaria Alam Mithu",
+      department: "All Departments",
+      designation: "CTM",
+      role: "main_admin",
+    }];
+    for (const a of registry.subAdmins || []) {
+      if (a.active === false) continue;
+      const employeeId = String(a.employeeId || "").trim().toLowerCase();
+      if (!employeeId) continue;
+      users.push({
+        employeeId,
+        fullName: String(a.fullName || employeeId),
+        department: String(a.department || ""),
+        designation: String(a.designation || ""),
+        role: normalizeRole(a.role),
+      });
+    }
+    users.sort((x, y) => String(x.fullName || "").localeCompare(String(y.fullName || ""), undefined, { sensitivity: "base" }));
+    return users;
+  }
+  function userMessageUnreadFor(conversation, me) {
+    return (conversation?.messages || []).filter((m) => m.from !== me && !(m.readBy || []).includes(me)).length;
+  }
+  ipcMain.handle("erp:list-chat-users", async (event) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const me = String(access.employeeId).toLowerCase();
+    const users = listChatUsersFromRegistry(registry).filter((u) => u.employeeId !== me);
+    return { ok: true, users };
+  });
+  ipcMain.handle("erp:get-user-conversations", async (event) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
+    const store = await loadUserMessages(config);
+    const conversations = [];
+    for (const [key, conv] of Object.entries(store.conversations || {})) {
+      const parts = Array.isArray(conv.participants) ? conv.participants : key.split("|");
+      if (!parts.includes(me)) continue;
+      const peerId = parts.find((p) => p !== me) || "";
+      const peer = directory.get(peerId) || { employeeId: peerId, fullName: peerId, department: "", designation: "", role: "standard_user" };
+      const last = (conv.messages || []).length ? conv.messages[conv.messages.length - 1] : null;
+      conversations.push({
+        key, peer, unread: userMessageUnreadFor(conv, me),
+        messageCount: (conv.messages || []).length,
+        lastMessage: last ? (last.text || "") : "",
+        lastMessageFrom: last ? last.from : "",
+        lastMessageAt: last ? last.at : "",
+      });
+    }
+    conversations.sort((a, b) => String(b.lastMessageAt || "").localeCompare(String(a.lastMessageAt || "")));
+    return { ok: true, conversations, totalUnread: conversations.reduce((sum, c) => sum + c.unread, 0) };
+  });
+  ipcMain.handle("erp:get-user-conversation", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const peerId = String(payload?.with || "").trim().toLowerCase();
+    if (!peerId) return { ok: false, message: "Choose a user to message." };
+    if (peerId === me) return { ok: false, message: "You cannot message yourself." };
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const peer = listChatUsersFromRegistry(registry).find((u) => u.employeeId === peerId);
+    if (!peer) return { ok: false, message: "That user was not found." };
+    const store = await loadUserMessages(config);
+    const key = userMessageKey(me, peerId);
+    let conversation = store.conversations[key];
+    if (!conversation) {
+      conversation = { participants: [me, peerId].sort(), messages: [] };
+    }
+    // Opening the conversation marks the peer's messages as read for me.
+    let changed = false;
+    for (const m of conversation.messages) {
+      if (m.from !== me && !(m.readBy || []).includes(me)) {
+        m.readBy = [...(m.readBy || []), me];
+        changed = true;
+      }
+    }
+    if (changed) await saveUserMessagesMerged(config, store);
+    return { ok: true, peer, conversation: { key, participants: conversation.participants, messages: conversation.messages } };
+  });
+  ipcMain.handle("erp:send-user-message", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const to = String(payload?.to || "").trim().toLowerCase();
+    const text = String(payload?.text || "").trim();
+    if (!text) return { ok: false, message: "Write a message first." };
+    if (text.length > USER_MESSAGE_MAX_CHARS) return { ok: false, message: "Please keep the message under 2000 characters." };
+    if (!to) return { ok: false, message: "Choose a user to message." };
+    if (to === me) return { ok: false, message: "You cannot message yourself." };
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const peer = listChatUsersFromRegistry(registry).find((u) => u.employeeId === to);
+    if (!peer) return { ok: false, message: "That user was not found." };
+    const store = await loadUserMessages(config);
+    const key = userMessageKey(me, to);
+    let conversation = store.conversations[key];
+    if (!conversation) {
+      conversation = { participants: [me, to].sort(), messages: [] };
+      store.conversations[key] = conversation;
+    }
+    conversation.messages.push({
+      id: `umsg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+      from: me,
+      authorName: access.fullName || access.username || "",
+      text,
+      at: new Date().toISOString(),
+      readBy: [me],
+    });
+    if (conversation.messages.length > USER_MESSAGES_MAX) {
+      conversation.messages = conversation.messages.slice(-USER_MESSAGES_MAX);
+    }
+    await saveUserMessagesMerged(config, store);
+    return { ok: true, conversation: { key, participants: conversation.participants, messages: conversation.messages }, message: "Message sent." };
+  });
+  ipcMain.handle("erp:mark-user-conversation-read", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const peerId = String(payload?.with || "").trim().toLowerCase();
+    if (!peerId || peerId === me) return { ok: false, message: "Choose a user to message." };
+    const config = await getConfig();
+    const store = await loadUserMessages(config);
+    const conversation = store.conversations[userMessageKey(me, peerId)];
+    if (!conversation) return { ok: true, unread: 0 };
+    let changed = false;
+    for (const m of conversation.messages) {
+      if (m.from !== me && !(m.readBy || []).includes(me)) {
+        m.readBy = [...(m.readBy || []), me];
+        changed = true;
+      }
+    }
+    if (changed) await saveUserMessagesMerged(config, store);
+    return { ok: true, unread: userMessageUnreadFor(conversation, me) };
   });
   // Genuine User Reviews: submit/update, list, and Admin moderation.
   ipcMain.handle("erp:submit-review", async (event, payload) => {

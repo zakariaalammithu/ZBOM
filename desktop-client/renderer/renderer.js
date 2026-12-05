@@ -26,6 +26,13 @@ const state = {
   supportPendingFiles: [],
   supportReplyPendingFiles: [],
   supportAttachmentUrls: {},
+  userMessagesUsers: [],
+  userMessagesConversations: [],
+  userMessagesTotalUnread: 0,
+  userMessagesOwnerId: "",
+  userMessagesSelectedId: "",
+  userMessagesSelectedPeer: null,
+  userMessagesThread: [],
   reviewsData: null,
   reviewsSelectedStars: 0,
   profileImageDataUrl: "",
@@ -814,6 +821,192 @@ async function refreshSupportBadge() {
       if (!$("#supportPanel")?.classList.contains("hidden")) renderSupportConversation();
     }
   } catch {}
+}
+
+// User-to-User Messages: any signed-in user <-> any other user (text only).
+// Same WhatsApp-style bubbles as Support, but the conversation is with a
+// peer user, not the Main Admin. Unread counts come from the 60s poll
+// (refreshUserMessagesBadge), like the Support badge.
+function userMessagesMyId() {
+  return String(state.access?.employeeId || "").toLowerCase();
+}
+function userMessagesCanChat() {
+  return state.authenticated && Boolean(userMessagesMyId());
+}
+async function loadUserMessagesView() {
+  // The renderer state survives sign-in switches in one Electron session:
+  // when the signed-in user changes, drop the previous user's open thread
+  // and selection instead of flashing it to the new user.
+  if (state.userMessagesOwnerId !== userMessagesMyId()) {
+    state.userMessagesOwnerId = userMessagesMyId();
+    state.userMessagesSelectedId = "";
+    state.userMessagesSelectedPeer = null;
+    state.userMessagesThread = [];
+    state.userMessagesConversations = [];
+    state.userMessagesTotalUnread = 0;
+    renderUserMessagesBadge();
+  }
+  if (!userMessagesCanChat()) {
+    state.userMessagesUsers = [];
+    state.userMessagesConversations = [];
+    state.userMessagesTotalUnread = 0;
+    renderUserMessagesList();
+    renderUserMessagesThread();
+    return;
+  }
+  await Promise.all([loadUserMessagesDirectory(), refreshUserMessagesBadge(true)]);
+  if (state.userMessagesSelectedId) await loadUserMessagesConversation();
+}
+async function loadUserMessagesDirectory() {
+  try {
+    const result = await window.erp.listChatUsers();
+    if (!result || !result.ok) { state.userMessagesUsers = []; return; }
+    state.userMessagesUsers = result.users || [];
+    renderUserMessagesList();
+  } catch { state.userMessagesUsers = []; }
+}
+function userMessagesConversationFor(peerId) {
+  return (state.userMessagesConversations || []).find((c) => c.peer?.employeeId === peerId) || null;
+}
+function renderUserMessagesList() {
+  const list = $("#userMessagesList");
+  const countEl = $("#userMessagesCount");
+  if (countEl) countEl.textContent = state.userMessagesUsers.length ? `${state.userMessagesUsers.length} users` : "";
+  if (!list) return;
+  if (!userMessagesCanChat()) {
+    list.innerHTML = `<div class="user-messages-empty" style="padding:20px"><b>Sign in to message other users</b><p>Messages are only available to signed-in users.</p></div>`;
+    return;
+  }
+  const search = ($("#userMessagesSearch")?.value || "").trim().toLowerCase();
+  const users = state.userMessagesUsers.filter((u) => {
+    if (!search) return true;
+    return `${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search);
+  });
+  if (!users.length) {
+    list.innerHTML = `<div class="user-messages-empty" style="padding:20px"><b>No users found</b><p>${search ? "Try a different search." : "No other users yet."}</p></div>`;
+    return;
+  }
+  list.innerHTML = users.map((u) => {
+    const conv = userMessagesConversationFor(u.employeeId);
+    const unread = conv?.unread || 0;
+    const last = conv?.lastMessage || "";
+    const when = conv?.lastMessageAt ? supportTimeShort(conv.lastMessageAt) : "";
+    const preview = last ? `${conv.lastMessageFrom === userMessagesMyId() ? "You: " : ""}${last}` : (u.designation || u.department || u.employeeId || "");
+    return `<div class="user-messages-user-row ${u.employeeId === state.userMessagesSelectedId ? "selected" : ""}" data-user-messages-open="${escapeHtml(u.employeeId)}">`
+      + `<span class="support-avatar">${escapeHtml(supportInitials(u.fullName || "?"))}</span>`
+      + `<div class="user-messages-user-row-main"><div class="user-messages-user-row-top"><b>${escapeHtml(u.fullName || "")}</b><small>${escapeHtml(when)}</small></div>`
+      + `<small class="preview${unread ? " unread" : ""}">${escapeHtml(preview)}</small>`
+      + `<small>${escapeHtml([u.designation, u.department].filter(Boolean).join(" · ") || u.employeeId || "")}${unread ? ` <span class="support-unread-count">${unread}</span>` : ""}</small></div></div>`;
+  }).join("");
+}
+async function selectUserMessagesPeer(employeeId) {
+  const peer = (state.userMessagesUsers || []).find((u) => u.employeeId === employeeId);
+  if (!peer) return;
+  state.userMessagesSelectedId = employeeId;
+  state.userMessagesSelectedPeer = peer;
+  renderUserMessagesList();
+  await loadUserMessagesConversation();
+  $("#userMessagesInput")?.focus();
+}
+async function loadUserMessagesConversation() {
+  const peerId = state.userMessagesSelectedId;
+  if (!peerId) { renderUserMessagesThread(); return; }
+  try {
+    const result = await window.erp.getUserConversation({ with: peerId });
+    if (!result || !result.ok) { showNotice(result?.message || "The conversation could not be opened.", "warning"); return; }
+    state.userMessagesSelectedPeer = result.peer || state.userMessagesSelectedPeer;
+    state.userMessagesThread = (result.conversation?.messages || []).slice();
+    renderUserMessagesThread();
+    // Opening the conversation cleared its unread count — refresh the list.
+    await refreshUserMessagesBadge(true);
+  } catch (error) {
+    showNotice(`The conversation could not be opened: ${error.message}`, "warning");
+  }
+}
+function renderUserMessagesThread() {
+  const head = $("#userMessagesPeerName");
+  const meta = $("#userMessagesPeerMeta");
+  const avatar = $("#userMessagesPeerAvatar");
+  const thread = $("#userMessagesThread");
+  const peer = state.userMessagesSelectedPeer;
+  if (head) head.textContent = peer ? (peer.fullName || peer.employeeId || "") : "Select a user to start messaging";
+  if (meta) meta.textContent = peer ? ([peer.designation, peer.department].filter(Boolean).join(" · ") || peer.employeeId || "") : "Messages are saved on the office network — the other user sees them when they open ZBOM.";
+  if (avatar) avatar.textContent = peer ? supportInitials(peer.fullName || "?") : "?";
+  if (!thread) return;
+  const me = userMessagesMyId();
+  if (!userMessagesCanChat()) {
+    thread.innerHTML = `<div class="user-messages-empty"><b>Sign in to message other users</b><p>Messages are only available to signed-in users.</p></div>`;
+    return;
+  }
+  if (!peer) {
+    thread.innerHTML = `<div class="user-messages-empty"><b>No conversation selected</b><p>Choose a user on the left to start messaging.</p></div>`;
+    return;
+  }
+  const messages = state.userMessagesThread || [];
+  if (!messages.length) {
+    thread.innerHTML = `<div class="user-messages-empty"><b>No messages yet</b><p>Write the first message to ${escapeHtml(peer.fullName || peer.employeeId || "")} below.</p></div>`;
+    return;
+  }
+  thread.innerHTML = messages.map((m) => {
+    const mine = m.from === me;
+    return `<div class="support-message-row ${mine ? "mine" : "theirs"}"><span class="support-avatar ${mine ? "user" : ""}">${escapeHtml(supportInitials(mine ? (state.access.fullName || "You") : (peer.fullName || "?")))}</span><div class="support-message ${mine ? "mine" : "theirs"}"><div class="support-message-body">${escapeHtml(m.text || "")}</div><small>${escapeHtml(mine ? "You" : (peer.fullName || ""))} · ${formatDate(m.at)}</small></div></div>`;
+  }).join("");
+  thread.scrollTop = thread.scrollHeight;
+}
+function renderUserMessagesBadge() {
+  const total = state.userMessagesTotalUnread || 0;
+  const navBadge = $("#userMessagesNavBadge");
+  if (navBadge) {
+    navBadge.textContent = total > 0 ? String(total) : "";
+    navBadge.classList.toggle("hidden", total <= 0);
+  }
+  const totalBadge = $("#userMessagesTotalBadge");
+  if (totalBadge) {
+    totalBadge.textContent = total > 0 ? String(total) : "";
+    totalBadge.classList.toggle("hidden", total <= 0);
+  }
+}
+async function refreshUserMessagesBadge(refreshList = false) {
+  if (!userMessagesCanChat()) {
+    if (state.userMessagesTotalUnread !== 0) { state.userMessagesTotalUnread = 0; renderUserMessagesBadge(); }
+    return;
+  }
+  try {
+    const result = await window.erp.getUserConversations();
+    if (!result || !result.ok) return;
+    state.userMessagesConversations = result.conversations || [];
+    state.userMessagesTotalUnread = result.totalUnread || 0;
+    renderUserMessagesBadge();
+    if (refreshList || state.view === "userMessages") renderUserMessagesList();
+    // A new reply in the open conversation appears without re-opening it.
+    if (state.view === "userMessages" && state.userMessagesSelectedId) {
+      const conv = userMessagesConversationFor(state.userMessagesSelectedId);
+      if (conv && (conv.messageCount || 0) !== (state.userMessagesThread || []).length) {
+        await loadUserMessagesConversation();
+      }
+    }
+  } catch {}
+}
+async function sendUserMessage() {
+  const input = $("#userMessagesInput");
+  const peerId = state.userMessagesSelectedId;
+  if (!peerId) { showNotice("Choose a user to message first.", "warning"); return; }
+  const text = (input?.value || "").trim();
+  if (!text) { showNotice("Write a message first.", "warning"); return; }
+  const btn = $("#userMessagesSendBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
+  try {
+    const result = await window.erp.sendUserMessage({ to: peerId, text });
+    if (!result || !result.ok) { showNotice(result?.message || "The message could not be sent.", "warning"); return; }
+    if (input) input.value = "";
+    state.userMessagesThread = (result.conversation?.messages || []).slice();
+    renderUserMessagesThread();
+    await refreshUserMessagesBadge(true);
+  } catch (error) {
+    showNotice(`The message could not be sent: ${error.message}`, "warning");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Send"; }
+  }
 }
 
 async function sendSupportMessage() {
@@ -4717,7 +4910,7 @@ function changeView(view, opts = {}) {
       routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", finishType: "Finish Type Short Name",
       zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check",
       summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace",
-      administration: "Administration", settings: "Settings",
+      administration: "Administration", settings: "Settings", userMessages: "Messages",
     }[previousView] || previousView;
     if (previousView && window.erp && typeof window.erp.recordUsage === "function") {
       try {
@@ -4752,8 +4945,10 @@ function changeView(view, opts = {}) {
         department: state.department || "Department Workspace",
         administration: "Administration",
         settings: "Settings",
+        userMessages: "Messages",
       }[view] || "Overview";
     }
+    if (view === "userMessages") loadUserMessagesView();
     if (view === "dashboard") renderOverviewStatus();
     if (view === "department") {
       if ($("#departmentWorkspaceTitle")) $("#departmentWorkspaceTitle").textContent = state.department;
@@ -5454,6 +5649,9 @@ function renderAccess() {
   }
   $("#changeProfilePhotoButton")?.classList.toggle("hidden", !state.authenticated);
   $("#administrationNav")?.classList.toggle("hidden", !(canUpload || isFullAdmin));
+  // Messages is for signed-in users only — guests have no account to
+  // message from, so the entry stays hidden until sign-in.
+  $("#userMessagesNav")?.classList.toggle("hidden", !state.authenticated);
   if (!(canUpload || isFullAdmin)) {
     $("#administrationSubmodules")?.classList.add("hidden");
     $("#administrationNav")?.classList.remove("expanded");
@@ -6089,6 +6287,7 @@ async function refreshAccess() {
   // Same for support replies: the badge must follow the signed-in
   // account at once, not wait for the 60-second poll.
   refreshSupportBadge().catch(() => {});
+  refreshUserMessagesBadge().catch(() => {});
 }
 
 async function checkSoftwareUpdate(silent = true) {
@@ -6287,6 +6486,7 @@ async function initialize() {
   refreshValidityStatus(true).catch(() => {});
   refreshNetworkStatus(true).catch(() => {});
   refreshSupportBadge().catch(() => {});
+  refreshUserMessagesBadge().catch(() => {});
   // Remember Me: if this computer has a saved login, restore the session
   // without asking for the password again. The main process re-validates
   // the account and its validity before restoring.
@@ -6314,6 +6514,7 @@ async function initialize() {
     // even when automatic updates are off.
     refreshNetworkStatus().catch(() => {});
     refreshSupportBadge().catch(() => {});
+    refreshUserMessagesBadge().catch(() => {});
   }, 60 * 1000);
 }
 
@@ -7323,6 +7524,16 @@ $("#networkRetryBtn")?.addEventListener("click", async () => {
 $("#networkCloseBtn")?.addEventListener("click", hideNetworkOverlay);
 // Support chat: floating button, send, and the Admin inbox.
 $("#supportFab")?.addEventListener("click", toggleSupportPanel);
+// User-to-User Messages: send, Enter to send, search, and user selection.
+$("#userMessagesSendBtn")?.addEventListener("click", sendUserMessage);
+$("#userMessagesInput")?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendUserMessage(); }
+});
+$("#userMessagesSearch")?.addEventListener("input", () => renderUserMessagesList());
+$("#userMessagesList")?.addEventListener("click", (event) => {
+  const row = event.target.closest("[data-user-messages-open]");
+  if (row) selectUserMessagesPeer(row.dataset.userMessagesOpen);
+});
 $("#calculatorBtn")?.addEventListener("click", toggleCalculator);
 $("#calculatorCloseBtn")?.addEventListener("click", closeCalculator);
 $("#calculatorKeys")?.addEventListener("click", (event) => {
@@ -7954,7 +8165,7 @@ $$(".export").forEach((button) => button.addEventListener("click", () => exportC
 initialize().catch((error) => showNotice(`Software could not start: ${error.message}`, "warning"));
 window.setInterval(async () => {
   const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
-  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings" }[state.view] || state.view;
+  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
   window.erp.recordUsage({ module: currentLabel, seconds, count: false, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
   state.viewStartedAt = Date.now();
   const result = await window.erp.accountHeartbeat();

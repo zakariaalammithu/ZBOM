@@ -56,6 +56,7 @@
           <button class="submodule-nav" data-view="administration" data-admin-section="validityManagementPanel"><i>└</i> Account Validity</button>
           <button class="submodule-nav" data-view="administration" data-admin-section="supportInboxPanel"><i>└</i> Support Messages</button>
         </div>
+        <button data-view="userMessages" id="userMessagesNav" class="hidden"><i>✉</i> Messages <span class="support-unread-count hidden" id="userMessagesNavBadge"></span></button>
         <button data-view="settings"><i>⚙</i> Settings</button>
       </nav>
       <div class="side-status hidden" id="sideStatus"><i></i><span><b>Checking LAN…</b><small id="sideUpdated">No local update</small></span></div>
@@ -280,6 +281,21 @@
           <div class="table-card hidden" id="bomCheckHistoryCard" style="margin-top:12px">
             <div class="table-meta"><b>Check history</b><span id="bomCheckHistoryMeta"></span></div>
             <div class="table-scroll"><table id="bomCheckHistoryTable"></table></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="userMessages">
+        <div class="user-messages-layout">
+          <div class="user-messages-users">
+            <div class="user-messages-users-head"><div><h3>Messages</h3><p>Message any user — replies arrive here.</p></div><span class="support-unread-count hidden" id="userMessagesTotalBadge"></span></div>
+            <div class="user-messages-search"><input id="userMessagesSearch" placeholder="Search users…"></div>
+            <div class="user-messages-list" id="userMessagesList"></div>
+          </div>
+          <div class="user-messages-chat">
+            <div class="user-messages-chat-head"><span class="support-avatar" id="userMessagesPeerAvatar">?</span><div><b id="userMessagesPeerName">Select a user to start messaging</b><small id="userMessagesPeerMeta">Messages are saved on the office network — the other user sees them when they open ZBOM.</small></div></div>
+            <div class="support-messages user-messages-thread" id="userMessagesThread"></div>
+            <div class="user-messages-composer"><textarea id="userMessagesInput" placeholder="Write a message…" rows="2"></textarea><button type="button" class="primary" id="userMessagesSendBtn">Send</button></div>
           </div>
         </div>
       </section>
