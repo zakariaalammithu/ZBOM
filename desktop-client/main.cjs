@@ -3515,6 +3515,10 @@ function sapGuideLineMatches(row, query) {
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
+// Manpower engine (1.0.31). SAME logic as manpower-engine-proto.mjs
+// and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
+// Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
+// hand-edit this block — edit the proto and re-extract.
 // MANPOWER-ENGINE-START
 const MP_HEADER_COLUMNS = [
   "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
@@ -3608,10 +3612,38 @@ function cleanMpShift(value) {
 }
 
 function mpJoiningDate(value) {
+  // A joining date is a CALENDAR date (no time component): the parsed
+  // value must equal the date Excel shows, in EVERY timezone.
+  //
+  // SheetJS (cellDates: true) builds the Date from the Excel serial
+  // using LOCAL time components: the local time lands within ~1 minute
+  // of midnight on the intended date (verified on the real file:
+  // UTC 00:00:00, Dhaka 23:59:40 the day before, UTC+14 00:00:20,
+  // UTC-11 00:00:48 — a float-precision quirk). Taking the local date
+  // directly is one day early in Dhaka; taking UTC components is one
+  // day early in UTC+12..+14. Shifting 12h forward puts the time near
+  // local noon on the intended date in every timezone, so local
+  // getters then give the date Excel shows. (1.0.31: before this, a
+  // Dhaka upload "updated" all 573 joining dates to one day early —
+  // W6 failed 23/24 — real data corruption on upload, not just a
+  // wrong report.)
   if (value instanceof Date && !Number.isNaN(value.getTime())) {
-    const y = value.getFullYear();
-    const m = String(value.getMonth() + 1).padStart(2, "0");
-    const d = String(value.getDate()).padStart(2, "0");
+    const shifted = new Date(value.getTime() + 12 * 60 * 60 * 1000);
+    const y = shifted.getFullYear();
+    const m = String(shifted.getMonth() + 1).padStart(2, "0");
+    const d = String(shifted.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+  // A NUMBER is an Excel serial (e.g. 39212 = 2007-05-10): convert
+  // arithmetically to a UTC date. 25569 = days from 1899-12-30 (the
+  // Excel epoch, including the phantom 1900-02-29) to 1970-01-01.
+  // Timezone-free. The range guard keeps non-date numbers on the text
+  // path (joining serials here are ~37000–46000).
+  if (typeof value === "number" && Number.isFinite(value) && value >= 20000 && value < 100000) {
+    const day = new Date(Math.round((value - 25569) * 86400 * 1000));
+    const y = day.getUTCFullYear();
+    const m = String(day.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(day.getUTCDate()).padStart(2, "0");
     return `${y}-${m}-${d}`;
   }
   const text = mpCellText(value);

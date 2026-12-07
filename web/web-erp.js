@@ -2272,8 +2272,33 @@ function cleanMpShift(value) {
 }
 
 function mpJoiningDate(value) {
+  // A joining date is a CALENDAR date (no time component): the parsed
+  // value must equal the date Excel shows, in EVERY timezone.
+  //
+  // SheetJS (cellDates: true) builds the Date from the Excel serial
+  // using LOCAL time components: the local time lands within ~1 minute
+  // of midnight on the intended date (verified on the real file:
+  // UTC 00:00:00, Dhaka 23:59:40 the day before, UTC+14 00:00:20,
+  // UTC-11 00:00:48 — a float-precision quirk). Taking the local date
+  // directly is one day early in Dhaka; taking UTC components is one
+  // day early in UTC+12..+14. Shifting 12h forward puts the time near
+  // local noon on the intended date in every timezone, so local
+  // getters then give the date Excel shows. (1.0.31: before this, a
+  // Dhaka upload "updated" all 573 joining dates to one day early —
+  // W6 failed 23/24 — real data corruption on upload, not just a
+  // wrong report.)
   if (value instanceof Date && !isNaN(value.getTime())) {
-    return value.getFullYear() + "-" + mpPad2(value.getMonth() + 1) + "-" + mpPad2(value.getDate());
+    var shifted = new Date(value.getTime() + 12 * 60 * 60 * 1000);
+    return shifted.getFullYear() + "-" + mpPad2(shifted.getMonth() + 1) + "-" + mpPad2(shifted.getDate());
+  }
+  // A NUMBER is an Excel serial (e.g. 39212 = 2007-05-10): convert
+  // arithmetically to a UTC date. 25569 = days from 1899-12-30 (the
+  // Excel epoch, including the phantom 1900-02-29) to 1970-01-01.
+  // Timezone-free. The range guard keeps non-date numbers on the text
+  // path (joining serials here are ~37000–46000).
+  if (typeof value === "number" && isFinite(value) && value >= 20000 && value < 100000) {
+    var day = new Date(Math.round((value - 25569) * 86400 * 1000));
+    return day.getUTCFullYear() + "-" + mpPad2(day.getUTCMonth() + 1) + "-" + mpPad2(day.getUTCDate());
   }
   var text = mpCellText(value);
   if (!text) return "";
@@ -2695,6 +2720,7 @@ function manpowerToAoA(rows) {
   });
   return aoa;
 }
+
 // MANPOWER-ENGINE-END
 
 
