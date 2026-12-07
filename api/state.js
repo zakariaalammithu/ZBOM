@@ -69,7 +69,7 @@ module.exports = (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.24",
+    appVersion: "1.0.25",
     phase: 1,
     online: true,
     config: { sharePath: "", autoUpdate: false },
@@ -78,6 +78,8 @@ module.exports = (req, res) => {
       summary: [],
       diaWiseSummary: [],
       diaWiseTotals: {},
+      zSummary: [],
+      zSummaryMeta: null,
       finishType: [],
       sources: {
         materials: {

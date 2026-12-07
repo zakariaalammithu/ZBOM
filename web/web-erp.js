@@ -157,6 +157,8 @@
       summary: [],
       diaWiseSummary: [],
       diaWiseTotals: {},
+      zSummary: [],
+      zSummaryMeta: null,
       finishType: [],
       sources: {
         materials: {
@@ -1518,6 +1520,120 @@
     }
   }
 
+  // ---- Z Summary upload (1.0.25) ----
+  // The Dia Wise Summary module's own upload for the Z Summary file
+  // (sheet "Mastar File", Boking MRP/TBC). Same parse logic as
+  // parseZSummaryGrid() in z-summary-engine-proto.mjs and
+  // readZSummaryWorkbook() in desktop-client/main.cjs — keep the three in
+  // sync. The rows live in state.snapshot (in-memory / session-only on
+  // the web, like the yarn master) — the original file is never modified.
+  var Z_SUMMARY_COLUMNS = [
+    "Buyer", "Order NO", "Boking", "SO-Item", "Style",
+    "Material Number", "Material Description", "Color", "Note",
+    "Knitting Start Date", "Knitting Complite Date", "S.L", "M/C Dia",
+    "F/Dia", "Yarn", "Yarn Allocation", "Knit-Floor/Factory", "Link",
+    "Knitted Qty.", "Balance Qty.",
+  ];
+  function normZSummaryHeader(value) {
+    return String(value == null ? "" : value).replace(/^\ufeff/, "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "");
+  }
+  function zSummaryNumber(value) {
+    if (value === null || value === undefined || value === "") return 0;
+    var n = Number(String(value).replace(/,/g, "").trim());
+    return isFinite(n) ? n : 0;
+  }
+  function parseZSummaryGrid(matrix) {
+    if (!matrix || !matrix.length) return { ok: false, rows: [], meta: null, message: "The file is empty." };
+    var byNorm = {};
+    Z_SUMMARY_COLUMNS.forEach(function (c) { byNorm[normZSummaryHeader(c)] = c; });
+    var headerIndex = -1;
+    var headerMap = null;
+    for (var i = 0; i < Math.min(matrix.length, 10); i += 1) {
+      var row = matrix[i] || [];
+      var map = {};
+      row.forEach(function (cell, idx) {
+        var canon = byNorm[normZSummaryHeader(cell)];
+        if (canon && map[canon] === undefined) map[canon] = idx;
+      });
+      if (map["Buyer"] !== undefined && map["Balance Qty."] !== undefined) {
+        headerIndex = i;
+        headerMap = map;
+        break;
+      }
+    }
+    if (headerIndex < 0 || !headerMap) {
+      return { ok: false, rows: [], meta: null, message: "Could not find the Z Summary header row (needs Buyer and Balance Qty.)." };
+    }
+    var hasBoking = headerMap["Boking"] !== undefined;
+    var rows = [];
+    for (var j = headerIndex + 1; j < matrix.length; j += 1) {
+      var raw = matrix[j] || [];
+      var nonBlank = raw.some(function (v) { return String(v == null ? "" : v).trim() !== ""; });
+      if (!nonBlank) continue;
+      var out = {};
+      Z_SUMMARY_COLUMNS.forEach(function (col) {
+        var idx = headerMap[col];
+        out[col] = idx === undefined ? "" : (raw[idx] == null ? "" : raw[idx]);
+      });
+      raw.forEach(function (v, idx) {
+        var header = String(matrix[headerIndex][idx] == null ? "" : matrix[headerIndex][idx]).trim();
+        if (header && Z_SUMMARY_COLUMNS.indexOf(header) < 0 && out[header] === undefined) out[header] = v == null ? "" : v;
+      });
+      out["Knitted Qty."] = zSummaryNumber(out["Knitted Qty."]);
+      out["Balance Qty."] = zSummaryNumber(out["Balance Qty."]);
+      if (String(out.Buyer || "").trim() || String(out["Order NO"] || "").trim()) rows.push(out);
+    }
+    if (!rows.length) {
+      return { ok: false, rows: [], meta: null, message: "No Z Summary rows were found below the header row." };
+    }
+    return {
+      ok: true,
+      rows: rows,
+      meta: { columns: Z_SUMMARY_COLUMNS, hasBoking: hasBoking, headerRow: headerIndex + 1, rowCount: rows.length },
+      message: "",
+    };
+  }
+  function readZSummaryWorkbookGrid(file) {
+    var XLSXLib = requireSheetJS();
+    return file.arrayBuffer().then(function (buf) {
+      var wb = XLSXLib.read(buf, { type: "array", cellDates: true });
+      var sheetName = null;
+      for (var i = 0; i < wb.SheetNames.length; i += 1) {
+        if (/mastar\s*file/i.test(wb.SheetNames[i])) { sheetName = wb.SheetNames[i]; break; }
+      }
+      if (!sheetName) sheetName = wb.SheetNames[0];
+      var ws = wb.Sheets[sheetName];
+      var aoa = XLSXLib.utils.sheet_to_json(ws, { header: 1, defval: "", raw: true });
+      return { sheetName: sheetName, aoa: aoa };
+    });
+  }
+  async function uploadZSummaryFile() {
+    try {
+      requireSheetJS();
+      var file = await pickFile(".xlsx,.xls");
+      if (!file) return { ok: false, canceled: true };
+      var grid = await readZSummaryWorkbookGrid(file);
+      var parsed = parseZSummaryGrid(grid.aoa);
+      if (!parsed.ok) return { ok: false, message: parsed.message };
+      state.snapshot.zSummary = parsed.rows;
+      state.snapshot.zSummaryMeta = {
+        filename: file.name,
+        uploadedAt: new Date().toISOString(),
+        rowCount: parsed.rows.length,
+        hasBoking: parsed.meta.hasBoking,
+      };
+      state.snapshot.sources = state.snapshot.sources || {};
+      state.snapshot.sources.zSummary = { filename: file.name, size: file.size || 0, modifiedAt: null };
+      return {
+        ok: true,
+        message: "Z Summary uploaded: " + file.name + " (" + Number(parsed.rows.length).toLocaleString() + " rows). The file is kept in this browser session only.",
+        snapshot: state.snapshot,
+      };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+
   async function getYarnMasterHistory() {
     return { history: yarnMasterSession.history || [] };
   }
@@ -1805,6 +1921,7 @@
     clearLsmwBomSession,
     getBomCheckV2State,
     uploadYarnMaster,
+    uploadZSummaryFile,
     getYarnMasterHistory,
     uploadBomFileV2,
     clearBomCheckV2Batch,

@@ -1,6 +1,6 @@
 const state = {
   view: "dashboard",
-  snapshot: { materials: [], summary: [], diaWiseSummary: [], diaWiseTotals: {}, finishType: [], sources: {}, updatedAt: null },
+  snapshot: { materials: [], summary: [], diaWiseSummary: [], diaWiseTotals: {}, zSummary: [], zSummaryMeta: null, finishType: [], sources: {}, updatedAt: null },
   config: {},
   access: { role: "guest", fullName: "Guest User", employeeId: "", departments: [], subAdmins: [], permissions: ["view"] },
   departments: [],
@@ -3144,7 +3144,288 @@ function fleeceToggleFilament() {
   saveFleeceCalc();
   renderFleeceMain();
 }
+// Z Summary (1.0.25) — Booking / Buyer / Dia balance summaries from the
+// uploaded Z Summary file (state.snapshot.zSummary). Balance Qty. is in
+// KG; tons = kg / 1000, shown with 2 decimals. Same grouping logic as
+// aggregateZSummary() in z-summary-engine-proto.mjs and web/renderer.js —
+// keep the three in sync. "BCT" means Booking (column C, MRP / TBC):
+// the word BCT does not appear in the file.
+function formatTons2(kg) {
+  const tons = (Number(kg) || 0) / 1000;
+  const text = tons.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${text} Ton`;
+}
+
+function aggregateZSummary(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const group = (keyOf) => {
+    const map = new Map();
+    for (const row of list) {
+      const key = String(keyOf(row) ?? "").trim() || "Unclassified";
+      const entry = map.get(key) || { key, rows: 0, kg: 0 };
+      entry.rows += 1;
+      entry.kg += Number(row["Balance Qty."]) || 0;
+      map.set(key, entry);
+    }
+    return [...map.values()].sort((a, b) => b.kg - a.kg || b.rows - a.rows || (a.key < b.key ? -1 : 1));
+  };
+  return {
+    totalRows: list.length,
+    totalKg: list.reduce((s, r) => s + (Number(r["Balance Qty."]) || 0), 0),
+    totalKnittedKg: list.reduce((s, r) => s + (Number(r["Knitted Qty."]) || 0), 0),
+    byBooking: group((r) => r.Boking),
+    byBuyer: group((r) => r.Buyer),
+    byDia: group((r) => r["F/Dia"]),
+  };
+}
+
+function zSummaryChartSeries(groups, topN = 10) {
+  const list = Array.isArray(groups) ? groups : [];
+  const series = list.slice(0, topN).map((g) => ({ label: g.key, kg: g.kg, rows: g.rows }));
+  const rest = list.slice(topN);
+  if (rest.length) {
+    series.push({
+      label: "Others",
+      kg: rest.reduce((s, g) => s + g.kg, 0),
+      rows: rest.reduce((s, g) => s + g.rows, 0),
+    });
+  }
+  return series;
+}
+
+function escSvgText(value) {
+  return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+// Inline SVG bar chart (offline, no CDN). Top 10 groups + "Others".
+// Negative bars go BELOW the zero line in red; positive bars are blue.
+function zSummaryBarChart(series, title) {
+  const data = Array.isArray(series) ? series : [];
+  if (!data.length) return `<p class="z-summary-empty">No data to chart.</p>`;
+  const W = 660;
+  const H = 280;
+  const left = 64;
+  const right = 10;
+  const top = 26;
+  const bottom = 32;
+  const plotW = W - left - right;
+  const plotH = H - top - bottom;
+  const tons = data.map((d) => (Number(d.kg) || 0) / 1000);
+  const posMax = Math.max(0, ...tons);
+  const negMax = Math.max(0, ...tons.map((t) => -t));
+  const niceCeil = (v) => {
+    if (v <= 0) return 0;
+    const pow = 10 ** Math.floor(Math.log10(v));
+    for (const m of [1, 2, 2.5, 5, 10]) if (m * pow >= v) return m * pow;
+    return 10 * pow;
+  };
+  const yPos = niceCeil(posMax) || 1;
+  const yNeg = niceCeil(negMax) || 0;
+  const total = yPos + yNeg;
+  const zeroY = top + (plotH * yPos) / total;
+  const yFor = (t) => zeroY - (plotH * t) / total;
+  const slot = plotW / data.length;
+  const barW = Math.min(44, slot * 0.62);
+  const fmtTick = (t) => (Math.abs(t) >= 100 ? String(Math.round(t)) : t.toFixed(1));
+  const parts = [];
+  parts.push(`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${escSvgText(title)}" class="z-summary-svg">`);
+  const ticks = [
+    [yPos, `+${fmtTick(yPos)}t`],
+    [yPos / 2, `+${fmtTick(yPos / 2)}t`],
+    [0, "0t"],
+    ...(yNeg ? [[-yNeg / 2, `-${fmtTick(yNeg / 2)}t`], [-yNeg, `-${fmtTick(yNeg)}t`]] : []),
+  ];
+  for (const [value, label] of ticks) {
+    const y = yFor(value);
+    parts.push(`<line x1="${left}" y1="${y.toFixed(1)}" x2="${W - right}" y2="${y.toFixed(1)}" class="z-chart-grid${value === 0 ? " z-chart-zero" : ""}"/><text x="${left - 6}" y="${(y + 3).toFixed(1)}" class="z-chart-tick" text-anchor="end">${escSvgText(label)}</text>`);
+  }
+  data.forEach((d, i) => {
+    const t = tons[i];
+    const x = left + (i * slot + (slot - barW) / 2);
+    const y = t >= 0 ? yFor(t) : zeroY;
+    const h = Math.max(t === 0 ? 0 : 1.5, Math.abs(yFor(t) - zeroY));
+    const label = d.label.length > 12 ? `${d.label.slice(0, 11)}…` : d.label;
+    parts.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" class="${t < 0 ? "z-chart-bar-negative" : "z-chart-bar"}" rx="2"><title>${escSvgText(d.label)} — ${formatTons2(d.kg)} (${Number(d.rows).toLocaleString()} rows)</title></rect>`);
+    parts.push(`<text x="${(x + barW / 2).toFixed(1)}" y="${(t >= 0 ? y - 5 : y + h + 12).toFixed(1)}" class="z-chart-value" text-anchor="middle">${escSvgText(fmtTick(t))}t</text>`);
+    parts.push(`<text x="${(x + barW / 2).toFixed(1)}" y="${H - 10}" class="z-chart-label" text-anchor="middle"><title>${escSvgText(d.label)}</title>${escSvgText(label)}</text>`);
+  });
+  parts.push("</svg>");
+  return parts.join("");
+}
+
+const Z_SUMMARY_DETAIL_COLUMNS = [
+  "Buyer", "Order NO", "Boking", "Style", "Material Number",
+  "Material Description", "Color", "F/Dia", "Knitted Qty.", "Balance Qty.",
+];
+
+function zSummaryGroupTable(tableEl, groups, dim, title) {
+  const table = tableEl;
+  table.innerHTML = "";
+  const head = document.createElement("thead");
+  const headerRow = document.createElement("tr");
+  for (const text of [title, "Rows", "Balance (Ton)"]) {
+    const cell = document.createElement("th");
+    cell.textContent = text;
+    headerRow.appendChild(cell);
+  }
+  head.appendChild(headerRow);
+  table.appendChild(head);
+  const body = document.createElement("tbody");
+  for (const group of groups) {
+    const row = document.createElement("tr");
+    row.className = "z-summary-row";
+    row.tabIndex = 0;
+    row.dataset.zDim = dim;
+    row.dataset.zKey = group.key;
+    row.title = `Click to see ${group.key} detail`;
+    const name = document.createElement("td");
+    name.textContent = group.key;
+    const count = document.createElement("td");
+    count.textContent = Number(group.rows).toLocaleString();
+    count.className = "numeric-cell";
+    const balance = document.createElement("td");
+    balance.textContent = formatTons2(group.kg);
+    balance.className = "numeric-cell";
+    if (group.kg < 0) balance.classList.add("negative-value");
+    row.append(name, count, balance);
+    body.appendChild(row);
+  }
+  table.appendChild(body);
+}
+
+function renderZSummarySection() {
+  const section = $("#zSummarySection");
+  if (!section) return;
+  const rows = state.snapshot.zSummary || [];
+  const meta = state.snapshot.zSummaryMeta || null;
+  const metaEl = $("#zSummaryMeta");
+  if (metaEl) {
+    metaEl.textContent = meta?.filename
+      ? `${meta.filename} · ${Number(meta.rowCount || rows.length).toLocaleString()} rows${meta.uploadedAt ? ` · ${new Date(meta.uploadedAt).toLocaleDateString("en-GB")}` : ""}`
+      : "No Z Summary file uploaded yet";
+  }
+  const cardsEl = $("#zSummaryCards");
+  const groupsEl = $("#zSummaryGroups");
+  const drillEl = $("#zSummaryDrilldown");
+  if (!rows.length) {
+    if (cardsEl) cardsEl.innerHTML = `<p class="z-summary-empty">Upload the latest Z Summary file to see MRP / TBC, BUYER, Booking and DIA balances here.</p>`;
+    if (groupsEl) groupsEl.classList.add("hidden");
+    if (drillEl) drillEl.classList.add("hidden");
+    ["#zSummaryBuyerChart", "#zSummaryBookingChart", "#zSummaryDiaChart"].forEach((sel) => { const el = $(sel); if (el) el.innerHTML = ""; });
+    ["#zSummaryBuyerTable", "#zSummaryBookingTable", "#zSummaryDiaTable"].forEach((sel) => { const el = $(sel); if (el) el.innerHTML = ""; });
+    return;
+  }
+  const agg = aggregateZSummary(rows);
+  const drill = state.zSummaryDrilldown || null;
+  if (drill) {
+    if (cardsEl) cardsEl.innerHTML = "";
+    if (groupsEl) groupsEl.classList.add("hidden");
+    renderZSummaryDrilldown(drill, agg);
+    return;
+  }
+  if (groupsEl) groupsEl.classList.remove("hidden");
+  if (drillEl) drillEl.classList.add("hidden");
+  const mrp = agg.byBooking.find((g) => g.key === "MRP");
+  const tbc = agg.byBooking.find((g) => g.key === "TBC");
+  const cardDefs = [
+    { label: "Overall Balance", value: agg.totalKg, note: `${agg.totalRows.toLocaleString()} rows` },
+    { label: "MRP Balance", value: mrp?.kg || 0, note: `${Number(mrp?.rows || 0).toLocaleString()} rows` },
+    { label: "TBC Balance", value: tbc?.kg || 0, note: `${Number(tbc?.rows || 0).toLocaleString()} rows` },
+  ];
+  if (cardsEl) {
+    cardsEl.replaceChildren(...cardDefs.map((card) => {
+      const el = document.createElement("article");
+      el.className = card.value < 0 ? "negative" : card.value > 0 ? "positive" : "zero";
+      const label = document.createElement("small");
+      label.textContent = card.label;
+      const total = document.createElement("strong");
+      total.textContent = formatTons2(card.value);
+      const note = document.createElement("span");
+      note.textContent = card.note;
+      el.append(label, total, note);
+      return el;
+    }));
+  }
+  const buyerChart = $("#zSummaryBuyerChart");
+  if (buyerChart) buyerChart.innerHTML = zSummaryBarChart(zSummaryChartSeries(agg.byBuyer), "BUYER-wise balance");
+  const bookingChart = $("#zSummaryBookingChart");
+  if (bookingChart) bookingChart.innerHTML = zSummaryBarChart(zSummaryChartSeries(agg.byBooking), "Booking-wise balance");
+  const diaChart = $("#zSummaryDiaChart");
+  if (diaChart) diaChart.innerHTML = zSummaryBarChart(zSummaryChartSeries(agg.byDia), "DIA-wise balance");
+  zSummaryGroupTable($("#zSummaryBuyerTable"), agg.byBuyer, "buyer", "Buyer");
+  zSummaryGroupTable($("#zSummaryBookingTable"), agg.byBooking, "booking", "Booking");
+  zSummaryGroupTable($("#zSummaryDiaTable"), agg.byDia, "dia", "F/Dia");
+}
+
+function renderZSummaryDrilldown(drill, agg) {
+  const drillEl = $("#zSummaryDrilldown");
+  if (!drillEl) return;
+  const rows = state.snapshot.zSummary || [];
+  const keyOf = drill.dim === "buyer" ? ((r) => r.Buyer) : drill.dim === "booking" ? ((r) => r.Boking) : ((r) => r["F/Dia"]);
+  const groupRows = rows.filter((r) => (String(keyOf(r) ?? "").trim() || "Unclassified") === drill.key);
+  const subKg = groupRows.reduce((s, r) => s + (Number(r["Balance Qty."]) || 0), 0);
+  const shown = groupRows.slice(0, 500);
+  const dimLabel = drill.dim === "buyer" ? "Buyer" : drill.dim === "booking" ? "Booking" : "Dia (F/Dia)";
+  drillEl.classList.remove("hidden");
+  drillEl.innerHTML = "";
+  const head = document.createElement("div");
+  head.className = "z-summary-drill-head";
+  const back = document.createElement("button");
+  back.type = "button";
+  back.className = "secondary";
+  back.id = "zSummaryBackBtn";
+  back.textContent = "← Back to summaries";
+  const title = document.createElement("h4");
+  title.textContent = `${dimLabel}: ${drill.key}`;
+  const sub = document.createElement("span");
+  sub.className = "z-summary-drill-sub";
+  sub.textContent = `${groupRows.length.toLocaleString()} rows · Balance ${formatTons2(subKg)}`;
+  if (subKg < 0) sub.classList.add("negative-value");
+  head.append(back, title, sub);
+  drillEl.appendChild(head);
+  const wrap = document.createElement("div");
+  wrap.className = "table-scroll z-summary-table-scroll";
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const headerRow = document.createElement("tr");
+  for (const col of Z_SUMMARY_DETAIL_COLUMNS) {
+    const cell = document.createElement("th");
+    cell.textContent = col;
+    headerRow.appendChild(cell);
+  }
+  thead.appendChild(headerRow);
+  table.appendChild(thead);
+  const body = document.createElement("tbody");
+  for (const row of shown) {
+    const tr = document.createElement("tr");
+    for (const col of Z_SUMMARY_DETAIL_COLUMNS) {
+      const cell = document.createElement("td");
+      const value = row[col] ?? "";
+      if (col === "Knitted Qty." || col === "Balance Qty.") {
+        cell.textContent = Number(value || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        cell.className = "numeric-cell";
+        if (col === "Balance Qty." && Number(value) < 0) cell.classList.add("negative-value");
+      } else {
+        cell.textContent = String(value);
+        cell.title = cell.textContent;
+      }
+      tr.appendChild(cell);
+    }
+    body.appendChild(tr);
+  }
+  table.appendChild(body);
+  wrap.appendChild(table);
+  drillEl.appendChild(wrap);
+  if (groupRows.length > shown.length) {
+    const note = document.createElement("p");
+    note.className = "z-summary-note";
+    note.textContent = `Showing first ${shown.length.toLocaleString()} of ${groupRows.length.toLocaleString()} rows.`;
+    drillEl.appendChild(note);
+  }
+}
+
 function renderDiaWiseSummary() {
+  renderZSummarySection();
   const source = state.snapshot.diaWiseSummary || [];
   const term = normalizedSearchText($("#diaSummarySearch")?.value || "");
   state.filteredDiaWiseSummary = term
@@ -4967,6 +5248,51 @@ document.addEventListener("click", async (event) => {
 });
 $("#materialSearch")?.addEventListener("input", debounce(() => refreshFilteredTable("materials")));
 $("#diaSummarySearch")?.addEventListener("input", debounce(renderDiaWiseSummary, 120));
+// Z Summary upload + drill-down (1.0.25): row clicks and the back button
+// are delegated on the section because the drill-down is re-rendered.
+$("#uploadZSummaryBtn")?.addEventListener("click", async () => {
+  if (typeof window.erp?.uploadZSummaryFile !== "function") {
+    showNotice("Upload is not available in this version.", "warning");
+    return;
+  }
+  const button = $("#uploadZSummaryBtn");
+  button.disabled = true;
+  const originalLabel = button.textContent;
+  button.textContent = "Uploading...";
+  try {
+    const result = await window.erp.uploadZSummaryFile();
+    if (result?.canceled) return;
+    showNotice(result?.message || "Z Summary upload completed.", result?.ok ? "success" : "warning");
+    if (result?.snapshot) {
+      state.snapshot = result.snapshot;
+      state.zSummaryDrilldown = null;
+      renderState();
+    }
+  } finally {
+    button.disabled = false;
+    button.textContent = originalLabel;
+  }
+});
+$("#zSummarySection")?.addEventListener("click", (event) => {
+  if (event.target.closest("#zSummaryBackBtn")) {
+    state.zSummaryDrilldown = null;
+    renderZSummarySection();
+    return;
+  }
+  const row = event.target.closest("[data-z-dim]");
+  if (!row) return;
+  state.zSummaryDrilldown = { dim: row.dataset.zDim, key: row.dataset.zKey };
+  renderZSummarySection();
+  $("#zSummaryDrilldown")?.scrollIntoView({ behavior: "smooth", block: "start" });
+});
+$("#zSummarySection")?.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const row = event.target.closest("[data-z-dim]");
+  if (!row) return;
+  event.preventDefault();
+  state.zSummaryDrilldown = { dim: row.dataset.zDim, key: row.dataset.zKey };
+  renderZSummarySection();
+});
 // Production Calculation listeners
 $("#prodFabricSelect")?.addEventListener("change", (event) => { prodCalc.fabric = event.target.value; saveProdCalc(); renderProductionCalculation(); });
 $("#prodShiftHours")?.addEventListener("input", debounce(() => { const v = prodNum($("#prodShiftHours").value); if (Number.isFinite(v) && v > 0) { prodCalc.shiftHours = v; saveProdCalc(); renderProdTable(); } }, 250));

@@ -2880,6 +2880,104 @@ function readDiaWiseTotalsWorkbook(workbook) {
     : {};
 }
 
+// Z Summary file (1.0.25): the file the user uploads in Dia Wise Summary
+// from now on. Sheet "Mastar File", header row 1, 20 columns incl. Boking
+// (MRP / TBC). Columns are matched by HEADER NAME (trimmed, case- and
+// punctuation-insensitive), never by position. Same logic as
+// parseZSummaryGrid() in z-summary-engine-proto.mjs and web/web-erp.js —
+// keep the three in sync. Balance Qty. is in KG; Knitted Qty. and Balance
+// Qty. are stored as numbers, everything else as text.
+const Z_SUMMARY_COLUMNS = [
+  "Buyer",
+  "Order NO",
+  "Boking",
+  "SO-Item",
+  "Style",
+  "Material Number",
+  "Material Description",
+  "Color",
+  "Note",
+  "Knitting Start Date",
+  "Knitting Complite Date",
+  "S.L",
+  "M/C Dia",
+  "F/Dia",
+  "Yarn",
+  "Yarn Allocation",
+  "Knit-Floor/Factory",
+  "Link",
+  "Knitted Qty.",
+  "Balance Qty.",
+];
+
+function normZSummaryHeader(value) {
+  return String(value ?? "").replace(/^\ufeff/, "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "");
+}
+
+function zSummaryNumber(value) {
+  if (value === null || value === undefined || value === "") return 0;
+  const n = Number(String(value).replace(/,/g, "").trim());
+  return Number.isFinite(n) ? n : 0;
+}
+
+function readZSummaryWorkbook(workbook) {
+  const sheetName = workbook.SheetNames.find((name) => /mastar\s*file/i.test(name))
+    || workbook.SheetNames[0];
+  if (!sheetName) return { ok: false, rows: [], meta: null, message: "The file has no sheets." };
+  const matrix = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], {
+    header: 1,
+    defval: "",
+    raw: false,
+    dateNF: "dd.mm.yyyy",
+  });
+  const byNorm = new Map(Z_SUMMARY_COLUMNS.map((c) => [normZSummaryHeader(c), c]));
+  let headerIndex = -1;
+  let headerMap = null;
+  for (let i = 0; i < Math.min(matrix.length, 10); i += 1) {
+    const row = matrix[i] || [];
+    const map = new Map();
+    row.forEach((cell, idx) => {
+      const canon = byNorm.get(normZSummaryHeader(cell));
+      if (canon && !map.has(canon)) map.set(canon, idx);
+    });
+    if (map.has("Buyer") && map.has("Balance Qty.")) {
+      headerIndex = i;
+      headerMap = map;
+      break;
+    }
+  }
+  if (headerIndex < 0 || !headerMap) {
+    return { ok: false, rows: [], meta: null, message: "Could not find the Z Summary header row (needs Buyer and Balance Qty.)." };
+  }
+  const hasBoking = headerMap.has("Boking");
+  const rows = [];
+  for (let i = headerIndex + 1; i < matrix.length; i += 1) {
+    const raw = matrix[i] || [];
+    if (!raw.some((v) => String(v ?? "").trim() !== "")) continue;
+    const row = {};
+    for (const col of Z_SUMMARY_COLUMNS) {
+      const idx = headerMap.get(col);
+      row[col] = idx === undefined ? "" : raw[idx] ?? "";
+    }
+    raw.forEach((v, idx) => {
+      const header = String(matrix[headerIndex][idx] ?? "").trim();
+      if (header && !Z_SUMMARY_COLUMNS.includes(header) && row[header] === undefined) row[header] = v ?? "";
+    });
+    row["Knitted Qty."] = zSummaryNumber(row["Knitted Qty."]);
+    row["Balance Qty."] = zSummaryNumber(row["Balance Qty."]);
+    if (String(row.Buyer || "").trim() || String(row["Order NO"] || "").trim()) rows.push(row);
+  }
+  if (!rows.length) {
+    return { ok: false, rows: [], meta: null, message: "No Z Summary rows were found below the header row." };
+  }
+  return {
+    ok: true,
+    rows,
+    meta: { columns: Z_SUMMARY_COLUMNS, hasBoking, headerRow: headerIndex + 1, rowCount: rows.length },
+    message: "",
+  };
+}
+
 const MATERIAL_COLUMN_ORDER = [
   "FINISH MATERIAL CODE",
   "Material Number",
@@ -2980,6 +3078,8 @@ async function loadCache() {
     summary: [],
     diaWiseSummary: [],
     diaWiseTotals: {},
+    zSummary: [],
+    zSummaryMeta: null,
     finishType: [],
     sources: {},
   });
@@ -3369,6 +3469,8 @@ app.whenReady().then(async () => {
     if (moduleAccess.diaWiseSummary === false) {
       snapshot.diaWiseSummary = [];
       snapshot.diaWiseTotals = {};
+      snapshot.zSummary = [];
+      snapshot.zSummaryMeta = null;
     }
     return {
       config,
@@ -5228,6 +5330,62 @@ function summarizeUserActivity(events) {
     const permission = await requireMasterControl(event);
     if (!permission.ok) return permission;
     return uploadMasterSection(section);
+  });
+  // Z Summary upload (1.0.25): the Dia Wise Summary module's own upload
+  // for the Z Summary file (sheet "Mastar File", Boking MRP/TBC). The
+  // parsed rows live in snapshot.zSummary (local offline cache, like the
+  // other snapshot data) — the original file is never modified. The
+  // native file dialog cannot be driven by CDP; the parser is covered by
+  // test-z-summary-engine.mjs and the UI by test-desktop-z-summary.mjs
+  // (seeded snapshot).
+  ipcMain.handle("erp:upload-z-summary-file", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "diaWiseSummary");
+    if (moduleDenied) return moduleDenied;
+    const permission = await requireMasterControl(event);
+    if (!permission.ok) return permission;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: "Select Z Summary File",
+      properties: ["openFile"],
+      filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
+    });
+    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
+    const source = result.filePaths[0];
+    let parsed;
+    try {
+      const workbook = XLSX.readFile(source, { cellDates: true, dense: true });
+      parsed = readZSummaryWorkbook(workbook);
+    } catch (error) {
+      return { ok: false, message: `Could not read the file: ${error.message}` };
+    }
+    if (!parsed.ok) return { ok: false, message: parsed.message };
+    const info = await fsp.stat(source);
+    const snapshot = await loadCache();
+    snapshot.zSummary = parsed.rows;
+    snapshot.zSummaryMeta = {
+      filename: path.basename(source),
+      uploadedAt: new Date().toISOString(),
+      rowCount: parsed.rows.length,
+      hasBoking: parsed.meta.hasBoking,
+    };
+    snapshot.sources = snapshot.sources || {};
+    snapshot.sources.zSummary = {
+      filename: path.basename(source),
+      size: info.size,
+      modifiedAt: info.mtime.toISOString(),
+    };
+    snapshot.version = String(Date.now());
+    snapshot.updatedAt = new Date().toISOString();
+    await writeJsonAtomic(userFile("snapshot.json"), snapshot);
+    cachedSnapshot = null;
+    return {
+      ok: true,
+      message: `Z Summary uploaded: ${path.basename(source)} (${parsed.rows.length.toLocaleString()} rows).`,
+      snapshot,
+    };
   });
   ipcMain.handle("erp:upload-department-file", async (event, payload) => {
     const trialBlocked = trialGate();

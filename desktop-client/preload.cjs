@@ -56,6 +56,7 @@ contextBridge.exposeInMainWorld("erp", {
   uploadDepartmentFile: (payload) => ipcRenderer.invoke("erp:upload-department-file", payload),
   clearMasterSection: (section) => ipcRenderer.invoke("erp:clear-master-section", section),
   uploadMasterSection: (section) => ipcRenderer.invoke("erp:upload-master-section", section),
+  uploadZSummaryFile: () => ipcRenderer.invoke("erp:upload-z-summary-file"),
   manageDepartment: (action) => ipcRenderer.invoke("erp:manage-department", action),
   adminLogin: (payload) => ipcRenderer.invoke("erp:admin-login", payload),
   registerAccount: (record) => ipcRenderer.invoke("erp:register-account", record),

@@ -320,8 +320,31 @@
         <div class="dia-summary-heading">
           <div><span>MANAGEMENT SUMMARY</span><h2>Dia Wise Summary</h2><p>Order, knitting and machine-dia balances from the Circular Knitting workbook.</p></div>
           <div class="dia-heading-balance"><small>Knitting Balance Qty</small><strong id="diaKnittingBalance">0 Ton</strong></div>
+          <button class="secondary" id="uploadZSummaryBtn" type="button" title="Upload the latest Z Summary file (sheet Mastar File, with Boking MRP / TBC)">Upload Z Summary File</button>
           <button class="primary export dia-download" data-format="xlsx">Download Print-ready Excel</button>
           <div class="dia-summary-search">⌕ <input id="diaSummarySearch" placeholder="Search buyer, SFL No., dia or remarks..."></div>
+        </div>
+        <div class="z-summary-panel" id="zSummarySection">
+          <div class="dia-panel-title"><div><h3>Z Summary — Booking Balance</h3><p>Balance by Booking (MRP / TBC), Buyer and Dia from the uploaded Z Summary file. Click a summary row to see its detail rows.</p></div><span id="zSummaryMeta">No Z Summary file uploaded yet</span></div>
+          <div class="z-summary-cards" id="zSummaryCards"></div>
+          <div id="zSummaryGroups">
+            <div class="z-summary-block">
+              <h4>BUYER-wise Balance</h4>
+              <div class="z-summary-chart" id="zSummaryBuyerChart"></div>
+              <div class="table-scroll z-summary-table-scroll"><table id="zSummaryBuyerTable"></table></div>
+            </div>
+            <div class="z-summary-block">
+              <h4>Booking-wise Balance (BCT)</h4>
+              <div class="z-summary-chart" id="zSummaryBookingChart"></div>
+              <div class="table-scroll z-summary-table-scroll"><table id="zSummaryBookingTable"></table></div>
+            </div>
+            <div class="z-summary-block">
+              <h4>DIA-wise Balance (F/Dia)</h4>
+              <div class="z-summary-chart" id="zSummaryDiaChart"></div>
+              <div class="table-scroll z-summary-table-scroll"><table id="zSummaryDiaTable"></table></div>
+            </div>
+          </div>
+          <div class="z-summary-drilldown hidden" id="zSummaryDrilldown"></div>
         </div>
         <div class="dia-balance-panel">
           <div class="dia-panel-title"><div><h3>Machine / Dia Balance Overview</h3><p>Net balance by dia and fabric construction. Negative values are highlighted.</p></div><span id="diaBalanceUpdated">Current filtered view</span></div>
