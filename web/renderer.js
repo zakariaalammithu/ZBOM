@@ -836,6 +836,15 @@ function renderCharacteristicsState() {
 // comes from erp:get-sap-assistant-sheet (server-side search + paging).
 async function refreshSapAssistantState() {
   try {
+    // The seed loads lazily on first open (1.0.27) — show a loading state
+    // while the fetch is in flight instead of "No SAP Assistant file
+    // uploaded yet" flashing first.
+    if (!state.sapAssistant?.masterReady) {
+      const metaEl = $("#sapAssistantMeta");
+      if (metaEl) metaEl.textContent = "Loading SAP Assistant data…";
+      const listEl = $("#sapSheetList");
+      if (listEl && !listEl.children.length) listEl.innerHTML = `<p class="sap-empty">Loading SAP Assistant data…</p>`;
+    }
     if (typeof window.erp.getSapAssistantState === "function") {
       state.sapAssistant = await window.erp.getSapAssistantState();
     } else {

@@ -1751,20 +1751,26 @@ function parseSapDataTable(matrix, config) {
   if (!found) return { ok: false, rows: [], columns: config.columns, message: "Could not find the header row for " + config.columns[0] + "." };
   var headerIndex = found.headerIndex;
   var headerMap = found.headerMap;
-  var columns = config.columns.slice();
+  var usedIdx = new Set(headerMap.values());
   var extraMap = new Map();
   if (config.keepExtraColumns) {
-    var headerRow = matrix[headerIndex] || [];
-    headerRow.forEach(function (cell, idx) {
-      var label = String(cell == null ? "" : cell).trim();
-      if (!label || headerMap.has(label) || extraMap.has(idx)) return;
-      // Extra columns are kept under "Column <letter>" (e.g. ROUTING's
-      // note columns J/K) — the header text itself is a note, not a name.
-      var colName = "Column " + columnLetter(idx);
-      if (columns.indexOf(colName) < 0) columns.push(colName);
-      extraMap.set(idx, colName);
+    // Extra columns with a real header (e.g. ROUTING's note columns).
+    (matrix[headerIndex] || []).forEach(function (cell, idx) {
+      var text = sapCellText(cell);
+      if (text && !usedIdx.has(idx)) extraMap.set(idx, text);
     });
+    // Columns whose header is blank but which hold values below.
+    for (var r = headerIndex + 1; r < matrix.length; r += 1) {
+      var row = matrix[r] || [];
+      row.forEach(function (cell, idx) {
+        if (sapCellText(cell) !== "" && !usedIdx.has(idx) && !extraMap.has(idx)) {
+          extraMap.set(idx, "Column " + columnLetter(idx));
+        }
+      });
+    }
   }
+  var columns = config.columns.slice();
+  extraMap.forEach(function (label) { if (columns.indexOf(label) < 0) columns.push(label); });
   var rows = [];
   for (var i = headerIndex + 1; i < matrix.length; i += 1) {
     var raw = matrix[i] || [];
@@ -2170,16 +2176,89 @@ function sapAssistantSheetPage(data, id, query, page, pageSize) {
 }
 // SAP-ASSISTANT-ENGINE-END
 
+// SAP Assistant seed (1.0.27): the live site shows the data for everyone
+// (guests included) without any upload. The seed is the merged/deduped
+// dataset built from the user's SAP_Assistant.xlsx (see
+// build-sap-assistant-seed.mjs); it loads LAZILY on first open of the
+// module, never on page load. A failed load leaves the view empty instead
+// of breaking the page (same graceful pattern as the other seeds).
+// Table rows are arrays aligned with `columns` in the seed file; convert
+// them back to objects here — the merge logic itself is untouched.
+function sapSeedToData(seed) {
+  var data = emptySapData();
+  data.sheetOrder = (seed.sheetOrder || []).slice();
+  Object.keys(seed.tables || {}).forEach(function (id) {
+    var t = seed.tables[id];
+    var columns = (t.columns || []).slice();
+    data.tables[id] = {
+      id: t.id || id,
+      name: t.name,
+      kind: "data",
+      columns: columns,
+      rows: (t.rows || []).map(function (arr) {
+        var row = {};
+        columns.forEach(function (col, i) { row[col] = arr[i] == null ? "" : String(arr[i]); });
+        return row;
+      })
+    };
+  });
+  Object.keys(seed.guides || {}).forEach(function (id) {
+    var g = seed.guides[id];
+    data.guides[id] = {
+      id: g.id || id,
+      name: g.name,
+      kind: "guide",
+      grid: (g.grid || []).map(function (r) { return (r || []).map(function (v) { return v == null ? "" : String(v); }); })
+    };
+  });
+  return data;
+}
+
+var sapAssistantSeedState = { tried: false, loading: null };
+
+async function ensureSapAssistantSeed() {
+  if ((sapAssistantSession.data.sheetOrder || []).length) return;
+  if (sapAssistantSeedState.tried) return;
+  if (sapAssistantSeedState.loading) return sapAssistantSeedState.loading;
+  sapAssistantSeedState.loading = (async function () {
+    try {
+      var seed = await fetchMasterJson("/web/masters-data/sap-assistant.json");
+      var data = sapSeedToData(seed);
+      if (!(data.sheetOrder || []).length) throw new Error("SAP Assistant seed is empty.");
+      sapAssistantSession.data = data;
+      sapAssistantSession.meta = { filename: seed.file || "SAP_Assistant_Template.xlsx", uploadedAt: seed.generatedAt || null, size: 0 };
+    } catch (error) {
+      // Graceful: leave the view empty instead of breaking the page.
+      sapAssistantSeedState.tried = true;
+    }
+  })();
+  await sapAssistantSeedState.loading;
+  sapAssistantSeedState.tried = true;
+}
+
   // SAP Assistant session (1.0.26): in-memory only, like the yarn master —
   // a reload drops the data (documented limit). VIEW is open to everyone;
   // UPLOAD is admin-only (Phase 2-lite single-admin login).
   var sapAssistantSession = { data: emptySapData(), meta: null, lastUpload: null };
 
   async function getSapAssistantState() {
+    await ensureSapAssistantSeed();
     var sheets = [];
     (sapAssistantSession.data.sheetOrder || []).forEach(function (id) {
       var table = sapAssistantSession.data.tables[id];
       var guide = sapAssistantSession.data.guides[id];
+      // The sheet LIST mirrors the file the user gave (22 sheets): the two
+      // LYCRA halves are one "LYCRA USE" entry, and the NOTE Yarn % table
+      // is an extracted view of lines already in the NOTE guide, not a
+      // separate sheet. The engine still holds the split tables
+      // internally — only the list is grouped.
+      if (id === "lycraBlack") return;
+      if (id === "lycraWhite") {
+        var black = sapAssistantSession.data.tables.lycraBlack;
+        sheets.push({ id: "lycraUse", name: "LYCRA USE", kind: "data", rows: table.rows.length + (black ? black.rows.length : 0) });
+        return;
+      }
+      if (id === "noteYarnPct") return;
       if (table) sheets.push({ id: id, name: table.name, kind: "data", rows: table.rows.length });
       else if (guide) sheets.push({ id: id, name: guide.name, kind: "guide", rows: guide.grid.filter(function (r) { return r.some(function (v) { return String(v == null ? "" : v).trim() !== ""; }); }).length });
     });
@@ -2196,6 +2275,33 @@ function sapAssistantSheetPage(data, id, query, page, pageSize) {
   }
 
   async function getSapAssistantSheet(payload) {
+    await ensureSapAssistantSeed();
+    var reqId = payload && payload.id;
+    if (reqId === "lycraUse") {
+      // One "LYCRA USE" page for the two halves the engine holds
+      // separately: WHITE rows then BLACK rows, with a LYCRA side column
+      // so the halves stay distinguishable (the file holds them side by
+      // side on one sheet). Search + paging reuse the engine exactly.
+      var white = (sapAssistantSession.data.tables || {}).lycraWhite;
+      var black = (sapAssistantSession.data.tables || {}).lycraBlack;
+      if (!white && !black) return { ok: false, message: "Sheet not found." };
+      var base = white || black;
+      var lycraColumns = ["LYCRA"].concat(base.columns);
+      var combined = { id: "lycraUse", name: "LYCRA USE", kind: "data", columns: lycraColumns, rows: [] };
+      var pushSide = function (table, side) {
+        (table.rows || []).forEach(function (r) {
+          var row = { LYCRA: side };
+          base.columns.forEach(function (c) { row[c] = r[c] == null ? "" : r[c]; });
+          combined.rows.push(row);
+        });
+      };
+      if (white) pushSide(white, "WHITE");
+      if (black) pushSide(black, "BLACK");
+      var lycraPage = sapAssistantSheetPage({ tables: { lycraUse: combined }, guides: {}, sheetOrder: ["lycraUse"] }, "lycraUse", payload && payload.query, payload && payload.page, payload && payload.pageSize);
+      if (!lycraPage) return { ok: false, message: "Sheet not found." };
+      lycraPage.ok = true;
+      return lycraPage;
+    }
     var page = sapAssistantSheetPage(sapAssistantSession.data, payload && payload.id, payload && payload.query, payload && payload.page, payload && payload.pageSize);
     if (!page) return { ok: false, message: "Sheet not found." };
     page.ok = true;
@@ -2221,6 +2327,7 @@ function sapAssistantSheetPage(data, id, query, page, pageSize) {
       var grids = await readSapAssistantWorkbookGrid(file);
       var parsed = parseSapAssistantGrids(grids);
       if (!parsed.ok) return { ok: false, message: parsed.message };
+      await ensureSapAssistantSeed();
       var merged = mergeSapAssistantData(sapAssistantSession.data, parsed);
       sapAssistantSession.data = merged.data;
       sapAssistantSession.meta = { filename: file.name, uploadedAt: new Date().toISOString(), size: file.size || 0 };
@@ -2246,6 +2353,7 @@ function sapAssistantSheetPage(data, id, query, page, pageSize) {
 
   async function downloadSapAssistantMaster() {
     try {
+      await ensureSapAssistantSeed();
       var sheets = buildSapAssistantSheets(sapAssistantSession.data);
       if (!sheets.length) return { ok: false, message: "No SAP Assistant master file is available yet. Upload a file first." };
       var XLSXLib = requireSheetJS();
