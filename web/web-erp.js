@@ -2178,11 +2178,20 @@ function sapAssistantSheetPage(data, id, query, page, pageSize) {
 // test-manpower-engine-web.mjs.
 // (Node test hook only; the browser never loads this file directly.)
 //
-// SALARY: the web NEVER carries salary — the seed is built salary-free
-// (build-manpower-seed.mjs) and uploads merge into an in-memory store
-// that strips salary on parse. The engine keeps salary fields only so
-// the desktop and web parsers stay identical; the web session never
-// stores them (see mpSeedToData / uploadManpowerFile in web-erp.js).
+// SALARY — PER YEAR (1.0.30): the salary in the file (column N) is the
+// 2026 salary, and column O ("Sellary years") says which year it is.
+// Stored as salaryByYear { "2026": value }; `salary` is the latest
+// year's value (derived) and `salaryYears` the latest year. A 2027 file
+// adds salaryByYear["2027"] without erasing 2026. ZBOM-managed masters
+// write one "Salary YYYY" column per year. The web NEVER carries salary
+// — the seed is built salary-free (build-manpower-seed.mjs) and uploads
+// merge into an in-memory store that strips salary on parse. The engine
+// keeps salary fields only so the desktop and web parsers stay identical;
+// the web session never stores them (see mpSeedToData / uploadManpowerFile
+// in web-erp.js).
+//
+// SEARCH (1.0.30): ID (exact or prefix) or NAME (partial,
+// case-insensitive) only — nothing else.
 
 var MP_HEADER_COLUMNS = [
   "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
@@ -2292,6 +2301,27 @@ function mpSalaryNumber(value) {
   return isFinite(n) && String(value).replace(/[^0-9]/g, "") !== "" ? n : null;
 }
 
+// The salary year: the first 4-digit year in the cell ("2026", 2026).
+function mpSalaryYear(value) {
+  var m = mpCellText(value).match(/(\d{4})/);
+  return m ? m[1] : "";
+}
+
+// Latest year in a salaryByYear map ("" when there is no salary).
+function latestManpowerSalaryYear(salaryByYear) {
+  var years = Object.keys(salaryByYear || {}).filter(function (y) { return /^\d{4}$/.test(y); }).sort();
+  return years.length ? years[years.length - 1] : "";
+}
+
+// Sorted unique salary years across rows (["2026"], later ["2026","2027"]).
+function manpowerSalaryYears(rows) {
+  var years = {};
+  (Array.isArray(rows) ? rows : []).forEach(function (r) {
+    Object.keys((r && r.salaryByYear) || {}).forEach(function (y) { if (/^\d{4}$/.test(y)) years[y] = true; });
+  });
+  return Object.keys(years).sort();
+}
+
 function findManpowerHeaderRow(matrix) {
   var byNorm = new Map(MP_HEADER_COLUMNS.map(function (c) { return [normMpHeader(c), c]; }));
   Object.keys(MP_HEADER_ALIASES).forEach(function (canon) {
@@ -2300,18 +2330,21 @@ function findManpowerHeaderRow(matrix) {
   for (var i = 0; i < Math.min(matrix.length, 6); i += 1) {
     var row = matrix[i] || [];
     var map = new Map();
+    var salaryYearColumns = new Map();
     row.forEach(function (cell, idx) {
       var canon = byNorm.get(normMpHeader(cell));
       if (canon && !map.has(canon)) map.set(canon, idx);
+      var yearMatch = normMpHeader(cell).match(/^SALARY(\d{4})$/);
+      if (yearMatch && !salaryYearColumns.has(yearMatch[1])) salaryYearColumns.set(yearMatch[1], idx);
     });
     if (map.has("EMPLOYEE NAME") && map.has("ID") && map.size >= 4) {
-      return { headerIndex: i, headerMap: map };
+      return { headerIndex: i, headerMap: map, salaryYearColumns: salaryYearColumns };
     }
   }
   return null;
 }
 
-function mpRowFromCells(cells, headerMap) {
+function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
   var at = function (canon) {
     var idx = headerMap.get(canon);
     return idx === undefined ? "" : mpCellText(cells[idx]);
@@ -2324,8 +2357,23 @@ function mpRowFromCells(cells, headerMap) {
     ? mpCellText(cells[floorIdx + 1]) : "";
   var supervisorRaw = at("Supervisor");
   var supervisor = supervisorRaw === "0" || supervisorRaw.toUpperCase() === "#N/A" ? "" : supervisorRaw;
-  var salaryIdx = headerMap.get("Sellary");
-  var salary = mpSalaryNumber(salaryIdx === undefined ? undefined : cells[salaryIdx]);
+  // Salary, per year (1.0.30). A "Salary YYYY" column gives that year's
+  // amount directly. Otherwise the legacy columns: N ("Sellary") is the
+  // amount and O ("Sellary years") is its year; a row with an amount but
+  // a blank/invalid year takes the file's modal year (defaultYear).
+  var salaryByYear = {};
+  var addSalary = function (year, value) {
+    var amount = mpSalaryNumber(value);
+    var y = mpSalaryYear(year);
+    if (amount !== null && y) salaryByYear[y] = amount;
+  };
+  (salaryYearColumns || new Map()).forEach(function (idx, year) { addSalary(year, cells[idx]); });
+  var legacySalary = mpSalaryNumber(cells[headerMap.get("Sellary")]);
+  if (legacySalary !== null) {
+    var year = mpSalaryYear(at("Sellary years")) || defaultYear || "2026";
+    if (!salaryByYear[year]) salaryByYear[year] = legacySalary;
+  }
+  var latestYear = latestManpowerSalaryYear(salaryByYear);
   var joiningIdx = headerMap.get("JOINING DATE");
   return {
     id: at("ID"),
@@ -2340,8 +2388,9 @@ function mpRowFromCells(cells, headerMap) {
     workPlace: at("Work Place"),
     shift: cleanMpShift(at("shift")),
     joiningDate: mpJoiningDate(joiningIdx === undefined ? "" : cells[joiningIdx]),
-    salary: salary,
-    salaryYears: at("Sellary years"),
+    salary: latestYear ? salaryByYear[latestYear] : null,
+    salaryYears: latestYear,
+    salaryByYear: salaryByYear,
     phone: at("Phone number"),
     sop: at("SOP")
   };
@@ -2359,13 +2408,24 @@ function parseManpowerGrids(grids) {
   if (!found) {
     return { ok: false, message: "No manpower table found. The file needs the columns ID, EMPLOYEE NAME, DESIGNATION, DEPARTMENT and WORK LOCATION.", rows: [], meta: {} };
   }
+  // The salary year for rows whose O cell is blank: the file's modal
+  // valid year (2026 in the file the user gave).
+  var yearIdx = found.header.headerMap.get("Sellary years");
+  var yearCounts = {};
+  if (yearIdx !== undefined) {
+    for (var i = found.header.headerIndex + 1; i < found.matrix.length; i += 1) {
+      var y = mpSalaryYear((found.matrix[i] || [])[yearIdx]);
+      if (y) yearCounts[y] = (yearCounts[y] || 0) + 1;
+    }
+  }
+  var defaultYear = Object.keys(yearCounts).sort(function (a, b) { return yearCounts[b] - yearCounts[a] || (a > b ? -1 : 1); })[0] || "2026";
   var rows = [];
   var skipped = 0;
-  for (var i = found.header.headerIndex + 1; i < found.matrix.length; i += 1) {
-    var cells = found.matrix[i] || [];
+  for (var j = found.header.headerIndex + 1; j < found.matrix.length; j += 1) {
+    var cells = found.matrix[j] || [];
     var anyText = cells.some(function (v) { return mpCellText(v) !== ""; });
     if (!anyText) continue;
-    var person = mpRowFromCells(cells, found.header.headerMap);
+    var person = mpRowFromCells(cells, found.header.headerMap, found.header.salaryYearColumns, defaultYear);
     if (!person.id || !person.name) { skipped += 1; continue; }
     person.sl = rows.length + 1;
     rows.push(person);
@@ -2391,14 +2451,23 @@ function mpFieldChanged(oldValue, newValue) {
 
 function mergeManpowerData(existing, uploaded) {
   var base = existing && Array.isArray(existing.rows) ? existing.rows : [];
+  // Copy rows WITHOUT materializing an empty salaryByYear: a row with no
+  // salary years carries no salary keys at all. (The web seed stores rows
+  // that way — salary stripped at build time — and the web contract is
+  // "salary never included anywhere", so the merged session must not
+  // grow empty salary fields either.)
   var rows = base.map(function (r) {
     var copy = {};
     Object.keys(r).forEach(function (k) { copy[k] = r[k]; });
+    var years = {};
+    Object.keys(r.salaryByYear || {}).forEach(function (y) { years[y] = r.salaryByYear[y]; });
+    if (Object.keys(years).length) copy.salaryByYear = years;
+    else delete copy.salaryByYear;
     return copy;
   });
   var byKey = new Map(rows.map(function (r) { return [mpPersonKey(r), r]; }));
   var totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  var fields = ["name", "designation", "department", "workLocation", "section", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "phone", "salaryYears", "sop"];
+  var fields = ["name", "designation", "department", "workLocation", "section", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "phone", "sop"];
   (uploaded && uploaded.rows || []).forEach(function (incoming) {
     var key = mpPersonKey(incoming);
     if (!key) { totals.skipped += 1; return; }
@@ -2406,6 +2475,10 @@ function mergeManpowerData(existing, uploaded) {
     if (!current) {
       var person = {};
       Object.keys(incoming).forEach(function (k) { person[k] = incoming[k]; });
+      var newYears = {};
+      Object.keys(incoming.salaryByYear || {}).forEach(function (y) { newYears[y] = incoming.salaryByYear[y]; });
+      if (Object.keys(newYears).length) person.salaryByYear = newYears;
+      else delete person.salaryByYear;
       person.sl = rows.length + 1;
       rows.push(person);
       byKey.set(key, person);
@@ -2418,10 +2491,31 @@ function mergeManpowerData(existing, uploaded) {
       if (next === "" || next === null || next === undefined) return;
       if (mpFieldChanged(current[field], next)) { current[field] = next; changed = true; }
     });
-    if (incoming.salary !== null && incoming.salary !== undefined && incoming.salary !== "" && current.salary !== incoming.salary) {
-      current.salary = incoming.salary;
-      changed = true;
+    // Salary, per year: an incoming year value overwrites that year only;
+    // a missing year never erases an existing year.
+    var incomingYears = incoming.salaryByYear && typeof incoming.salaryByYear === "object" ? incoming.salaryByYear : {};
+    Object.keys(incomingYears).forEach(function (year) {
+      var next = incomingYears[year];
+      if (next === null || next === undefined || next === "") return;
+      if (!current.salaryByYear || typeof current.salaryByYear !== "object") current.salaryByYear = {};
+      if (current.salaryByYear[year] !== next) { current.salaryByYear[year] = next; changed = true; }
+    });
+    if (Object.keys(incomingYears).length === 0 && incoming.salary !== null && incoming.salary !== undefined && incoming.salary !== "") {
+      var y = mpSalaryYear(incoming.salaryYears);
+      if (y) {
+        if (!current.salaryByYear || typeof current.salaryByYear !== "object") current.salaryByYear = {};
+        if (current.salaryByYear[y] !== incoming.salary) { current.salaryByYear[y] = incoming.salary; changed = true; }
+      }
     }
+    // Derived conveniences, always kept in sync with salaryByYear.
+    // Absent counts as null: the web seed stores rows with NO salary
+    // keys, so re-merging the same file must not count "undefined
+    // became null" as an update (W6: 0 new · 573 updated · 0 unchanged
+    // was this bug — the merge logic, not a stale cache).
+    var latest = latestManpowerSalaryYear(current.salaryByYear);
+    var derivedSalary = latest ? current.salaryByYear[latest] : null;
+    if ((current.salary === null || current.salary === undefined ? null : current.salary) !== derivedSalary) { current.salary = derivedSalary; changed = true; }
+    if ((current.salaryYears || "") !== latest) { current.salaryYears = latest; changed = true; }
     totals[changed ? "updated" : "unchanged"] += 1;
   });
   return { data: { rows: rows, meta: (existing && existing.meta) || emptyManpowerData().meta }, result: { totals: totals } };
@@ -2536,12 +2630,15 @@ function buildManpowerTree(rows) {
   };
 }
 
+// Search (1.0.30): ID (exact or prefix) or NAME (partial,
+// case-insensitive) only — nothing else.
 function manpowerRowMatches(row, query) {
   var q = normMpText(query);
   if (!q) return true;
-  var hay = [row.name, row.id, row.designation, row.department, row.workLocation, row.floor, row.group, row.supervisor, row.workPlace, row.section, row.shift, row.phone]
-    .map(function (v) { return normMpText(v); }).join(" ");
-  return hay.indexOf(q) >= 0;
+  var id = normMpText(row.id);
+  if (id && (id === q || id.indexOf(q) === 0)) return true;
+  var name = normMpText(row.name);
+  return !!name && name.indexOf(q) >= 0;
 }
 
 function stripManpowerSalary(rows) {
@@ -2550,21 +2647,32 @@ function stripManpowerSalary(rows) {
     Object.keys(r).forEach(function (k) { copy[k] = r[k]; });
     delete copy.salary;
     delete copy.salaryYears;
+    delete copy.salaryByYear;
     return copy;
   });
 }
 
-var MP_MASTER_HEADER = [
-  "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
-  "Section", "Floor", "Group", "Supervisor", "Work Place", "shift",
-  "JOINING DATE", "Sellary", "Sellary years", "Phone number", "SOP"
-];
+// Serialize to AoA for the master xlsx / download: original 16 columns
+// (G headed "Section", I headed "Group") + one "Salary YYYY" column per
+// salary year present in the data + SOP as the last column.
+function manpowerMasterHeader(rows) {
+  var years = manpowerSalaryYears(rows);
+  var header = [
+    "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
+    "Section", "Floor", "Group", "Supervisor", "Work Place", "shift",
+    "JOINING DATE"
+  ];
+  years.forEach(function (y) { header.push("Salary " + y); });
+  header.push("Phone number", "SOP");
+  return header;
+}
 
 function manpowerToAoA(rows) {
   var list = (Array.isArray(rows) ? rows : []).slice().sort(function (a, b) { return (a.sl || 0) - (b.sl || 0); });
-  var aoa = [MP_MASTER_HEADER];
+  var years = manpowerSalaryYears(list);
+  var aoa = [manpowerMasterHeader(list)];
   list.forEach(function (r, i) {
-    aoa.push([
+    var row = [
       i + 1,
       r.id == null ? "" : r.id,
       r.name == null ? "" : r.name,
@@ -2577,12 +2685,13 @@ function manpowerToAoA(rows) {
       r.supervisor == null ? "" : r.supervisor,
       r.workPlace == null ? "" : r.workPlace,
       r.shift == null ? "" : r.shift,
-      r.joiningDate == null ? "" : r.joiningDate,
-      r.salary == null ? "" : r.salary,
-      r.salaryYears == null ? "" : r.salaryYears,
-      r.phone == null ? "" : r.phone,
-      r.sop == null ? "" : r.sop
-    ]);
+      r.joiningDate == null ? "" : r.joiningDate
+    ];
+    years.forEach(function (y) {
+      row.push((r.salaryByYear && r.salaryByYear[y] != null) ? r.salaryByYear[y] : "");
+    });
+    row.push(r.phone == null ? "" : r.phone, r.sop == null ? "" : r.sop);
+    aoa.push(row);
   });
   return aoa;
 }
@@ -2851,25 +2960,11 @@ async function ensureSapAssistantSeed() {
     };
   }
 
-  function mpFilterRows(rows, filter) {
-    if (!filter || !filter.dim || filter.key === undefined || filter.key === null || filter.key === "") return rows;
-    var dim = String(filter.dim);
-    var key = String(filter.key);
-    return rows.filter(function (r) {
-      if (dim === "floor") return (r.floor || "") === key;
-      if (dim === "shift") return (r.shift || "") === key;
-      if (dim === "designation") return (r.designation || "") === key;
-      if (dim === "group") return (r.group || "") === key;
-      if (dim === "supervisor") return key === "No supervisor" ? !(r.supervisor || "").trim() : (r.supervisor || "") === key;
-      if (dim === "section") return (r.section || "") === key;
-      if (dim === "joiningYear") return (r.joiningDate || "").slice(0, 4) === key;
-      return true;
-    });
-  }
-
   async function getManpowerPeople(payload) {
     await ensureManpowerSeed();
-    var rows = mpFilterRows(manpowerSession.data.rows, payload && payload.filter);
+    // Search-first (1.0.30): the only way in is the ID/name search.
+    // No filter tables remain, so no filter branch here either.
+    var rows = manpowerSession.data.rows;
     if (payload && payload.query) rows = rows.filter(function (r) { return manpowerRowMatches(r, payload.query); });
     var total = rows.length;
     var pageSize = Math.min(200, Math.max(1, Number(payload && payload.pageSize) || 100));

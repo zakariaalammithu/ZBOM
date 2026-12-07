@@ -1638,6 +1638,19 @@ const GRANT_MODULES = [
   // itself stays open to all, like SAP Assistant). It reuses the same
   // module-grants store + admin panel. Main Admin always sees salaries.
   { id: "manpowerSalary", label: "Manpower Salary" },
+  // Manpower Salary levels (1.0.30): "Own only" shows a user ONLY their
+  // own salary (in their own person detail); the Floor / Department
+  // grants show the salaries of the people in that floor / department
+  // (a Floor Incharge sees their floor, a Department head their
+  // department). Each is one toggle per user in the same grants panel.
+  // The full "Manpower Salary" grant above still means ALL salaries.
+  { id: "manpowerSalaryOwn", label: "Manpower Salary — Own only" },
+  { id: "manpowerSalaryFloorUnit1", label: "Manpower Salary — Floor Unit-1" },
+  { id: "manpowerSalaryFloorUnit2", label: "Manpower Salary — Floor Unit-2" },
+  { id: "manpowerSalaryFloorUnit3", label: "Manpower Salary — Floor Unit-3" },
+  { id: "manpowerSalaryFloorFlat", label: "Manpower Salary — Floor Flat Knitting" },
+  { id: "manpowerSalaryDeptKnitting", label: "Manpower Salary — Department Knitting" },
+  { id: "manpowerSalaryDeptFlat", label: "Manpower Salary — Department Flat Knitting" },
 ];
 const GRANT_MODULE_IDS = new Set(GRANT_MODULES.map((m) => m.id));
 
@@ -1645,7 +1658,7 @@ function moduleGrantsFile(sharePath) {
   return path.join(sharePath, "ZBOM-Admin", "module-grants.json");
 }
 function emptyModuleGrants() {
-  return { version: 1, updatedAt: "", updatedBy: "", grants: { materials: [], diaWiseSummary: [], manpowerSalary: [] } };
+  return { version: 1, updatedAt: "", updatedBy: "", grants: { materials: [], diaWiseSummary: [], manpowerSalary: [], manpowerSalaryOwn: [], manpowerSalaryFloorUnit1: [], manpowerSalaryFloorUnit2: [], manpowerSalaryFloorUnit3: [], manpowerSalaryFloorFlat: [], manpowerSalaryDeptKnitting: [], manpowerSalaryDeptFlat: [] } };
 }
 function normalizeModuleGrants(raw) {
   const store = emptyModuleGrants();
@@ -3494,6 +3507,14 @@ function sapGuideLineMatches(row, query) {
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
+// Manpower engine (1.0.29). SAME logic as manpower-engine-proto.mjs
+// and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
+// Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
+// hand-edit this block — edit the proto and re-extract.
+// Manpower engine (1.0.29). SAME logic as manpower-engine-proto.mjs
+// and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
+// Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
+// hand-edit this block — edit the proto and re-extract.
 // MANPOWER-ENGINE-START
 const MP_HEADER_COLUMNS = [
   "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
@@ -3623,10 +3644,35 @@ function mpSalaryNumber(value) {
   return Number.isFinite(n) && String(value).replace(/[^0-9]/g, "") !== "" ? n : null;
 }
 
+// The salary year: the first 4-digit year in the cell ("2026", 2026).
+// Anything else (blank, "5 years") is not a year.
+function mpSalaryYear(value) {
+  const m = mpCellText(value).match(/(\d{4})/);
+  return m ? m[1] : "";
+}
+
+// Latest year in a salaryByYear map ("" when there is no salary).
+function latestManpowerSalaryYear(salaryByYear) {
+  const years = Object.keys(salaryByYear || {}).filter((y) => /^\d{4}$/.test(y)).sort();
+  return years.length ? years[years.length - 1] : "";
+}
+
+// Sorted unique salary years across rows (["2026"], later ["2026","2027"]).
+function manpowerSalaryYears(rows) {
+  const years = new Set();
+  for (const r of rows || []) {
+    for (const y of Object.keys(r?.salaryByYear || {})) if (/^\d{4}$/.test(y)) years.add(y);
+  }
+  return [...years].sort();
+}
+
 // Find the header row: first row (within the first 6) that contains
-// "EMPLOYEE NAME" and "ID". Returns { headerIndex, headerMap } or null.
-// G ("Section") and I ("Group") have NO header in the file: they are the
-// columns right after WORK LOCATION and right after Floor.
+// "EMPLOYEE NAME" and "ID". Returns { headerIndex, headerMap,
+// salaryYearColumns } or null. G ("Section") and I ("Group") have NO
+// header in the file: they are the columns right after WORK LOCATION and
+// right after Floor. salaryYearColumns maps a year ("2026") to the index
+// of a "Salary YYYY" header (ZBOM-managed masters); the user's original
+// file has none — its year comes from column O ("Sellary years").
 function findManpowerHeaderRow(matrix) {
   const byNorm = new Map(MP_HEADER_COLUMNS.map((c) => [normMpHeader(c), c]));
   for (const [canon, aliases] of Object.entries(MP_HEADER_ALIASES)) {
@@ -3635,18 +3681,21 @@ function findManpowerHeaderRow(matrix) {
   for (let i = 0; i < Math.min(matrix.length, 6); i += 1) {
     const row = matrix[i] || [];
     const map = new Map();
+    const salaryYearColumns = new Map();
     row.forEach((cell, idx) => {
       const canon = byNorm.get(normMpHeader(cell));
       if (canon && !map.has(canon)) map.set(canon, idx);
+      const yearMatch = normMpHeader(cell).match(/^SALARY(\d{4})$/);
+      if (yearMatch && !salaryYearColumns.has(yearMatch[1])) salaryYearColumns.set(yearMatch[1], idx);
     });
     if (map.has("EMPLOYEE NAME") && map.has("ID") && map.size >= 4) {
-      return { headerIndex: i, headerMap: map };
+      return { headerIndex: i, headerMap: map, salaryYearColumns };
     }
   }
   return null;
 }
 
-function mpRowFromCells(cells, headerMap) {
+function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
   const at = (canon) => {
     const idx = headerMap.get(canon);
     return idx === undefined ? "" : mpCellText(cells[idx]);
@@ -3659,7 +3708,23 @@ function mpRowFromCells(cells, headerMap) {
     ? mpCellText(cells[floorIdx + 1]) : "";
   const supervisorRaw = at("Supervisor");
   const supervisor = supervisorRaw === "0" || supervisorRaw.toUpperCase() === "#N/A" ? "" : supervisorRaw;
-  const salary = mpSalaryNumber(cells[headerMap.get("Sellary")]);
+  // Salary, per year (1.0.30). A "Salary YYYY" column gives that year's
+  // amount directly. Otherwise the legacy columns: N ("Sellary") is the
+  // amount and O ("Sellary years") is its year; a row with an amount but
+  // a blank/invalid year takes the file's modal year (defaultYear).
+  const salaryByYear = {};
+  const addSalary = (year, value) => {
+    const amount = mpSalaryNumber(value);
+    const y = mpSalaryYear(year);
+    if (amount !== null && y) salaryByYear[y] = amount;
+  };
+  for (const [year, idx] of salaryYearColumns || []) addSalary(year, cells[idx]);
+  const legacySalary = mpSalaryNumber(cells[headerMap.get("Sellary")]);
+  if (legacySalary !== null) {
+    const year = mpSalaryYear(at("Sellary years")) || defaultYear || "2026";
+    if (!salaryByYear[year]) salaryByYear[year] = legacySalary;
+  }
+  const latestYear = latestManpowerSalaryYear(salaryByYear);
   return {
     id: at("ID"),
     name: at("EMPLOYEE NAME"),
@@ -3673,8 +3738,9 @@ function mpRowFromCells(cells, headerMap) {
     workPlace: at("Work Place"),
     shift: cleanMpShift(at("shift")),
     joiningDate: mpJoiningDate(cells[headerMap.get("JOINING DATE")]),
-    salary,
-    salaryYears: at("Sellary years"),
+    salary: latestYear ? salaryByYear[latestYear] : null,
+    salaryYears: latestYear,
+    salaryByYear,
     phone: at("Phone number"),
     sop: at("SOP"),
   };
@@ -3695,12 +3761,26 @@ function parseManpowerGrids(grids) {
     return { ok: false, message: "No manpower table found. The file needs the columns ID, EMPLOYEE NAME, DESIGNATION, DEPARTMENT and WORK LOCATION.", rows: [], meta: {} };
   }
   const { matrix, header } = found;
+  // The salary year for rows whose O cell is blank: the file's modal
+  // valid year (2026 in the file the user gave — 570 of 573 rows carry
+  // it). A future file whose rows mostly say 2027 defaults its blank
+  // rows to 2027 the same way, so a 2027 salary can never be misfiled
+  // as 2026.
+  const yearIdx = header.headerMap.get("Sellary years");
+  const yearCounts = {};
+  if (yearIdx !== undefined) {
+    for (let i = header.headerIndex + 1; i < matrix.length; i += 1) {
+      const y = mpSalaryYear((matrix[i] || [])[yearIdx]);
+      if (y) yearCounts[y] = (yearCounts[y] || 0) + 1;
+    }
+  }
+  const defaultYear = Object.entries(yearCounts).sort((a, b) => b[1] - a[1] || b[0].localeCompare(a[0]))[0]?.[0] || "2026";
   const rows = [];
   let skipped = 0;
   for (let i = header.headerIndex + 1; i < matrix.length; i += 1) {
     const cells = matrix[i] || [];
     if (!cells.some((v) => mpCellText(v) !== "")) continue;
-    const person = mpRowFromCells(cells, header.headerMap);
+    const person = mpRowFromCells(cells, header.headerMap, header.salaryYearColumns, defaultYear);
     if (!person.id || !person.name) { skipped += 1; continue; }
     person.sl = rows.length + 1;
     rows.push(person);
@@ -3725,20 +3805,36 @@ function mpFieldChanged(oldValue, newValue) {
 }
 
 // Merge: key = ID (normalized). A blank incoming value never erases an
-// existing value (including salary null and empty SOP). Counts
-// added / updated / unchanged / skipped (blank-ID rows).
+// existing value (including salary and empty SOP). Salary merges PER YEAR:
+// an incoming year value overwrites that year only; a missing year never
+// erases an existing year. Counts added / updated / unchanged / skipped
+// (blank-ID rows).
 function mergeManpowerData(existing, uploaded) {
   const base = existing && Array.isArray(existing.rows) ? existing.rows : [];
-  const rows = base.map((r) => ({ ...r }));
+  // Copy rows WITHOUT materializing an empty salaryByYear: a row with no
+  // salary years carries no salary keys at all. (The web seed stores rows
+  // that way — salary stripped at build time — and the web contract is
+  // "salary never included anywhere", so the merged session must not
+  // grow empty salary fields either.)
+  const rows = base.map((r) => {
+    const copy = { ...r };
+    const years = { ...(r.salaryByYear || {}) };
+    if (Object.keys(years).length) copy.salaryByYear = years;
+    else delete copy.salaryByYear;
+    return copy;
+  });
   const byKey = new Map(rows.map((r) => [mpPersonKey(r), r]));
   const totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  const fields = ["name", "designation", "department", "workLocation", "section", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "phone", "salaryYears", "sop"];
+  const fields = ["name", "designation", "department", "workLocation", "section", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "phone", "sop"];
   for (const incoming of (uploaded?.rows || [])) {
     const key = mpPersonKey(incoming);
     if (!key) { totals.skipped += 1; continue; }
     const current = byKey.get(key);
     if (!current) {
+      const years = { ...(incoming.salaryByYear || {}) };
       const person = { ...incoming, sl: rows.length + 1 };
+      if (Object.keys(years).length) person.salaryByYear = years;
+      else delete person.salaryByYear;
       rows.push(person);
       byKey.set(key, person);
       totals.added += 1;
@@ -3750,10 +3846,31 @@ function mergeManpowerData(existing, uploaded) {
       if (next === "" || next === null || next === undefined) continue;
       if (mpFieldChanged(current[field], next)) { current[field] = next; changed = true; }
     }
-    if (incoming.salary !== null && incoming.salary !== undefined && incoming.salary !== "" && current.salary !== incoming.salary) {
-      current.salary = incoming.salary;
-      changed = true;
+    const incomingYears = incoming.salaryByYear && typeof incoming.salaryByYear === "object" ? incoming.salaryByYear : {};
+    for (const [year, next] of Object.entries(incomingYears)) {
+      if (next === null || next === undefined || next === "") continue;
+      if (!current.salaryByYear || typeof current.salaryByYear !== "object") current.salaryByYear = {};
+      if (current.salaryByYear[year] !== next) { current.salaryByYear[year] = next; changed = true; }
     }
+    // Legacy plain-salary rows (no salaryByYear — only from very old
+    // callers): tag with the row's own year when it has one; a year-less
+    // value never touches a dated salary.
+    if (Object.keys(incomingYears).length === 0 && incoming.salary !== null && incoming.salary !== undefined && incoming.salary !== "") {
+      const y = mpSalaryYear(incoming.salaryYears);
+      if (y) {
+        if (!current.salaryByYear || typeof current.salaryByYear !== "object") current.salaryByYear = {};
+        if (current.salaryByYear[y] !== incoming.salary) { current.salaryByYear[y] = incoming.salary; changed = true; }
+      }
+    }
+    // Derived conveniences, always kept in sync with salaryByYear.
+    // Absent counts as null: the web seed stores rows with NO salary
+    // keys, so re-merging the same file must not count "undefined
+    // became null" as an update (W6: 0 new · 573 updated · 0 unchanged
+    // was this bug — the merge logic, not a stale cache).
+    const latest = latestManpowerSalaryYear(current.salaryByYear);
+    const derivedSalary = latest ? current.salaryByYear[latest] : null;
+    if ((current.salary ?? null) !== derivedSalary) { current.salary = derivedSalary; changed = true; }
+    if ((current.salaryYears || "") !== latest) { current.salaryYears = latest; changed = true; }
     totals[changed ? "updated" : "unchanged"] += 1;
   }
   return { data: { rows, meta: existing?.meta || emptyManpowerData().meta }, result: { totals } };
@@ -3882,12 +3999,17 @@ function buildManpowerTree(rows) {
   };
 }
 
+// Search (1.0.30): ID (exact or prefix) or NAME (partial,
+// case-insensitive) only — nothing else. "31001" matches every ID that
+// starts with it; "zakaria" matches the one person named Zakaria (a
+// supervisor's name does NOT match their reports).
 function manpowerRowMatches(row, query) {
   const q = normMpText(query);
   if (!q) return true;
-  const hay = [row.name, row.id, row.designation, row.department, row.workLocation, row.floor, row.group, row.supervisor, row.workPlace, row.section, row.shift, row.phone]
-    .map((v) => normMpText(v)).join(" ");
-  return hay.includes(q);
+  const id = normMpText(row.id);
+  if (id && (id === q || id.startsWith(q))) return true;
+  const name = normMpText(row.name);
+  return !!name && name.includes(q);
 }
 
 // Salary must never reach the renderer for a non-granted user, and never
@@ -3897,21 +4019,28 @@ function stripManpowerSalary(rows) {
     const copy = { ...r };
     delete copy.salary;
     delete copy.salaryYears;
+    delete copy.salaryByYear;
     return copy;
   });
 }
 
 // Serialize to AoA for the master xlsx / download: original 16 columns
-// (G headed "Section", I headed "Group") + SOP as column Q.
-const MP_MASTER_HEADER = [
-  "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
-  "Section", "Floor", "Group", "Supervisor", "Work Place", "shift",
-  "JOINING DATE", "Sellary", "Sellary years", "Phone number", "SOP",
-];
+// (G headed "Section", I headed "Group") + one "Salary YYYY" column per
+// salary year present in the data + SOP as the last column. A 2027 salary
+// adds a "Salary 2027" column; the 2026 column is untouched.
+function manpowerMasterHeader(rows) {
+  const years = manpowerSalaryYears(rows);
+  return [
+    "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
+    "Section", "Floor", "Group", "Supervisor", "Work Place", "shift",
+    "JOINING DATE", ...years.map((y) => `Salary ${y}`), "Phone number", "SOP",
+  ];
+}
 
 function manpowerToAoA(rows) {
   const list = [...(Array.isArray(rows) ? rows : [])].sort((a, b) => (a.sl || 0) - (b.sl || 0));
-  const aoa = [MP_MASTER_HEADER];
+  const years = manpowerSalaryYears(list);
+  const aoa = [manpowerMasterHeader(list)];
   for (const [i, r] of list.entries()) {
     aoa.push([
       i + 1,
@@ -3927,8 +4056,7 @@ function manpowerToAoA(rows) {
       r.workPlace ?? "",
       r.shift ?? "",
       r.joiningDate ?? "",
-      r.salary ?? "",
-      r.salaryYears ?? "",
+      ...years.map((y) => r.salaryByYear?.[y] ?? ""),
       r.phone ?? "",
       r.sop ?? "",
     ]);
@@ -3936,6 +4064,7 @@ function manpowerToAoA(rows) {
   return aoa;
 }
 // MANPOWER-ENGINE-END
+
 
 // SAP Assistant storage (desktop, 1.0.26): the merged master lives at
 // userFile("sap-assistant")/SAP Assistant.xlsx and is published to the LAN
@@ -4211,19 +4340,80 @@ async function saveManpowerData(data, sourceFilename) {
   return { published, session: next };
 }
 
-// Salary visibility (1.0.29): hidden for everyone by default. The Main
-// Admin always sees salaries; anyone else needs an explicit
-// "manpowerSalary" per-user grant (managed in the same admin grants
-// panel as the module grants). Guests have no Employee ID, so they are
-// never granted. Every manpower IPC strips salary before responding
-// unless this returns true — the value never reaches the renderer.
-async function manpowerSalaryAllowed(event) {
+// Salary visibility (1.0.30): hidden for everyone by default, in three
+// levels. The Main Admin always sees all salaries; anyone else needs an
+// explicit per-user grant (managed in the same admin grants panel as the
+// module grants, one user at a time). Guests have no Employee ID, so they
+// are never granted. Levels:
+//   "all"    — "manpowerSalary": every salary.
+//   "own"    — "manpowerSalaryOwn": ONLY the user's own salary, in their
+//              own person detail (matched by Employee ID).
+//   "scoped" — one "manpowerSalaryFloor*" / "manpowerSalaryDept*" grant
+//              per floor / department: the salaries of the people in that
+//              floor / department only (a Floor Incharge sees their floor,
+//              a Department head their department). Several scoped grants
+//              combine (union).
+// Every manpower IPC strips salary per row through
+// stripManpowerSalaryScoped() before responding — the value never reaches
+// the renderer for a row the caller may not see. The web never carries
+// salary at all.
+const MANPOWER_SALARY_SCOPES = [
+  { grantId: "manpowerSalaryFloorUnit1", kind: "floor", value: "Unit-1" },
+  { grantId: "manpowerSalaryFloorUnit2", kind: "floor", value: "Unit-2" },
+  { grantId: "manpowerSalaryFloorUnit3", kind: "floor", value: "Unit-3" },
+  { grantId: "manpowerSalaryFloorFlat", kind: "floor", value: "Flat Knitting" },
+  { grantId: "manpowerSalaryDeptKnitting", kind: "department", value: "Knitting" },
+  { grantId: "manpowerSalaryDeptFlat", kind: "department", value: "Flat Knitting" },
+];
+async function manpowerSalaryScope(event) {
   const access = await accessForEvent(event);
-  if (access.role === "main_admin") return true;
+  const employeeId = String(access.employeeId || access.username || "").trim().toLowerCase();
+  if (access.role === "main_admin") return { level: "all", employeeId };
   const config = await getConfig();
   const store = await loadModuleGrants(config);
-  const key = String(access.employeeId || access.username || "").trim().toLowerCase();
-  return isModuleGrantedFor(store, key, "manpowerSalary");
+  if (isModuleGrantedFor(store, employeeId, "manpowerSalary")) return { level: "all", employeeId };
+  const floors = [];
+  const departments = [];
+  for (const scope of MANPOWER_SALARY_SCOPES) {
+    if (isModuleGrantedFor(store, employeeId, scope.grantId)) {
+      if (scope.kind === "floor") floors.push(scope.value);
+      else departments.push(scope.value);
+    }
+  }
+  if (floors.length || departments.length) return { level: "scoped", employeeId, floors, departments };
+  if (isModuleGrantedFor(store, employeeId, "manpowerSalaryOwn")) return { level: "own", employeeId };
+  return { level: "none", employeeId };
+}
+function manpowerSalaryVisibleFor(scope, row) {
+  if (!scope || scope.level === "none") return false;
+  if (scope.level === "all") return true;
+  if (scope.level === "own") {
+    return String(row?.id || "").trim().toLowerCase() === String(scope.employeeId || "").trim().toLowerCase();
+  }
+  // Scoped: the row's floor OR department must be one of the granted ones.
+  return (scope.floors || []).includes((row?.floor || "").trim())
+    || (scope.departments || []).includes((row?.department || "").trim());
+}
+// Per-row strip: returns copies with salary fields kept ONLY on rows the
+// caller may see AND that actually have a salary value. A row with no
+// salary at all (e.g. the AGM, whose salary is blank) carries no salary
+// keys even for a caller whose scope would cover it — otherwise a
+// "no salary anywhere in this response" check (and any consumer) sees
+// empty salary fields for a person with nothing to show.
+function stripManpowerSalaryScoped(rows, scope) {
+  return (Array.isArray(rows) ? rows : []).map((row) => {
+    const copy = { ...row };
+    const hasValue = copy.salary != null
+      || (copy.salaryByYear && Object.keys(copy.salaryByYear).length > 0);
+    if (!manpowerSalaryVisibleFor(scope, row) || !hasValue) {
+      delete copy.salary;
+      delete copy.salaryYears;
+      delete copy.salaryByYear;
+      return copy;
+    }
+    copy.salaryByYear = { ...(row.salaryByYear || {}) };
+    return copy;
+  });
 }
 
 async function loadCache() {
@@ -6181,8 +6371,9 @@ function summarizeUserActivity(events) {
     const targetDir = userFile(MANPOWER_DIR);
     const session = await readJson(path.join(targetDir, "session.json"), {});
     const data = await loadManpowerData();
-    const salaryAllowed = await manpowerSalaryAllowed(event);
-    const rows = salaryAllowed ? data.rows : stripManpowerSalary(data.rows);
+    const scope = await manpowerSalaryScope(event);
+    const salaryAllowed = scope.level !== "none";
+    const rows = stripManpowerSalaryScoped(data.rows, scope);
     const tree = buildManpowerTree(data.rows);
     return {
       ok: true,
@@ -6190,6 +6381,10 @@ function summarizeUserActivity(events) {
       canUpload: ["master_user", "admin", "main_admin"].includes(access.role),
       canEditSop: ["master_user", "admin", "main_admin"].includes(access.role),
       salaryAllowed,
+      // Salary years present in the data (["2026"], later ["2026","2027"]).
+      // Year labels only — no values; the renderer uses the latest year
+      // for the Salary column header.
+      salaryYears: manpowerSalaryYears(data.rows),
       masterFile: session.masterFile || (rows.length ? MANPOWER_MASTER_FILE : null),
       masterUpdatedAt: session.masterUpdatedAt || null,
       sourceFile: session.sourceFile || null,
@@ -6206,24 +6401,12 @@ function summarizeUserActivity(events) {
   ipcMain.handle("erp:get-manpower-people", async (event, payload) => {
     const moduleDenied = await moduleAccessDenied(event, "manpower");
     if (moduleDenied) return moduleDenied;
-    const salaryAllowed = await manpowerSalaryAllowed(event);
+    const scope = await manpowerSalaryScope(event);
+    const salaryAllowed = scope.level !== "none";
     const data = await loadManpowerData();
+    // Search-first (1.0.30): the only way in is the ID/name search.
+    // No filter tables remain, so no filter branch here either.
     let rows = data.rows;
-    const filter = payload?.filter || null;
-    if (filter?.dim && filter?.key !== undefined && filter?.key !== null && filter?.key !== "") {
-      const dim = String(filter.dim);
-      const key = String(filter.key);
-      rows = rows.filter((r) => {
-        if (dim === "floor") return (r.floor || "") === key;
-        if (dim === "shift") return (r.shift || "") === key;
-        if (dim === "designation") return (r.designation || "") === key;
-        if (dim === "group") return (r.group || "") === key;
-        if (dim === "supervisor") return key === "No supervisor" ? !(r.supervisor || "").trim() : (r.supervisor || "") === key;
-        if (dim === "section") return (r.section || "") === key;
-        if (dim === "joiningYear") return (r.joiningDate || "").slice(0, 4) === key;
-        return true;
-      });
-    }
     if (payload?.query) rows = rows.filter((r) => manpowerRowMatches(r, payload.query));
     const total = rows.length;
     const pageSize = Math.min(200, Math.max(1, Number(payload?.pageSize) || 100));
@@ -6237,13 +6420,15 @@ function summarizeUserActivity(events) {
       pageSize,
       pages,
       salaryAllowed,
-      rows: salaryAllowed ? pageRows : stripManpowerSalary(pageRows),
+      salaryYears: manpowerSalaryYears(data.rows),
+      rows: stripManpowerSalaryScoped(pageRows, scope),
     };
   });
   ipcMain.handle("erp:get-manpower-person", async (event, payload) => {
     const moduleDenied = await moduleAccessDenied(event, "manpower");
     if (moduleDenied) return moduleDenied;
-    const salaryAllowed = await manpowerSalaryAllowed(event);
+    const scope = await manpowerSalaryScope(event);
+    const salaryAllowed = scope.level !== "none";
     const data = await loadManpowerData();
     const person = data.rows.find((r) => String(r.id) === String(payload?.id));
     if (!person) return { ok: false, message: "Person not found." };
@@ -6253,10 +6438,14 @@ function summarizeUserActivity(events) {
     const team = teamIds.map((id) => byId.get(id)).filter(Boolean);
     const supervisorId = (Object.entries(tree.children).find(([, kids]) => kids.includes(String(person.id))) || [])[0] || null;
     const supervisor = supervisorId ? byId.get(supervisorId) : null;
-    const strip = (row) => (salaryAllowed ? { ...row } : (() => { const c = { ...row }; delete c.salary; delete c.salaryYears; return c; })());
+    // Per-row strip: the person's own salary shows only if the caller
+    // may see THIS person (own / their floor / their department / all);
+    // the same rule applies to each team member and the supervisor.
+    const strip = (row) => stripManpowerSalaryScoped([row], scope)[0];
     return {
       ok: true,
       salaryAllowed,
+      salaryYears: manpowerSalaryYears(data.rows),
       person: strip(person),
       team: team.map(strip),
       supervisor: supervisor ? strip(supervisor) : null,
@@ -6320,7 +6509,17 @@ function summarizeUserActivity(events) {
     if (moduleDenied) return moduleDenied;
     const targetDir = userFile(MANPOWER_DIR);
     const source = path.join(targetDir, MANPOWER_MASTER_FILE);
-    if (!fs.existsSync(source)) return { ok: false, message: "No Manpower master file is available yet. Upload a file first." };
+    const seedPath = path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE);
+    if (!fs.existsSync(source) && !fs.existsSync(seedPath)) return { ok: false, message: "No Manpower master file is available yet. Upload a file first." };
+    // The export is GENERATED from the loaded data, never a copy of the
+    // stored master: salaries are stripped per row by the caller's grant
+    // (own / floor / department / all / none), so a Floor Incharge's
+    // download contains only their floor's salaries and a non-granted
+    // user's download contains no salary column at all.
+    const scope = await manpowerSalaryScope(event);
+    const data = await loadManpowerData();
+    if (!data.rows.length) return { ok: false, message: "No Manpower data is available yet." };
+    const rows = stripManpowerSalaryScoped(data.rows, scope);
     const downloadsFolder = app.getPath("downloads");
     const parsedName = path.parse(MANPOWER_MASTER_FILE);
     let destination = path.join(downloadsFolder, MANPOWER_MASTER_FILE);
@@ -6329,7 +6528,13 @@ function summarizeUserActivity(events) {
       destination = path.join(downloadsFolder, `${parsedName.name}-${copyNumber}${parsedName.ext}`);
       copyNumber += 1;
     }
-    await fsp.copyFile(source, destination);
+    try {
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(manpowerToAoA(rows)), "2027");
+      XLSX.writeFile(workbook, destination);
+    } catch (error) {
+      return { ok: false, message: `Could not write the download: ${error.message}` };
+    }
     return { ok: true, path: destination, message: `Manpower master downloaded: ${path.basename(destination)}` };
   });
   ipcMain.handle("erp:save-manpower-sop", async (event, payload) => {

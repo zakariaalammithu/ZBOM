@@ -86,7 +86,7 @@ const state = {
   sapAssistant: null,
   sapAssistantSheet: { id: null, query: "", page: 1, data: null },
   manpower: null,
-  manpowerPeople: { filter: null, query: "", page: 1, data: null },
+  manpowerPeople: { query: "", page: 1, data: null },
   manpowerPerson: null,
   pendingDepartmentUpload: null,
   moduleAccess: {},
@@ -2534,12 +2534,13 @@ function renderSapAssistantSheet() {
   }
 }
 
-// Manpower renderer (desktop, 1.0.29). Inserted into renderer.js after
-// renderSapAssistantSheet(). Mirrors the Dia Wise Summary pattern:
-// summary cards + clickable filter tables + drill-down people table +
-// person detail with SOP. Salary renders ONLY when
-// state.manpower.salaryAllowed is true (the main process strips the
-// value for everyone else, so a renderer bug cannot leak it).
+// Manpower renderer (desktop, 1.0.30). Search-first: a big ID/name
+// search box is the way in — type an ID or a name, click a result for
+// the full detail. No floor-wise tables, no filter drill-down (removed
+// 1.0.30 on the user's order). The org tree stays, collapsed by default.
+// Salary renders per year ("Salary 2026", "Salary 2027") and ONLY for
+// rows the main process left visible for this user (the main process
+// strips the value for everyone else, so a renderer bug cannot leak it).
 
 async function refreshManpowerState() {
   try {
@@ -2583,28 +2584,17 @@ function renderManpowerState() {
     }
   }
   renderManpowerCards(mp.agg);
-  renderManpowerTables(mp.agg);
   renderManpowerTree(mp);
-}
-
-function mpTableHtml(title, headerLabel, entries, dim, topN) {
-  // entries: [[key, count], ...] sorted desc. Rows are clickable filters.
-  const rows = entries.slice(0, topN || entries.length);
-  const rest = entries.slice(rows.length).reduce((n, [, c]) => n + c, 0);
-  if (rest > 0) rows.push(["Others", rest, true]);
-  return `<div class="z-summary-block"><h4>${escapeHtml(title)}</h4><div class="table-scroll z-summary-table-scroll"><table><thead><tr><th>${escapeHtml(headerLabel)}</th><th class="numeric-cell">People</th></tr></thead><tbody>${rows.map(([key, count, isOthers]) => `<tr class="z-summary-row" tabindex="0" data-mp-dim="${escapeHtml(dim)}" data-mp-key="${escapeHtml(isOthers ? "__others__" : String(key))}"><td>${escapeHtml(String(key))}</td><td class="numeric-cell">${Number(count).toLocaleString()}</td></tr>`).join("") || `<tr><td colspan="2">No rows.</td></tr>`}</tbody></table></div></div>`;
 }
 
 function renderManpowerCards(agg) {
   const el = $("#manpowerCards");
   if (!el) return;
   if (!agg) { el.innerHTML = ""; return; }
+  // Total + time-wise (shift) counts only — no per-Unit cards (the user
+  // asked for no floor-wise manpower).
   const cards = [
     ["Total people", agg.total || 0, "All departments"],
-    ["Unit-1", (agg.byFloor || []).find((e) => e.key === "Unit-1")?.rows || 0, "Circular Knitting"],
-    ["Unit-2", (agg.byFloor || []).find((e) => e.key === "Unit-2")?.rows || 0, "Circular Knitting"],
-    ["Unit-3", (agg.byFloor || []).find((e) => e.key === "Unit-3")?.rows || 0, "Circular Knitting"],
-    ["Flat Knitting", (agg.byFloor || []).find((e) => e.key === "Flat Knitting")?.rows || 0, "Flat Knitting"],
     ["Shift", (agg.byShift || []).find((e) => e.key === "Shift")?.rows || 0, "Shift duty"],
     ["General", (agg.byShift || []).find((e) => e.key === "General")?.rows || 0, "General duty"],
     ["B Shift", (agg.byShift || []).find((e) => e.key === "B Shift")?.rows || 0, "B Shift duty"],
@@ -2612,37 +2602,13 @@ function renderManpowerCards(agg) {
   el.innerHTML = cards.map(([label, value, note]) => `<article><small>${escapeHtml(label)}</small><strong>${Number(value).toLocaleString()}</strong><span>${escapeHtml(note)}</span></article>`).join("");
 }
 
-function mpAggEntries(arr) {
-  // aggregateManpower returns [{ key, rows }] arrays, sorted desc.
-  return (arr || []).map((e) => [e.key, e.rows]);
-}
-
-function renderManpowerTables(agg) {
-  const el = $("#manpowerGroups");
-  if (!el) return;
-  if (!agg) { el.innerHTML = ""; return; }
-  const byFloor = mpAggEntries(agg.byFloor).sort((a, b) => b[1] - a[1]);
-  const byShift = mpAggEntries(agg.byShift).sort((a, b) => b[1] - a[1]);
-  const byDesignation = mpAggEntries(agg.byDesignation).sort((a, b) => b[1] - a[1]);
-  const byGroup = mpAggEntries(agg.byGroup).sort((a, b) => b[1] - a[1]);
-  const bySection = mpAggEntries(agg.bySection).sort((a, b) => b[1] - a[1]);
-  const bySupervisor = mpAggEntries(agg.bySupervisor).sort((a, b) => b[1] - a[1]);
-  const byYear = mpAggEntries(agg.byJoiningYear).sort((a, b) => a[0].localeCompare(b[0]));
-  el.innerHTML =
-    mpTableHtml("Floor-wise", "Floor", byFloor, "floor") +
-    mpTableHtml("Shift-wise", "Shift", byShift, "shift") +
-    mpTableHtml("Designation-wise", "Designation", byDesignation, "designation", 12) +
-    mpTableHtml("Group-wise", "Group", byGroup, "group") +
-    mpTableHtml("Section-wise", "Section", bySection, "section") +
-    mpTableHtml("Supervisor-wise", "Supervisor", bySupervisor, "supervisor", 10) +
-    mpTableHtml("Joining year-wise", "Joining year", byYear, "joiningYear");
-}
-
 function mpTreeNodeHtml(mp, id, depth) {
   const person = (mp.treePeople || {})[String(id)] || [id, "", "", ""];
   const kids = (mp.tree?.children || {})[String(id)] || [];
   const hasKids = kids.length > 0;
-  const expanded = depth <= 1;
+  // Collapsed by default: only the top levels are visible (the AGM and
+  // their direct reports); deeper teams open on click.
+  const expanded = depth === 0;
   const label = `${person[0]} — ${person[1]}${person[3] ? ` · ${person[3]}` : ""}${person[2] ? ` · ${person[2]}` : ""}${hasKids ? ` (${kids.length})` : ""}`;
   return `<li><div class="mp-tree-row"><button type="button" class="mp-tree-toggle${hasKids ? "" : " mp-tree-toggle-empty"}" data-mp-toggle="${escapeHtml(String(id))}" aria-label="${hasKids ? "Expand team" : ""}">${hasKids ? (expanded ? "▾" : "▸") : "·"}</button><button type="button" class="mp-tree-name" data-mp-person="${escapeHtml(String(id))}">${escapeHtml(label)}</button></div>${hasKids ? `<ul class="mp-tree-children${expanded ? "" : " hidden"}">${kids.map((kid) => mpTreeNodeHtml(mp, kid, depth + 1)).join("")}</ul>` : ""}</li>`;
 }
@@ -2664,8 +2630,14 @@ function renderManpowerTree(mp) {
 async function loadManpowerPeople() {
   const current = state.manpowerPeople;
   if (!current) return;
+  // Empty search shows the hint, not all 573 people — no IPC call.
+  if (!current.query) {
+    current.data = { ok: true, total: 0, page: 1, pageSize: 100, pages: 1, rows: [] };
+    renderManpowerPeople();
+    return;
+  }
   try {
-    const result = await window.erp.getManpowerPeople({ filter: current.filter, query: current.query, page: current.page, pageSize: 100 });
+    const result = await window.erp.getManpowerPeople({ query: current.query, page: current.page, pageSize: 100 });
     if (!result?.ok) {
       showNotice(result?.message || "Could not load people.", "warning");
       return;
@@ -2677,36 +2649,38 @@ async function loadManpowerPeople() {
   }
 }
 
+function mpLatestSalaryYear(data) {
+  const years = Array.isArray(data?.salaryYears) ? data.salaryYears : [];
+  return years.length ? years[years.length - 1] : "2026";
+}
+
 function renderManpowerPeople() {
   const current = state.manpowerPeople;
   const data = current?.data;
   const countEl = $("#manpowerCount");
   const tableEl = $("#manpowerTable");
   const pagerEl = $("#manpowerPager");
-  const chipEl = $("#manpowerFilterChip");
-  if (chipEl) {
-    const filter = current?.filter;
-    chipEl.innerHTML = filter
-      ? `<span class="mp-chip">${escapeHtml(filter.label)} <button type="button" id="manpowerClearFilter" aria-label="Clear filter">×</button></span>`
-      : "";
-    $("#manpowerClearFilter")?.addEventListener("click", () => {
-      state.manpowerPeople.filter = null;
-      state.manpowerPeople.page = 1;
-      loadManpowerPeople();
-    });
-  }
   if (!data) {
     if (countEl) countEl.textContent = "";
     if (tableEl) tableEl.innerHTML = "";
     if (pagerEl) pagerEl.classList.add("hidden");
     return;
   }
-  if (countEl) countEl.textContent = `${Number(data.total || 0).toLocaleString()} people${current.query ? ` matching "${current.query}"` : ""}`;
+  if (!current.query) {
+    if (countEl) countEl.textContent = "";
+    if (tableEl) {
+      tableEl.innerHTML = `<tbody><tr><td colspan="7" class="mp-search-hint">Search by ID or name — type an ID (e.g. 31001625) or a name (e.g. Zakaria) to find one person.</td></tr></tbody>`;
+    }
+    if (pagerEl) pagerEl.classList.add("hidden");
+    return;
+  }
+  if (countEl) countEl.textContent = `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"} matching "${current.query}"`;
   const salaryAllowed = !!data.salaryAllowed;
-  const head = `<thead><tr><th>ID</th><th>Name</th><th>Designation</th><th>Department</th><th>Floor</th><th>Section</th><th>Group</th><th>Supervisor</th><th>Shift</th><th>Joining</th><th>Phone</th>${salaryAllowed ? "<th>Salary</th>" : ""}</tr></thead>`;
+  const salaryYear = mpLatestSalaryYear(data);
+  const head = `<thead><tr><th>ID</th><th>Name</th><th>Designation</th><th>Department</th><th>Floor</th><th>Shift</th>${salaryAllowed ? `<th>Salary ${escapeHtml(salaryYear)}</th>` : ""}</tr></thead>`;
   const body = data.rows.length
-    ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtml(String(row.id))}"><td>${escapeHtml(String(row.id))}</td><td>${escapeHtml(row.name || "")}</td><td>${escapeHtml(row.designation || "")}</td><td>${escapeHtml(row.department || "")}</td><td>${escapeHtml(row.floor || "")}</td><td>${escapeHtml(row.section || "")}</td><td>${escapeHtml(row.group || "")}</td><td>${escapeHtml(row.supervisor || "")}</td><td>${escapeHtml(row.shift || "")}</td><td>${escapeHtml(row.joiningDate || "")}</td><td>${escapeHtml(row.phone || "")}</td>${salaryAllowed ? `<td class="numeric-cell">${row.salary == null ? "" : Number(row.salary).toLocaleString()}</td>` : ""}</tr>`).join("")}</tbody>`
-    : `<tbody><tr><td colspan="${salaryAllowed ? 12 : 11}">No people match.</td></tr></tbody>`;
+    ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtml(String(row.id))}"><td>${escapeHtml(String(row.id))}</td><td>${escapeHtml(row.name || "")}</td><td>${escapeHtml(row.designation || "")}</td><td>${escapeHtml(row.department || "")}</td><td>${escapeHtml(row.floor || "")}</td><td>${escapeHtml(row.shift || "")}</td>${salaryAllowed ? `<td class="numeric-cell">${row.salary == null ? "" : Number(row.salary).toLocaleString()}</td>` : ""}</tr>`).join("")}</tbody>`
+    : `<tbody><tr><td colspan="${salaryAllowed ? 7 : 6}">No one matches "${escapeHtml(current.query)}". Check the ID or the spelling of the name.</td></tr></tbody>`;
   if (tableEl) tableEl.innerHTML = head + body;
   if (pagerEl) {
     pagerEl.classList.toggle("hidden", !(data.pages > 1));
@@ -2749,6 +2723,17 @@ function renderManpowerPerson() {
   const supervisorHtml = detail.supervisor
     ? `<button type="button" class="mp-link" data-mp-person="${escapeHtml(String(detail.supervisor.id))}">${escapeHtml(detail.supervisor.name)}</button>`
     : escapeHtml(p.supervisor || "—");
+  // Salary, per year, labelled "Salary 2026" / "Salary 2027" — only the
+  // years the main process left visible for this user (and this person).
+  let salaryFields = "";
+  if (salaryAllowed) {
+    const years = Object.keys(p.salaryByYear || {}).filter((y) => /^\d{4}$/.test(y)).sort();
+    if (years.length) {
+      salaryFields = years.map((y) => field(`Salary ${y}`, Number(p.salaryByYear[y]).toLocaleString())).join("");
+    } else if (p.salary != null) {
+      salaryFields = field(`Salary ${mpLatestSalaryYear(detail)}`, Number(p.salary).toLocaleString());
+    }
+  }
   el.innerHTML = `
     <div class="mp-detail-head"><h3>${escapeHtml(p.name || "")}</h3><span>${escapeHtml(p.designation || "")} · ID ${escapeHtml(String(p.id))}</span></div>
     <div class="mp-detail-grid">
@@ -2761,8 +2746,7 @@ function renderManpowerPerson() {
       ${field("Shift", p.shift)}
       ${field("Joining Date", p.joiningDate)}
       ${field("Phone", p.phone)}
-      ${salaryAllowed ? field("Salary", p.salary == null ? "—" : Number(p.salary).toLocaleString()) : ""}
-      ${salaryAllowed && p.salaryYears ? field("Salary years", p.salaryYears) : ""}
+      ${salaryFields}
     </div>
     <div class="mp-detail-field"><small>Supervisor (J)</small><strong>${supervisorHtml}</strong></div>
     <div class="mp-detail-field"><small>SOP — what this person does and how</small>
@@ -2789,13 +2773,6 @@ function renderManpowerPerson() {
       showNotice(`Could not save the SOP: ${error.message}`, "warning");
     }
   });
-}
-
-function applyManpowerFilter(dim, key, label) {
-  state.manpowerPeople.filter = key === "__others__" ? null : { dim, key, label: label || `${dim}: ${key}` };
-  state.manpowerPeople.page = 1;
-  if (key === "__others__") showNotice("“Others” groups many small values — use Search to find a person there.", "info");
-  loadManpowerPeople();
 }
 
 async function refreshRoutingState() {
@@ -6952,6 +6929,14 @@ const GRANT_MODULES = [
   // Manpower Salary (1.0.29): a FIELD grant, not a module grant — it
   // lets one user SEE salaries inside the (open) Manpower module.
   { id: "manpowerSalary", label: "Manpower Salary" },
+  // Manpower Salary levels (1.0.30): own only, or one floor / department.
+  { id: "manpowerSalaryOwn", label: "Manpower Salary — Own only" },
+  { id: "manpowerSalaryFloorUnit1", label: "Manpower Salary — Floor Unit-1" },
+  { id: "manpowerSalaryFloorUnit2", label: "Manpower Salary — Floor Unit-2" },
+  { id: "manpowerSalaryFloorUnit3", label: "Manpower Salary — Floor Unit-3" },
+  { id: "manpowerSalaryFloorFlat", label: "Manpower Salary — Floor Flat Knitting" },
+  { id: "manpowerSalaryDeptKnitting", label: "Manpower Salary — Department Knitting" },
+  { id: "manpowerSalaryDeptFlat", label: "Manpower Salary — Department Flat Knitting" },
 ];
 let moduleGrantsPanelLoaded = false;
 async function loadModuleGrantsPanel(force = false) {
@@ -9487,17 +9472,10 @@ $("#manpower")?.addEventListener("click", (event) => {
     }
     return;
   }
-  const filterRow = event.target.closest("[data-mp-dim]");
-  if (filterRow) {
-    const dim = filterRow.dataset.mpDim;
-    const key = filterRow.dataset.mpKey;
-    const label = `${filterRow.closest(".z-summary-block")?.querySelector("h4")?.textContent || dim}: ${key === "__others__" ? "Others" : key}`;
-    applyManpowerFilter(dim, key, label);
-  }
 });
 $("#manpower")?.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" && event.key !== " ") return;
-  const row = event.target.closest("[data-mp-person], [data-mp-dim]");
+  const row = event.target.closest("[data-mp-person]");
   if (!row) return;
   event.preventDefault();
   row.click();

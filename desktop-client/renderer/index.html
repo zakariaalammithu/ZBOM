@@ -428,20 +428,18 @@
             <button class="btn" id="downloadManpowerMaster" type="button">Download Master</button>
           </div>
         </div>
-        <p class="section-note"><span id="manpowerCounts"></span> · Salary is hidden unless the Main Admin grants you Manpower Salary permission.</p>
+        <p class="section-note"><span id="manpowerCounts"></span> · Salary 2026 is hidden unless the Main Admin grants you Manpower Salary permission.</p>
         <div id="manpowerUploadResult" class="upload-result hidden"></div>
         <div class="z-summary-cards" id="manpowerCards"></div>
         <div class="z-summary-panel">
-          <div class="dia-panel-title"><div><h3>Organisation tree</h3><p>Head of Department at the top, down through Floor Incharge, Shift Incharge, Supervisor to Operator. Click a person to see their detail and team.</p></div></div>
-          <div id="manpowerTree"></div>
-        </div>
-        <div id="manpowerGroups"></div>
-        <div class="z-summary-panel">
-          <div class="dia-panel-title"><div><h3>People</h3><p>Click a filter row above, or search by name, ID, designation, department or location. Click a person for detail, team and SOP.</p></div><span id="manpowerCount"></span></div>
-          <div class="sap-search">⌕ <input id="manpowerSearch" placeholder="Search name, ID, designation, department, location…"></div>
-          <div id="manpowerFilterChip"></div>
+          <div class="dia-panel-title"><div><h3>Find a person</h3><p>Search by ID or name. Click a person for detail, team and SOP.</p></div><span id="manpowerCount"></span></div>
+          <div class="sap-search mp-search">⌕ <input id="manpowerSearch" placeholder="Search by ID or name… e.g. 31001625 or Zakaria"></div>
           <div class="table-scroll sap-table-scroll"><table id="manpowerTable"></table></div>
           <div class="sap-pager hidden" id="manpowerPager"><button type="button" id="manpowerPrevPage">‹ Prev</button><span id="manpowerPageInfo"></span><button type="button" id="manpowerNextPage">Next ›</button></div>
+        </div>
+        <div class="z-summary-panel">
+          <div class="dia-panel-title"><div><h3>Organisation tree</h3><p>Head of Department at the top, down through Floor Incharge, Shift Incharge, Supervisor to Operator. Click a person to see their detail and team.</p></div></div>
+          <div id="manpowerTree"></div>
         </div>
         <div class="z-summary-panel" id="manpowerDetail"><p class="z-summary-empty">Click a person to see their detail here.</p></div>
       </section>

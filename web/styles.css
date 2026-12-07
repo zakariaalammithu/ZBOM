@@ -738,4 +738,7 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .mp-detail-field strong{font-size:12px;color:#223548}
 .mp-detail-field textarea{width:100%;padding:8px;border:1px solid var(--line);border-radius:6px;font-size:12px;font-family:inherit;resize:vertical}
 .mp-detail-field textarea[readonly]{background:#f8fafb;color:#52616e}
+.mp-search{padding:12px 14px;border-width:2px}
+.mp-search input{height:28px;font-size:15px}
+.mp-search-hint{color:#52616e;font-size:13px;padding:16px 8px}
 #manpowerFilterChip:empty{display:none}
