@@ -34,6 +34,7 @@
           <button class="submodule-nav" id="bomCheckNav" data-view="bomCheck"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="8" height="4" x="8" y="2" rx="1" ry="1" /><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" /><path d="m9 14 2 2 4-4" /></svg></i> BOM Check</button>
           <button class="submodule-nav" data-view="routingUploadFormat"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5h8.5a1 1 0 0 1 0 7h-11a1 1 0 0 0 0 7H15" /><circle cx="18" cy="19" r="3" /><circle cx="6" cy="5" r="3" /></svg></i> Routing Upload File</button>
           <button class="submodule-nav" id="characteristicsUploadNav" data-view="characteristicsUpload"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5H3" /><path d="M12 19H3" /><path d="M14 3v4" /><path d="M16 17v4" /><path d="M21 12h-9" /><path d="M21 19h-5" /><path d="M21 5h-7" /><path d="M8 10v4" /><path d="M8 12H3" /></svg></i> Characteristics Upload File</button>
+          <button class="submodule-nav" id="sapAssistantNav" data-view="sapAssistant"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v16" /><path d="M20.001 19A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2 5 5 0 0 1 4-2z" /></svg></i> SAP Assistant</button>
         </div>
         <button data-view="summary" id="primarySummaryNav" class="expanded"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></svg></i> <span>Circular Knitting</span><em class="nav-expand-arrow">›</em></button>
         <div class="submodule-group" id="summarySubmodules">
@@ -199,6 +200,34 @@
           <div class="routing-step-card"><div class="routing-step-number">1</div><div class="routing-step-copy"><span>STEP 1 · SOURCE FILE</span><h3>Select Material Code File</h3><p>Select the Excel or CSV file containing Material Number, Description, Fabric Type, Fabrication, Composition, GSM, Finish Type, and Yarn details.</p><small id="characteristicsMaterialInfo">No Material Code file selected.</small></div><div class="routing-input-actions"><button class="secondary" id="clearCharacteristicsMaterial">Reset Input</button><button class="primary routing-import-button" id="importCharacteristicsMaterial">Select &amp; Process File</button></div></div>
           <div class="routing-results hidden" id="characteristicsResults"><article><small>Source Rows</small><strong id="characteristicsImportedRows">0</strong></article><article class="matched"><small>Ready Rows</small><strong id="characteristicsMatchedRows">0</strong></article></div>
           <div class="routing-download-card material-ready-card"><div class="excel-file-icon" aria-hidden="true"><b>C</b><span></span></div><div><span>STEP 2 · READY FILE</span><h3>Characteristics Upload File – Ready</h3><p>Download the processed Excel workbook in the standard SAP Characteristics column structure.</p><small id="characteristicsReadyInfo">Process a Material Code file to enable the download.</small></div><div class="dual-download-actions"><button class="routing-download-button" id="downloadCharacteristicsReady" disabled><i>↓</i><span><b>Download Ready File</b><small>Characteristics Upload (.xlsx)</small></span></button></div></div>
+        </div>
+      </section>
+
+      <section class="view" id="sapAssistant">
+        <div class="sap-workspace">
+          <div class="sap-hero">
+            <div><span>SAP · REFERENCE TABLES &amp; GUIDES</span><h2>SAP Assistant</h2><p>Searchable SAP reference tables (Buyer names, Yarn Color, LYCRA USE, Fabric short name and more) and step-by-step SAP guides. Upload a file to merge new rows — existing data is never replaced or deleted.</p></div>
+            <div class="sap-meta"><small id="sapAssistantMeta">No SAP Assistant file uploaded yet</small><strong id="sapAssistantCounts"></strong></div>
+          </div>
+          <div class="sap-actions">
+            <button class="secondary" id="downloadSapAssistantMaster" type="button">Download Master File</button>
+            <button class="primary" id="uploadSapAssistantFile" type="button">Upload &amp; Merge File</button>
+          </div>
+          <div class="sap-upload-result hidden" id="sapUploadResult"></div>
+          <div class="sap-layout">
+            <aside class="sap-sheet-list" id="sapSheetList" aria-label="Sheets"></aside>
+            <div class="sap-content">
+              <div class="sap-search">⌕ <input id="sapSearch" placeholder="Search this sheet..."></div>
+              <div class="sap-sheet-title"><h3 id="sapSheetTitle">Select a sheet</h3><span id="sapSheetCount"></span></div>
+              <div class="sap-guide hidden" id="sapGuideView"></div>
+              <div class="table-scroll sap-table-scroll"><table id="sapTable"></table></div>
+              <div class="sap-pager hidden" id="sapPager">
+                <button class="secondary" id="sapPrevPage" type="button">← Previous</button>
+                <span id="sapPageInfo"></span>
+                <button class="secondary" id="sapNextPage" type="button">Next →</button>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -575,7 +604,7 @@
               <label>Role<select id="subAdminRole"><option value="guest">Guest User</option><option value="standard_user">Standard User</option><option value="power_user">Power User</option><option value="master_user">Master User</option><option value="department_head">Department Head</option><option value="admin">Admin</option></select></label>
               <label>Department<select id="subAdminDepartment"></select></label>
               <label>Initial password<div class="password-input"><input type="password" id="subAdminPassword" placeholder="Minimum 6 characters"><button type="button" class="toggle-password" data-password-target="subAdminPassword" title="Show password" aria-label="Show password">◉</button></div></label>
-              <fieldset class="file-permission-field"><legend>File &amp; Module Permission</legend><div id="subAdminFilePermissions"><label><input type="checkbox" value="materials" checked> Fabric Material Code</label><label><input type="checkbox" value="codeRequirement" checked> Code Requirement</label><label><input type="checkbox" value="finishType" checked> Finish Type</label><label><input type="checkbox" value="zkngMaterialUpload" checked> ZKNG Material Upload File</label><label><input type="checkbox" value="lsmwBomUpload" checked> LSMW BOM Upload File</label><label><input type="checkbox" value="routingUploadFormat" checked> Routing Upload File</label><label><input type="checkbox" value="characteristicsUpload" checked> Characteristics Upload File</label><label><input type="checkbox" value="summary" checked> Circular Knitting</label><label><input type="checkbox" value="diaWiseSummary" checked> Dia Wise Summary</label><label><input type="checkbox" value="productionCalculation" checked> Production Calculation</label><label><input type="checkbox" value="fleeceCalculation" checked> Yarn Calculation</label><label><input type="checkbox" value="department" checked> Department Files</label></div></fieldset>
+              <fieldset class="file-permission-field"><legend>File &amp; Module Permission</legend><div id="subAdminFilePermissions"><label><input type="checkbox" value="materials" checked> Fabric Material Code</label><label><input type="checkbox" value="codeRequirement" checked> Code Requirement</label><label><input type="checkbox" value="finishType" checked> Finish Type</label><label><input type="checkbox" value="zkngMaterialUpload" checked> ZKNG Material Upload File</label><label><input type="checkbox" value="lsmwBomUpload" checked> LSMW BOM Upload File</label><label><input type="checkbox" value="routingUploadFormat" checked> Routing Upload File</label><label><input type="checkbox" value="characteristicsUpload" checked> Characteristics Upload File</label><label><input type="checkbox" value="sapAssistant" checked> SAP Assistant</label><label><input type="checkbox" value="summary" checked> Circular Knitting</label><label><input type="checkbox" value="diaWiseSummary" checked> Dia Wise Summary</label><label><input type="checkbox" value="productionCalculation" checked> Production Calculation</label><label><input type="checkbox" value="fleeceCalculation" checked> Yarn Calculation</label><label><input type="checkbox" value="department" checked> Department Files</label></div></fieldset>
               <button type="button" class="primary" id="saveSubAdmin">Add / Update Account</button>
             </div>
             <div class="subadmin-list" id="subAdminList"></div>

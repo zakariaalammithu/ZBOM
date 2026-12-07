@@ -83,6 +83,8 @@ const state = {
   lsmwBom: {},
   bomCheck: {},
   characteristics: {},
+  sapAssistant: null,
+  sapAssistantSheet: { id: null, query: "", page: 1, data: null },
   pendingDepartmentUpload: null,
   moduleAccess: {},
   moduleAccessRules: null,
@@ -106,6 +108,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "lsmwBomUpload", label: "LSMW BOM Upload File", section: "Fabric Material Code" },
   { id: "routingUploadFormat", label: "Routing Upload File", section: "Fabric Material Code" },
   { id: "characteristicsUpload", label: "Characteristics Upload File", section: "Fabric Material Code" },
+  { id: "sapAssistant", label: "SAP Assistant", section: "Fabric Material Code" },
   { id: "summary", label: "Circular Knitting Summary", section: "Circular Knitting" },
   { id: "diaWiseSummary", label: "Dia Wise Summary", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
@@ -2362,6 +2365,169 @@ function renderCharacteristicsState() {
   if ($("#characteristicsMatchedRows")) $("#characteristicsMatchedRows").textContent = Number(characteristics.matchedRows || 0).toLocaleString();
   if ($("#downloadCharacteristicsReady")) $("#downloadCharacteristicsReady").disabled = !characteristics.ready;
   if ($("#characteristicsReadyInfo")) $("#characteristicsReadyInfo").textContent = characteristics.ready ? `${Number(characteristics.importedRows || 0).toLocaleString()} SAP-ready characteristics rows ready · Excel format` : "Process a Material Code file to prepare the Characteristics Upload Ready file.";
+}
+
+// SAP Assistant (1.0.26): searchable reference tables + guides. The sheet
+// list comes from erp:get-sap-assistant-state; one sheet page at a time
+// comes from erp:get-sap-assistant-sheet (server-side search + paging).
+async function refreshSapAssistantState() {
+  try {
+    if (typeof window.erp.getSapAssistantState === "function") {
+      state.sapAssistant = await window.erp.getSapAssistantState();
+    } else {
+      state.sapAssistant = { ok: false, masterReady: false, canUpload: false, sheets: [] };
+    }
+    renderSapAssistantState();
+    if (state.sapAssistant?.ok !== false) {
+      const sheets = state.sapAssistant.sheets || [];
+      if (!state.sapAssistantSheet.id || !sheets.some((sheet) => sheet.id === state.sapAssistantSheet.id)) {
+        const preferred = sheets.find((sheet) => sheet.id === "yarnColor") || sheets.find((sheet) => sheet.kind === "data") || sheets[0];
+        state.sapAssistantSheet = { id: preferred?.id || null, query: "", page: 1, data: null };
+      }
+      if (state.sapAssistantSheet.id) {
+        renderSapAssistantSheetList();
+        await loadSapAssistantSheet();
+      }
+    }
+  } catch (error) {
+    showNotice(`SAP Assistant status could not load: ${error.message}`, "warning");
+  }
+}
+
+function renderSapAssistantState() {
+  const sap = state.sapAssistant || {};
+  const metaEl = $("#sapAssistantMeta");
+  if (metaEl) {
+    metaEl.textContent = sap.masterReady
+      ? `${sap.sourceFile || sap.masterFile || "SAP Assistant.xlsx"}${sap.masterUpdatedAt ? ` · ${formatDate(sap.masterUpdatedAt)}` : ""}`
+      : "No SAP Assistant file uploaded yet";
+  }
+  const countsEl = $("#sapAssistantCounts");
+  if (countsEl) {
+    const sheets = sap.sheets || [];
+    const total = sheets.reduce((n, sheet) => n + (sheet.rows || 0), 0);
+    countsEl.textContent = sheets.length ? `${sheets.length} sheets · ${total.toLocaleString()} rows` : "";
+  }
+  const uploadBtn = $("#uploadSapAssistantFile");
+  if (uploadBtn) uploadBtn.classList.toggle("hidden", !sap.canUpload);
+  const downloadBtn = $("#downloadSapAssistantMaster");
+  if (downloadBtn) downloadBtn.disabled = !sap.masterReady;
+  const last = sap.lastUpload;
+  const resultEl = $("#sapUploadResult");
+  if (resultEl) {
+    if (last) {
+      resultEl.classList.remove("hidden");
+      resultEl.innerHTML = `<b>Last merge — ${escapeHtml(last.filename || "")}</b><span>${Number(last.added || 0).toLocaleString()} new · ${Number(last.updated || 0).toLocaleString()} updated · ${Number(last.unchanged || 0).toLocaleString()} unchanged · ${Number(last.skipped || 0).toLocaleString()} skipped${last.at ? ` · ${formatDate(last.at)}` : ""}</span>`;
+    } else {
+      resultEl.classList.add("hidden");
+      resultEl.innerHTML = "";
+    }
+  }
+  renderSapAssistantSheetList();
+}
+
+function renderSapAssistantSheetList() {
+  const listEl = $("#sapSheetList");
+  if (!listEl) return;
+  const sheets = state.sapAssistant?.sheets || [];
+  if (!sheets.length) {
+    listEl.innerHTML = `<p class="sap-empty">No sheets yet — upload an SAP Assistant file to see its tables and guides here.</p>`;
+    return;
+  }
+  const groups = [["Data tables", sheets.filter((sheet) => sheet.kind === "data")], ["Guides", sheets.filter((sheet) => sheet.kind === "guide")]];
+  listEl.replaceChildren(...groups.flatMap(([title, items]) => {
+    if (!items.length) return [];
+    const heading = document.createElement("h4");
+    heading.textContent = title;
+    const buttons = items.map((sheet) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "sap-sheet-btn" + (state.sapAssistantSheet.id === sheet.id ? " active" : "");
+      btn.dataset.sheetId = sheet.id;
+      const name = document.createElement("span");
+      name.textContent = sheet.name;
+      const count = document.createElement("em");
+      count.textContent = Number(sheet.rows || 0).toLocaleString();
+      btn.append(name, count);
+      btn.addEventListener("click", () => selectSapAssistantSheet(sheet.id));
+      return btn;
+    });
+    return [heading, ...buttons];
+  }));
+}
+
+async function selectSapAssistantSheet(id) {
+  state.sapAssistantSheet = { id, query: "", page: 1, data: null };
+  const searchEl = $("#sapSearch");
+  if (searchEl) searchEl.value = "";
+  renderSapAssistantSheetList();
+  await loadSapAssistantSheet();
+}
+
+async function loadSapAssistantSheet() {
+  const current = state.sapAssistantSheet;
+  if (!current?.id) return;
+  try {
+    const result = await window.erp.getSapAssistantSheet({ id: current.id, query: current.query, page: current.page });
+    if (!result?.ok) {
+      showNotice(result?.message || "Could not load the sheet.", "warning");
+      return;
+    }
+    state.sapAssistantSheet.data = result;
+    renderSapAssistantSheet();
+  } catch (error) {
+    showNotice(`Could not load the sheet: ${error.message}`, "warning");
+  }
+}
+
+function renderSapAssistantSheet() {
+  const data = state.sapAssistantSheet.data;
+  const titleEl = $("#sapSheetTitle");
+  const countEl = $("#sapSheetCount");
+  const tableEl = $("#sapTable");
+  const guideEl = $("#sapGuideView");
+  const pagerEl = $("#sapPager");
+  if (!data) {
+    if (titleEl) titleEl.textContent = "Select a sheet";
+    if (countEl) countEl.textContent = "";
+    if (tableEl) tableEl.innerHTML = "";
+    if (guideEl) guideEl.innerHTML = "";
+    if (pagerEl) pagerEl.classList.add("hidden");
+    return;
+  }
+  if (titleEl) titleEl.textContent = data.name;
+  if (countEl) countEl.textContent = `${Number(data.total || 0).toLocaleString()} rows${state.sapAssistantSheet.query ? ` matching "${state.sapAssistantSheet.query}"` : ""}`;
+  if (data.kind === "guide") {
+    if (guideEl) {
+      guideEl.classList.remove("hidden");
+      guideEl.replaceChildren(...data.rows.map((row) => {
+        const cells = row.map((v) => String(v ?? "").trim()).filter(Boolean);
+        const line = document.createElement("p");
+        line.className = cells.length ? "sap-guide-line" : "sap-guide-blank";
+        line.textContent = cells.join("   ");
+        return line;
+      }));
+    }
+    if (tableEl) tableEl.innerHTML = "";
+  } else {
+    if (guideEl) { guideEl.classList.add("hidden"); guideEl.innerHTML = ""; }
+    if (tableEl) {
+      const head = `<thead><tr>${(data.columns || []).map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr></thead>`;
+      const body = data.rows.length
+        ? `<tbody>${data.rows.map((row) => `<tr>${(data.columns || []).map((c) => `<td>${escapeHtml(row[c] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody>`
+        : `<tbody><tr><td colspan="${(data.columns || []).length || 1}">No rows match.</td></tr></tbody>`;
+      tableEl.innerHTML = head + body;
+    }
+  }
+  if (pagerEl) {
+    pagerEl.classList.toggle("hidden", !(data.pageCount > 1));
+    const info = $("#sapPageInfo");
+    if (info) info.textContent = `Page ${data.page} of ${data.pageCount}`;
+    const prev = $("#sapPrevPage");
+    if (prev) prev.disabled = data.page <= 1;
+    const next = $("#sapNextPage");
+    if (next) next.disabled = data.page >= data.pageCount;
+  }
 }
 
 async function refreshRoutingState() {
@@ -5525,7 +5691,7 @@ function changeView(view, opts = {}) {
     const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
     const previousLabel = {
       dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File",
-      routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", finishType: "Finish Type Short Name",
+      routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", finishType: "Finish Type Short Name",
       zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check",
       summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace",
       administration: "Administration", settings: "Settings", userMessages: "Messages",
@@ -5537,7 +5703,7 @@ function changeView(view, opts = {}) {
     }
     state.view = view;
     state.viewStartedAt = Date.now();
-    const materialChildViews = new Set(["codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "bomCheck", "routingUploadFormat", "characteristicsUpload"]);
+    const materialChildViews = new Set(["codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "bomCheck", "routingUploadFormat", "characteristicsUpload", "sapAssistant"]);
     if (materialChildViews.has(view) || view === "materials") setMaterialMenuExpanded(true);
     $$(".view").forEach((element) => element.classList.toggle("active", element.id === view));
     $$("nav button, .submodule-nav").forEach((button) => button.classList.toggle(
@@ -5555,6 +5721,7 @@ function changeView(view, opts = {}) {
         lsmwBomUpload: "LSMW BOM Upload File",
         bomCheck: "BOM Check",
         characteristicsUpload: "Characteristics Upload File",
+        sapAssistant: "SAP Assistant",
         finishType: "Finish Type Short Name",
         summary: state.departments[0] || "Circular Knitting",
         diaWiseSummary: "Dia Wise Summary",
@@ -5590,6 +5757,7 @@ function changeView(view, opts = {}) {
     if (view === "lsmwBomUpload") refreshLsmwBomState();
     if (view === "bomCheck") refreshBomCheckState();
     if (view === "characteristicsUpload") refreshCharacteristicsState();
+    if (view === "sapAssistant") refreshSapAssistantState();
     updateHeaderLastUpdated(view);
   } catch (error) {
     console.error("changeView error:", error);
@@ -5841,7 +6009,7 @@ function renderAdminDashboard() {
         $("#subAdminDepartment").value = account.department || "";
         $("#subAdminDepartment").disabled = ["admin", "master_user"].includes(account.role || "standard_user");
         $("#subAdminPassword").value = "";
-        const allowed = Array.isArray(account.filePermissions) ? account.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "summary", "diaWiseSummary", "department"];
+        const allowed = Array.isArray(account.filePermissions) ? account.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "department"];
         $$("#subAdminFilePermissions input").forEach((input) => { input.checked = allowed.includes(input.value); });
         $("#subAdminName").scrollIntoView({ behavior: "smooth", block: "center" });
       });
@@ -6233,7 +6401,7 @@ function renderAccess() {
   const isFullAdmin = isMainAdmin || state.access.role === "admin";
   const isAuthorizedUploadRole = ["power_user", "master_user", "department_head", "admin", "main_admin"].includes(state.access.role) || (state.access.permissions || []).includes("upload");
   const canUpload = isAuthorizedUploadRole;
-  const allowedFiles = Array.isArray(state.access.filePermissions) ? state.access.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "summary", "diaWiseSummary", "productionCalculation", "fleeceCalculation", "department"];
+  const allowedFiles = Array.isArray(state.access.filePermissions) ? state.access.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "productionCalculation", "fleeceCalculation", "department"];
 
   $$(".admin-upload-btn, [data-admin-upload]").forEach((button) => {
     button.classList.toggle("hidden", !isAuthorizedUploadRole);
@@ -6309,12 +6477,13 @@ function renderAccess() {
   fillDepartmentSelect($("#registerDepartment"), state.departments || []);
   fillDepartmentSelect($("#existingDepartment"), state.departments || []);
   renderDepartmentNavigation();
-  const materialGroupAllowed = ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload"].some((id) => allowedFiles.includes(id));
+  const materialGroupAllowed = ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant"].some((id) => allowedFiles.includes(id));
   $("#materialModuleToggle")?.classList.toggle("hidden", !materialGroupAllowed);
   $("#zkngMaterialUploadNav")?.classList.remove("hidden");
   $("#lsmwBomUploadNav")?.classList.remove("hidden");
   $("#bomCheckNav")?.classList.remove("hidden");
   $("#characteristicsUploadNav")?.classList.remove("hidden");
+  $("#sapAssistantNav")?.classList.remove("hidden");
   $("#primarySummaryNav")?.classList.toggle("hidden", !["summary", "diaWiseSummary", "productionCalculation", "fleeceCalculation"].some((id) => allowedFiles.includes(id)));
   $$('[data-view="department"]').forEach((button) => button.classList.toggle("hidden", !allowedFiles.includes("department")));
   // Module Access Control (Admin): hide nav entries for disabled modules,
@@ -6339,7 +6508,7 @@ function renderAccess() {
   if (moduleAccess.lsmwBomUpload === false && !lockedModules.has("lsmwBomUpload")) {
     $("#bomCheckNav")?.classList.add("hidden");
   }
-  const materialViews = ["materials", "codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload"];
+  const materialViews = ["materials", "codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload", "sapAssistant"];
   const summaryViews = ["summary", "diaWiseSummary", "productionCalculation", "fleeceCalculation"];
   if (materialViews.every((id) => moduleAccess[id] === false) && !materialViews.some((id) => lockedModules.has(id))) {
     $("#materialModuleToggle")?.classList.add("hidden");
@@ -8441,7 +8610,7 @@ async function performLogoutAndSwitchUser() {
     designation: "",
     departments: [],
     permissions: ["view"],
-    filePermissions: ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "summary", "diaWiseSummary", "productionCalculation", "fleeceCalculation", "department"],
+    filePermissions: ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "productionCalculation", "fleeceCalculation", "department"],
   };
   state.profileImageDataUrl = "";
   state.logoutCompletedAt = Date.now();
@@ -8907,6 +9076,72 @@ $("#downloadCharacteristicsReady")?.addEventListener("click", async () => {
     }
   }
 });
+
+// SAP Assistant (1.0.26): upload merges new rows into the shared master;
+// search filters the current sheet (debounced, server-side); the pager
+// moves one page at a time.
+$("#uploadSapAssistantFile")?.addEventListener("click", async () => {
+  if (typeof window.erp.uploadSapAssistantFile !== "function") return;
+  const button = $("#uploadSapAssistantFile");
+  button.disabled = true;
+  showProcessingOverlay("Merging SAP Assistant File", "New rows are being merged into the master file, please wait…");
+  try {
+    const result = await window.erp.uploadSapAssistantFile();
+    hideProcessingOverlay();
+    if (result.canceled) return;
+    showNotice(result.message, result.ok ? "success" : "warning");
+    if (result.ok) {
+      if (result.result) {
+        const t = result.result.totals || {};
+        const resultEl = $("#sapUploadResult");
+        if (resultEl) {
+          resultEl.classList.remove("hidden");
+          resultEl.innerHTML = `<b>Merge complete</b><span>${Number(t.added || 0).toLocaleString()} new · ${Number(t.updated || 0).toLocaleString()} updated · ${Number(t.unchanged || 0).toLocaleString()} unchanged · ${Number(t.skipped || 0).toLocaleString()} skipped</span>`;
+        }
+      }
+      await refreshSapAssistantState();
+    }
+  } catch (error) {
+    hideProcessingOverlay();
+    showNotice(`SAP Assistant upload failed: ${error.message}`, "warning");
+  } finally {
+    hideProcessingOverlay();
+    button.disabled = false;
+  }
+});
+$("#downloadSapAssistantMaster")?.addEventListener("click", async () => {
+  if (typeof window.erp.downloadSapAssistantMaster === "function") {
+    const result = await window.erp.downloadSapAssistantMaster();
+    showNotice(result.message, result.ok ? "success" : "warning");
+    if (result.ok) {
+      state.lastDownloadedFile = result.path;
+      $("#downloadedFileName").textContent = result.path.split(/[\\/]/).pop();
+      $("#downloadComplete").classList.remove("hidden");
+    }
+  }
+});
+let sapSearchTimer = null;
+$("#sapSearch")?.addEventListener("input", () => {
+  clearTimeout(sapSearchTimer);
+  sapSearchTimer = setTimeout(() => {
+    state.sapAssistantSheet.query = $("#sapSearch").value.trim();
+    state.sapAssistantSheet.page = 1;
+    loadSapAssistantSheet();
+  }, 250);
+});
+$("#sapPrevPage")?.addEventListener("click", () => {
+  if (state.sapAssistantSheet.page > 1) {
+    state.sapAssistantSheet.page -= 1;
+    loadSapAssistantSheet();
+  }
+});
+$("#sapNextPage")?.addEventListener("click", () => {
+  const data = state.sapAssistantSheet.data;
+  if (data && state.sapAssistantSheet.page < data.pageCount) {
+    state.sapAssistantSheet.page += 1;
+    loadSapAssistantSheet();
+  }
+});
 $("#clearCharacteristicsMaterial")?.addEventListener("click", async () => {
   if (typeof window.erp.clearCharacteristicsSession === "function") {
     const result = await window.erp.clearCharacteristicsSession();
@@ -8919,7 +9154,7 @@ $$(".export").forEach((button) => button.addEventListener("click", () => exportC
 initialize().catch((error) => showNotice(`Software could not start: ${error.message}`, "warning"));
 window.setInterval(async () => {
   const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
-  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
+  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
   window.erp.recordUsage({ module: currentLabel, seconds, count: false, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
   state.viewStartedAt = Date.now();
   const result = await window.erp.accountHeartbeat();

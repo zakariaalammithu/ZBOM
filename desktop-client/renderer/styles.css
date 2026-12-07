@@ -864,3 +864,43 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .z-summary-drill-sub{color:#52616e;font-size:10px;font-weight:600}
 .z-summary-note{color:#6a6d70;font-size:9px;margin:8px 0 0}
 @media(max-width:850px){.z-summary-cards{grid-template-columns:1fr}}
+
+/* SAP Assistant (1.0.26): sheet list + searchable table / guide view. */
+.sap-workspace{display:grid;gap:14px;max-width:1180px;margin:0 auto}
+.sap-hero{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:24px 26px;border:1px solid #c9d8e7;border-radius:8px;background:linear-gradient(135deg,#f7fbff 0%,#fff 62%);box-shadow:0 2px 8px rgba(31,72,112,.06)}
+.sap-hero>div:first-child>span{display:block;margin-bottom:7px;color:#0a6ed1;font-size:10px;font-weight:700;letter-spacing:.08em}
+.sap-hero h2{margin:0 0 8px;color:#17324d;font-size:24px;font-weight:600}
+.sap-hero p{margin:0;color:#52616e;font-size:12px;line-height:1.5;max-width:640px}
+.sap-meta{text-align:right;min-width:200px}
+.sap-meta small{display:block;color:#52616e;font-size:10px}
+.sap-meta strong{display:block;margin-top:6px;color:#17324d;font-size:13px}
+.sap-actions{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
+.sap-upload-result{display:flex;gap:14px;align-items:baseline;flex-wrap:wrap;padding:10px 14px;border:1px solid #bfe3c5;background:#f0f9f1;border-radius:6px;font-size:11px}
+.sap-upload-result b{color:#17324d}
+.sap-upload-result span{color:#52616e}
+.sap-layout{display:grid;grid-template-columns:240px minmax(0,1fr);gap:14px;align-items:start}
+.sap-sheet-list{position:sticky;top:76px;max-height:calc(100vh - 160px);overflow:auto;padding:10px;border:1px solid var(--line);background:#fff;border-radius:6px}
+.sap-sheet-list h4{margin:12px 0 6px;font-size:10px;letter-spacing:.06em;color:#52616e;text-transform:uppercase}
+.sap-sheet-list h4:first-child{margin-top:0}
+.sap-sheet-btn{display:flex;width:100%;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border:0;border-radius:5px;background:transparent;color:#223548;font-size:11px;text-align:left;cursor:pointer}
+.sap-sheet-btn:hover{background:#f0f7ff}
+.sap-sheet-btn.active{background:#0a6ed1;color:#fff;font-weight:600}
+.sap-sheet-btn em{font-style:normal;font-size:10px;color:#6a6d70}
+.sap-sheet-btn.active em{color:#dbeeff}
+.sap-content{min-width:0}
+.sap-search{display:flex;align-items:center;gap:8px;padding:8px 12px;border:1px solid var(--line);border-radius:6px;background:#fff;margin-bottom:10px}
+.sap-search input{flex:1;border:0;outline:0;font-size:12px;background:transparent}
+.sap-sheet-title{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+.sap-sheet-title h3{margin:0;font-size:16px;color:#17324d}
+.sap-sheet-title span{color:#52616e;font-size:11px}
+.sap-table-scroll{max-height:520px;min-height:120px}
+.sap-table-scroll table{width:100%}
+.sap-table-scroll th{background:#e9edf0;font-weight:700;position:sticky;top:0}
+.sap-table-scroll td{white-space:nowrap}
+.sap-guide{padding:14px 16px;border:1px solid var(--line);background:#fff;border-radius:6px;max-height:520px;overflow:auto}
+.sap-guide-line{margin:0 0 6px;font-size:12px;line-height:1.55;color:#223548;white-space:pre-wrap;overflow-wrap:anywhere}
+.sap-guide-blank{margin:0 0 6px;height:8px}
+.sap-pager{display:flex;align-items:center;justify-content:center;gap:14px;margin-top:10px}
+.sap-pager span{font-size:11px;color:#52616e}
+.sap-empty{color:#6a6d70;font-size:11px;margin:0}
+@media(max-width:850px){.sap-layout{grid-template-columns:1fr}.sap-sheet-list{position:static;max-height:220px}}

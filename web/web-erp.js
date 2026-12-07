@@ -1634,6 +1634,632 @@
     }
   }
 
+// SAP Assistant engine (1.0.26). SAME logic as
+// sap-assistant-engine-proto.mjs and the block in desktop-client/main.cjs
+// — keep the three in sync. ES5 style, like the rest of this file.
+// The editable source is sap-assistant-engine-web.js in ~/workspace/zbom;
+// after editing it, re-inline between these markers and re-run
+// test-sap-assistant-engine-web.mjs.
+// SAP-ASSISTANT-ENGINE-START
+var SAP_SHEET_DISPLAY = {
+  buyerNames: "Buyer names",
+  yarnColor: "Yarn Color",
+  lycraWhite: "LYCRA USE - WHITE",
+  lycraBlack: "LYCRA USE - BLACK",
+  fabricShortName: "Fabric short name",
+  filamentType: "Filament type",
+  fibreTreatment: "FIBRE TYPE & SPECIAL TREATMENT",
+  buyerYarnPct: "Buyer Name & SAP Yarn %",
+  yarnUse: "Yarn Use",
+  routing: "ROUTING",
+  yarnCountGsm: "yarn count wise gsm",
+  noteYarnPct: "NOTE - Yarn %"
+};
+
+var SAP_DATA_TABLES = [
+  { id: "buyerNames", sheets: ["BUYER NAMES"], columns: ["Buyer Name", "Buyer short name", "Need Check Color", "FIBRE TYPE", "Style", "Merchandiser"], keys: ["Buyer Name"] },
+  { id: "yarnColor", sheets: ["YARN COLOR"], columns: ["Color Name", "Buyer names", "Yarn / Lycra", "Remarks"], keys: ["Color Name", "Buyer names", "Yarn / Lycra"] },
+  { id: "lycraWhite", sheets: ["LYCRA USE", "LYCRA USE - WHITE"], columns: ["Color Name", "FABRICATION", "Buyer", "Remarks"], keys: ["Color Name", "FABRICATION", "Buyer"], lycraSide: "white" },
+  { id: "lycraBlack", sheets: ["LYCRA USE", "LYCRA USE - BLACK"], columns: ["Color Name", "FABRICATION", "Buyer", "Remarks"], keys: ["Color Name", "FABRICATION", "Buyer"], lycraSide: "black" },
+  { id: "fabricShortName", sheets: ["FABRIC SHORT NAME"], columns: ["FABRICATION Descraption", "FABRICATION SHORT NAME", "FABRICATION FULL NAME", "FABRICATION", "GROUP"], keys: ["FABRICATION Descraption", "FABRICATION", "GROUP", "FABRICATION FULL NAME"] },
+  { id: "filamentType", sheets: ["FILAMENT TYPE"], columns: ["Code", "Full Name", "Example"], keys: ["Code"], headerless: true },
+  { id: "fibreTreatment", sheets: ["FIBRE TYPE & SPECIAL TREATMENT"], columns: ["Short Name", "Full Name", "Remarks", "Department"], keys: ["Short Name", "Full Name"] },
+  { id: "buyerYarnPct", sheets: ["BUYER NAME & SAP YARN %"], columns: ["Material Type", "Gorup", "Fabrication", "Quantity", "Base Quantity", "Process Loss %"], keys: ["Material Type", "Gorup", "Fabrication"] },
+  { id: "yarnUse", sheets: ["YARN USE"], columns: ["SL NO", "Description of criteria", "Reasons", "Remarks"], keys: ["SL NO"] },
+  { id: "routing", sheets: ["ROUTING"], columns: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE", "MATERIAL BASE UNIT OF MEASURE", "WORK CENTRE", "CONTROL KEY", "OPERATION DESCRIPTION", "BASE QUANTITY"], keys: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE"], keepExtraColumns: true, aliases: { "OPERATION DESCRIPTION": ["OERATION DESCRIPTION"] } },
+  { id: "yarnCountGsm", sheets: ["YARN COUNT WISE GSM"], columns: ["Group", "F/Type", "Yarn Count", "GSM", "After Wash"], keys: ["Group", "F/Type", "Yarn Count"] },
+  { id: "noteYarnPct", sheets: ["NOTE", "NOTE - YARN %"], columns: ["Group", "Tipe", "Short Name", "%", "YARN DYED", "SOLID DYED", "Ly %"], keys: ["Group", "Tipe"], notePv: true }
+];
+
+var SAP_GUIDE_SHEET_NAMES = [
+  "NOTE", "PRODUCATION REPORT", "ORDER SHEET", "GROUP CHANGE",
+  "CULCALATION OF KP11", "DESCRIPTION CHANGE", "BOM", "STOK CHACK",
+  "CL20N", "CL24N", "CS15-SINGLE LEVLE WHERE", "MAIL"
+];
+
+function normSapSheetName(value) {
+  return String(value == null ? "" : value).replace(/^\uFEFF/, "").trim().toUpperCase().replace(/\s+/g, " ");
+}
+
+function normSapHeader(value) {
+  return String(value == null ? "" : value).replace(/^\uFEFF/, "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "");
+}
+
+function sapCellText(value) {
+  if (value === null || value === undefined) return "";
+  if (value instanceof Date) {
+    var d = String(value.getDate()).padStart(2, "0");
+    var m = String(value.getMonth() + 1).padStart(2, "0");
+    return d + "." + m + "." + value.getFullYear();
+  }
+  // Strip control characters (the source file has one: "EA4 DK SAPPHIRE\x02
+  // CHILI OIL" in Yarn Color) — they are invisible garbage in the UI and
+  // openpyxl refuses to write them into the template. Tab/newline/CR stay.
+  return String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ").trim();
+}
+
+function normKeyPart(value) {
+  return sapCellText(value).toUpperCase().replace(/\s+/g, " ");
+}
+
+function sapTableKey(row, keyColumns) {
+  return keyColumns.map(function (c) { return normKeyPart(row[c]); }).join("‖");
+}
+
+function rowIsBlank(row) {
+  return !row.some(function (v) { return sapCellText(v) !== ""; });
+}
+
+function trimRowEnd(row) {
+  var out = row.map(function (v) { return sapCellText(v); });
+  while (out.length && out[out.length - 1] === "") out.pop();
+  return out;
+}
+
+// Find the header row: first row (within the first 6) that contains the
+// normalized first column AND at least one other expected column.
+// Returns { headerIndex, headerMap: Map<canonicalCol, colIdx> } or null.
+function findSapHeaderRow(matrix, columns, aliases) {
+  var byNorm = new Map(columns.map(function (c) { return [normSapHeader(c), c]; }));
+  Object.keys(aliases || {}).forEach(function (canon) {
+    (aliases[canon] || []).forEach(function (alias) { byNorm.set(normSapHeader(alias), canon); });
+  });
+  for (var i = 0; i < Math.min(matrix.length, 6); i += 1) {
+    var row = matrix[i] || [];
+    var map = new Map();
+    row.forEach(function (cell, idx) {
+      var canon = byNorm.get(normSapHeader(cell));
+      if (canon && !map.has(canon)) map.set(canon, idx);
+    });
+    if (map.has(columns[0]) && map.size >= 2) return { headerIndex: i, headerMap: map };
+  }
+  return null;
+}
+
+function columnLetter(idx) {
+  var out = "";
+  var n = idx;
+  do {
+    out = String.fromCharCode(65 + (n % 26)) + out;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+  return out;
+}
+
+function parseSapDataTable(matrix, config) {
+  var found = findSapHeaderRow(matrix, config.columns, config.aliases);
+  if (!found) return { ok: false, rows: [], columns: config.columns, message: "Could not find the header row for " + config.columns[0] + "." };
+  var headerIndex = found.headerIndex;
+  var headerMap = found.headerMap;
+  var columns = config.columns.slice();
+  var extraMap = new Map();
+  if (config.keepExtraColumns) {
+    var headerRow = matrix[headerIndex] || [];
+    headerRow.forEach(function (cell, idx) {
+      var label = String(cell == null ? "" : cell).trim();
+      if (!label || headerMap.has(label) || extraMap.has(idx)) return;
+      // Extra columns are kept under "Column <letter>" (e.g. ROUTING's
+      // note columns J/K) — the header text itself is a note, not a name.
+      var colName = "Column " + columnLetter(idx);
+      if (columns.indexOf(colName) < 0) columns.push(colName);
+      extraMap.set(idx, colName);
+    });
+  }
+  var rows = [];
+  for (var i = headerIndex + 1; i < matrix.length; i += 1) {
+    var raw = matrix[i] || [];
+    if (rowIsBlank(raw)) continue;
+    var row = {};
+    config.columns.forEach(function (col) {
+      var idx = headerMap.get(col);
+      row[col] = idx === undefined ? "" : sapCellText(raw[idx]);
+    });
+    extraMap.forEach(function (label, idx) { row[label] = sapCellText(raw[idx]); });
+    // A repeated header row inside the sheet (section divider, e.g. yarn
+    // count wise gsm repeats its header 11 times) is not a data row.
+    if (config.columns.every(function (c) { return row[c] === c; })) continue;
+    rows.push(row);
+  }
+  return { ok: true, rows: rows, columns: columns, message: "" };
+}
+
+// Filament type has NO header row: row 1 is a "for example" note, rows 2-5
+// are NIM/LIM/SIM/HIM + full name + example. Positional columns.
+function parseSapFilamentTable(matrix, config) {
+  var rows = [];
+  for (var i = 1; i < matrix.length; i += 1) {
+    var raw = matrix[i] || [];
+    if (rowIsBlank(raw)) continue;
+    var row = {};
+    config.columns.forEach(function (col, k) { row[col] = sapCellText(raw[k]); });
+    if (!row.Code) continue;
+    rows.push(row);
+  }
+  if (!rows.length) return { ok: false, rows: [], columns: config.columns, message: "No Filament type rows found." };
+  return { ok: true, rows: rows, columns: config.columns, message: "" };
+}
+
+// LYCRA USE: two side-by-side tables in one sheet (WHITE cols A-D, BLACK
+// cols F-I, header row 2). Returns { white, black } (null when absent).
+// The template splits them into two sheets, which parse the same way.
+function parseSapLycraSheet(matrix, sheetName) {
+  var normName = normSapSheetName(sheetName);
+  var out = { white: null, black: null };
+  var headerRowIdx = (function () {
+    for (var i = 0; i < Math.min(matrix.length, 6); i += 1) {
+      var row = matrix[i] || [];
+      if (row.some(function (c) { return normSapHeader(c) === "COLORNAME"; })) return i;
+    }
+    return -1;
+  })();
+  if (headerRowIdx < 0) return out;
+  var headerRow = matrix[headerRowIdx] || [];
+  var colorCols = [];
+  headerRow.forEach(function (cell, idx) {
+    if (normSapHeader(cell) === "COLORNAME") colorCols.push(idx);
+  });
+  var readSide = function (startIdx) {
+    var cols = ["Color Name", "FABRICATION", "Buyer", "Remarks"];
+    var rows = [];
+    for (var i = headerRowIdx + 1; i < matrix.length; i += 1) {
+      var raw = matrix[i] || [];
+      var slice = [raw[startIdx] == null ? "" : raw[startIdx], raw[startIdx + 1] == null ? "" : raw[startIdx + 1], raw[startIdx + 2] == null ? "" : raw[startIdx + 2], raw[startIdx + 3] == null ? "" : raw[startIdx + 3]];
+      if (rowIsBlank(slice)) continue;
+      var row = {};
+      cols.forEach(function (c, k) { row[c] = sapCellText(slice[k]); });
+      if (cols.every(function (c) { return row[c] === c; })) continue; // repeated header row
+      rows.push(row);
+    }
+    return rows;
+  };
+  if (normName === "LYCRA USE - BLACK") {
+    out.black = readSide(colorCols[0]);
+  } else if (normName === "LYCRA USE - WHITE") {
+    out.white = readSide(colorCols[0]);
+  } else {
+    // Combined original sheet: first Color Name column = WHITE, second = BLACK.
+    if (colorCols[0] !== undefined) out.white = readSide(colorCols[0]);
+    if (colorCols[1] !== undefined) out.black = readSide(colorCols[1]);
+  }
+  return out;
+}
+
+// NOTE's P-V block: 7 consecutive columns starting at the "Group" header
+// (col P in the original NOTE sheet, col A in the standalone
+// "NOTE - Yarn %" sheet). The 3rd column (R) has no header in the
+// original — it is the short name/code of the Tipe.
+function parseSapNotePvTable(matrix) {
+  var columns = ["Group", "Tipe", "Short Name", "%", "YARN DYED", "SOLID DYED", "Ly %"];
+  for (var i = 0; i < Math.min(matrix.length, 6); i += 1) {
+    var row = matrix[i] || [];
+    var groupIdx = -1;
+    for (var k = 0; k < row.length; k += 1) {
+      if (normSapHeader(row[k]) === "GROUP") { groupIdx = k; break; }
+    }
+    if (groupIdx < 0) continue;
+    if (!row.some(function (c) { return normSapHeader(c) === "YARNDYED"; })) continue;
+    var rows = [];
+    for (var r = i + 1; r < matrix.length; r += 1) {
+      var raw = matrix[r] || [];
+      var slice = [];
+      for (var j = 0; j < 7; j += 1) slice.push(raw[groupIdx + j] == null ? "" : raw[groupIdx + j]);
+      if (rowIsBlank(slice)) continue;
+      var out = {};
+      columns.forEach(function (c, k) { out[c] = sapCellText(slice[k]); });
+      if (!out.Group) continue; // S/U annotation rows below the table (blank Group)
+      if (columns.every(function (c) { return out[c] === c; })) continue; // repeated header row
+      rows.push(out);
+    }
+    return { ok: true, rows: rows, columns: columns, message: "" };
+  }
+  return { ok: false, rows: [], columns: columns, message: "Could not find the NOTE Yarn % table (Group / YARN DYED)." };
+}
+
+function parseSapGuideSheet(matrix) {
+  var grid = matrix.map(function (row) { return trimRowEnd(row || []); });
+  while (grid.length && grid[grid.length - 1].length === 0) grid.pop();
+  return { ok: true, grid: grid, message: "" };
+}
+
+// sheets: [{ name, aoa }] in workbook order. Returns the parsed dataset:
+// { tables: {id: {id, name, kind:"data", columns, rows}}, guides: {id: {id, name, kind:"guide", grid}}, sheetOrder: [ids], meta }
+function parseSapAssistantGrids(sheets) {
+  var tables = {};
+  var guides = {};
+  var sheetOrder = [];
+  var skipped = [];
+  var byId = function (id) { return SAP_DATA_TABLES.find(function (c) { return c.id === id; }); };
+  var pushOrder = function (id) { if (sheetOrder.indexOf(id) < 0) sheetOrder.push(id); };
+
+  // If the workbook has a standalone "NOTE - Yarn %" sheet, it is the only
+  // source of the noteYarnPct table — the P-V block inside the NOTE guide
+  // grid must not be extracted a second time (round-trip would double it).
+  var hasStandaloneNoteYarnPct = sheets.some(function (s) { return normSapSheetName(s.name) === "NOTE - YARN %"; });
+
+  sheets.forEach(function (sheet) {
+    var name = sheet.name;
+    var normName = normSapSheetName(name);
+    var matrix = sheet.aoa || [];
+    if (!matrix.length || !matrix.some(function (r) { return !rowIsBlank(r || []); })) { skipped.push(name); return; }
+
+    if (normName === "LYCRA USE" || normName === "LYCRA USE - WHITE" || normName === "LYCRA USE - BLACK") {
+      var parsed = parseSapLycraSheet(matrix, name);
+      if (parsed.white) {
+        tables.lycraWhite = { id: "lycraWhite", name: SAP_SHEET_DISPLAY.lycraWhite, kind: "data", columns: byId("lycraWhite").columns, rows: parsed.white };
+        pushOrder("lycraWhite");
+      }
+      if (parsed.black) {
+        tables.lycraBlack = { id: "lycraBlack", name: SAP_SHEET_DISPLAY.lycraBlack, kind: "data", columns: byId("lycraBlack").columns, rows: parsed.black };
+        pushOrder("lycraBlack");
+      }
+      if (!parsed.white && !parsed.black) skipped.push(name);
+      return;
+    }
+
+    if (normName === "NOTE" || normName === "NOTE - YARN %") {
+      // The P-V block becomes the noteYarnPct table; the rest of NOTE is a guide.
+      if (!(normName === "NOTE" && hasStandaloneNoteYarnPct)) {
+        var pv = parseSapNotePvTable(matrix);
+        if (pv.ok && pv.rows.length) {
+          var prev = tables.noteYarnPct;
+          tables.noteYarnPct = prev
+            ? Object.assign({}, prev, { rows: prev.rows.concat(pv.rows) })
+            : { id: "noteYarnPct", name: SAP_SHEET_DISPLAY.noteYarnPct, kind: "data", columns: pv.columns, rows: pv.rows };
+          pushOrder("noteYarnPct");
+        }
+      }
+      if (normName === "NOTE") {
+        var guide = parseSapGuideSheet(matrix);
+        guides.note = { id: "note", name: "NOTE", kind: "guide", grid: guide.grid };
+        pushOrder("note");
+      }
+      return;
+    }
+
+    var config = SAP_DATA_TABLES.find(function (c) { return c.sheets.indexOf(normName) >= 0 && !c.lycraSide && !c.notePv; });
+    if (config) {
+      var parsedTable = config.headerless ? parseSapFilamentTable(matrix, config) : parseSapDataTable(matrix, config);
+      if (!parsedTable.ok || !parsedTable.rows.length) { skipped.push(name); return; }
+      tables[config.id] = { id: config.id, name: SAP_SHEET_DISPLAY[config.id], kind: "data", columns: parsedTable.columns, rows: parsedTable.rows };
+      pushOrder(config.id);
+      return;
+    }
+
+    if (SAP_GUIDE_SHEET_NAMES.indexOf(normName) >= 0) {
+      var guideSheet = parseSapGuideSheet(matrix);
+      var id = "guide-" + normName.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+      guides[id] = { id: id, name: String(name).trim(), kind: "guide", grid: guideSheet.grid };
+      pushOrder(id);
+      return;
+    }
+
+    // Unknown sheet: keep it as a guide so nothing is ever silently lost.
+    var unknownGuide = parseSapGuideSheet(matrix);
+    var unknownId = "guide-" + normName.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    guides[unknownId] = { id: unknownId, name: String(name).trim(), kind: "guide", grid: unknownGuide.grid };
+    pushOrder(unknownId);
+  });
+
+  var meta = {
+    sheetCount: sheets.length,
+    parsedTables: Object.keys(tables).length,
+    parsedGuides: Object.keys(guides).length,
+    skippedSheets: skipped
+  };
+  return { ok: true, tables: tables, guides: guides, sheetOrder: sheetOrder, meta: meta, message: "" };
+}
+
+function sapRowEquals(a, b, columns) {
+  return columns.every(function (c) { return sapCellText(a[c]) === sapCellText(b[c]); });
+}
+
+// Guide dedupe key: the row's non-empty cells joined. For NOTE the P-V
+// block (cols 16+) is excluded — it lives in the noteYarnPct table, and
+// including it would duplicate rows when the user edits the P-V values.
+function sapGuideLineKey(row, sheetId) {
+  var cells = (sheetId === "note" ? row.slice(0, 15) : row).map(function (v) { return sapCellText(v); }).filter(function (v) { return v !== ""; });
+  return cells.join(" ‖ ");
+}
+
+function emptySapData() {
+  return { tables: {}, guides: {}, sheetOrder: [] };
+}
+
+// Merge uploaded data into existing data. Never deletes: a sheet missing
+// from the uploaded file leaves the stored data untouched. Rows with a
+// blank natural key are skipped and counted. Same file twice → 0 new.
+function mergeSapAssistantData(existing, uploaded) {
+  var data = existing && typeof existing === "object" ? JSON.parse(JSON.stringify(existing)) : emptySapData();
+  data.tables = data.tables || {};
+  data.guides = data.guides || {};
+  data.sheetOrder = data.sheetOrder || [];
+  var result = { sheets: [], totals: { added: 0, updated: 0, unchanged: 0, skipped: 0 } };
+  var note = function (entry) {
+    result.sheets.push(entry);
+    result.totals.added += entry.added;
+    result.totals.updated += entry.updated;
+    result.totals.unchanged += entry.unchanged;
+    result.totals.skipped += entry.skipped;
+  };
+  var pushOrder = function (id) { if (data.sheetOrder.indexOf(id) < 0) data.sheetOrder.push(id); };
+
+  Object.keys(uploaded.tables || {}).forEach(function (tableId) {
+    var table = uploaded.tables[tableId];
+    var config = SAP_DATA_TABLES.find(function (c) { return c.id === table.id; });
+    var keys = config ? config.keys : [table.columns[0]];
+    var entry = { id: table.id, name: table.name, kind: "data", added: 0, updated: 0, unchanged: 0, skipped: 0 };
+    var stored = data.tables[table.id];
+    if (!stored) {
+      var columns = table.columns.slice();
+      data.tables[table.id] = { id: table.id, name: table.name, kind: "data", columns: columns, rows: [] };
+      pushOrder(table.id);
+    }
+    var target = data.tables[table.id];
+    table.columns.forEach(function (col) { if (target.columns.indexOf(col) < 0) target.columns.push(col); });
+    var byKey = new Map();
+    target.rows.forEach(function (row, idx) { byKey.set(sapTableKey(row, keys), idx); });
+    // A key that appears twice in ONE upload (the source file has such
+    // duplicates, e.g. Yarn Color) is merged only once: the first occurrence
+    // is the authority (full blank-preserving update); later duplicates can
+    // only fill a field that is still blank. Plain last-wins would make the
+    // merge oscillate — conflicting duplicates flip the stored value on
+    // every re-upload — and idempotency breaks.
+    var seenThisUpload = new Set();
+    table.rows.forEach(function (row) {
+      var key = sapTableKey(row, keys);
+      if (!key.replace(/‖/g, "").trim()) { entry.skipped += 1; return; }
+      var at = byKey.get(key);
+      if (at === undefined) {
+        var fresh = {};
+        target.columns.forEach(function (col) { fresh[col] = sapCellText(row[col]); });
+        target.rows.push(fresh);
+        byKey.set(key, target.rows.length - 1);
+        seenThisUpload.add(key);
+        entry.added += 1;
+      } else if (!seenThisUpload.has(key)) {
+        seenThisUpload.add(key);
+        // Blank-preserving update: a non-blank incoming value overwrites,
+        // a blank incoming value never erases an existing value. (The
+        // source file has duplicate keys that differ only in Remarks, e.g.
+        // Yarn Color V06/Napapijri/AVG has "VIOLET GOTHIC" once and blank
+        // once — the meaningful value must survive.)
+        var merged = Object.assign({}, target.rows[at]);
+        target.columns.forEach(function (col) {
+          var v = sapCellText(row[col]);
+          if (v !== "") merged[col] = v;
+        });
+        if (sapRowEquals(target.rows[at], merged, target.columns)) {
+          entry.unchanged += 1;
+        } else {
+          target.rows[at] = merged;
+          entry.updated += 1;
+        }
+      } else {
+        var mergedDup = Object.assign({}, target.rows[at]);
+        var changed = false;
+        target.columns.forEach(function (col) {
+          var v = sapCellText(row[col]);
+          if (v !== "" && target.rows[at][col] === "") { mergedDup[col] = v; changed = true; }
+        });
+        if (changed) { target.rows[at] = mergedDup; entry.updated += 1; }
+        else entry.unchanged += 1;
+      }
+    });
+    note(entry);
+  });
+
+  Object.keys(uploaded.guides || {}).forEach(function (guideId) {
+    var guide = uploaded.guides[guideId];
+    var entry = { id: guide.id, name: guide.name, kind: "guide", added: 0, updated: 0, unchanged: 0, skipped: 0 };
+    var stored = data.guides[guide.id];
+    if (!stored) {
+      data.guides[guide.id] = { id: guide.id, name: guide.name, kind: "guide", grid: [] };
+      pushOrder(guide.id);
+    }
+    var target = data.guides[guide.id];
+    // Multiset (count-based) dedupe: identical lines legitimately repeat
+    // across different email templates in MAIL ("Dear sir,", "BEST REGARD",
+    // "MD:Israil Hossain" ...), so a line is "unchanged" only while an
+    // unconsumed stored copy of it remains; surplus copies are appended.
+    var counts = new Map();
+    target.grid.forEach(function (r) {
+      var k = sapGuideLineKey(r, guide.id);
+      if (k) counts.set(k, (counts.get(k) || 0) + 1);
+    });
+    guide.grid.forEach(function (row) {
+      if (rowIsBlank(row)) return;
+      var key = sapGuideLineKey(row, guide.id);
+      if (!key) return;
+      if ((counts.get(key) || 0) > 0) {
+        counts.set(key, counts.get(key) - 1);
+        entry.unchanged += 1;
+        return;
+      }
+      // NOTE: do NOT add the new line to `counts` — a copy appended by this
+      // very merge must not be "consumed" by a later occurrence of the same
+      // line in the same upload, or repeated lines (MAIL) lose copies.
+      target.grid.push(row.map(function (v) { return sapCellText(v); }));
+      entry.added += 1;
+    });
+    note(entry);
+  });
+
+  return { data: data, result: result };
+}
+
+// Serialize the dataset back to workbook sheets [{name, aoa}] in display
+// order (template layout: LYCRA USE split, NOTE - Yarn % separate).
+function buildSapAssistantSheets(data) {
+  var out = [];
+  var order = data.sheetOrder && data.sheetOrder.length
+    ? data.sheetOrder
+    : Object.keys(data.tables || {}).concat(Object.keys(data.guides || {}));
+  order.forEach(function (id) {
+    var table = (data.tables || {})[id];
+    if (table) {
+      var aoa = [table.columns.map(function (c) { return c; })];
+      table.rows.forEach(function (row) {
+        aoa.push(table.columns.map(function (c) { return row[c] == null ? "" : row[c]; }));
+      });
+      out.push({ name: SAP_SHEET_DISPLAY[id] || table.name, aoa: aoa });
+      return;
+    }
+    var guide = (data.guides || {})[id];
+    if (guide) out.push({ name: guide.name, aoa: guide.grid.map(function (r) { return r.slice(); }) });
+  });
+  return out;
+}
+
+// Case-insensitive substring match across all columns of a data row.
+function sapRowMatches(row, columns, query) {
+  var q = String(query || "").trim().toLowerCase();
+  if (!q) return true;
+  return columns.some(function (c) { return sapCellText(row[c]).toLowerCase().indexOf(q) >= 0; });
+}
+
+function sapGuideLineMatches(row, query) {
+  var q = String(query || "").trim().toLowerCase();
+  if (!q) return true;
+  return row.some(function (v) { return sapCellText(v).toLowerCase().indexOf(q) >= 0; });
+}
+
+// One page of a sheet for the UI: data tables are filtered across all
+// columns (case-insensitive substring), guides across their lines. The
+// Yarn Color table has 8,853 rows — the renderer never receives them all.
+function sapAssistantSheetPage(data, id, query, page, pageSize) {
+  var size = Math.min(200, Math.max(10, Number(pageSize) || 100));
+  var table = (data.tables || {})[id];
+  var guide = (data.guides || {})[id];
+  if (table) {
+    var q = String(query || "").trim().toLowerCase();
+    var rows = q ? table.rows.filter(function (r) { return sapRowMatches(r, table.columns, q); }) : table.rows;
+    var total = rows.length;
+    var pageCount = Math.max(1, Math.ceil(total / size));
+    var p = Math.min(Math.max(1, Number(page) || 1), pageCount);
+    return { id: id, name: table.name, kind: "data", columns: table.columns, rows: rows.slice((p - 1) * size, p * size), total: total, page: p, pageCount: pageCount, pageSize: size };
+  }
+  if (guide) {
+    var q2 = String(query || "").trim().toLowerCase();
+    var lines = q2 ? guide.grid.filter(function (r) { return sapGuideLineMatches(r, q2); }) : guide.grid;
+    var total2 = lines.length;
+    var pageCount2 = Math.max(1, Math.ceil(total2 / size));
+    var p2 = Math.min(Math.max(1, Number(page) || 1), pageCount2);
+    return { id: id, name: guide.name, kind: "guide", columns: [], rows: lines.slice((p2 - 1) * size, p2 * size), total: total2, page: p2, pageCount: pageCount2, pageSize: size };
+  }
+  return null;
+}
+// SAP-ASSISTANT-ENGINE-END
+
+  // SAP Assistant session (1.0.26): in-memory only, like the yarn master —
+  // a reload drops the data (documented limit). VIEW is open to everyone;
+  // UPLOAD is admin-only (Phase 2-lite single-admin login).
+  var sapAssistantSession = { data: emptySapData(), meta: null, lastUpload: null };
+
+  async function getSapAssistantState() {
+    var sheets = [];
+    (sapAssistantSession.data.sheetOrder || []).forEach(function (id) {
+      var table = sapAssistantSession.data.tables[id];
+      var guide = sapAssistantSession.data.guides[id];
+      if (table) sheets.push({ id: id, name: table.name, kind: "data", rows: table.rows.length });
+      else if (guide) sheets.push({ id: id, name: guide.name, kind: "guide", rows: guide.grid.filter(function (r) { return r.some(function (v) { return String(v == null ? "" : v).trim() !== ""; }); }).length });
+    });
+    return {
+      ok: true,
+      masterReady: sheets.length > 0,
+      canUpload: await bomCheckV2IsAdmin(),
+      masterFile: sapAssistantSession.meta ? sapAssistantSession.meta.filename : null,
+      masterUpdatedAt: sapAssistantSession.meta ? sapAssistantSession.meta.uploadedAt : null,
+      sourceFile: sapAssistantSession.meta ? sapAssistantSession.meta.filename : null,
+      lastUpload: sapAssistantSession.lastUpload,
+      sheets: sheets
+    };
+  }
+
+  async function getSapAssistantSheet(payload) {
+    var page = sapAssistantSheetPage(sapAssistantSession.data, payload && payload.id, payload && payload.query, payload && payload.page, payload && payload.pageSize);
+    if (!page) return { ok: false, message: "Sheet not found." };
+    page.ok = true;
+    return page;
+  }
+
+  function readSapAssistantWorkbookGrid(file) {
+    var XLSXLib = requireSheetJS();
+    return file.arrayBuffer().then(function (buf) {
+      var wb = XLSXLib.read(buf, { type: "array", cellDates: true });
+      return wb.SheetNames.map(function (name) {
+        return { name: name, aoa: XLSXLib.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: "", raw: true }) };
+      });
+    });
+  }
+
+  async function uploadSapAssistantFile() {
+    try {
+      requireSheetJS();
+      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload an SAP Assistant file." };
+      var file = await pickFile(".xlsx,.xls");
+      if (!file) return { ok: false, canceled: true };
+      var grids = await readSapAssistantWorkbookGrid(file);
+      var parsed = parseSapAssistantGrids(grids);
+      if (!parsed.ok) return { ok: false, message: parsed.message };
+      var merged = mergeSapAssistantData(sapAssistantSession.data, parsed);
+      sapAssistantSession.data = merged.data;
+      sapAssistantSession.meta = { filename: file.name, uploadedAt: new Date().toISOString(), size: file.size || 0 };
+      sapAssistantSession.lastUpload = {
+        filename: file.name,
+        at: new Date().toISOString(),
+        added: merged.result.totals.added,
+        updated: merged.result.totals.updated,
+        unchanged: merged.result.totals.unchanged,
+        skipped: merged.result.totals.skipped
+      };
+      var t = merged.result.totals;
+      return {
+        ok: true,
+        message: "SAP Assistant merged: " + t.added + " new, " + t.updated + " updated, " + t.unchanged + " unchanged, " + t.skipped + " skipped. The data is kept in this browser session only.",
+        result: merged.result,
+        state: await getSapAssistantState()
+      };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+
+  async function downloadSapAssistantMaster() {
+    try {
+      var sheets = buildSapAssistantSheets(sapAssistantSession.data);
+      if (!sheets.length) return { ok: false, message: "No SAP Assistant master file is available yet. Upload a file first." };
+      var XLSXLib = requireSheetJS();
+      var wb = XLSXLib.utils.book_new();
+      sheets.forEach(function (sheet) {
+        XLSXLib.utils.book_append_sheet(wb, XLSXLib.utils.aoa_to_sheet(sheet.aoa), sheet.name);
+      });
+      await downloadXlsxWorkbook(wb, "SAP Assistant.xlsx");
+      return { ok: true, message: "SAP Assistant master downloaded: SAP Assistant.xlsx", path: "SAP Assistant.xlsx" };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+
   async function getYarnMasterHistory() {
     return { history: yarnMasterSession.history || [] };
   }
@@ -1878,6 +2504,10 @@
     getLsmwBomState,
     getRoutingState,
     getCharacteristicsState,
+    getSapAssistantState,
+    getSapAssistantSheet,
+    uploadSapAssistantFile,
+    downloadSapAssistantMaster,
 
     // ---- harmless counters (desktop handlers are stubs too) ----
     recordUsage: async function () { return { ok: true }; },

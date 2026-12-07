@@ -59,6 +59,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "lsmwBomUpload", label: "LSMW BOM Upload File", section: "Fabric Material Code" },
   { id: "routingUploadFormat", label: "Routing Upload File", section: "Fabric Material Code" },
   { id: "characteristicsUpload", label: "Characteristics Upload File", section: "Fabric Material Code" },
+  { id: "sapAssistant", label: "SAP Assistant", section: "Fabric Material Code" },
   { id: "summary", label: "Circular Knitting Summary", section: "Circular Knitting" },
   { id: "diaWiseSummary", label: "Dia Wise Summary", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
@@ -1921,7 +1922,7 @@ async function getCurrentAccess(usernameOverride = "") {
     permissions: [...(ROLE_PERMISSIONS[accountRole] || [])],
     filePermissions: Array.isArray(subAdmin?.filePermissions)
       ? subAdmin.filePermissions
-      : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "summary", "diaWiseSummary", "department"],
+      : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "department"],
     sessionTimeoutMinutes: SESSION_TIMEOUT_MS / 60000,
     subAdmins: hasPermission({ role: accountRole }, "user_management") ? (registry.subAdmins || []).map(publicSubAdmin) : [],
   };
@@ -2978,6 +2979,629 @@ function readZSummaryWorkbook(workbook) {
   };
 }
 
+// SAP Assistant engine (1.0.26). SAME logic as sap-assistant-engine-proto.mjs
+// and parseSapAssistantGrids() in web/web-erp.js — keep the three in sync.
+// Auto-generated from the proto by extract-sap-engine-for-main.mjs; do not
+// hand-edit this block — edit the proto and re-extract.
+// SAP-ASSISTANT-ENGINE-START
+const SAP_SHEET_DISPLAY = {
+  buyerNames: "Buyer names",
+  yarnColor: "Yarn Color",
+  lycraWhite: "LYCRA USE - WHITE",
+  lycraBlack: "LYCRA USE - BLACK",
+  fabricShortName: "Fabric short name",
+  filamentType: "Filament type",
+  fibreTreatment: "FIBRE TYPE & SPECIAL TREATMENT",
+  buyerYarnPct: "Buyer Name & SAP Yarn %",
+  yarnUse: "Yarn Use",
+  routing: "ROUTING",
+  yarnCountGsm: "yarn count wise gsm",
+  noteYarnPct: "NOTE - Yarn %",
+};
+
+// Data-table configs. `sheets` lists the normalized sheet names that feed
+// the table (original layout + template layout). `keys` are the natural-key
+// columns for upsert. `keepExtraColumns` keeps any other non-blank column
+// (e.g. ROUTING's note columns J/K, stored as "Column J" / "Column K").
+const SAP_DATA_TABLES = [
+  { id: "buyerNames", sheets: ["BUYER NAMES"], columns: ["Buyer Name", "Buyer short name", "Need Check Color", "FIBRE TYPE", "Style", "Merchandiser"], keys: ["Buyer Name"] },
+  { id: "yarnColor", sheets: ["YARN COLOR"], columns: ["Color Name", "Buyer names", "Yarn / Lycra", "Remarks"], keys: ["Color Name", "Buyer names", "Yarn / Lycra"] },
+  { id: "lycraWhite", sheets: ["LYCRA USE", "LYCRA USE - WHITE"], columns: ["Color Name", "FABRICATION", "Buyer", "Remarks"], keys: ["Color Name", "FABRICATION", "Buyer"], lycraSide: "white" },
+  { id: "lycraBlack", sheets: ["LYCRA USE", "LYCRA USE - BLACK"], columns: ["Color Name", "FABRICATION", "Buyer", "Remarks"], keys: ["Color Name", "FABRICATION", "Buyer"], lycraSide: "black" },
+  { id: "fabricShortName", sheets: ["FABRIC SHORT NAME"], columns: ["FABRICATION Descraption", "FABRICATION SHORT NAME", "FABRICATION FULL NAME", "FABRICATION", "GROUP"], keys: ["FABRICATION Descraption", "FABRICATION", "GROUP", "FABRICATION FULL NAME"] },
+  { id: "filamentType", sheets: ["FILAMENT TYPE"], columns: ["Code", "Full Name", "Example"], keys: ["Code"], headerless: true },
+  { id: "fibreTreatment", sheets: ["FIBRE TYPE & SPECIAL TREATMENT"], columns: ["Short Name", "Full Name", "Remarks", "Department"], keys: ["Short Name", "Full Name"] },
+  { id: "buyerYarnPct", sheets: ["BUYER NAME & SAP YARN %"], columns: ["Material Type", "Gorup", "Fabrication", "Quantity", "Base Quantity", "Process Loss %"], keys: ["Material Type", "Gorup", "Fabrication"] },
+  { id: "yarnUse", sheets: ["YARN USE"], columns: ["SL NO", "Description of criteria", "Reasons", "Remarks"], keys: ["SL NO"] },
+  { id: "routing", sheets: ["ROUTING"], columns: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE", "MATERIAL BASE UNIT OF MEASURE", "WORK CENTRE", "CONTROL KEY", "OPERATION DESCRIPTION", "BASE QUANTITY"], keys: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE"], keepExtraColumns: true, aliases: { "OPERATION DESCRIPTION": ["OERATION DESCRIPTION"] } },
+  { id: "yarnCountGsm", sheets: ["YARN COUNT WISE GSM"], columns: ["Group", "F/Type", "Yarn Count", "GSM", "After Wash"], keys: ["Group", "F/Type", "Yarn Count"] },
+  { id: "noteYarnPct", sheets: ["NOTE", "NOTE - YARN %"], columns: ["Group", "Tipe", "Short Name", "%", "YARN DYED", "SOLID DYED", "Ly %"], keys: ["Group", "Tipe"], notePv: true },
+];
+
+// Guide sheets are rendered as readable text, searchable across their
+// content. NOTE is both a guide (its notes / LYCRA NAME / Material text)
+// and the source of the noteYarnPct table (its P–V block).
+const SAP_GUIDE_SHEET_NAMES = [
+  "NOTE", "PRODUCATION REPORT", "ORDER SHEET", "GROUP CHANGE",
+  "CULCALATION OF KP11", "DESCRIPTION CHANGE", "BOM", "STOK CHACK",
+  "CL20N", "CL24N", "CS15-SINGLE LEVLE WHERE", "MAIL",
+];
+
+function normSapSheetName(value) {
+  return String(value ?? "").replace(/^\uFEFF/, "").trim().toUpperCase().replace(/\s+/g, " ");
+}
+
+function normSapHeader(value) {
+  return String(value ?? "").replace(/^\uFEFF/, "").trim().toUpperCase().replace(/[^A-Z0-9]+/g, "");
+}
+
+function sapCellText(value) {
+  if (value === null || value === undefined) return "";
+  if (value instanceof Date) {
+    const d = String(value.getDate()).padStart(2, "0");
+    const m = String(value.getMonth() + 1).padStart(2, "0");
+    return `${d}.${m}.${value.getFullYear()}`;
+  }
+  // Strip control characters (the source file has one: "EA4 DK SAPPHIRE\x02
+  // CHILI OIL" in Yarn Color) — they are invisible garbage in the UI and
+  // openpyxl refuses to write them into the template. Tab/newline/CR stay.
+  return String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ").trim();
+}
+
+function normKeyPart(value) {
+  return sapCellText(value).toUpperCase().replace(/\s+/g, " ");
+}
+
+function sapTableKey(row, keyColumns) {
+  return keyColumns.map((c) => normKeyPart(row[c])).join("‖");
+}
+
+function rowIsBlank(row) {
+  return !row.some((v) => sapCellText(v) !== "");
+}
+
+function trimRowEnd(row) {
+  const out = row.map((v) => sapCellText(v));
+  while (out.length && out[out.length - 1] === "") out.pop();
+  return out;
+}
+
+// Find the header row: first row (within the first 6) that contains the
+// normalized first column AND at least one other expected column.
+// Returns { headerIndex, headerMap: Map<canonicalCol, colIdx> } or null.
+function findSapHeaderRow(matrix, columns, aliases) {
+  const byNorm = new Map(columns.map((c) => [normSapHeader(c), c]));
+  for (const [canon, aliasList] of Object.entries(aliases || {})) {
+    for (const alias of aliasList) byNorm.set(normSapHeader(alias), canon);
+  }
+  for (let i = 0; i < Math.min(matrix.length, 6); i += 1) {
+    const row = matrix[i] || [];
+    const map = new Map();
+    row.forEach((cell, idx) => {
+      const canon = byNorm.get(normSapHeader(cell));
+      if (canon && !map.has(canon)) map.set(canon, idx);
+    });
+    if (map.has(columns[0]) && map.size >= 2) return { headerIndex: i, headerMap: map };
+  }
+  return null;
+}
+
+function columnLetter(idx) {
+  let out = "";
+  let n = idx;
+  do {
+    out = String.fromCharCode(65 + (n % 26)) + out;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+  return out;
+}
+
+function parseSapDataTable(matrix, config) {
+  const found = findSapHeaderRow(matrix, config.columns, config.aliases);
+  if (!found) return { ok: false, rows: [], columns: config.columns, message: `Could not find the header row for ${config.id}.` };
+  const { headerIndex, headerMap } = found;
+  const usedIdx = new Set(headerMap.values());
+  const extraMap = new Map();
+  if (config.keepExtraColumns) {
+    // Extra columns with a real header (e.g. ROUTING's note columns).
+    (matrix[headerIndex] || []).forEach((cell, idx) => {
+      const text = sapCellText(cell);
+      if (text && !usedIdx.has(idx)) extraMap.set(idx, text);
+    });
+    // Columns whose header is blank but which hold values below.
+    for (let r = headerIndex + 1; r < matrix.length; r += 1) {
+      const row = matrix[r] || [];
+      row.forEach((cell, idx) => {
+        if (sapCellText(cell) !== "" && !usedIdx.has(idx) && !extraMap.has(idx)) {
+          extraMap.set(idx, `Column ${columnLetter(idx)}`);
+        }
+      });
+    }
+  }
+  const columns = [...config.columns];
+  for (const label of extraMap.values()) if (!columns.includes(label)) columns.push(label);
+  const rows = [];
+  for (let i = headerIndex + 1; i < matrix.length; i += 1) {
+    const raw = matrix[i] || [];
+    if (rowIsBlank(raw)) continue;
+    const row = {};
+    for (const col of config.columns) {
+      const idx = headerMap.get(col);
+      row[col] = idx === undefined ? "" : sapCellText(raw[idx]);
+    }
+    for (const [idx, label] of extraMap) row[label] = sapCellText(raw[idx]);
+    // A repeated header row inside the sheet (section divider, e.g. yarn
+    // count wise gsm repeats its header 11 times) is not a data row.
+    if (config.columns.every((c) => row[c] === c)) continue;
+    rows.push(row);
+  }
+  return { ok: true, rows, columns, message: "" };
+}
+
+// Filament type: the original file has NO header row (row 1 holds a
+// "for example" note, data starts at row 2, positional columns
+// Code / Full Name / Example). The template has a real header row.
+// Accept both.
+function parseSapFilamentTable(matrix, config) {
+  const found = findSapHeaderRow(matrix, config.columns);
+  if (found) return parseSapDataTable(matrix, config);
+  const rows = [];
+  for (let i = 1; i < matrix.length; i += 1) {
+    const raw = matrix[i] || [];
+    if (rowIsBlank(raw)) continue;
+    rows.push({
+      Code: sapCellText(raw[0]),
+      "Full Name": sapCellText(raw[1]),
+      Example: sapCellText(raw[2]),
+    });
+  }
+  return { ok: true, rows, columns: config.columns, message: "" };
+}
+
+// LYCRA USE: the original sheet holds TWO side-by-side tables (WHITE
+// LYCRA cols A–D, BLACK LYCRA cols F–I, header row 2). The template
+// splits them into two sheets. Parse whichever form is present.
+function parseSapLycraSheet(matrix, sheetName) {
+  const normName = normSapSheetName(sheetName);
+  const out = { white: null, black: null };
+  const headerRowIdx = (() => {
+    for (let i = 0; i < Math.min(matrix.length, 6); i += 1) {
+      const row = matrix[i] || [];
+      if (row.some((c) => normSapHeader(c) === "COLORNAME")) return i;
+    }
+    return -1;
+  })();
+  if (headerRowIdx < 0) return out;
+  const headerRow = matrix[headerRowIdx] || [];
+  const colorCols = [];
+  headerRow.forEach((cell, idx) => {
+    if (normSapHeader(cell) === "COLORNAME") colorCols.push(idx);
+  });
+  const readSide = (startIdx) => {
+    const cols = ["Color Name", "FABRICATION", "Buyer", "Remarks"];
+    const rows = [];
+    for (let i = headerRowIdx + 1; i < matrix.length; i += 1) {
+      const raw = matrix[i] || [];
+      const slice = [raw[startIdx] ?? "", raw[startIdx + 1] ?? "", raw[startIdx + 2] ?? "", raw[startIdx + 3] ?? ""];
+      if (rowIsBlank(slice)) continue;
+      const row = {};
+      cols.forEach((c, k) => { row[c] = sapCellText(slice[k]); });
+      if (cols.every((c) => row[c] === c)) continue; // repeated header row
+      rows.push(row);
+    }
+    return rows;
+  };
+  if (normName === "LYCRA USE - BLACK") {
+    out.black = readSide(colorCols[0]);
+  } else if (normName === "LYCRA USE - WHITE") {
+    out.white = readSide(colorCols[0]);
+  } else {
+    // Combined original sheet: first Color Name column = WHITE, second = BLACK.
+    if (colorCols[0] !== undefined) out.white = readSide(colorCols[0]);
+    if (colorCols[1] !== undefined) out.black = readSide(colorCols[1]);
+  }
+  return out;
+}
+
+// NOTE's P–V block: 7 consecutive columns starting at the "Group" header
+// (col P in the original NOTE sheet, col A in the standalone
+// "NOTE - Yarn %" sheet). The 3rd column (R) has no header in the
+// original — it is the short name/code of the Tipe.
+function parseSapNotePvTable(matrix) {
+  const columns = ["Group", "Tipe", "Short Name", "%", "YARN DYED", "SOLID DYED", "Ly %"];
+  for (let i = 0; i < Math.min(matrix.length, 6); i += 1) {
+    const row = matrix[i] || [];
+    const groupIdx = row.findIndex((c) => normSapHeader(c) === "GROUP");
+    if (groupIdx < 0) continue;
+    if (!row.some((c) => normSapHeader(c) === "YARNDYED")) continue;
+    const rows = [];
+    for (let r = i + 1; r < matrix.length; r += 1) {
+      const raw = matrix[r] || [];
+      const slice = [];
+      for (let k = 0; k < 7; k += 1) slice.push(raw[groupIdx + k] ?? "");
+      if (rowIsBlank(slice)) continue;
+      const out = {};
+      columns.forEach((c, k) => { out[c] = sapCellText(slice[k]); });
+      if (!out.Group) continue; // S/U annotation rows below the table (blank Group)
+      if (columns.every((c) => out[c] === c)) continue; // repeated header row
+      rows.push(out);
+    }
+    return { ok: true, rows, columns, message: "" };
+  }
+  return { ok: false, rows: [], columns, message: "Could not find the NOTE Yarn % table (Group / YARN DYED)." };
+}
+
+function parseSapGuideSheet(matrix) {
+  const grid = matrix.map((row) => trimRowEnd(row || []));
+  while (grid.length && grid[grid.length - 1].length === 0) grid.pop();
+  return { ok: true, grid, message: "" };
+}
+
+// sheets: [{ name, aoa }] in workbook order. Returns the parsed dataset:
+// { tables: {id: {id, name, kind:"data", columns, rows}}, guides: {id: {id, name, kind:"guide", grid}}, sheetOrder: [ids], meta }
+function parseSapAssistantGrids(sheets) {
+  const tables = {};
+  const guides = {};
+  const sheetOrder = [];
+  const skipped = [];
+  const byId = (id) => SAP_DATA_TABLES.find((c) => c.id === id);
+  const pushOrder = (id) => { if (!sheetOrder.includes(id)) sheetOrder.push(id); };
+
+  // If the workbook has a standalone "NOTE - Yarn %" sheet, it is the only
+  // source of the noteYarnPct table — the P–V block inside the NOTE guide
+  // grid must not be extracted a second time (round-trip would double it).
+  const hasStandaloneNoteYarnPct = sheets.some((s) => normSapSheetName(s.name) === "NOTE - YARN %");
+
+  for (const sheet of sheets) {
+    const name = sheet.name;
+    const normName = normSapSheetName(name);
+    const matrix = sheet.aoa || [];
+    if (!matrix.length || !matrix.some((r) => !rowIsBlank(r || []))) { skipped.push(name); continue; }
+
+    if (normName === "LYCRA USE" || normName === "LYCRA USE - WHITE" || normName === "LYCRA USE - BLACK") {
+      const parsed = parseSapLycraSheet(matrix, name);
+      if (parsed.white) {
+        tables.lycraWhite = { id: "lycraWhite", name: SAP_SHEET_DISPLAY.lycraWhite, kind: "data", columns: byId("lycraWhite").columns, rows: parsed.white };
+        pushOrder("lycraWhite");
+      }
+      if (parsed.black) {
+        tables.lycraBlack = { id: "lycraBlack", name: SAP_SHEET_DISPLAY.lycraBlack, kind: "data", columns: byId("lycraBlack").columns, rows: parsed.black };
+        pushOrder("lycraBlack");
+      }
+      if (!parsed.white && !parsed.black) skipped.push(name);
+      continue;
+    }
+
+    if (normName === "NOTE" || normName === "NOTE - YARN %") {
+      // The P–V block becomes the noteYarnPct table; the rest of NOTE is a guide.
+      if (!(normName === "NOTE" && hasStandaloneNoteYarnPct)) {
+        const pv = parseSapNotePvTable(matrix);
+        if (pv.ok && pv.rows.length) {
+          const prev = tables.noteYarnPct;
+          tables.noteYarnPct = prev
+            ? { ...prev, rows: prev.rows.concat(pv.rows) }
+            : { id: "noteYarnPct", name: SAP_SHEET_DISPLAY.noteYarnPct, kind: "data", columns: pv.columns, rows: pv.rows };
+          pushOrder("noteYarnPct");
+        }
+      }
+      if (normName === "NOTE") {
+        const guide = parseSapGuideSheet(matrix);
+        guides.note = { id: "note", name: "NOTE", kind: "guide", grid: guide.grid };
+        pushOrder("note");
+      }
+      continue;
+    }
+
+    const config = SAP_DATA_TABLES.find((c) => c.sheets.includes(normName) && !c.lycraSide && !c.notePv);
+    if (config) {
+      const parsed = config.headerless ? parseSapFilamentTable(matrix, config) : parseSapDataTable(matrix, config);
+      if (!parsed.ok || !parsed.rows.length) { skipped.push(name); continue; }
+      tables[config.id] = { id: config.id, name: SAP_SHEET_DISPLAY[config.id], kind: "data", columns: parsed.columns, rows: parsed.rows };
+      pushOrder(config.id);
+      continue;
+    }
+
+    if (SAP_GUIDE_SHEET_NAMES.includes(normName)) {
+      const guide = parseSapGuideSheet(matrix);
+      const id = `guide-${normName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+      guides[id] = { id, name: String(name).trim(), kind: "guide", grid: guide.grid };
+      pushOrder(id);
+      continue;
+    }
+
+    // Unknown sheet: keep it as a guide so nothing is ever silently lost.
+    const guide = parseSapGuideSheet(matrix);
+    const id = `guide-${normName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+    guides[id] = { id, name: String(name).trim(), kind: "guide", grid: guide.grid };
+    pushOrder(id);
+  }
+
+  const meta = {
+    sheetCount: sheets.length,
+    parsedTables: Object.keys(tables).length,
+    parsedGuides: Object.keys(guides).length,
+    skippedSheets: skipped,
+  };
+  return { ok: true, tables, guides, sheetOrder, meta, message: "" };
+}
+
+function sapRowEquals(a, b, columns) {
+  return columns.every((c) => sapCellText(a[c]) === sapCellText(b[c]));
+}
+
+// Guide dedupe key: the row's non-empty cells joined. For NOTE the P–V
+// block (cols 16+) is excluded — it lives in the noteYarnPct table, and
+// including it would duplicate rows when the user edits the P–V values.
+function sapGuideLineKey(row, sheetId) {
+  const cells = (sheetId === "note" ? row.slice(0, 15) : row).map((v) => sapCellText(v)).filter((v) => v !== "");
+  return cells.join(" ‖ ");
+}
+
+function emptySapData() {
+  return { tables: {}, guides: {}, sheetOrder: [] };
+}
+
+// Merge uploaded data into existing data. Never deletes: a sheet missing
+// from the uploaded file leaves the stored data untouched. Rows with a
+// blank natural key are skipped and counted. Same file twice → 0 new.
+function mergeSapAssistantData(existing, uploaded) {
+  const data = existing && typeof existing === "object" ? JSON.parse(JSON.stringify(existing)) : emptySapData();
+  data.tables = data.tables || {};
+  data.guides = data.guides || {};
+  data.sheetOrder = data.sheetOrder || [];
+  const result = { sheets: [], totals: { added: 0, updated: 0, unchanged: 0, skipped: 0 } };
+  const note = (entry) => {
+    result.sheets.push(entry);
+    result.totals.added += entry.added;
+    result.totals.updated += entry.updated;
+    result.totals.unchanged += entry.unchanged;
+    result.totals.skipped += entry.skipped;
+  };
+  const pushOrder = (id) => { if (!data.sheetOrder.includes(id)) data.sheetOrder.push(id); };
+
+  for (const table of Object.values(uploaded.tables || {})) {
+    const config = SAP_DATA_TABLES.find((c) => c.id === table.id);
+    const keys = config ? config.keys : [table.columns[0]];
+    const entry = { id: table.id, name: table.name, kind: "data", added: 0, updated: 0, unchanged: 0, skipped: 0 };
+    const stored = data.tables[table.id];
+    if (!stored) {
+      const columns = [...table.columns];
+      data.tables[table.id] = { id: table.id, name: table.name, kind: "data", columns, rows: [] };
+      pushOrder(table.id);
+    }
+    const target = data.tables[table.id];
+    for (const col of table.columns) if (!target.columns.includes(col)) target.columns.push(col);
+    const byKey = new Map();
+    target.rows.forEach((row, idx) => byKey.set(sapTableKey(row, keys), idx));
+    // A key that appears twice in ONE upload (the source file has such
+    // duplicates, e.g. Yarn Color) is merged only once: the first occurrence
+    // is the authority (full blank-preserving update); later duplicates can
+    // only fill a field that is still blank. Plain last-wins would make the
+    // merge oscillate — conflicting duplicates flip the stored value on
+    // every re-upload — and idempotency breaks.
+    const seenThisUpload = new Set();
+    for (const row of table.rows) {
+      const key = sapTableKey(row, keys);
+      if (!key.replace(/‖/g, "").trim()) { entry.skipped += 1; continue; }
+      const at = byKey.get(key);
+      if (at === undefined) {
+        const fresh = {};
+        for (const col of target.columns) fresh[col] = sapCellText(row[col]);
+        target.rows.push(fresh);
+        byKey.set(key, target.rows.length - 1);
+        seenThisUpload.add(key);
+        entry.added += 1;
+      } else if (!seenThisUpload.has(key)) {
+        seenThisUpload.add(key);
+        // Blank-preserving update: a non-blank incoming value overwrites,
+        // a blank incoming value never erases an existing value. (The
+        // source file has duplicate keys that differ only in Remarks, e.g.
+        // Yarn Color V06/Napapijri/AVG has "VIOLET GOTHIC" once and blank
+        // once — the meaningful value must survive.)
+        const merged = { ...target.rows[at] };
+        for (const col of target.columns) {
+          const v = sapCellText(row[col]);
+          if (v !== "") merged[col] = v;
+        }
+        if (sapRowEquals(target.rows[at], merged, target.columns)) {
+          entry.unchanged += 1;
+        } else {
+          target.rows[at] = merged;
+          entry.updated += 1;
+        }
+      } else {
+        const merged = { ...target.rows[at] };
+        let changed = false;
+        for (const col of target.columns) {
+          const v = sapCellText(row[col]);
+          if (v !== "" && target.rows[at][col] === "") { merged[col] = v; changed = true; }
+        }
+        if (changed) { target.rows[at] = merged; entry.updated += 1; }
+        else entry.unchanged += 1;
+      }
+    }
+    note(entry);
+  }
+
+  for (const guide of Object.values(uploaded.guides || {})) {
+    const entry = { id: guide.id, name: guide.name, kind: "guide", added: 0, updated: 0, unchanged: 0, skipped: 0 };
+    const stored = data.guides[guide.id];
+    if (!stored) {
+      data.guides[guide.id] = { id: guide.id, name: guide.name, kind: "guide", grid: [] };
+      pushOrder(guide.id);
+    }
+    const target = data.guides[guide.id];
+    // Multiset (count-based) dedupe: identical lines legitimately repeat
+    // across different email templates in MAIL ("Dear sir,", "BEST REGARD",
+    // "MD:Israil Hossain" ...), so a line is "unchanged" only while an
+    // unconsumed stored copy of it remains; surplus copies are appended.
+    const counts = new Map();
+    for (const r of target.grid) {
+      const k = sapGuideLineKey(r, guide.id);
+      if (k) counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    for (const row of guide.grid) {
+      if (rowIsBlank(row)) continue;
+      const key = sapGuideLineKey(row, guide.id);
+      if (!key) continue;
+      if ((counts.get(key) || 0) > 0) {
+        counts.set(key, counts.get(key) - 1);
+        entry.unchanged += 1;
+        continue;
+      }
+      // NOTE: do NOT add the new line to `counts` — a copy appended by this
+      // very merge must not be "consumed" by a later occurrence of the same
+      // line in the same upload, or repeated lines (MAIL) lose copies.
+      target.grid.push(row.map((v) => sapCellText(v)));
+      entry.added += 1;
+    }
+    note(entry);
+  }
+
+  return { data, result };
+}
+
+// Serialize the dataset back to workbook sheets [{name, aoa}] in display
+// order (template layout: LYCRA USE split, NOTE - Yarn % separate).
+function buildSapAssistantSheets(data) {
+  const out = [];
+  const order = data.sheetOrder && data.sheetOrder.length
+    ? data.sheetOrder
+    : [...Object.keys(data.tables || {}), ...Object.keys(data.guides || {})];
+  for (const id of order) {
+    const table = (data.tables || {})[id];
+    if (table) {
+      const aoa = [table.columns.map((c) => c)];
+      for (const row of table.rows) aoa.push(table.columns.map((c) => row[c] ?? ""));
+      out.push({ name: SAP_SHEET_DISPLAY[id] || table.name, aoa });
+      continue;
+    }
+    const guide = (data.guides || {})[id];
+    if (guide) out.push({ name: guide.name, aoa: guide.grid.map((r) => [...r]) });
+  }
+  return out;
+}
+
+// Case-insensitive substring match across all columns of a data row.
+function sapRowMatches(row, columns, query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return true;
+  return columns.some((c) => sapCellText(row[c]).toLowerCase().includes(q));
+}
+
+function sapGuideLineMatches(row, query) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return true;
+  return row.some((v) => sapCellText(v).toLowerCase().includes(q));
+}
+// SAP-ASSISTANT-ENGINE-END
+
+// SAP Assistant storage (desktop, 1.0.26): the merged master lives at
+// userFile("sap-assistant")/SAP Assistant.xlsx and is published to the LAN
+// share (ZBOM-Master-Files) so other machines pick it up on launch. A
+// timestamped backup of the previous merged file is kept (last 5).
+const SAP_ASSISTANT_DIR = "sap-assistant";
+const SAP_ASSISTANT_MASTER_FILE = "SAP Assistant.xlsx";
+const SAP_ASSISTANT_BACKUPS_KEEP = 5;
+
+function readSapAssistantWorkbook(workbook) {
+  const grids = workbook.SheetNames.map((name) => ({
+    name,
+    aoa: XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, defval: "", raw: false, dateNF: "dd.mm.yyyy" }),
+  }));
+  return parseSapAssistantGrids(grids);
+}
+
+let cachedSapAssistant = null; // { key, data }
+async function loadSapAssistantData() {
+  const masterPath = userFile(path.join(SAP_ASSISTANT_DIR, SAP_ASSISTANT_MASTER_FILE));
+  let key = null;
+  try {
+    const stat = await fsp.stat(masterPath);
+    key = `${stat.size}:${stat.mtimeMs}`;
+  } catch {}
+  if (key && cachedSapAssistant && cachedSapAssistant.key === key) {
+    return JSON.parse(JSON.stringify(cachedSapAssistant.data));
+  }
+  if (!key) return emptySapData();
+  try {
+    const workbook = XLSX.readFile(masterPath, { cellDates: true, dense: true });
+    const parsed = readSapAssistantWorkbook(workbook);
+    if (!parsed.ok) return emptySapData();
+    const data = { tables: parsed.tables, guides: parsed.guides, sheetOrder: parsed.sheetOrder };
+    cachedSapAssistant = { key, data };
+    return JSON.parse(JSON.stringify(data));
+  } catch {
+    return emptySapData();
+  }
+}
+
+async function saveSapAssistantData(data, sourceFilename) {
+  const targetDir = userFile(SAP_ASSISTANT_DIR);
+  await fsp.mkdir(targetDir, { recursive: true });
+  const masterPath = path.join(targetDir, SAP_ASSISTANT_MASTER_FILE);
+  // Timestamped backup of the previous merged file (keep last 5).
+  if (fs.existsSync(masterPath)) {
+    const backupDir = path.join(targetDir, "backups");
+    await fsp.mkdir(backupDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    await fsp.copyFile(masterPath, path.join(backupDir, `SAP Assistant-${stamp}.xlsx`));
+    const backups = (await fsp.readdir(backupDir)).filter((f) => /^SAP Assistant-.*\.xlsx$/.test(f)).sort();
+    for (const old of backups.slice(0, Math.max(0, backups.length - SAP_ASSISTANT_BACKUPS_KEEP))) {
+      await fsp.unlink(path.join(backupDir, old)).catch(() => {});
+    }
+  }
+  const sheets = buildSapAssistantSheets(data);
+  const workbook = XLSX.utils.book_new();
+  for (const sheet of sheets) {
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(sheet.aoa), sheet.name);
+  }
+  XLSX.writeFile(workbook, masterPath);
+  cachedSapAssistant = null;
+  const published = await publishSharedMasterFile("sapAssistant", masterPath);
+  const sessionFile = path.join(targetDir, "session.json");
+  const previous = await readJson(sessionFile, {});
+  const counts = {};
+  for (const [id, table] of Object.entries(data.tables || {})) counts[id] = table.rows.length;
+  for (const [id, guide] of Object.entries(data.guides || {})) counts[id] = guide.grid.filter((r) => r.some((v) => String(v ?? "").trim() !== "")).length;
+  const next = {
+    ...previous,
+    masterFile: SAP_ASSISTANT_MASTER_FILE,
+    masterUpdatedAt: new Date().toISOString(),
+    sourceFile: sourceFilename || previous.sourceFile || null,
+    counts,
+    publishedOk: published.ok,
+  };
+  await writeJsonAtomic(sessionFile, next);
+  return { published, session: next };
+}
+
+// One page of a sheet for the UI: data tables are filtered across all
+// columns (case-insensitive substring), guides across their lines. The
+// Yarn Color table has 8,853 rows — the renderer never receives them all.
+function sapAssistantSheetPage(data, id, query, page, pageSize) {
+  const size = Math.min(200, Math.max(10, Number(pageSize) || 100));
+  const table = (data.tables || {})[id];
+  const guide = (data.guides || {})[id];
+  if (table) {
+    const q = String(query || "").trim().toLowerCase();
+    const rows = q ? table.rows.filter((r) => sapRowMatches(r, table.columns, q)) : table.rows;
+    const total = rows.length;
+    const pageCount = Math.max(1, Math.ceil(total / size));
+    const p = Math.min(Math.max(1, Number(page) || 1), pageCount);
+    return { id, name: table.name, kind: "data", columns: table.columns, rows: rows.slice((p - 1) * size, p * size), total, page: p, pageCount, pageSize: size };
+  }
+  if (guide) {
+    const q = String(query || "").trim().toLowerCase();
+    const lines = q ? guide.grid.filter((r) => sapGuideLineMatches(r, q)) : guide.grid;
+    const total = lines.length;
+    const pageCount = Math.max(1, Math.ceil(total / size));
+    const p = Math.min(Math.max(1, Number(page) || 1), pageCount);
+    return { id, name: guide.name, kind: "guide", columns: [], rows: lines.slice((p - 1) * size, p * size), total, page: p, pageCount, pageSize: size };
+  }
+  return null;
+}
+
 const MATERIAL_COLUMN_ORDER = [
   "FINISH MATERIAL CODE",
   "Material Number",
@@ -3206,6 +3830,7 @@ const SHARED_MASTER_FILES = {
   zkngMaterialUpload: { local: ["zkng", "ZKNG Master.xlsx"], file: "ZKNG Master.xlsx" },
   lsmwBomUpload: { local: ["lsmw-bom", "LSMW BOM Upload Master File.xlsx"], file: "LSMW BOM Upload Master File.xlsx" },
   yarnBomCheck: { local: ["yarn-master", "Yarn for BOM Check.xlsx"], file: "Yarn for BOM Check.xlsx" },
+  sapAssistant: { local: ["sap-assistant", "SAP Assistant.xlsx"], file: "SAP Assistant.xlsx" },
 };
 
 async function publishSharedMasterFile(section, localPath) {
@@ -4892,6 +5517,112 @@ function summarizeUserActivity(events) {
     };
     await writeJsonAtomic(sessionFile, nextState);
     return { ok: true, message: "Previous Material Code input and Characteristics Ready file were removed.", state: nextState };
+  });
+  // SAP Assistant (1.0.26): searchable SAP reference tables + guides.
+  // VIEW is open to every role (a daily lookup for the whole team); only
+  // the Module Access deny rules can hide it. UPLOAD merges into the
+  // shared master and is Master User / Admin only.
+  ipcMain.handle("erp:get-sap-assistant-state", async (event) => {
+    const moduleDenied = await moduleAccessDenied(event, "sapAssistant");
+    if (moduleDenied) return moduleDenied;
+    const access = await accessForEvent(event);
+    const targetDir = userFile(SAP_ASSISTANT_DIR);
+    const session = await readJson(path.join(targetDir, "session.json"), {});
+    const data = await loadSapAssistantData();
+    const sheets = [];
+    for (const id of data.sheetOrder || []) {
+      const table = data.tables[id];
+      const guide = data.guides[id];
+      if (table) sheets.push({ id, name: table.name, kind: "data", rows: table.rows.length });
+      else if (guide) sheets.push({ id, name: guide.name, kind: "guide", rows: guide.grid.filter((r) => r.some((v) => String(v ?? "").trim() !== "")).length });
+    }
+    return {
+      ok: true,
+      masterReady: fs.existsSync(path.join(targetDir, SAP_ASSISTANT_MASTER_FILE)),
+      canUpload: ["master_user", "admin", "main_admin"].includes(access.role),
+      masterFile: session.masterFile || null,
+      masterUpdatedAt: session.masterUpdatedAt || null,
+      sourceFile: session.sourceFile || null,
+      lastUpload: session.lastUpload || null,
+      sheets,
+    };
+  });
+  ipcMain.handle("erp:get-sap-assistant-sheet", async (event, payload) => {
+    const moduleDenied = await moduleAccessDenied(event, "sapAssistant");
+    if (moduleDenied) return moduleDenied;
+    const data = await loadSapAssistantData();
+    const page = sapAssistantSheetPage(data, payload?.id, payload?.query, payload?.page, payload?.pageSize);
+    if (!page) return { ok: false, message: "Sheet not found." };
+    return { ok: true, ...page };
+  });
+  ipcMain.handle("erp:upload-sap-assistant-file", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "sapAssistant");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: "Select SAP Assistant File (merge — existing data is kept)",
+      properties: ["openFile"],
+      filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
+    });
+    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
+    const source = result.filePaths[0];
+    let parsed;
+    try {
+      const workbook = XLSX.readFile(source, { cellDates: true, dense: true });
+      parsed = readSapAssistantWorkbook(workbook);
+    } catch (error) {
+      return { ok: false, message: `Could not read the file: ${error.message}` };
+    }
+    if (!parsed.ok) return { ok: false, message: parsed.message };
+    const existing = await loadSapAssistantData();
+    const { data, result: mergeResult } = mergeSapAssistantData(existing, parsed);
+    const saved = await saveSapAssistantData(data, path.basename(source));
+    const sessionFile = path.join(userFile(SAP_ASSISTANT_DIR), "session.json");
+    const session = await readJson(sessionFile, {});
+    session.lastUpload = {
+      filename: path.basename(source),
+      at: new Date().toISOString(),
+      added: mergeResult.totals.added,
+      updated: mergeResult.totals.updated,
+      unchanged: mergeResult.totals.unchanged,
+      skipped: mergeResult.totals.skipped,
+    };
+    await writeJsonAtomic(sessionFile, session);
+    const t = mergeResult.totals;
+    return {
+      ok: true,
+      message: saved.published.ok
+        ? `SAP Assistant merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.`
+        : `SAP Assistant merged locally (${t.added} new, ${t.updated} updated), but could not be published to users: ${saved.published.message || "share unavailable"}`,
+      result: mergeResult,
+      state: { ...session, masterReady: true, canUpload: true },
+    };
+  });
+  ipcMain.handle("erp:download-sap-assistant-master", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "sapAssistant");
+    if (moduleDenied) return moduleDenied;
+    const targetDir = userFile(SAP_ASSISTANT_DIR);
+    const source = path.join(targetDir, SAP_ASSISTANT_MASTER_FILE);
+    if (!fs.existsSync(source)) return { ok: false, message: "No SAP Assistant master file is available yet. Upload a file first." };
+    const downloadsFolder = app.getPath("downloads");
+    const parsedName = path.parse(SAP_ASSISTANT_MASTER_FILE);
+    let destination = path.join(downloadsFolder, SAP_ASSISTANT_MASTER_FILE);
+    let copyNumber = 1;
+    while (fs.existsSync(destination)) {
+      destination = path.join(downloadsFolder, `${parsedName.name}-${copyNumber}${parsedName.ext}`);
+      copyNumber += 1;
+    }
+    await fsp.copyFile(source, destination);
+    return { ok: true, path: destination, message: `SAP Assistant master downloaded: ${path.basename(destination)}` };
   });
   ipcMain.handle("erp:get-routing-state", async (event) => {
     const moduleDenied = await moduleAccessDenied(event, "routingUploadFormat");
