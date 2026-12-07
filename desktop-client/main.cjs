@@ -2979,7 +2979,7 @@ function readZSummaryWorkbook(workbook) {
   };
 }
 
-// SAP Assistant engine (1.0.26). SAME logic as sap-assistant-engine-proto.mjs
+// SAP Assistant engine (1.0.28). SAME logic as sap-assistant-engine-proto.mjs
 // and parseSapAssistantGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-sap-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
@@ -2996,7 +2996,6 @@ const SAP_SHEET_DISPLAY = {
   yarnUse: "Yarn Use",
   routing: "ROUTING",
   yarnCountGsm: "yarn count wise gsm",
-  noteYarnPct: "NOTE - Yarn %",
 };
 
 // Data-table configs. `sheets` lists the normalized sheet names that feed
@@ -3015,16 +3014,29 @@ const SAP_DATA_TABLES = [
   { id: "yarnUse", sheets: ["YARN USE"], columns: ["SL NO", "Description of criteria", "Reasons", "Remarks"], keys: ["SL NO"] },
   { id: "routing", sheets: ["ROUTING"], columns: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE", "MATERIAL BASE UNIT OF MEASURE", "WORK CENTRE", "CONTROL KEY", "OPERATION DESCRIPTION", "BASE QUANTITY"], keys: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE"], keepExtraColumns: true, aliases: { "OPERATION DESCRIPTION": ["OERATION DESCRIPTION"] } },
   { id: "yarnCountGsm", sheets: ["YARN COUNT WISE GSM"], columns: ["Group", "F/Type", "Yarn Count", "GSM", "After Wash"], keys: ["Group", "F/Type", "Yarn Count"] },
-  { id: "noteYarnPct", sheets: ["NOTE", "NOTE - YARN %"], columns: ["Group", "Tipe", "Short Name", "%", "YARN DYED", "SOLID DYED", "Ly %"], keys: ["Group", "Tipe"], notePv: true },
 ];
 
-// Guide sheets are rendered as readable text, searchable across their
-// content. NOTE is both a guide (its notes / LYCRA NAME / Material text)
-// and the source of the noteYarnPct table (its P–V block).
-const SAP_GUIDE_SHEET_NAMES = [
-  "NOTE", "PRODUCATION REPORT", "ORDER SHEET", "GROUP CHANGE",
-  "CULCALATION OF KP11", "DESCRIPTION CHANGE", "BOM", "STOK CHACK",
-  "CL20N", "CL24N", "CS15-SINGLE LEVLE WHERE", "MAIL",
+// Guide sheets were REMOVED in 1.0.28 (user request, 2026-12-07): the
+// sheets below are dropped BY NAME in parseSapAssistantGrids and can
+// never enter storage, display, seed, template or download — not even
+// via a later upload of the original file (which still HAS them; the
+// file itself is never modified). "NOTE - YARN %" is the template-only
+// sheet for the NOTE Yarn % table, which disappears with NOTE.
+// To re-enable guides: restore the NOTE branch + the
+// SAP_DROPPED_SHEET_NAMES branch + the unknown-sheet guide fallback in
+// parseSapAssistantGrids, restore the noteYarnPct config in
+// SAP_DATA_TABLES (and its SAP_SHEET_DISPLAY entry), and restore the
+// "Guides" group in renderSapAssistantSheetList (both renderers).
+// The guide helpers (parseSapGuideSheet, parseSapNotePvTable,
+// sapGuideLineKey, sapGuideLineMatches) and the guide branches in
+// mergeSapAssistantData / buildSapAssistantSheets /
+// sapAssistantSheetPage are kept as the re-enable path — they are
+// no-ops while no guides exist.
+const SAP_DROPPED_SHEET_NAMES = [
+  "NOTE", "NOTE - YARN %", "PRODUCATION REPORT", "ORDER SHEET",
+  "GROUP CHANGE", "CULCALATION OF KP11", "DESCRIPTION CHANGE",
+  "BOM", "STOK CHACK", "CL20N", "CL24N",
+  "CS15-SINGLE LEVLE WHERE", "MAIL",
 ];
 
 function normSapSheetName(value) {
@@ -3207,6 +3219,8 @@ function parseSapLycraSheet(matrix, sheetName) {
 // (col P in the original NOTE sheet, col A in the standalone
 // "NOTE - Yarn %" sheet). The 3rd column (R) has no header in the
 // original — it is the short name/code of the Tipe.
+// Retained for the guide re-enable path (1.0.28): unused while guides
+// are dropped (NOTE is skipped in parseSapAssistantGrids).
 function parseSapNotePvTable(matrix) {
   const columns = ["Group", "Tipe", "Short Name", "%", "YARN DYED", "SOLID DYED", "Ly %"];
   for (let i = 0; i < Math.min(matrix.length, 6); i += 1) {
@@ -3231,6 +3245,8 @@ function parseSapNotePvTable(matrix) {
   return { ok: false, rows: [], columns, message: "Could not find the NOTE Yarn % table (Group / YARN DYED)." };
 }
 
+// Retained for the guide re-enable path (1.0.28): unused while guides
+// are dropped (parseSapAssistantGrids skips guide sheets by name).
 function parseSapGuideSheet(matrix) {
   const grid = matrix.map((row) => trimRowEnd(row || []));
   while (grid.length && grid[grid.length - 1].length === 0) grid.pop();
@@ -3247,16 +3263,16 @@ function parseSapAssistantGrids(sheets) {
   const byId = (id) => SAP_DATA_TABLES.find((c) => c.id === id);
   const pushOrder = (id) => { if (!sheetOrder.includes(id)) sheetOrder.push(id); };
 
-  // If the workbook has a standalone "NOTE - Yarn %" sheet, it is the only
-  // source of the noteYarnPct table — the P–V block inside the NOTE guide
-  // grid must not be extracted a second time (round-trip would double it).
-  const hasStandaloneNoteYarnPct = sheets.some((s) => normSapSheetName(s.name) === "NOTE - YARN %");
-
   for (const sheet of sheets) {
     const name = sheet.name;
     const normName = normSapSheetName(name);
     const matrix = sheet.aoa || [];
     if (!matrix.length || !matrix.some((r) => !rowIsBlank(r || []))) { skipped.push(name); continue; }
+
+    // Guides were removed in 1.0.28 (user request): drop the 12 guide
+    // sheets BY NAME — they never enter storage, display, seed,
+    // template or download, and a later upload cannot re-add them.
+    if (SAP_DROPPED_SHEET_NAMES.includes(normName)) { skipped.push(name); continue; }
 
     if (normName === "LYCRA USE" || normName === "LYCRA USE - WHITE" || normName === "LYCRA USE - BLACK") {
       const parsed = parseSapLycraSheet(matrix, name);
@@ -3272,26 +3288,6 @@ function parseSapAssistantGrids(sheets) {
       continue;
     }
 
-    if (normName === "NOTE" || normName === "NOTE - YARN %") {
-      // The P–V block becomes the noteYarnPct table; the rest of NOTE is a guide.
-      if (!(normName === "NOTE" && hasStandaloneNoteYarnPct)) {
-        const pv = parseSapNotePvTable(matrix);
-        if (pv.ok && pv.rows.length) {
-          const prev = tables.noteYarnPct;
-          tables.noteYarnPct = prev
-            ? { ...prev, rows: prev.rows.concat(pv.rows) }
-            : { id: "noteYarnPct", name: SAP_SHEET_DISPLAY.noteYarnPct, kind: "data", columns: pv.columns, rows: pv.rows };
-          pushOrder("noteYarnPct");
-        }
-      }
-      if (normName === "NOTE") {
-        const guide = parseSapGuideSheet(matrix);
-        guides.note = { id: "note", name: "NOTE", kind: "guide", grid: guide.grid };
-        pushOrder("note");
-      }
-      continue;
-    }
-
     const config = SAP_DATA_TABLES.find((c) => c.sheets.includes(normName) && !c.lycraSide && !c.notePv);
     if (config) {
       const parsed = config.headerless ? parseSapFilamentTable(matrix, config) : parseSapDataTable(matrix, config);
@@ -3301,19 +3297,10 @@ function parseSapAssistantGrids(sheets) {
       continue;
     }
 
-    if (SAP_GUIDE_SHEET_NAMES.includes(normName)) {
-      const guide = parseSapGuideSheet(matrix);
-      const id = `guide-${normName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
-      guides[id] = { id, name: String(name).trim(), kind: "guide", grid: guide.grid };
-      pushOrder(id);
-      continue;
-    }
-
-    // Unknown sheet: keep it as a guide so nothing is ever silently lost.
-    const guide = parseSapGuideSheet(matrix);
-    const id = `guide-${normName.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
-    guides[id] = { id, name: String(name).trim(), kind: "guide", grid: guide.grid };
-    pushOrder(id);
+    // Unknown sheet: skipped, not kept as a guide — guides were removed
+    // in 1.0.28, so no sheet may become a guide. The name is recorded
+    // in meta.skippedSheets, so nothing is silently lost.
+    skipped.push(name);
   }
 
   const meta = {
@@ -3462,7 +3449,7 @@ function mergeSapAssistantData(existing, uploaded) {
 }
 
 // Serialize the dataset back to workbook sheets [{name, aoa}] in display
-// order (template layout: LYCRA USE split, NOTE - Yarn % separate).
+// order (template layout: LYCRA USE split into WHITE / BLACK).
 function buildSapAssistantSheets(data) {
   const out = [];
   const order = data.sheetOrder && data.sheetOrder.length

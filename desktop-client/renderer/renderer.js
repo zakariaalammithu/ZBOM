@@ -2431,7 +2431,7 @@ function renderSapAssistantSheetList() {
   if (!listEl) return;
   const sheets = state.sapAssistant?.sheets || [];
   if (!sheets.length) {
-    listEl.innerHTML = `<p class="sap-empty">No sheets yet — upload an SAP Assistant file to see its tables and guides here.</p>`;
+    listEl.innerHTML = `<p class="sap-empty">No sheets yet — upload an SAP Assistant file to see its tables here.</p>`;
     return;
   }
   const groups = [["Data tables", sheets.filter((sheet) => sheet.kind === "data")], ["Guides", sheets.filter((sheet) => sheet.kind === "guide")]];
