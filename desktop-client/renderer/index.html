@@ -39,6 +39,7 @@
         <button data-view="summary" id="primarySummaryNav" class="expanded"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></svg></i> <span>Circular Knitting</span><em class="nav-expand-arrow">›</em></button>
         <div class="submodule-group" id="summarySubmodules">
           <button class="submodule-nav" data-view="diaWiseSummary"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12c.552 0 1.005-.449.95-.998a10 10 0 0 0-8.953-8.951c-.55-.055-.998.398-.998.95v8a1 1 0 0 0 1 1z" /><path d="M21.21 15.89A10 10 0 1 1 8 2.83" /></svg></i> Dia Wise Summary</button>
+<button class="submodule-nav" data-view="manpower"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg></i> Manpower</button>
           <button class="submodule-nav" data-view="productionCalculation"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="16" height="20" x="4" y="2" rx="2" /><line x1="8" x2="16" y1="6" y2="6" /><line x1="16" x2="16" y1="14" y2="18" /><path d="M16 10h.01" /><path d="M12 10h.01" /><path d="M8 10h.01" /><path d="M12 14h.01" /><path d="M8 14h.01" /><path d="M12 18h.01" /><path d="M8 18h.01" /></svg></i> Production Calculation</button>
           <button class="submodule-nav" data-view="fleeceCalculation"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 7V5a1 1 0 0 0-1-1H6.5a.5.5 0 0 0-.4.8l4.5 6a2 2 0 0 1 0 2.4l-4.5 6a.5.5 0 0 0 .4.8H17a1 1 0 0 0 1-1v-2" /></svg></i> Yarn Calculation</button>
         </div>
@@ -416,6 +417,34 @@
       </section>
 
 
+      <section class="view" id="manpower">
+        <div class="section-head">
+          <div>
+            <h2>Manpower</h2>
+            <p class="section-note" id="manpowerMeta">Seed data — upload a Manpower file to replace it</p>
+          </div>
+          <div class="section-actions">
+            <button class="btn primary hidden" id="uploadManpowerFile" type="button" title="Merge a Manpower file into the shared master (key = ID)">Upload Manpower File</button>
+            <button class="btn" id="downloadManpowerMaster" type="button">Download Master</button>
+          </div>
+        </div>
+        <p class="section-note"><span id="manpowerCounts"></span> · Salary is hidden unless the Main Admin grants you Manpower Salary permission.</p>
+        <div id="manpowerUploadResult" class="upload-result hidden"></div>
+        <div class="z-summary-cards" id="manpowerCards"></div>
+        <div class="z-summary-panel">
+          <div class="dia-panel-title"><div><h3>Organisation tree</h3><p>Head of Department at the top, down through Floor Incharge, Shift Incharge, Supervisor to Operator. Click a person to see their detail and team.</p></div></div>
+          <div id="manpowerTree"></div>
+        </div>
+        <div id="manpowerGroups"></div>
+        <div class="z-summary-panel">
+          <div class="dia-panel-title"><div><h3>People</h3><p>Click a filter row above, or search by name, ID, designation, department or location. Click a person for detail, team and SOP.</p></div><span id="manpowerCount"></span></div>
+          <div class="sap-search">⌕ <input id="manpowerSearch" placeholder="Search name, ID, designation, department, location…"></div>
+          <div id="manpowerFilterChip"></div>
+          <div class="table-scroll sap-table-scroll"><table id="manpowerTable"></table></div>
+          <div class="sap-pager hidden" id="manpowerPager"><button type="button" id="manpowerPrevPage">‹ Prev</button><span id="manpowerPageInfo"></span><button type="button" id="manpowerNextPage">Next ›</button></div>
+        </div>
+        <div class="z-summary-panel" id="manpowerDetail"><p class="z-summary-empty">Click a person to see their detail here.</p></div>
+      </section>
       <section class="view" id="productionCalculation">
         <div class="dia-summary-heading">
           <div><span>CIRCULAR KNITTING</span><h2>Production Calculation</h2><p>Production per shift from machine settings — one standard formula for every circular-knitting fabric: ×1 for single-bed fabrics, ×2 for double-bed fabrics (Rib, Interlock).</p></div>

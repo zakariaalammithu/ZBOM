@@ -62,6 +62,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "sapAssistant", label: "SAP Assistant", section: "Fabric Material Code" },
   { id: "summary", label: "Circular Knitting Summary", section: "Circular Knitting" },
   { id: "diaWiseSummary", label: "Dia Wise Summary", section: "Circular Knitting" },
+  { id: "manpower", label: "Manpower", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
   { id: "fleeceCalculation", label: "Yarn Calculation", section: "Circular Knitting" },
 ];
@@ -1631,6 +1632,12 @@ async function moduleAccessDenied(event, moduleId) {
 const GRANT_MODULES = [
   { id: "materials", label: "Fabric Material Code" },
   { id: "diaWiseSummary", label: "Dia Wise Summary" },
+  // Manpower Salary (1.0.29): NOT a module — a field-level grant. Salary
+  // is hidden for everyone by default; the Main Admin grants one user at
+  // a time the right to SEE salaries in the Manpower module (the module
+  // itself stays open to all, like SAP Assistant). It reuses the same
+  // module-grants store + admin panel. Main Admin always sees salaries.
+  { id: "manpowerSalary", label: "Manpower Salary" },
 ];
 const GRANT_MODULE_IDS = new Set(GRANT_MODULES.map((m) => m.id));
 
@@ -1638,7 +1645,7 @@ function moduleGrantsFile(sharePath) {
   return path.join(sharePath, "ZBOM-Admin", "module-grants.json");
 }
 function emptyModuleGrants() {
-  return { version: 1, updatedAt: "", updatedBy: "", grants: { materials: [], diaWiseSummary: [] } };
+  return { version: 1, updatedAt: "", updatedBy: "", grants: { materials: [], diaWiseSummary: [], manpowerSalary: [] } };
 }
 function normalizeModuleGrants(raw) {
   const store = emptyModuleGrants();
@@ -1922,7 +1929,7 @@ async function getCurrentAccess(usernameOverride = "") {
     permissions: [...(ROLE_PERMISSIONS[accountRole] || [])],
     filePermissions: Array.isArray(subAdmin?.filePermissions)
       ? subAdmin.filePermissions
-      : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "department"],
+      : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "department"],
     sessionTimeoutMinutes: SESSION_TIMEOUT_MS / 60000,
     subAdmins: hasPermission({ role: accountRole }, "user_management") ? (registry.subAdmins || []).map(publicSubAdmin) : [],
   };
@@ -3483,6 +3490,453 @@ function sapGuideLineMatches(row, query) {
 }
 // SAP-ASSISTANT-ENGINE-END
 
+// Manpower engine (1.0.29). SAME logic as manpower-engine-proto.mjs
+// and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
+// Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
+// hand-edit this block — edit the proto and re-extract.
+// MANPOWER-ENGINE-START
+const MP_HEADER_COLUMNS = [
+  "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
+  "Floor", "Supervisor", "Work Place", "shift", "JOINING DATE",
+  "Sellary", "Sellary years", "Phone number",
+];
+
+// Header aliases. Keys are the canonical column names from
+// MP_HEADER_COLUMNS (the alias loop maps a normalized alias to its
+// canonical name — never the other way round).
+const MP_HEADER_ALIASES = {
+  "EMPLOYEE NAME": ["NAME"],
+  "WORK LOCATION": ["LOCATION"],
+  "JOINING DATE": ["JOINING", "DATE OF JOINING"],
+  Sellary: ["SALARY"],
+  "Phone number": ["PHONE", "MOBILE NUMBER"],
+  SOP: ["SOP"],
+};
+
+// Shift value mapping (normalized lowercase input -> canonical output).
+// Anything unlisted is kept as-is (trimmed) so new values stay visible.
+const MP_SHIFT_MAP = {
+  shift: "Shift",
+  "#n/a": "",
+  "n/a": "",
+  "b shift": "B Shift",
+  relaver: "Relaver",
+  general: "General",
+};
+
+function mpCellText(value) {
+  if (value === null || value === undefined) return "";
+  if (value instanceof Date) {
+    const d = String(value.getDate()).padStart(2, "0");
+    const m = String(value.getMonth() + 1).padStart(2, "0");
+    return `${d}.${m}.${value.getFullYear()}`;
+  }
+  return String(value).replace(/[\u00A0\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ").trim();
+}
+
+function normMpText(value) {
+  return mpCellText(value).toUpperCase().replace(/\s+/g, " ");
+}
+
+function normMpHeader(value) {
+  return mpCellText(value).toUpperCase().replace(/[^A-Z0-9]+/g, "");
+}
+
+// Name matching for the Supervisor column: "Md. Minas Uddin" must match
+// "Minas Uddin" (the file drops the "Md." prefix), and "Md. Piar Ali"
+// must match "Piar Ali". "shahin" does NOT match "Md. Sahin Sordar"
+// (different spelling) — those stay unresolved, honestly.
+function normMpName(value) {
+  return mpCellText(value)
+    .toLowerCase()
+    .replace(/\b(md|mohammad|mohd|muhammad|mr|mrs|ms)\b\.?/g, "")
+    .replace(/[^a-z ]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function mpNameTokens(value) {
+  return normMpName(value).split(" ").filter(Boolean);
+}
+
+// Two names match when their normalized token lists are equal, or a
+// MULTI-token shorter one is a token-prefix or token-suffix of the
+// longer one ("minas uddin" vs "md minas uddin"; "zakaria alam" vs
+// "zakaria alam mithu"). A single-token nickname never prefix-matches:
+// "shahin" stays unresolved even though "Shahin Alam" exists in the
+// file — it could equally be Sahin Sordar or Shahinur, and guessing
+// wrong would attach 24 people to the wrong supervisor.
+function mpNamesMatch(a, b) {
+  const ta = mpNameTokens(a);
+  const tb = mpNameTokens(b);
+  if (!ta.length || !tb.length) return false;
+  if (ta.join(" ") === tb.join(" ")) return true;
+  const shorter = ta.length <= tb.length ? ta : tb;
+  const longer = ta.length <= tb.length ? tb : ta;
+  if (shorter.length < 2) return false;
+  const head = longer.slice(0, shorter.length);
+  const tail = longer.slice(longer.length - shorter.length);
+  return head.join(" ") === shorter.join(" ") || tail.join(" ") === shorter.join(" ");
+}
+
+function cleanMpShift(value) {
+  const raw = mpCellText(value);
+  if (!raw) return "";
+  const mapped = MP_SHIFT_MAP[raw.toLowerCase()];
+  return mapped !== undefined ? mapped : raw;
+}
+
+function mpJoiningDate(value) {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    const y = value.getFullYear();
+    const m = String(value.getMonth() + 1).padStart(2, "0");
+    const d = String(value.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+  const text = mpCellText(value);
+  if (!text) return "";
+  // Already YYYY-MM-DD, or DD.MM.YYYY / DD/MM/YYYY.
+  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const dmy = text.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+  if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, "0")}-${dmy[1].padStart(2, "0")}`;
+  // "10-May-07" / "2-May-19" (the file's cells format dates this way when
+  // read with raw: false): 2-digit years pivot at 70 (joining years here
+  // are 2002-2026, so 02-26 land in the 2000s).
+  const mon = text.match(/^(\d{1,2})-([A-Za-z]{3,9})-(\d{2,4})$/);
+  if (mon) {
+    const months = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+    const m = months[mon[2].slice(0, 3).toLowerCase()];
+    if (m) {
+      let y = Number(mon[3]);
+      if (y < 100) y += y < 70 ? 2000 : 1900;
+      return `${y}-${String(m).padStart(2, "0")}-${mon[1].padStart(2, "0")}`;
+    }
+  }
+  return text;
+}
+
+function mpSalaryNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const n = Number(String(value).replace(/[^0-9.]/g, ""));
+  return Number.isFinite(n) && String(value).replace(/[^0-9]/g, "") !== "" ? n : null;
+}
+
+// Find the header row: first row (within the first 6) that contains
+// "EMPLOYEE NAME" and "ID". Returns { headerIndex, headerMap } or null.
+// G ("Section") and I ("Group") have NO header in the file: they are the
+// columns right after WORK LOCATION and right after Floor.
+function findManpowerHeaderRow(matrix) {
+  const byNorm = new Map(MP_HEADER_COLUMNS.map((c) => [normMpHeader(c), c]));
+  for (const [canon, aliases] of Object.entries(MP_HEADER_ALIASES)) {
+    for (const alias of aliases) byNorm.set(normMpHeader(alias), canon);
+  }
+  for (let i = 0; i < Math.min(matrix.length, 6); i += 1) {
+    const row = matrix[i] || [];
+    const map = new Map();
+    row.forEach((cell, idx) => {
+      const canon = byNorm.get(normMpHeader(cell));
+      if (canon && !map.has(canon)) map.set(canon, idx);
+    });
+    if (map.has("EMPLOYEE NAME") && map.has("ID") && map.size >= 4) {
+      return { headerIndex: i, headerMap: map };
+    }
+  }
+  return null;
+}
+
+function mpRowFromCells(cells, headerMap) {
+  const at = (canon) => {
+    const idx = headerMap.get(canon);
+    return idx === undefined ? "" : mpCellText(cells[idx]);
+  };
+  const workLocationIdx = headerMap.get("WORK LOCATION");
+  const floorIdx = headerMap.get("Floor");
+  const section = workLocationIdx !== undefined && cells[workLocationIdx + 1] !== undefined
+    ? mpCellText(cells[workLocationIdx + 1]) : "";
+  const group = floorIdx !== undefined && cells[floorIdx + 1] !== undefined
+    ? mpCellText(cells[floorIdx + 1]) : "";
+  const supervisorRaw = at("Supervisor");
+  const supervisor = supervisorRaw === "0" || supervisorRaw.toUpperCase() === "#N/A" ? "" : supervisorRaw;
+  const salary = mpSalaryNumber(cells[headerMap.get("Sellary")]);
+  return {
+    id: at("ID"),
+    name: at("EMPLOYEE NAME"),
+    designation: at("DESIGNATION"),
+    department: at("DEPARTMENT"),
+    workLocation: at("WORK LOCATION"),
+    section,
+    floor: at("Floor"),
+    group,
+    supervisor,
+    workPlace: at("Work Place"),
+    shift: cleanMpShift(at("shift")),
+    joiningDate: mpJoiningDate(cells[headerMap.get("JOINING DATE")]),
+    salary,
+    salaryYears: at("Sellary years"),
+    phone: at("Phone number"),
+    sop: at("SOP"),
+  };
+}
+
+// Parse one or more sheets (grids: [{ name, aoa }]). Uses the first sheet
+// whose first 6 rows contain the manpower header. Rows with a blank ID
+// are skipped and counted.
+function parseManpowerGrids(grids) {
+  const list = Array.isArray(grids) ? grids : [];
+  let found = null;
+  for (const sheet of list) {
+    const matrix = Array.isArray(sheet?.aoa) ? sheet.aoa : [];
+    const header = findManpowerHeaderRow(matrix);
+    if (header) { found = { name: sheet.name, matrix, header }; break; }
+  }
+  if (!found) {
+    return { ok: false, message: "No manpower table found. The file needs the columns ID, EMPLOYEE NAME, DESIGNATION, DEPARTMENT and WORK LOCATION.", rows: [], meta: {} };
+  }
+  const { matrix, header } = found;
+  const rows = [];
+  let skipped = 0;
+  for (let i = header.headerIndex + 1; i < matrix.length; i += 1) {
+    const cells = matrix[i] || [];
+    if (!cells.some((v) => mpCellText(v) !== "")) continue;
+    const person = mpRowFromCells(cells, header.headerMap);
+    if (!person.id || !person.name) { skipped += 1; continue; }
+    person.sl = rows.length + 1;
+    rows.push(person);
+  }
+  return {
+    ok: true,
+    rows,
+    meta: { sheetName: found.name, rowCount: rows.length, skippedRows: skipped },
+  };
+}
+
+function emptyManpowerData() {
+  return { rows: [], meta: { sourceFile: null, updatedAt: null } };
+}
+
+function mpPersonKey(person) {
+  return normMpText(person?.id);
+}
+
+function mpFieldChanged(oldValue, newValue) {
+  return normMpText(oldValue) !== normMpText(newValue);
+}
+
+// Merge: key = ID (normalized). A blank incoming value never erases an
+// existing value (including salary null and empty SOP). Counts
+// added / updated / unchanged / skipped (blank-ID rows).
+function mergeManpowerData(existing, uploaded) {
+  const base = existing && Array.isArray(existing.rows) ? existing.rows : [];
+  const rows = base.map((r) => ({ ...r }));
+  const byKey = new Map(rows.map((r) => [mpPersonKey(r), r]));
+  const totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
+  const fields = ["name", "designation", "department", "workLocation", "section", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "phone", "salaryYears", "sop"];
+  for (const incoming of (uploaded?.rows || [])) {
+    const key = mpPersonKey(incoming);
+    if (!key) { totals.skipped += 1; continue; }
+    const current = byKey.get(key);
+    if (!current) {
+      const person = { ...incoming, sl: rows.length + 1 };
+      rows.push(person);
+      byKey.set(key, person);
+      totals.added += 1;
+      continue;
+    }
+    let changed = false;
+    for (const field of fields) {
+      const next = incoming[field];
+      if (next === "" || next === null || next === undefined) continue;
+      if (mpFieldChanged(current[field], next)) { current[field] = next; changed = true; }
+    }
+    if (incoming.salary !== null && incoming.salary !== undefined && incoming.salary !== "" && current.salary !== incoming.salary) {
+      current.salary = incoming.salary;
+      changed = true;
+    }
+    totals[changed ? "updated" : "unchanged"] += 1;
+  }
+  return { data: { rows, meta: existing?.meta || emptyManpowerData().meta }, result: { totals } };
+}
+
+// Cards + filter groupings. Each group: { key, rows } sorted by rows desc.
+function aggregateManpower(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const group = (keyOf) => {
+    const map = new Map();
+    for (const row of list) {
+      const key = String(keyOf(row) ?? "").trim() || "Unclassified";
+      const entry = map.get(key) || { key, rows: 0 };
+      entry.rows += 1;
+      map.set(key, entry);
+    }
+    return [...map.values()].sort((a, b) => b.rows - a.rows || (a.key < b.key ? -1 : 1));
+  };
+  const byJoiningYear = group((r) => (r.joiningDate || "").slice(0, 4) || "Unknown");
+  return {
+    total: list.length,
+    byFloor: group((r) => r.floor),
+    byShift: group((r) => r.shift),
+    byDesignation: group((r) => r.designation),
+    byGroup: group((r) => r.group),
+    bySupervisor: group((r) => r.supervisor || "No supervisor"),
+    byJoiningYear,
+    bySection: group((r) => r.section),
+  };
+}
+
+// Resolve each person's supervisor to an employee ID in the file, by
+// normalized name match (see mpNamesMatch). Self-supervisors (J == own
+// name — the Technical Masters) resolve to null: they head their group.
+function resolveManpowerSupervisors(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const byName = new Map();
+  for (const person of list) {
+    const key = normMpName(person.name);
+    if (key && !byName.has(key)) byName.set(key, person.id);
+  }
+  const resolved = {};
+  for (const person of list) {
+    const sup = (person.supervisor || "").trim();
+    if (!sup) { resolved[person.id] = null; continue; }
+    if (mpNamesMatch(sup, person.name)) { resolved[person.id] = null; continue; }
+    let found = null;
+    for (const [nameKey, id] of byName.entries()) {
+      if (id !== person.id && mpNamesMatch(sup, nameKey)) { found = id; break; }
+    }
+    resolved[person.id] = found;
+  }
+  return resolved;
+}
+
+// Hierarchy tree. Parent rule (documented, verifiable):
+//   1. Resolved supervisor (J names a person in the file) — wins.
+//   2. "Head of Department" (AGM) is the root.
+//   3. "Head of East Jamirdia" / "Knitting Production Planning" report to the AGM.
+//   4. "Floor Inchange" (Floor Incharge) reports to the AGM.
+//   5. Everyone else reports to the first Floor Incharge of their own
+//      floor (lowest Sl); if a floor has none, to the AGM.
+// Cycles (a supervisor chain that loops) are broken at the AGM.
+// Returns { rootId, children: { [id]: [childIds] }, depth: { [id]: n },
+//   unresolvedSupervisors: [names that appear in J but match nobody] }.
+function buildManpowerTree(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const byId = new Map(list.map((r) => [String(r.id), r]));
+  const bySl = [...list].sort((a, b) => (a.sl || 0) - (b.sl || 0));
+  const agm = bySl.find((r) => normMpText(r.group) === "HEAD OF DEPARTMENT") || bySl[0] || null;
+  const rootId = agm ? String(agm.id) : null;
+  const floorIncharge = new Map();
+  for (const person of bySl) {
+    if (normMpText(person.group) !== "FLOOR INCHANGE") continue;
+    const floor = (person.floor || "").trim();
+    if (floor && !floorIncharge.has(floor)) floorIncharge.set(floor, String(person.id));
+  }
+  const resolved = resolveManpowerSupervisors(list);
+  const parent = {};
+  const unresolved = new Set();
+  for (const person of list) {
+    const id = String(person.id);
+    const sup = (person.supervisor || "").trim();
+    // Self-supervisors (J == own name: the Technical Masters) are not
+    // "unresolved" — they head their own group.
+    if (sup && !resolved[id] && !mpNamesMatch(sup, person.name)) unresolved.add(sup);
+    if (id === rootId) { parent[id] = null; continue; }
+    if (resolved[id] && resolved[id] !== id) { parent[id] = resolved[id]; continue; }
+    const group = normMpText(person.group);
+    if (group === "HEAD OF EAST JAMIRDIA" || group === "KNITTING PRODUCTION PLANNING" || group === "FLOOR INCHANGE") {
+      parent[id] = rootId;
+      continue;
+    }
+    parent[id] = floorIncharge.get((person.floor || "").trim()) || rootId;
+  }
+  // Break cycles: walk each chain; a repeated node means a loop — attach
+  // the looping node to its floor's Floor Incharge (or the AGM).
+  for (const person of list) {
+    const id = String(person.id);
+    const seen = new Set([id]);
+    let cur = parent[id];
+    while (cur && !seen.has(cur)) { seen.add(cur); cur = parent[cur]; }
+    if (cur) parent[id] = floorIncharge.get((person.floor || "").trim()) || rootId;
+  }
+  const children = {};
+  const depth = {};
+  for (const person of list) children[String(person.id)] = [];
+  for (const person of list) {
+    const id = String(person.id);
+    if (parent[id] && byId.has(parent[id])) children[parent[id]].push(id);
+  }
+  const walk = (id, d) => {
+    depth[id] = d;
+    for (const child of children[id] || []) walk(child, d + 1);
+  };
+  if (rootId) walk(rootId, 0);
+  for (const person of list) {
+    const id = String(person.id);
+    if (depth[id] === undefined) { depth[id] = 1; if (rootId && id !== rootId) children[rootId].push(id); }
+  }
+  return {
+    rootId,
+    children,
+    depth,
+    unresolvedSupervisors: [...unresolved].sort(),
+  };
+}
+
+function manpowerRowMatches(row, query) {
+  const q = normMpText(query);
+  if (!q) return true;
+  const hay = [row.name, row.id, row.designation, row.department, row.workLocation, row.floor, row.group, row.supervisor, row.workPlace, row.section, row.shift, row.phone]
+    .map((v) => normMpText(v)).join(" ");
+  return hay.includes(q);
+}
+
+// Salary must never reach the renderer for a non-granted user, and never
+// reach the web bundle at all. Returns deep copies without salary fields.
+function stripManpowerSalary(rows) {
+  return (Array.isArray(rows) ? rows : []).map((r) => {
+    const copy = { ...r };
+    delete copy.salary;
+    delete copy.salaryYears;
+    return copy;
+  });
+}
+
+// Serialize to AoA for the master xlsx / download: original 16 columns
+// (G headed "Section", I headed "Group") + SOP as column Q.
+const MP_MASTER_HEADER = [
+  "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
+  "Section", "Floor", "Group", "Supervisor", "Work Place", "shift",
+  "JOINING DATE", "Sellary", "Sellary years", "Phone number", "SOP",
+];
+
+function manpowerToAoA(rows) {
+  const list = [...(Array.isArray(rows) ? rows : [])].sort((a, b) => (a.sl || 0) - (b.sl || 0));
+  const aoa = [MP_MASTER_HEADER];
+  for (const [i, r] of list.entries()) {
+    aoa.push([
+      i + 1,
+      r.id ?? "",
+      r.name ?? "",
+      r.designation ?? "",
+      r.department ?? "",
+      r.workLocation ?? "",
+      r.section ?? "",
+      r.floor ?? "",
+      r.group ?? "",
+      r.supervisor ?? "",
+      r.workPlace ?? "",
+      r.shift ?? "",
+      r.joiningDate ?? "",
+      r.salary ?? "",
+      r.salaryYears ?? "",
+      r.phone ?? "",
+      r.sop ?? "",
+    ]);
+  }
+  return aoa;
+}
+// MANPOWER-ENGINE-END
+
 // SAP Assistant storage (desktop, 1.0.26): the merged master lives at
 // userFile("sap-assistant")/SAP Assistant.xlsx and is published to the LAN
 // share (ZBOM-Master-Files) so other machines pick it up on launch. A
@@ -3672,6 +4126,106 @@ function readWorkbook(filePath, kind = "") {
 // when the module is denied), and a shared object would poison the cache.
 // Any rewrite changes mtime/size, so the cache re-reads.
 let cachedSnapshot = null; // { key, value }
+
+// Manpower storage (desktop, 1.0.29): the merged master lives at
+// userFile("manpower")/Manpower.xlsx and is published to the LAN share
+// (ZBOM-Master-Files) so other machines pick it up on launch. A
+// timestamped backup of the previous merged file is kept (last 5).
+// Until the first upload, the bundled seed (seed-data/Manpower.xlsx,
+// built from the file the user gave) is used read-only.
+const MANPOWER_DIR = "manpower";
+const MANPOWER_MASTER_FILE = "Manpower.xlsx";
+const MANPOWER_BACKUPS_KEEP = 5;
+
+function readManpowerWorkbook(workbook) {
+  const grids = workbook.SheetNames.map((name) => ({
+    name,
+    aoa: XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, defval: "", raw: false, dateNF: "dd.mm.yyyy" }),
+  }));
+  return parseManpowerGrids(grids);
+}
+
+let cachedManpower = null; // { key, data }
+async function loadManpowerData() {
+  const masterPath = userFile(path.join(MANPOWER_DIR, MANPOWER_MASTER_FILE));
+  let key = null;
+  let sourcePath = masterPath;
+  try {
+    const stat = await fsp.stat(masterPath);
+    key = `${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    const seedPath = path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE);
+    try {
+      const seedStat = await fsp.stat(seedPath);
+      key = `seed:${seedStat.size}:${seedStat.mtimeMs}`;
+      sourcePath = seedPath;
+    } catch {
+      return emptyManpowerData();
+    }
+  }
+  if (key && cachedManpower && cachedManpower.key === key) {
+    return JSON.parse(JSON.stringify(cachedManpower.data));
+  }
+  try {
+    const workbook = XLSX.readFile(sourcePath, { cellDates: true, dense: true });
+    const parsed = readManpowerWorkbook(workbook);
+    if (!parsed.ok) return emptyManpowerData();
+    const data = { rows: parsed.rows, meta: { sourceFile: MANPOWER_MASTER_FILE, updatedAt: null } };
+    cachedManpower = { key, data };
+    return JSON.parse(JSON.stringify(data));
+  } catch {
+    return emptyManpowerData();
+  }
+}
+
+async function saveManpowerData(data, sourceFilename) {
+  const targetDir = userFile(MANPOWER_DIR);
+  await fsp.mkdir(targetDir, { recursive: true });
+  const masterPath = path.join(targetDir, MANPOWER_MASTER_FILE);
+  if (fs.existsSync(masterPath)) {
+    const backupDir = path.join(targetDir, "backups");
+    await fsp.mkdir(backupDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    await fsp.copyFile(masterPath, path.join(backupDir, `Manpower-${stamp}.xlsx`));
+    const backups = (await fsp.readdir(backupDir)).filter((f) => /^Manpower-.*\.xlsx$/.test(f)).sort();
+    for (const old of backups.slice(0, Math.max(0, backups.length - MANPOWER_BACKUPS_KEEP))) {
+      await fsp.unlink(path.join(backupDir, old)).catch(() => {});
+    }
+  }
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(manpowerToAoA(data.rows)), "2027");
+  XLSX.writeFile(workbook, masterPath);
+  cachedManpower = null;
+  const published = await publishSharedMasterFile("manpower", masterPath);
+  const sessionFile = path.join(targetDir, "session.json");
+  const previous = await readJson(sessionFile, {});
+  const next = {
+    ...previous,
+    masterFile: MANPOWER_MASTER_FILE,
+    masterUpdatedAt: new Date().toISOString(),
+    sourceFile: sourceFilename || previous.sourceFile || null,
+    counts: { people: data.rows.length },
+    publishedOk: published.ok,
+  };
+  await writeJsonAtomic(sessionFile, next);
+  return { published, session: next };
+}
+
+// Salary visibility (1.0.29): hidden for everyone by default. The Main
+// Admin always sees salaries; anyone else needs an explicit
+// "manpowerSalary" per-user grant (managed in the same admin grants
+// panel as the module grants). Guests have no Employee ID, so they are
+// never granted. Every manpower IPC strips salary before responding
+// unless this returns true — the value never reaches the renderer.
+async function manpowerSalaryAllowed(event) {
+  const access = await accessForEvent(event);
+  if (access.role === "main_admin") return true;
+  const config = await getConfig();
+  const store = await loadModuleGrants(config);
+  const key = String(access.employeeId || access.username || "").trim().toLowerCase();
+  return isModuleGrantedFor(store, key, "manpowerSalary");
+}
+
 async function loadCache() {
   const snapshotPath = userFile("snapshot.json");
   let key = null;
@@ -3818,6 +4372,7 @@ const SHARED_MASTER_FILES = {
   lsmwBomUpload: { local: ["lsmw-bom", "LSMW BOM Upload Master File.xlsx"], file: "LSMW BOM Upload Master File.xlsx" },
   yarnBomCheck: { local: ["yarn-master", "Yarn for BOM Check.xlsx"], file: "Yarn for BOM Check.xlsx" },
   sapAssistant: { local: ["sap-assistant", "SAP Assistant.xlsx"], file: "SAP Assistant.xlsx" },
+  manpower: { local: ["manpower", "Manpower.xlsx"], file: "Manpower.xlsx" },
 };
 
 async function publishSharedMasterFile(section, localPath) {
@@ -5610,6 +6165,192 @@ function summarizeUserActivity(events) {
     }
     await fsp.copyFile(source, destination);
     return { ok: true, path: destination, message: `SAP Assistant master downloaded: ${path.basename(destination)}` };
+  });
+
+  // Manpower (1.0.29): org tree + time-wise (shift / joining year) +
+  // searchable people. VIEW is open to every role (a daily lookup for
+  // the whole team); only the Module Access deny rules can hide it.
+  // UPLOAD merges into the shared master and is Master User / Admin
+  // only. SALARY is hidden for everyone by default: it is stripped
+  // from EVERY response unless the caller holds the "manpowerSalary"
+  // per-user grant (Main Admin always holds it).
+  ipcMain.handle("erp:get-manpower-state", async (event) => {
+    const moduleDenied = await moduleAccessDenied(event, "manpower");
+    if (moduleDenied) return moduleDenied;
+    const access = await accessForEvent(event);
+    const targetDir = userFile(MANPOWER_DIR);
+    const session = await readJson(path.join(targetDir, "session.json"), {});
+    const data = await loadManpowerData();
+    const salaryAllowed = await manpowerSalaryAllowed(event);
+    const rows = salaryAllowed ? data.rows : stripManpowerSalary(data.rows);
+    const tree = buildManpowerTree(data.rows);
+    return {
+      ok: true,
+      masterReady: fs.existsSync(path.join(targetDir, MANPOWER_MASTER_FILE)) || fs.existsSync(path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE)),
+      canUpload: ["master_user", "admin", "main_admin"].includes(access.role),
+      canEditSop: ["master_user", "admin", "main_admin"].includes(access.role),
+      salaryAllowed,
+      masterFile: session.masterFile || (rows.length ? MANPOWER_MASTER_FILE : null),
+      masterUpdatedAt: session.masterUpdatedAt || null,
+      sourceFile: session.sourceFile || null,
+      lastUpload: session.lastUpload || null,
+      total: rows.length,
+      agg: aggregateManpower(rows),
+      tree: { rootId: tree.rootId, children: tree.children, depth: tree.depth },
+      // Compact id -> [name, designation, floor, group] index so the
+      // renderer can draw the tree without a second round-trip (salary-free).
+      treePeople: Object.fromEntries(data.rows.map((r) => [String(r.id), [r.name, r.designation, r.floor, r.group]])),
+      unresolvedSupervisors: tree.unresolvedSupervisors,
+    };
+  });
+  ipcMain.handle("erp:get-manpower-people", async (event, payload) => {
+    const moduleDenied = await moduleAccessDenied(event, "manpower");
+    if (moduleDenied) return moduleDenied;
+    const salaryAllowed = await manpowerSalaryAllowed(event);
+    const data = await loadManpowerData();
+    let rows = data.rows;
+    const filter = payload?.filter || null;
+    if (filter?.dim && filter?.key !== undefined && filter?.key !== null && filter?.key !== "") {
+      const dim = String(filter.dim);
+      const key = String(filter.key);
+      rows = rows.filter((r) => {
+        if (dim === "floor") return (r.floor || "") === key;
+        if (dim === "shift") return (r.shift || "") === key;
+        if (dim === "designation") return (r.designation || "") === key;
+        if (dim === "group") return (r.group || "") === key;
+        if (dim === "supervisor") return key === "No supervisor" ? !(r.supervisor || "").trim() : (r.supervisor || "") === key;
+        if (dim === "section") return (r.section || "") === key;
+        if (dim === "joiningYear") return (r.joiningDate || "").slice(0, 4) === key;
+        return true;
+      });
+    }
+    if (payload?.query) rows = rows.filter((r) => manpowerRowMatches(r, payload.query));
+    const total = rows.length;
+    const pageSize = Math.min(200, Math.max(1, Number(payload?.pageSize) || 100));
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(pages, Math.max(1, Number(payload?.page) || 1));
+    const pageRows = rows.slice((page - 1) * pageSize, page * pageSize);
+    return {
+      ok: true,
+      total,
+      page,
+      pageSize,
+      pages,
+      salaryAllowed,
+      rows: salaryAllowed ? pageRows : stripManpowerSalary(pageRows),
+    };
+  });
+  ipcMain.handle("erp:get-manpower-person", async (event, payload) => {
+    const moduleDenied = await moduleAccessDenied(event, "manpower");
+    if (moduleDenied) return moduleDenied;
+    const salaryAllowed = await manpowerSalaryAllowed(event);
+    const data = await loadManpowerData();
+    const person = data.rows.find((r) => String(r.id) === String(payload?.id));
+    if (!person) return { ok: false, message: "Person not found." };
+    const tree = buildManpowerTree(data.rows);
+    const teamIds = tree.children[String(person.id)] || [];
+    const byId = new Map(data.rows.map((r) => [String(r.id), r]));
+    const team = teamIds.map((id) => byId.get(id)).filter(Boolean);
+    const supervisorId = (Object.entries(tree.children).find(([, kids]) => kids.includes(String(person.id))) || [])[0] || null;
+    const supervisor = supervisorId ? byId.get(supervisorId) : null;
+    const strip = (row) => (salaryAllowed ? { ...row } : (() => { const c = { ...row }; delete c.salary; delete c.salaryYears; return c; })());
+    return {
+      ok: true,
+      salaryAllowed,
+      person: strip(person),
+      team: team.map(strip),
+      supervisor: supervisor ? strip(supervisor) : null,
+      teamCount: team.length,
+    };
+  });
+  ipcMain.handle("erp:upload-manpower-file", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "manpower");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: "Select Manpower File (merge — existing data is kept)",
+      properties: ["openFile"],
+      filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
+    });
+    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
+    const source = result.filePaths[0];
+    let parsed;
+    try {
+      const workbook = XLSX.readFile(source, { cellDates: true, dense: true });
+      parsed = readManpowerWorkbook(workbook);
+    } catch (error) {
+      return { ok: false, message: `Could not read the file: ${error.message}` };
+    }
+    if (!parsed.ok) return { ok: false, message: parsed.message };
+    const existing = await loadManpowerData();
+    const { data, result: mergeResult } = mergeManpowerData(existing, parsed);
+    const saved = await saveManpowerData(data, path.basename(source));
+    const sessionFile = path.join(userFile(MANPOWER_DIR), "session.json");
+    const session = await readJson(sessionFile, {});
+    session.lastUpload = {
+      filename: path.basename(source),
+      at: new Date().toISOString(),
+      added: mergeResult.totals.added,
+      updated: mergeResult.totals.updated,
+      unchanged: mergeResult.totals.unchanged,
+      skipped: mergeResult.totals.skipped,
+    };
+    await writeJsonAtomic(sessionFile, session);
+    const t = mergeResult.totals;
+    return {
+      ok: true,
+      message: saved.published.ok
+        ? `Manpower merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.`
+        : `Manpower merged locally (${t.added} new, ${t.updated} updated), but could not be published to users: ${saved.published.message || "share unavailable"}`,
+      result: mergeResult,
+      state: { ...session, masterReady: true, canUpload: true },
+    };
+  });
+  ipcMain.handle("erp:download-manpower-master", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "manpower");
+    if (moduleDenied) return moduleDenied;
+    const targetDir = userFile(MANPOWER_DIR);
+    const source = path.join(targetDir, MANPOWER_MASTER_FILE);
+    if (!fs.existsSync(source)) return { ok: false, message: "No Manpower master file is available yet. Upload a file first." };
+    const downloadsFolder = app.getPath("downloads");
+    const parsedName = path.parse(MANPOWER_MASTER_FILE);
+    let destination = path.join(downloadsFolder, MANPOWER_MASTER_FILE);
+    let copyNumber = 1;
+    while (fs.existsSync(destination)) {
+      destination = path.join(downloadsFolder, `${parsedName.name}-${copyNumber}${parsedName.ext}`);
+      copyNumber += 1;
+    }
+    await fsp.copyFile(source, destination);
+    return { ok: true, path: destination, message: `Manpower master downloaded: ${path.basename(destination)}` };
+  });
+  ipcMain.handle("erp:save-manpower-sop", async (event, payload) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "manpower");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const data = await loadManpowerData();
+    const person = data.rows.find((r) => String(r.id) === String(payload?.id));
+    if (!person) return { ok: false, message: "Person not found." };
+    person.sop = String(payload?.sop || "").trim();
+    const saved = await saveManpowerData(data, null);
+    return {
+      ok: true,
+      message: saved.published.ok ? "SOP saved." : `SOP saved locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
+      publishedOk: saved.published.ok,
+    };
   });
   ipcMain.handle("erp:get-routing-state", async (event) => {
     const moduleDenied = await moduleAccessDenied(event, "routingUploadFormat");

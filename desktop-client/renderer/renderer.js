@@ -85,6 +85,9 @@ const state = {
   characteristics: {},
   sapAssistant: null,
   sapAssistantSheet: { id: null, query: "", page: 1, data: null },
+  manpower: null,
+  manpowerPeople: { filter: null, query: "", page: 1, data: null },
+  manpowerPerson: null,
   pendingDepartmentUpload: null,
   moduleAccess: {},
   moduleAccessRules: null,
@@ -111,6 +114,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "sapAssistant", label: "SAP Assistant", section: "Fabric Material Code" },
   { id: "summary", label: "Circular Knitting Summary", section: "Circular Knitting" },
   { id: "diaWiseSummary", label: "Dia Wise Summary", section: "Circular Knitting" },
+  { id: "manpower", label: "Manpower", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
   { id: "fleeceCalculation", label: "Yarn Calculation", section: "Circular Knitting" },
 ];
@@ -2528,6 +2532,270 @@ function renderSapAssistantSheet() {
     const next = $("#sapNextPage");
     if (next) next.disabled = data.page >= data.pageCount;
   }
+}
+
+// Manpower renderer (desktop, 1.0.29). Inserted into renderer.js after
+// renderSapAssistantSheet(). Mirrors the Dia Wise Summary pattern:
+// summary cards + clickable filter tables + drill-down people table +
+// person detail with SOP. Salary renders ONLY when
+// state.manpower.salaryAllowed is true (the main process strips the
+// value for everyone else, so a renderer bug cannot leak it).
+
+async function refreshManpowerState() {
+  try {
+    if (typeof window.erp.getManpowerState === "function") {
+      state.manpower = await window.erp.getManpowerState();
+    } else {
+      state.manpower = { ok: false, masterReady: false, canUpload: false, total: 0 };
+    }
+    renderManpowerState();
+    if (state.manpower?.ok !== false) {
+      await loadManpowerPeople();
+    }
+  } catch (error) {
+    showNotice(`Manpower status could not load: ${error.message}`, "warning");
+  }
+}
+
+function renderManpowerState() {
+  const mp = state.manpower || {};
+  const metaEl = $("#manpowerMeta");
+  if (metaEl) {
+    metaEl.textContent = mp.masterReady
+      ? `${mp.sourceFile || mp.masterFile || "Manpower.xlsx"}${mp.masterUpdatedAt ? ` · ${formatDate(mp.masterUpdatedAt)}` : ""}`
+      : "Seed data — upload a Manpower file to replace it";
+  }
+  const countsEl = $("#manpowerCounts");
+  if (countsEl) countsEl.textContent = mp.total ? `${Number(mp.total).toLocaleString()} people` : "";
+  const uploadBtn = $("#uploadManpowerFile");
+  if (uploadBtn) uploadBtn.classList.toggle("hidden", !mp.canUpload);
+  const downloadBtn = $("#downloadManpowerMaster");
+  if (downloadBtn) downloadBtn.disabled = !mp.masterReady;
+  const last = mp.lastUpload;
+  const resultEl = $("#manpowerUploadResult");
+  if (resultEl) {
+    if (last) {
+      resultEl.classList.remove("hidden");
+      resultEl.innerHTML = `<b>Last merge — ${escapeHtml(last.filename || "")}</b><span>${Number(last.added || 0).toLocaleString()} new · ${Number(last.updated || 0).toLocaleString()} updated · ${Number(last.unchanged || 0).toLocaleString()} unchanged · ${Number(last.skipped || 0).toLocaleString()} skipped${last.at ? ` · ${formatDate(last.at)}` : ""}</span>`;
+    } else {
+      resultEl.classList.add("hidden");
+      resultEl.innerHTML = "";
+    }
+  }
+  renderManpowerCards(mp.agg);
+  renderManpowerTables(mp.agg);
+  renderManpowerTree(mp);
+}
+
+function mpTableHtml(title, headerLabel, entries, dim, topN) {
+  // entries: [[key, count], ...] sorted desc. Rows are clickable filters.
+  const rows = entries.slice(0, topN || entries.length);
+  const rest = entries.slice(rows.length).reduce((n, [, c]) => n + c, 0);
+  if (rest > 0) rows.push(["Others", rest, true]);
+  return `<div class="z-summary-block"><h4>${escapeHtml(title)}</h4><div class="table-scroll z-summary-table-scroll"><table><thead><tr><th>${escapeHtml(headerLabel)}</th><th class="numeric-cell">People</th></tr></thead><tbody>${rows.map(([key, count, isOthers]) => `<tr class="z-summary-row" tabindex="0" data-mp-dim="${escapeHtml(dim)}" data-mp-key="${escapeHtml(isOthers ? "__others__" : String(key))}"><td>${escapeHtml(String(key))}</td><td class="numeric-cell">${Number(count).toLocaleString()}</td></tr>`).join("") || `<tr><td colspan="2">No rows.</td></tr>`}</tbody></table></div></div>`;
+}
+
+function renderManpowerCards(agg) {
+  const el = $("#manpowerCards");
+  if (!el) return;
+  if (!agg) { el.innerHTML = ""; return; }
+  const cards = [
+    ["Total people", agg.total || 0, "All departments"],
+    ["Unit-1", (agg.byFloor || []).find((e) => e.key === "Unit-1")?.rows || 0, "Circular Knitting"],
+    ["Unit-2", (agg.byFloor || []).find((e) => e.key === "Unit-2")?.rows || 0, "Circular Knitting"],
+    ["Unit-3", (agg.byFloor || []).find((e) => e.key === "Unit-3")?.rows || 0, "Circular Knitting"],
+    ["Flat Knitting", (agg.byFloor || []).find((e) => e.key === "Flat Knitting")?.rows || 0, "Flat Knitting"],
+    ["Shift", (agg.byShift || []).find((e) => e.key === "Shift")?.rows || 0, "Shift duty"],
+    ["General", (agg.byShift || []).find((e) => e.key === "General")?.rows || 0, "General duty"],
+    ["B Shift", (agg.byShift || []).find((e) => e.key === "B Shift")?.rows || 0, "B Shift duty"],
+  ];
+  el.innerHTML = cards.map(([label, value, note]) => `<article><small>${escapeHtml(label)}</small><strong>${Number(value).toLocaleString()}</strong><span>${escapeHtml(note)}</span></article>`).join("");
+}
+
+function mpAggEntries(arr) {
+  // aggregateManpower returns [{ key, rows }] arrays, sorted desc.
+  return (arr || []).map((e) => [e.key, e.rows]);
+}
+
+function renderManpowerTables(agg) {
+  const el = $("#manpowerGroups");
+  if (!el) return;
+  if (!agg) { el.innerHTML = ""; return; }
+  const byFloor = mpAggEntries(agg.byFloor).sort((a, b) => b[1] - a[1]);
+  const byShift = mpAggEntries(agg.byShift).sort((a, b) => b[1] - a[1]);
+  const byDesignation = mpAggEntries(agg.byDesignation).sort((a, b) => b[1] - a[1]);
+  const byGroup = mpAggEntries(agg.byGroup).sort((a, b) => b[1] - a[1]);
+  const bySection = mpAggEntries(agg.bySection).sort((a, b) => b[1] - a[1]);
+  const bySupervisor = mpAggEntries(agg.bySupervisor).sort((a, b) => b[1] - a[1]);
+  const byYear = mpAggEntries(agg.byJoiningYear).sort((a, b) => a[0].localeCompare(b[0]));
+  el.innerHTML =
+    mpTableHtml("Floor-wise", "Floor", byFloor, "floor") +
+    mpTableHtml("Shift-wise", "Shift", byShift, "shift") +
+    mpTableHtml("Designation-wise", "Designation", byDesignation, "designation", 12) +
+    mpTableHtml("Group-wise", "Group", byGroup, "group") +
+    mpTableHtml("Section-wise", "Section", bySection, "section") +
+    mpTableHtml("Supervisor-wise", "Supervisor", bySupervisor, "supervisor", 10) +
+    mpTableHtml("Joining year-wise", "Joining year", byYear, "joiningYear");
+}
+
+function mpTreeNodeHtml(mp, id, depth) {
+  const person = (mp.treePeople || {})[String(id)] || [id, "", "", ""];
+  const kids = (mp.tree?.children || {})[String(id)] || [];
+  const hasKids = kids.length > 0;
+  const expanded = depth <= 1;
+  const label = `${person[0]} — ${person[1]}${person[3] ? ` · ${person[3]}` : ""}${person[2] ? ` · ${person[2]}` : ""}${hasKids ? ` (${kids.length})` : ""}`;
+  return `<li><div class="mp-tree-row"><button type="button" class="mp-tree-toggle${hasKids ? "" : " mp-tree-toggle-empty"}" data-mp-toggle="${escapeHtml(String(id))}" aria-label="${hasKids ? "Expand team" : ""}">${hasKids ? (expanded ? "▾" : "▸") : "·"}</button><button type="button" class="mp-tree-name" data-mp-person="${escapeHtml(String(id))}">${escapeHtml(label)}</button></div>${hasKids ? `<ul class="mp-tree-children${expanded ? "" : " hidden"}">${kids.map((kid) => mpTreeNodeHtml(mp, kid, depth + 1)).join("")}</ul>` : ""}</li>`;
+}
+
+function renderManpowerTree(mp) {
+  const el = $("#manpowerTree");
+  if (!el) return;
+  const rootId = mp.tree?.rootId;
+  if (!rootId) {
+    el.innerHTML = `<p class="z-summary-empty">No hierarchy yet.</p>`;
+    return;
+  }
+  el.innerHTML = `<ul class="mp-tree">${mpTreeNodeHtml(mp, rootId, 0)}</ul>` +
+    (mp.unresolvedSupervisors?.length
+      ? `<p class="z-summary-note">Supervisor names not matched to a person: ${mp.unresolvedSupervisors.map((n) => escapeHtml(n)).join(", ")} — those people report to their Floor Incharge instead.</p>`
+      : "");
+}
+
+async function loadManpowerPeople() {
+  const current = state.manpowerPeople;
+  if (!current) return;
+  try {
+    const result = await window.erp.getManpowerPeople({ filter: current.filter, query: current.query, page: current.page, pageSize: 100 });
+    if (!result?.ok) {
+      showNotice(result?.message || "Could not load people.", "warning");
+      return;
+    }
+    current.data = result;
+    renderManpowerPeople();
+  } catch (error) {
+    showNotice(`Could not load people: ${error.message}`, "warning");
+  }
+}
+
+function renderManpowerPeople() {
+  const current = state.manpowerPeople;
+  const data = current?.data;
+  const countEl = $("#manpowerCount");
+  const tableEl = $("#manpowerTable");
+  const pagerEl = $("#manpowerPager");
+  const chipEl = $("#manpowerFilterChip");
+  if (chipEl) {
+    const filter = current?.filter;
+    chipEl.innerHTML = filter
+      ? `<span class="mp-chip">${escapeHtml(filter.label)} <button type="button" id="manpowerClearFilter" aria-label="Clear filter">×</button></span>`
+      : "";
+    $("#manpowerClearFilter")?.addEventListener("click", () => {
+      state.manpowerPeople.filter = null;
+      state.manpowerPeople.page = 1;
+      loadManpowerPeople();
+    });
+  }
+  if (!data) {
+    if (countEl) countEl.textContent = "";
+    if (tableEl) tableEl.innerHTML = "";
+    if (pagerEl) pagerEl.classList.add("hidden");
+    return;
+  }
+  if (countEl) countEl.textContent = `${Number(data.total || 0).toLocaleString()} people${current.query ? ` matching "${current.query}"` : ""}`;
+  const salaryAllowed = !!data.salaryAllowed;
+  const head = `<thead><tr><th>ID</th><th>Name</th><th>Designation</th><th>Department</th><th>Floor</th><th>Section</th><th>Group</th><th>Supervisor</th><th>Shift</th><th>Joining</th><th>Phone</th>${salaryAllowed ? "<th>Salary</th>" : ""}</tr></thead>`;
+  const body = data.rows.length
+    ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtml(String(row.id))}"><td>${escapeHtml(String(row.id))}</td><td>${escapeHtml(row.name || "")}</td><td>${escapeHtml(row.designation || "")}</td><td>${escapeHtml(row.department || "")}</td><td>${escapeHtml(row.floor || "")}</td><td>${escapeHtml(row.section || "")}</td><td>${escapeHtml(row.group || "")}</td><td>${escapeHtml(row.supervisor || "")}</td><td>${escapeHtml(row.shift || "")}</td><td>${escapeHtml(row.joiningDate || "")}</td><td>${escapeHtml(row.phone || "")}</td>${salaryAllowed ? `<td class="numeric-cell">${row.salary == null ? "" : Number(row.salary).toLocaleString()}</td>` : ""}</tr>`).join("")}</tbody>`
+    : `<tbody><tr><td colspan="${salaryAllowed ? 12 : 11}">No people match.</td></tr></tbody>`;
+  if (tableEl) tableEl.innerHTML = head + body;
+  if (pagerEl) {
+    pagerEl.classList.toggle("hidden", !(data.pages > 1));
+    const info = $("#manpowerPageInfo");
+    if (info) info.textContent = `Page ${data.page} of ${data.pages}`;
+    const prev = $("#manpowerPrevPage");
+    if (prev) prev.disabled = data.page <= 1;
+    const next = $("#manpowerNextPage");
+    if (next) next.disabled = data.page >= data.pages;
+  }
+}
+
+async function selectManpowerPerson(id) {
+  try {
+    const result = await window.erp.getManpowerPerson({ id });
+    if (!result?.ok) {
+      showNotice(result?.message || "Could not load the person.", "warning");
+      return;
+    }
+    state.manpowerPerson = result;
+    renderManpowerPerson();
+    $("#manpowerDetail")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (error) {
+    showNotice(`Could not load the person: ${error.message}`, "warning");
+  }
+}
+
+function renderManpowerPerson() {
+  const detail = state.manpowerPerson;
+  const el = $("#manpowerDetail");
+  if (!el) return;
+  if (!detail) {
+    el.innerHTML = `<p class="z-summary-empty">Click a person to see their detail here.</p>`;
+    return;
+  }
+  const p = detail.person;
+  const salaryAllowed = !!detail.salaryAllowed;
+  const canEditSop = !!state.manpower?.canEditSop;
+  const field = (label, value) => `<div class="mp-detail-field"><small>${escapeHtml(label)}</small><strong>${escapeHtml(value == null || value === "" ? "—" : String(value))}</strong></div>`;
+  const supervisorHtml = detail.supervisor
+    ? `<button type="button" class="mp-link" data-mp-person="${escapeHtml(String(detail.supervisor.id))}">${escapeHtml(detail.supervisor.name)}</button>`
+    : escapeHtml(p.supervisor || "—");
+  el.innerHTML = `
+    <div class="mp-detail-head"><h3>${escapeHtml(p.name || "")}</h3><span>${escapeHtml(p.designation || "")} · ID ${escapeHtml(String(p.id))}</span></div>
+    <div class="mp-detail-grid">
+      ${field("Department", p.department)}
+      ${field("Work Location", p.workLocation)}
+      ${field("Floor", p.floor)}
+      ${field("Section (G)", p.section)}
+      ${field("Group (I)", p.group)}
+      ${field("Work Place / Job", p.workPlace)}
+      ${field("Shift", p.shift)}
+      ${field("Joining Date", p.joiningDate)}
+      ${field("Phone", p.phone)}
+      ${salaryAllowed ? field("Salary", p.salary == null ? "—" : Number(p.salary).toLocaleString()) : ""}
+      ${salaryAllowed && p.salaryYears ? field("Salary years", p.salaryYears) : ""}
+    </div>
+    <div class="mp-detail-field"><small>Supervisor (J)</small><strong>${supervisorHtml}</strong></div>
+    <div class="mp-detail-field"><small>SOP — what this person does and how</small>
+      <textarea id="manpowerSop" rows="4" ${canEditSop ? "" : "readonly"} placeholder="No SOP yet — seeded from the Work Place label. An admin can write the SOP here.">${escapeHtml(p.sop || "")}</textarea>
+      ${canEditSop ? `<button type="button" class="btn primary" id="manpowerSaveSop">Save SOP</button><span class="z-summary-note" id="manpowerSopSaved"></span>` : `<p class="z-summary-note">SOP is editable by Master User / Admin only.</p>`}
+    </div>
+    <div class="mp-detail-field"><small>Team below ${escapeHtml(p.name || "")} (${Number(detail.teamCount || 0)})</small>
+      ${detail.team?.length
+        ? `<div class="table-scroll z-summary-table-scroll"><table><thead><tr><th>Name</th><th>Designation</th><th>Floor</th><th>Group</th></tr></thead><tbody>${detail.team.map((t) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtml(String(t.id))}"><td>${escapeHtml(t.name || "")}</td><td>${escapeHtml(t.designation || "")}</td><td>${escapeHtml(t.floor || "")}</td><td>${escapeHtml(t.group || "")}</td></tr>`).join("")}</tbody></table></div>`
+        : `<strong>—</strong>`}
+    </div>`;
+  $("#manpowerSaveSop")?.addEventListener("click", async () => {
+    const sop = $("#manpowerSop")?.value || "";
+    try {
+      const result = await window.erp.saveManpowerSop({ id: p.id, sop });
+      const savedEl = $("#manpowerSopSaved");
+      if (result?.ok) {
+        if (savedEl) savedEl.textContent = "Saved.";
+        state.manpowerPerson.person.sop = sop;
+      } else {
+        showNotice(result?.message || "Could not save the SOP.", "warning");
+      }
+    } catch (error) {
+      showNotice(`Could not save the SOP: ${error.message}`, "warning");
+    }
+  });
+}
+
+function applyManpowerFilter(dim, key, label) {
+  state.manpowerPeople.filter = key === "__others__" ? null : { dim, key, label: label || `${dim}: ${key}` };
+  state.manpowerPeople.page = 1;
+  if (key === "__others__") showNotice("“Others” groups many small values — use Search to find a person there.", "info");
+  loadManpowerPeople();
 }
 
 async function refreshRoutingState() {
@@ -5568,6 +5836,7 @@ function renderState() {
     renderSummary();
   }
   if (state.view === "diaWiseSummary") renderDiaWiseSummary();
+  if (state.view === "manpower") refreshManpowerState();
   if (state.view === "finishType") renderFinishType();
   renderOverviewStatus();
   updateHeaderLastUpdated();
@@ -5693,7 +5962,7 @@ function changeView(view, opts = {}) {
       dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File",
       routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", finishType: "Finish Type Short Name",
       zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check",
-      summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace",
+      summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace",
       administration: "Administration", settings: "Settings", userMessages: "Messages",
     }[previousView] || previousView;
     if (previousView && window.erp && typeof window.erp.recordUsage === "function") {
@@ -5725,6 +5994,7 @@ function changeView(view, opts = {}) {
         finishType: "Finish Type Short Name",
         summary: state.departments[0] || "Circular Knitting",
         diaWiseSummary: "Dia Wise Summary",
+        manpower: "Manpower",
         productionCalculation: "Production Calculation",
         fleeceCalculation: "Fleece Fabric Calculation",
         department: state.department || "Department Workspace",
@@ -5749,6 +6019,7 @@ function changeView(view, opts = {}) {
       renderSummary();
     }
     if (view === "diaWiseSummary") renderDiaWiseSummary();
+    if (view === "manpower") refreshManpowerState();
     if (view === "productionCalculation") renderProductionCalculation();
     if (view === "fleeceCalculation") renderFleeceCalculation();
     if (view === "finishType") renderFinishType();
@@ -6009,7 +6280,7 @@ function renderAdminDashboard() {
         $("#subAdminDepartment").value = account.department || "";
         $("#subAdminDepartment").disabled = ["admin", "master_user"].includes(account.role || "standard_user");
         $("#subAdminPassword").value = "";
-        const allowed = Array.isArray(account.filePermissions) ? account.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "department"];
+        const allowed = Array.isArray(account.filePermissions) ? account.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "department"];
         $$("#subAdminFilePermissions input").forEach((input) => { input.checked = allowed.includes(input.value); });
         $("#subAdminName").scrollIntoView({ behavior: "smooth", block: "center" });
       });
@@ -6401,7 +6672,7 @@ function renderAccess() {
   const isFullAdmin = isMainAdmin || state.access.role === "admin";
   const isAuthorizedUploadRole = ["power_user", "master_user", "department_head", "admin", "main_admin"].includes(state.access.role) || (state.access.permissions || []).includes("upload");
   const canUpload = isAuthorizedUploadRole;
-  const allowedFiles = Array.isArray(state.access.filePermissions) ? state.access.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "productionCalculation", "fleeceCalculation", "department"];
+  const allowedFiles = Array.isArray(state.access.filePermissions) ? state.access.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "productionCalculation", "fleeceCalculation", "department"];
 
   $$(".admin-upload-btn, [data-admin-upload]").forEach((button) => {
     button.classList.toggle("hidden", !isAuthorizedUploadRole);
@@ -6484,7 +6755,7 @@ function renderAccess() {
   $("#bomCheckNav")?.classList.remove("hidden");
   $("#characteristicsUploadNav")?.classList.remove("hidden");
   $("#sapAssistantNav")?.classList.remove("hidden");
-  $("#primarySummaryNav")?.classList.toggle("hidden", !["summary", "diaWiseSummary", "productionCalculation", "fleeceCalculation"].some((id) => allowedFiles.includes(id)));
+  $("#primarySummaryNav")?.classList.toggle("hidden", !["summary", "diaWiseSummary", "manpower", "productionCalculation", "fleeceCalculation"].some((id) => allowedFiles.includes(id)));
   $$('[data-view="department"]').forEach((button) => button.classList.toggle("hidden", !allowedFiles.includes("department")));
   // Module Access Control (Admin): hide nav entries for disabled modules,
   // and hide a whole section group when every module inside it is disabled.
@@ -6509,7 +6780,7 @@ function renderAccess() {
     $("#bomCheckNav")?.classList.add("hidden");
   }
   const materialViews = ["materials", "codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload", "sapAssistant"];
-  const summaryViews = ["summary", "diaWiseSummary", "productionCalculation", "fleeceCalculation"];
+  const summaryViews = ["summary", "diaWiseSummary", "manpower", "productionCalculation", "fleeceCalculation"];
   if (materialViews.every((id) => moduleAccess[id] === false) && !materialViews.some((id) => lockedModules.has(id))) {
     $("#materialModuleToggle")?.classList.add("hidden");
     $("#materialSubmodules")?.classList.add("hidden");
@@ -6678,6 +6949,9 @@ function renderModuleAccessAudit() {
 const GRANT_MODULES = [
   { id: "materials", label: "Fabric Material Code" },
   { id: "diaWiseSummary", label: "Dia Wise Summary" },
+  // Manpower Salary (1.0.29): a FIELD grant, not a module grant — it
+  // lets one user SEE salaries inside the (open) Manpower module.
+  { id: "manpowerSalary", label: "Manpower Salary" },
 ];
 let moduleGrantsPanelLoaded = false;
 async function loadModuleGrantsPanel(force = false) {
@@ -8610,7 +8884,7 @@ async function performLogoutAndSwitchUser() {
     designation: "",
     departments: [],
     permissions: ["view"],
-    filePermissions: ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "productionCalculation", "fleeceCalculation", "department"],
+    filePermissions: ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "productionCalculation", "fleeceCalculation", "department"],
   };
   state.profileImageDataUrl = "";
   state.logoutCompletedAt = Date.now();
@@ -9142,6 +9416,92 @@ $("#sapNextPage")?.addEventListener("click", () => {
     loadSapAssistantSheet();
   }
 });
+
+// Manpower (1.0.29): upload merges into the shared master; search filters
+// (debounced); filter-table rows, tree nodes and people rows all drill
+// down through event delegation on the section.
+$("#uploadManpowerFile")?.addEventListener("click", async () => {
+  if (typeof window.erp.uploadManpowerFile !== "function") return;
+  const button = $("#uploadManpowerFile");
+  button.disabled = true;
+  showProcessingOverlay("Merging Manpower File", "New rows are being merged into the master file, please wait…");
+  try {
+    const result = await window.erp.uploadManpowerFile();
+    hideProcessingOverlay();
+    if (result.canceled) return;
+    showNotice(result.message, result.ok ? "success" : "warning");
+    if (result.ok) await refreshManpowerState();
+  } catch (error) {
+    hideProcessingOverlay();
+    showNotice(`Manpower upload failed: ${error.message}`, "warning");
+  } finally {
+    hideProcessingOverlay();
+    button.disabled = false;
+  }
+});
+$("#downloadManpowerMaster")?.addEventListener("click", async () => {
+  if (typeof window.erp.downloadManpowerMaster === "function") {
+    const result = await window.erp.downloadManpowerMaster();
+    showNotice(result.message, result.ok ? "success" : "warning");
+    if (result.ok) {
+      state.lastDownloadedFile = result.path;
+      $("#downloadedFileName").textContent = result.path.split(/[\\/]/).pop();
+      $("#downloadComplete").classList.remove("hidden");
+    }
+  }
+});
+let manpowerSearchTimer = null;
+$("#manpowerSearch")?.addEventListener("input", () => {
+  clearTimeout(manpowerSearchTimer);
+  manpowerSearchTimer = setTimeout(() => {
+    state.manpowerPeople.query = $("#manpowerSearch").value.trim();
+    state.manpowerPeople.page = 1;
+    loadManpowerPeople();
+  }, 250);
+});
+$("#manpowerPrevPage")?.addEventListener("click", () => {
+  if (state.manpowerPeople.page > 1) {
+    state.manpowerPeople.page -= 1;
+    loadManpowerPeople();
+  }
+});
+$("#manpowerNextPage")?.addEventListener("click", () => {
+  const data = state.manpowerPeople.data;
+  if (data && state.manpowerPeople.page < data.pages) {
+    state.manpowerPeople.page += 1;
+    loadManpowerPeople();
+  }
+});
+$("#manpower")?.addEventListener("click", (event) => {
+  const personBtn = event.target.closest("[data-mp-person]");
+  if (personBtn) {
+    selectManpowerPerson(personBtn.dataset.mpPerson);
+    return;
+  }
+  const toggleBtn = event.target.closest("[data-mp-toggle]");
+  if (toggleBtn) {
+    const list = toggleBtn.closest(".mp-tree-row")?.nextElementSibling;
+    if (list && list.classList.contains("mp-tree-children")) {
+      list.classList.toggle("hidden");
+      toggleBtn.textContent = list.classList.contains("hidden") ? "▸" : "▾";
+    }
+    return;
+  }
+  const filterRow = event.target.closest("[data-mp-dim]");
+  if (filterRow) {
+    const dim = filterRow.dataset.mpDim;
+    const key = filterRow.dataset.mpKey;
+    const label = `${filterRow.closest(".z-summary-block")?.querySelector("h4")?.textContent || dim}: ${key === "__others__" ? "Others" : key}`;
+    applyManpowerFilter(dim, key, label);
+  }
+});
+$("#manpower")?.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const row = event.target.closest("[data-mp-person], [data-mp-dim]");
+  if (!row) return;
+  event.preventDefault();
+  row.click();
+});
 $("#clearCharacteristicsMaterial")?.addEventListener("click", async () => {
   if (typeof window.erp.clearCharacteristicsSession === "function") {
     const result = await window.erp.clearCharacteristicsSession();
@@ -9154,7 +9514,7 @@ $$(".export").forEach((button) => button.addEventListener("click", () => exportC
 initialize().catch((error) => showNotice(`Software could not start: ${error.message}`, "warning"));
 window.setInterval(async () => {
   const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
-  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
+  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
   window.erp.recordUsage({ module: currentLabel, seconds, count: false, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
   state.viewStartedAt = Date.now();
   const result = await window.erp.accountHeartbeat();

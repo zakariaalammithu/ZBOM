@@ -2165,6 +2165,429 @@ function sapAssistantSheetPage(data, id, query, page, pageSize) {
   return null;
 }
 // SAP-ASSISTANT-ENGINE-END
+// Manpower engine (1.0.29). SAME logic as manpower-engine-web.js
+// (ES5 source) and manpower-engine-proto.mjs — keep the three in sync.
+// Auto-inlined from manpower-engine-web.js; edit that file and re-inline.
+// MANPOWER-ENGINE-START
+// Manpower engine — WEB copy (ES5 style, like the rest of web-erp.js).
+// SAME logic as manpower-engine-proto.mjs and the block in
+// desktop-client/main.cjs — keep the three in sync. This file is the
+// editable source for the web copy: after editing, inline it into
+// web/web-erp.js between the MANPOWER-ENGINE markers (strip the
+// module.exports line at the bottom) and re-run
+// test-manpower-engine-web.mjs.
+// (Node test hook only; the browser never loads this file directly.)
+//
+// SALARY: the web NEVER carries salary — the seed is built salary-free
+// (build-manpower-seed.mjs) and uploads merge into an in-memory store
+// that strips salary on parse. The engine keeps salary fields only so
+// the desktop and web parsers stay identical; the web session never
+// stores them (see mpSeedToData / uploadManpowerFile in web-erp.js).
+
+var MP_HEADER_COLUMNS = [
+  "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
+  "Floor", "Supervisor", "Work Place", "shift", "JOINING DATE",
+  "Sellary", "Sellary years", "Phone number"
+];
+
+var MP_HEADER_ALIASES = {
+  "EMPLOYEE NAME": ["NAME"],
+  "WORK LOCATION": ["LOCATION"],
+  "JOINING DATE": ["JOINING", "DATE OF JOINING"],
+  Sellary: ["SALARY"],
+  "Phone number": ["PHONE", "MOBILE NUMBER"],
+  SOP: ["SOP"]
+};
+
+var MP_SHIFT_MAP = {
+  shift: "Shift",
+  "#n/a": "",
+  "n/a": "",
+  "b shift": "B Shift",
+  relaver: "Relaver",
+  general: "General"
+};
+
+function mpPad2(n) {
+  var s = String(n);
+  return s.length < 2 ? "0" + s : s;
+}
+
+function mpCellText(value) {
+  if (value === null || value === undefined) return "";
+  if (value instanceof Date) {
+    return mpPad2(value.getDate()) + "." + mpPad2(value.getMonth() + 1) + "." + value.getFullYear();
+  }
+  return String(value).replace(/[\u00A0\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ").trim();
+}
+
+function normMpText(value) {
+  return mpCellText(value).toUpperCase().replace(/\s+/g, " ");
+}
+
+function normMpHeader(value) {
+  return mpCellText(value).toUpperCase().replace(/[^A-Z0-9]+/g, "");
+}
+
+function normMpName(value) {
+  return mpCellText(value)
+    .toLowerCase()
+    .replace(/\b(md|mohammad|mohd|muhammad|mr|mrs|ms)\b\.?/g, "")
+    .replace(/[^a-z ]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function mpNameTokens(value) {
+  return normMpName(value).split(" ").filter(function (t) { return !!t; });
+}
+
+function mpNamesMatch(a, b) {
+  var ta = mpNameTokens(a);
+  var tb = mpNameTokens(b);
+  if (!ta.length || !tb.length) return false;
+  if (ta.join(" ") === tb.join(" ")) return true;
+  var shorter = ta.length <= tb.length ? ta : tb;
+  var longer = ta.length <= tb.length ? tb : ta;
+  if (shorter.length < 2) return false;
+  var head = longer.slice(0, shorter.length);
+  var tail = longer.slice(longer.length - shorter.length);
+  return head.join(" ") === shorter.join(" ") || tail.join(" ") === shorter.join(" ");
+}
+
+function cleanMpShift(value) {
+  var raw = mpCellText(value);
+  if (!raw) return "";
+  var mapped = MP_SHIFT_MAP[raw.toLowerCase()];
+  return mapped !== undefined ? mapped : raw;
+}
+
+function mpJoiningDate(value) {
+  if (value instanceof Date && !isNaN(value.getTime())) {
+    return value.getFullYear() + "-" + mpPad2(value.getMonth() + 1) + "-" + mpPad2(value.getDate());
+  }
+  var text = mpCellText(value);
+  if (!text) return "";
+  var iso = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return iso[1] + "-" + iso[2] + "-" + iso[3];
+  var dmy = text.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+  if (dmy) return dmy[3] + "-" + mpPad2(dmy[2]) + "-" + mpPad2(dmy[1]);
+  var mon = text.match(/^(\d{1,2})-([A-Za-z]{3,9})-(\d{2,4})$/);
+  if (mon) {
+    var months = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+    var m = months[mon[2].slice(0, 3).toLowerCase()];
+    if (m) {
+      var y = Number(mon[3]);
+      if (y < 100) y += y < 70 ? 2000 : 1900;
+      return y + "-" + mpPad2(m) + "-" + mpPad2(mon[1]);
+    }
+  }
+  return text;
+}
+
+function mpSalaryNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number" && isFinite(value)) return value;
+  var n = Number(String(value).replace(/[^0-9.]/g, ""));
+  return isFinite(n) && String(value).replace(/[^0-9]/g, "") !== "" ? n : null;
+}
+
+function findManpowerHeaderRow(matrix) {
+  var byNorm = new Map(MP_HEADER_COLUMNS.map(function (c) { return [normMpHeader(c), c]; }));
+  Object.keys(MP_HEADER_ALIASES).forEach(function (canon) {
+    MP_HEADER_ALIASES[canon].forEach(function (alias) { byNorm.set(normMpHeader(alias), canon); });
+  });
+  for (var i = 0; i < Math.min(matrix.length, 6); i += 1) {
+    var row = matrix[i] || [];
+    var map = new Map();
+    row.forEach(function (cell, idx) {
+      var canon = byNorm.get(normMpHeader(cell));
+      if (canon && !map.has(canon)) map.set(canon, idx);
+    });
+    if (map.has("EMPLOYEE NAME") && map.has("ID") && map.size >= 4) {
+      return { headerIndex: i, headerMap: map };
+    }
+  }
+  return null;
+}
+
+function mpRowFromCells(cells, headerMap) {
+  var at = function (canon) {
+    var idx = headerMap.get(canon);
+    return idx === undefined ? "" : mpCellText(cells[idx]);
+  };
+  var workLocationIdx = headerMap.get("WORK LOCATION");
+  var floorIdx = headerMap.get("Floor");
+  var section = workLocationIdx !== undefined && cells[workLocationIdx + 1] !== undefined
+    ? mpCellText(cells[workLocationIdx + 1]) : "";
+  var group = floorIdx !== undefined && cells[floorIdx + 1] !== undefined
+    ? mpCellText(cells[floorIdx + 1]) : "";
+  var supervisorRaw = at("Supervisor");
+  var supervisor = supervisorRaw === "0" || supervisorRaw.toUpperCase() === "#N/A" ? "" : supervisorRaw;
+  var salaryIdx = headerMap.get("Sellary");
+  var salary = mpSalaryNumber(salaryIdx === undefined ? undefined : cells[salaryIdx]);
+  var joiningIdx = headerMap.get("JOINING DATE");
+  return {
+    id: at("ID"),
+    name: at("EMPLOYEE NAME"),
+    designation: at("DESIGNATION"),
+    department: at("DEPARTMENT"),
+    workLocation: at("WORK LOCATION"),
+    section: section,
+    floor: at("Floor"),
+    group: group,
+    supervisor: supervisor,
+    workPlace: at("Work Place"),
+    shift: cleanMpShift(at("shift")),
+    joiningDate: mpJoiningDate(joiningIdx === undefined ? "" : cells[joiningIdx]),
+    salary: salary,
+    salaryYears: at("Sellary years"),
+    phone: at("Phone number"),
+    sop: at("SOP")
+  };
+}
+
+function parseManpowerGrids(grids) {
+  var list = Array.isArray(grids) ? grids : [];
+  var found = null;
+  for (var s = 0; s < list.length; s += 1) {
+    var sheet = list[s];
+    var matrix = sheet && Array.isArray(sheet.aoa) ? sheet.aoa : [];
+    var header = findManpowerHeaderRow(matrix);
+    if (header) { found = { name: sheet.name, matrix: matrix, header: header }; break; }
+  }
+  if (!found) {
+    return { ok: false, message: "No manpower table found. The file needs the columns ID, EMPLOYEE NAME, DESIGNATION, DEPARTMENT and WORK LOCATION.", rows: [], meta: {} };
+  }
+  var rows = [];
+  var skipped = 0;
+  for (var i = found.header.headerIndex + 1; i < found.matrix.length; i += 1) {
+    var cells = found.matrix[i] || [];
+    var anyText = cells.some(function (v) { return mpCellText(v) !== ""; });
+    if (!anyText) continue;
+    var person = mpRowFromCells(cells, found.header.headerMap);
+    if (!person.id || !person.name) { skipped += 1; continue; }
+    person.sl = rows.length + 1;
+    rows.push(person);
+  }
+  return {
+    ok: true,
+    rows: rows,
+    meta: { sheetName: found.name, rowCount: rows.length, skippedRows: skipped }
+  };
+}
+
+function emptyManpowerData() {
+  return { rows: [], meta: { sourceFile: null, updatedAt: null } };
+}
+
+function mpPersonKey(person) {
+  return normMpText(person ? person.id : "");
+}
+
+function mpFieldChanged(oldValue, newValue) {
+  return normMpText(oldValue) !== normMpText(newValue);
+}
+
+function mergeManpowerData(existing, uploaded) {
+  var base = existing && Array.isArray(existing.rows) ? existing.rows : [];
+  var rows = base.map(function (r) {
+    var copy = {};
+    Object.keys(r).forEach(function (k) { copy[k] = r[k]; });
+    return copy;
+  });
+  var byKey = new Map(rows.map(function (r) { return [mpPersonKey(r), r]; }));
+  var totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
+  var fields = ["name", "designation", "department", "workLocation", "section", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "phone", "salaryYears", "sop"];
+  (uploaded && uploaded.rows || []).forEach(function (incoming) {
+    var key = mpPersonKey(incoming);
+    if (!key) { totals.skipped += 1; return; }
+    var current = byKey.get(key);
+    if (!current) {
+      var person = {};
+      Object.keys(incoming).forEach(function (k) { person[k] = incoming[k]; });
+      person.sl = rows.length + 1;
+      rows.push(person);
+      byKey.set(key, person);
+      totals.added += 1;
+      return;
+    }
+    var changed = false;
+    fields.forEach(function (field) {
+      var next = incoming[field];
+      if (next === "" || next === null || next === undefined) return;
+      if (mpFieldChanged(current[field], next)) { current[field] = next; changed = true; }
+    });
+    if (incoming.salary !== null && incoming.salary !== undefined && incoming.salary !== "" && current.salary !== incoming.salary) {
+      current.salary = incoming.salary;
+      changed = true;
+    }
+    totals[changed ? "updated" : "unchanged"] += 1;
+  });
+  return { data: { rows: rows, meta: (existing && existing.meta) || emptyManpowerData().meta }, result: { totals: totals } };
+}
+
+function aggregateManpower(rows) {
+  var list = Array.isArray(rows) ? rows : [];
+  var group = function (keyOf) {
+    var map = new Map();
+    list.forEach(function (row) {
+      var key = String(keyOf(row) == null ? "" : keyOf(row)).trim() || "Unclassified";
+      var entry = map.get(key) || { key: key, rows: 0 };
+      entry.rows += 1;
+      map.set(key, entry);
+    });
+    return Array.from(map.values()).sort(function (a, b) { return b.rows - a.rows || (a.key < b.key ? -1 : 1); });
+  };
+  return {
+    total: list.length,
+    byFloor: group(function (r) { return r.floor; }),
+    byShift: group(function (r) { return r.shift; }),
+    byDesignation: group(function (r) { return r.designation; }),
+    byGroup: group(function (r) { return r.group; }),
+    bySupervisor: group(function (r) { return r.supervisor || "No supervisor"; }),
+    byJoiningYear: group(function (r) { return (r.joiningDate || "").slice(0, 4) || "Unknown"; }),
+    bySection: group(function (r) { return r.section; })
+  };
+}
+
+function resolveManpowerSupervisors(rows) {
+  var list = Array.isArray(rows) ? rows : [];
+  var byName = new Map();
+  list.forEach(function (person) {
+    var key = normMpName(person.name);
+    if (key && !byName.has(key)) byName.set(key, person.id);
+  });
+  var resolved = {};
+  list.forEach(function (person) {
+    var sup = (person.supervisor || "").trim();
+    if (!sup) { resolved[person.id] = null; return; }
+    if (mpNamesMatch(sup, person.name)) { resolved[person.id] = null; return; }
+    var found = null;
+    byName.forEach(function (id, nameKey) {
+      if (!found && id !== person.id && mpNamesMatch(sup, nameKey)) found = id;
+    });
+    resolved[person.id] = found;
+  });
+  return resolved;
+}
+
+function buildManpowerTree(rows) {
+  var list = Array.isArray(rows) ? rows : [];
+  var byId = new Map(list.map(function (r) { return [String(r.id), r]; }));
+  var bySl = list.slice().sort(function (a, b) { return (a.sl || 0) - (b.sl || 0); });
+  var agm = null;
+  for (var i = 0; i < bySl.length; i += 1) {
+    if (normMpText(bySl[i].group) === "HEAD OF DEPARTMENT") { agm = bySl[i]; break; }
+  }
+  if (!agm) agm = bySl[0] || null;
+  var rootId = agm ? String(agm.id) : null;
+  var floorIncharge = new Map();
+  bySl.forEach(function (person) {
+    if (normMpText(person.group) !== "FLOOR INCHANGE") return;
+    var floor = (person.floor || "").trim();
+    if (floor && !floorIncharge.has(floor)) floorIncharge.set(floor, String(person.id));
+  });
+  var resolved = resolveManpowerSupervisors(list);
+  var parent = {};
+  var unresolved = {};
+  list.forEach(function (person) {
+    var id = String(person.id);
+    var sup = (person.supervisor || "").trim();
+    if (sup && !resolved[id] && !mpNamesMatch(sup, person.name)) unresolved[sup] = true;
+    if (id === rootId) { parent[id] = null; return; }
+    if (resolved[id] && resolved[id] !== id) { parent[id] = resolved[id]; return; }
+    var group = normMpText(person.group);
+    if (group === "HEAD OF EAST JAMIRDIA" || group === "KNITTING PRODUCTION PLANNING" || group === "FLOOR INCHANGE") {
+      parent[id] = rootId;
+      return;
+    }
+    parent[id] = floorIncharge.get((person.floor || "").trim()) || rootId;
+  });
+  list.forEach(function (person) {
+    var id = String(person.id);
+    var seen = {};
+    seen[id] = true;
+    var cur = parent[id];
+    while (cur && !seen[cur]) { seen[cur] = true; cur = parent[cur]; }
+    if (cur) parent[id] = floorIncharge.get((person.floor || "").trim()) || rootId;
+  });
+  var children = {};
+  var depth = {};
+  list.forEach(function (person) { children[String(person.id)] = []; });
+  list.forEach(function (person) {
+    var id = String(person.id);
+    if (parent[id] && byId.has(parent[id])) children[parent[id]].push(id);
+  });
+  var walk = function (id, d) {
+    depth[id] = d;
+    (children[id] || []).forEach(function (child) { walk(child, d + 1); });
+  };
+  if (rootId) walk(rootId, 0);
+  list.forEach(function (person) {
+    var id = String(person.id);
+    if (depth[id] === undefined) { depth[id] = 1; if (rootId && id !== rootId) children[rootId].push(id); }
+  });
+  return {
+    rootId: rootId,
+    children: children,
+    depth: depth,
+    unresolvedSupervisors: Object.keys(unresolved).sort()
+  };
+}
+
+function manpowerRowMatches(row, query) {
+  var q = normMpText(query);
+  if (!q) return true;
+  var hay = [row.name, row.id, row.designation, row.department, row.workLocation, row.floor, row.group, row.supervisor, row.workPlace, row.section, row.shift, row.phone]
+    .map(function (v) { return normMpText(v); }).join(" ");
+  return hay.indexOf(q) >= 0;
+}
+
+function stripManpowerSalary(rows) {
+  return (Array.isArray(rows) ? rows : []).map(function (r) {
+    var copy = {};
+    Object.keys(r).forEach(function (k) { copy[k] = r[k]; });
+    delete copy.salary;
+    delete copy.salaryYears;
+    return copy;
+  });
+}
+
+var MP_MASTER_HEADER = [
+  "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
+  "Section", "Floor", "Group", "Supervisor", "Work Place", "shift",
+  "JOINING DATE", "Sellary", "Sellary years", "Phone number", "SOP"
+];
+
+function manpowerToAoA(rows) {
+  var list = (Array.isArray(rows) ? rows : []).slice().sort(function (a, b) { return (a.sl || 0) - (b.sl || 0); });
+  var aoa = [MP_MASTER_HEADER];
+  list.forEach(function (r, i) {
+    aoa.push([
+      i + 1,
+      r.id == null ? "" : r.id,
+      r.name == null ? "" : r.name,
+      r.designation == null ? "" : r.designation,
+      r.department == null ? "" : r.department,
+      r.workLocation == null ? "" : r.workLocation,
+      r.section == null ? "" : r.section,
+      r.floor == null ? "" : r.floor,
+      r.group == null ? "" : r.group,
+      r.supervisor == null ? "" : r.supervisor,
+      r.workPlace == null ? "" : r.workPlace,
+      r.shift == null ? "" : r.shift,
+      r.joiningDate == null ? "" : r.joiningDate,
+      r.salary == null ? "" : r.salary,
+      r.salaryYears == null ? "" : r.salaryYears,
+      r.phone == null ? "" : r.phone,
+      r.sop == null ? "" : r.sop
+    ]);
+  });
+  return aoa;
+}
+// MANPOWER-ENGINE-END
+
 
 // SAP Assistant seed (1.0.27): the live site shows the data for everyone
 // (guests included) without any upload. The seed is the merged/deduped
@@ -2356,6 +2779,207 @@ async function ensureSapAssistantSeed() {
     } catch (error) {
       return { ok: false, message: error && error.message ? error.message : String(error) };
     }
+  }
+
+
+  // Manpower session (1.0.29): bundled seed + in-memory admin merge, like
+  // SAP Assistant. VIEW is open to everyone (guests included). UPLOAD and
+  // SOP edit are admin-only (Phase 2-lite single-admin login). SALARY IS
+  // NEVER HERE: the seed has no salary column (refused at load if one
+  // appears), uploads are stripped of salary right after parsing, and
+  // every response carries salaryAllowed: false. A reload drops uploads
+  // and SOP edits (documented web limit, same as SAP Assistant).
+  var manpowerSeedState = { tried: false, loading: null };
+  var manpowerSession = { data: emptyManpowerData(), meta: null, lastUpload: null };
+
+  function mpSeedToData(seed) {
+    var columns = seed.columns || [];
+    var hasSalary = columns.some(function (c) { return String(c).toLowerCase().indexOf("salar") >= 0; });
+    if (hasSalary) throw new Error("Manpower seed contains a salary column — refusing to load.");
+    var rows = (seed.rows || []).map(function (arr, i) {
+      // No salary keys at all on web — not even null (a key named
+      // "salary" must never appear in a web row object).
+      var r = { sl: i + 1 };
+      columns.forEach(function (c, j) { r[c] = arr[j] == null ? "" : arr[j]; });
+      return r;
+    });
+    return { rows: rows, meta: { sourceFile: seed.file || null, updatedAt: seed.generatedAt || null } };
+  }
+
+  async function ensureManpowerSeed() {
+    if ((manpowerSession.data.rows || []).length) return;
+    if (manpowerSeedState.tried) return;
+    if (manpowerSeedState.loading) return manpowerSeedState.loading;
+    manpowerSeedState.loading = (async function () {
+      try {
+        var seed = await fetchMasterJson("/web/masters-data/manpower.json");
+        var data = mpSeedToData(seed);
+        if (!data.rows.length) throw new Error("Manpower seed is empty.");
+        manpowerSession.data = data;
+        manpowerSession.meta = { filename: seed.file || "Manpawer.xlsx", uploadedAt: seed.generatedAt || null, size: 0 };
+      } catch (error) {
+        // Graceful: leave the view empty instead of breaking the page.
+        manpowerSeedState.tried = true;
+      }
+    })();
+    await manpowerSeedState.loading;
+    manpowerSeedState.tried = true;
+  }
+
+  async function getManpowerState() {
+    await ensureManpowerSeed();
+    var data = manpowerSession.data;
+    var tree = buildManpowerTree(data.rows);
+    var isAdmin = await bomCheckV2IsAdmin();
+    var treePeople = {};
+    data.rows.forEach(function (r) { treePeople[String(r.id)] = [r.name, r.designation, r.floor, r.group]; });
+    return {
+      ok: true,
+      masterReady: data.rows.length > 0,
+      canUpload: isAdmin,
+      canEditSop: isAdmin,
+      salaryAllowed: false,
+      masterFile: manpowerSession.meta ? manpowerSession.meta.filename : null,
+      masterUpdatedAt: manpowerSession.meta ? manpowerSession.meta.uploadedAt : null,
+      sourceFile: manpowerSession.meta ? manpowerSession.meta.filename : null,
+      lastUpload: manpowerSession.lastUpload,
+      total: data.rows.length,
+      agg: aggregateManpower(data.rows),
+      tree: { rootId: tree.rootId, children: tree.children, depth: tree.depth },
+      treePeople: treePeople,
+      unresolvedSupervisors: tree.unresolvedSupervisors
+    };
+  }
+
+  function mpFilterRows(rows, filter) {
+    if (!filter || !filter.dim || filter.key === undefined || filter.key === null || filter.key === "") return rows;
+    var dim = String(filter.dim);
+    var key = String(filter.key);
+    return rows.filter(function (r) {
+      if (dim === "floor") return (r.floor || "") === key;
+      if (dim === "shift") return (r.shift || "") === key;
+      if (dim === "designation") return (r.designation || "") === key;
+      if (dim === "group") return (r.group || "") === key;
+      if (dim === "supervisor") return key === "No supervisor" ? !(r.supervisor || "").trim() : (r.supervisor || "") === key;
+      if (dim === "section") return (r.section || "") === key;
+      if (dim === "joiningYear") return (r.joiningDate || "").slice(0, 4) === key;
+      return true;
+    });
+  }
+
+  async function getManpowerPeople(payload) {
+    await ensureManpowerSeed();
+    var rows = mpFilterRows(manpowerSession.data.rows, payload && payload.filter);
+    if (payload && payload.query) rows = rows.filter(function (r) { return manpowerRowMatches(r, payload.query); });
+    var total = rows.length;
+    var pageSize = Math.min(200, Math.max(1, Number(payload && payload.pageSize) || 100));
+    var pages = Math.max(1, Math.ceil(total / pageSize));
+    var page = Math.min(pages, Math.max(1, Number(payload && payload.page) || 1));
+    return {
+      ok: true,
+      total: total,
+      page: page,
+      pageSize: pageSize,
+      pages: pages,
+      salaryAllowed: false,
+      rows: rows.slice((page - 1) * pageSize, page * pageSize)
+    };
+  }
+
+  async function getManpowerPerson(payload) {
+    await ensureManpowerSeed();
+    var data = manpowerSession.data;
+    var person = null;
+    data.rows.forEach(function (r) { if (String(r.id) === String(payload && payload.id)) person = r; });
+    if (!person) return { ok: false, message: "Person not found." };
+    var tree = buildManpowerTree(data.rows);
+    var teamIds = tree.children[String(person.id)] || [];
+    var byId = {};
+    data.rows.forEach(function (r) { byId[String(r.id)] = r; });
+    var team = teamIds.map(function (id) { return byId[id]; }).filter(function (r) { return !!r; });
+    var supervisorId = null;
+    Object.keys(tree.children).forEach(function (id) {
+      if (tree.children[id].indexOf(String(person.id)) >= 0) supervisorId = id;
+    });
+    var supervisor = supervisorId ? byId[supervisorId] : null;
+    return {
+      ok: true,
+      salaryAllowed: false,
+      person: person,
+      team: team,
+      supervisor: supervisor,
+      teamCount: team.length
+    };
+  }
+
+  async function uploadManpowerFile() {
+    try {
+      requireSheetJS();
+      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload a Manpower file." };
+      var file = await pickFile(".xlsx,.xls");
+      if (!file) return { ok: false, canceled: true };
+      var grids = await readManpowerWorkbookGrid(file);
+      var parsed = parseManpowerGrids(grids);
+      if (!parsed.ok) return { ok: false, message: parsed.message };
+      // SALARY NEVER REACHES THE WEB STORE: strip it right after parsing.
+      parsed.rows = stripManpowerSalary(parsed.rows);
+      await ensureManpowerSeed();
+      var merged = mergeManpowerData(manpowerSession.data, parsed);
+      manpowerSession.data = merged.data;
+      manpowerSession.meta = { filename: file.name, uploadedAt: new Date().toISOString(), size: file.size || 0 };
+      manpowerSession.lastUpload = {
+        filename: file.name,
+        at: new Date().toISOString(),
+        added: merged.result.totals.added,
+        updated: merged.result.totals.updated,
+        unchanged: merged.result.totals.unchanged,
+        skipped: merged.result.totals.skipped
+      };
+      var t = merged.result.totals;
+      return {
+        ok: true,
+        message: "Manpower merged: " + t.added + " new, " + t.updated + " updated, " + t.unchanged + " unchanged, " + t.skipped + " skipped. The data is kept in this browser session only.",
+        result: merged.result,
+        state: await getManpowerState()
+      };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+
+  function readManpowerWorkbookGrid(file) {
+    var XLSXLib = requireSheetJS();
+    return file.arrayBuffer().then(function (buf) {
+      var wb = XLSXLib.read(buf, { type: "array", cellDates: true });
+      return wb.SheetNames.map(function (name) {
+        return { name: name, aoa: XLSXLib.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: "", raw: true }) };
+      });
+    });
+  }
+
+  async function downloadManpowerMaster() {
+    try {
+      await ensureManpowerSeed();
+      var rows = manpowerSession.data.rows;
+      if (!rows.length) return { ok: false, message: "No Manpower data is available yet." };
+      var XLSXLib = requireSheetJS();
+      var wb = XLSXLib.utils.book_new();
+      XLSXLib.utils.book_append_sheet(wb, XLSXLib.utils.aoa_to_sheet(manpowerToAoA(stripManpowerSalary(rows))), "2027");
+      await downloadXlsxWorkbook(wb, "Manpower.xlsx");
+      return { ok: true, message: "Manpower master downloaded: Manpower.xlsx", path: "Manpower.xlsx" };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+
+  async function saveManpowerSop(payload) {
+    if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to edit an SOP." };
+    await ensureManpowerSeed();
+    var person = null;
+    manpowerSession.data.rows.forEach(function (r) { if (String(r.id) === String(payload && payload.id)) person = r; });
+    if (!person) return { ok: false, message: "Person not found." };
+    person.sop = String(payload && payload.sop || "").trim();
+    return { ok: true, message: "SOP saved (this browser session only — a reload returns to the seed)." };
   }
 
   async function getYarnMasterHistory() {
@@ -2606,6 +3230,12 @@ async function ensureSapAssistantSeed() {
     getSapAssistantSheet,
     uploadSapAssistantFile,
     downloadSapAssistantMaster,
+    getManpowerState,
+    getManpowerPeople,
+    getManpowerPerson,
+    uploadManpowerFile,
+    downloadManpowerMaster,
+    saveManpowerSop,
 
     // ---- harmless counters (desktop handlers are stubs too) ----
     recordUsage: async function () { return { ok: true }; },
