@@ -7315,6 +7315,7 @@ function summarizeUserActivity(events) {
       masterReady: fs.existsSync(path.join(targetDir, MACHINE_PROFILE_MASTER_FILE)) || fs.existsSync(path.join(__dirname, "seed-data", MACHINE_PROFILE_MASTER_FILE)),
       canUpload: ["master_user", "admin", "main_admin"].includes(access.role),
       canEdit: ["master_user", "admin", "main_admin"].includes(access.role),
+      canDownload: ["master_user", "admin", "main_admin"].includes(access.role),
       masterFile: session.masterFile || (data.rows.length ? MACHINE_PROFILE_MASTER_FILE : null),
       masterUpdatedAt: session.masterUpdatedAt || null,
       sourceFile: session.sourceFile || null,
@@ -7483,6 +7484,8 @@ function summarizeUserActivity(events) {
     if (validityBlocked) return validityBlocked;
     const moduleDenied = await moduleAccessDenied(event, "machineProfile");
     if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
     const data = await loadMachineProfileData();
     if (!data.rows.length) return { ok: false, message: "No Machine Profile data is available yet." };
     const downloadsFolder = app.getPath("downloads");
@@ -7528,6 +7531,8 @@ function summarizeUserActivity(events) {
   ipcMain.handle("erp:download-machine-profile-requirement", async (event, payload) => {
     const moduleDenied = await moduleAccessDenied(event, "machineProfile");
     if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
     const data = await loadMachineProfileData();
     const machines = filterMachines(data.rows, {
       department: payload?.department || "Knitting",

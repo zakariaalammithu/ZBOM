@@ -3348,7 +3348,7 @@ async function refreshMachineProfileState() {
     if (typeof window.erp.getMachineProfileState === "function") {
       state.machineProfile = await window.erp.getMachineProfileState();
     } else {
-      state.machineProfile = { ok: false, masterReady: false, canUpload: false, canEdit: false, total: 0 };
+      state.machineProfile = { ok: false, masterReady: false, canUpload: false, canEdit: false, canDownload: false, total: 0 };
     }
     renderMachineProfileState();
     if (state.machineProfile?.ok !== false) {
@@ -3374,7 +3374,10 @@ function renderMachineProfileState() {
   const addBtn = $("#addMachineProfileMachine");
   if (addBtn) addBtn.classList.toggle("hidden", !mp.canEdit);
   const downloadBtn = $("#downloadMachineProfileMaster");
-  if (downloadBtn) downloadBtn.disabled = !mp.masterReady;
+  if (downloadBtn) {
+    downloadBtn.classList.toggle("hidden", !mp.canDownload);
+    downloadBtn.disabled = !mp.masterReady || !mp.canDownload;
+  }
   const last = mp.lastUpload;
   const resultEl = $("#machineProfileUploadResult");
   if (resultEl) {
@@ -3779,7 +3782,7 @@ function renderMachineProfileCalculation() {
     ${missingFabric}
     ${selectedRows ? `<h4>Minimal set — ${(r.selectedWorkCenters || []).length} machine${(r.selectedWorkCenters || []).length === 1 ? "" : "s"} to cover ${Number(state.machineProfileCalc.inputs?.requiredKg || 0).toLocaleString()} kg</h4><div class="table-scroll sap-table-scroll"><table><thead><tr><th>Work Center</th><th>Type</th><th>Formula kg/day</th><th>Listed Kg</th></tr></thead><tbody>${selectedRows}</tbody></table></div>` : ""}
     ${machineRows ? `<h4>Matching machines — uncheck to exclude a machine, then Calculate again</h4><div class="table-scroll sap-table-scroll"><table><thead><tr><th>Use</th><th>Work Center</th><th>Type</th><th>Brand</th><th>Listed Kg</th><th>Formula kg/day</th><th>RPM</th></tr></thead><tbody>${machineRows}</tbody></table></div>` : ""}
-    <div class="mcp-detail-actions"><button type="button" class="btn" id="mcpCalcExport">Export result to Excel</button><span class="z-summary-note" id="mcpCalcExportNote"></span></div>`;
+    ${state.machineProfile?.canDownload ? `<div class="mcp-detail-actions"><button type="button" class="btn" id="mcpCalcExport">Export result to Excel</button><span class="z-summary-note" id="mcpCalcExportNote"></span></div>` : `<p class="z-summary-note">Export result to Excel is for Master User / Admin only.</p>`}`;
   el.querySelectorAll("[data-mcp-exclude]").forEach((box) => {
     box.addEventListener("change", () => {
       state.machineProfileCalc.excluded[box.dataset.mcpExclude] = !box.checked;

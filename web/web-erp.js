@@ -3696,6 +3696,7 @@ async function ensureSapAssistantSeed() {
       masterReady: data.rows.length > 0,
       canUpload: isAdmin,
       canEdit: isAdmin,
+      canDownload: isAdmin,
       masterFile: machineProfileSession.meta ? machineProfileSession.meta.filename : null,
       masterUpdatedAt: machineProfileSession.meta ? machineProfileSession.meta.uploadedAt : null,
       sourceFile: machineProfileSession.meta ? machineProfileSession.meta.filename : null,
@@ -3824,6 +3825,7 @@ async function ensureSapAssistantSeed() {
 
   async function downloadMachineProfileMaster() {
     try {
+      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to download a Machine Profile." };
       await ensureMachineProfileSeed();
       var rows = machineProfileSession.data.rows;
       if (!rows.length) return { ok: false, message: "No Machine Profile data is available yet." };
@@ -3867,6 +3869,7 @@ async function ensureSapAssistantSeed() {
 
   async function downloadMachineProfileRequirement(payload) {
     try {
+      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to download a Machine Profile." };
       await ensureMachineProfileSeed();
       var result = mcpCalcMachines(payload);
       var XLSXLib = requireSheetJS();
