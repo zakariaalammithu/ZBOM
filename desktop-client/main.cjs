@@ -64,6 +64,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "diaWiseSummary", label: "Dia Wise Summary", section: "Circular Knitting" },
   { id: "manpower", label: "Manpower", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
+  { id: "ydStripeCalculator", label: "YD Stripe Calculator", section: "Circular Knitting" },
   { id: "fleeceCalculation", label: "Yarn Calculation", section: "Circular Knitting" },
 ];
 

@@ -2770,6 +2770,335 @@ async function prodHandleUpload(file) {
 // sums those per fibre; Yarn Qty = Fabric Qty x Consuming %.
 // Other circular knitting fabrics can be added below (same formula, own yarn
 // rows, up to 8 yarns); everything persists in localStorage.
+// <YD-STRIPE-ENGINE>
+// YD Stripe Calculator engine (ZBOM 1.0.32) — pure functions, no DOM.
+// Canonical source. Inlined verbatim into desktop-client/renderer/renderer.js
+// and web/renderer.js between // <YD-STRIPE-ENGINE> markers (see
+// extract-yd-stripe-engine.mjs). Written ES5 on purpose so the same text
+// works in both renderers; the two inlined copies are verified byte-identical.
+//
+// FORMULA (derived from first principles + the existing Production/Yarn
+// Calculation code — full derivation in ~/workspace/zbom/yd-stripe-notes.md):
+//   One yarn's weight share is proportional to (courses it knits) x (yarn
+//   length per course) x (linear density). Yarn length per course is
+//   proportional to stitch length; linear density tex = 590.5 x ply / Ne
+//   for a count written "Ne/ply" (denier yarns: tex = denier / 9).
+//   So weight factor w_i = Course_i x tex_i x SL_i, and:
+//     Yarn %_i = w_i / sum(w) x 100
+//     Kgs_i    = Yarn %_i x Total Kgs / 100
+//   This is the SAME physics the Yarn Calculation already uses:
+//   fleeceYarnRatio = SL x Feeder / Count for Ne yarns (ratio ~ SL x Feeder
+//   x tex / 590.5) and Denier x Feeder x SL / 5315 for denier yarns
+//   (5315 / 9 = 590.56 ~ 590.5). Here "Course / MM" plays the role of
+//   Feeder: the number of courses knitted with that yarn.
+//   When stitch length is the same for every yarn (the normal YD stripe
+//   case — one fabric, one machine), SL cancels out of the ratio, so
+//   Course + Count alone determine the percentage. No stitch-length value
+//   is ever invented: with no SL given anywhere, SL = 1 for every yarn,
+//   which is exactly the Course x tex case.
+//   Displayed % and Kgs are largest-remainder rounded (the same method as
+//   fleeceRoundToSum) so the shown % adds to exactly 100.00 and the shown
+//   Kgs add to exactly Total Kgs.
+const YD_TEX_PER_NE = 590.5;
+const YD_ROWS_INITIAL = 15;
+const YD_ROWS_MAX = 50;
+
+function ydNum(value) {
+  if (value === null || value === undefined || value === "") return NaN;
+  var n = Number(value);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function ydTrim(value) {
+  return String(value === null || value === undefined ? "" : value).trim();
+}
+
+// Parse a yarn count. Accepted: "30/1" or "30 / 1" (Ne/ply), "30" (Ne,
+// ply 1), "40D" / "40 D" (denier). Returns { ok, kind, ne, ply, denier,
+// tex, error }.
+function ydParseCount(text) {
+  var raw = ydTrim(text);
+  if (!raw) return { ok: false, error: "Yarn Count is missing." };
+  var denier = raw.match(/^(\d+(?:\.\d+)?)\s*d$/i);
+  if (denier) {
+    var d = Number(denier[1]);
+    if (!(d > 0)) return { ok: false, error: "Denier must be greater than 0." };
+    return { ok: true, kind: "Denier", ne: 5315 / d, ply: 1, denier: d, tex: d / 9, error: "" };
+  }
+  var nePly = raw.match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+)$/);
+  if (nePly) {
+    var ne = Number(nePly[1]);
+    var ply = Number(nePly[2]);
+    if (!(ne > 0)) return { ok: false, error: "Yarn Count must be greater than 0." };
+    if (!(ply >= 1) || Math.floor(ply) !== ply) return { ok: false, error: "Ply must be a whole number of 1 or more." };
+    return { ok: true, kind: "Ne", ne: ne, ply: ply, denier: null, tex: (YD_TEX_PER_NE * ply) / ne, error: "" };
+  }
+  var plain = raw.match(/^(\d+(?:\.\d+)?)$/);
+  if (plain) {
+    var ne2 = Number(plain[1]);
+    if (!(ne2 > 0)) return { ok: false, error: "Yarn Count must be greater than 0." };
+    return { ok: true, kind: "Ne", ne: ne2, ply: 1, denier: null, tex: YD_TEX_PER_NE / ne2, error: "" };
+  }
+  return { ok: false, error: "Invalid Yarn Count — use Ne/ply (e.g. 30/1), Ne (e.g. 30) or denier (e.g. 40D)." };
+}
+
+// Largest-remainder rounding to 2 decimals: the returned values add up to
+// exactly `target` (same method as fleeceRoundToSum in the renderers).
+function ydRoundToSum(values, target) {
+  var cents = values.map(function (v) { return Math.floor(v * 100 + 1e-9); });
+  var left = Math.round(target * 100) - cents.reduce(function (s, c) { return s + c; }, 0);
+  var order = values.map(function (v, i) { return { i: i, rem: v * 100 - cents[i] }; })
+    .sort(function (a, b) { return b.rem - a.rem || a.i - b.i; });
+  for (var k = 0; k < order.length && left > 0; k += 1) { cents[order[k].i] += 1; left -= 1; }
+  for (var k2 = order.length - 1; k2 >= 0 && left < 0; k2 -= 1) { cents[order[k2].i] -= 1; left += 1; }
+  return cents.map(function (c) { return c / 100; });
+}
+
+function ydEmptyState() {
+  var rows = [];
+  for (var i = 0; i < YD_ROWS_INITIAL; i += 1) {
+    rows.push({ count: "", color: "", course: "", sl: "" });
+  }
+  return { totalKgs: "", commonSl: "", rows: rows };
+}
+
+// Compute the whole table. `state` = { totalKgs, commonSl, rows } where a
+// row is { count, color, course, sl } (all raw user strings).
+// Returns { rows, totalPct, totalKgs, errors, valid, canExport }.
+function ydCompute(state) {
+  var totalKgs = ydNum(state && state.totalKgs);
+  var commonSl = ydNum(state && state.commonSl);
+  var inputRows = (state && Array.isArray(state.rows)) ? state.rows : [];
+  var errors = [];
+  if (!Number.isFinite(totalKgs) || totalKgs <= 0) {
+    errors.push("Enter Total Kgs (must be greater than 0).");
+  }
+  var commonSlText = ydTrim(state && state.commonSl);
+  if (commonSlText !== "" && (!Number.isFinite(commonSl) || commonSl <= 0)) {
+    errors.push("Common Stitch Length must be greater than 0, or left blank.");
+  }
+  var rows = inputRows.map(function (r, i) {
+    var label = "Yarn " + (i + 1);
+    var countText = ydTrim(r && r.count);
+    var color = ydTrim(r && r.color);
+    var courseText = ydTrim(r && r.course);
+    var slText = ydTrim(r && r.sl);
+    var used = countText !== "" || color !== "" || courseText !== "" || slText !== "";
+    var parsed = countText ? ydParseCount(countText) : null;
+    var course = courseText ? ydNum(courseText) : NaN;
+    var sl = slText ? ydNum(slText) : NaN;
+    var rowErrors = [];
+    if (used) {
+      if (!countText) rowErrors.push(label + ": Yarn Count is missing.");
+      else if (!parsed.ok) rowErrors.push(label + ": " + parsed.error);
+      if (!color) rowErrors.push(label + ": Color Name is missing.");
+      if (!courseText) rowErrors.push(label + ": Course / MM is missing.");
+      else if (!Number.isFinite(course) || course <= 0) rowErrors.push(label + ": Course / MM must be greater than 0.");
+      if (slText !== "" && (!Number.isFinite(sl) || sl <= 0)) rowErrors.push(label + ": Stitch Length must be greater than 0, or left blank.");
+    }
+    var tex = parsed && parsed.ok ? parsed.tex : NaN;
+    var effSl = Number.isFinite(sl) && sl > 0 ? sl : (Number.isFinite(commonSl) && commonSl > 0 ? commonSl : 1);
+    var weight = (parsed && parsed.ok && Number.isFinite(course) && course > 0)
+      ? course * tex * effSl : NaN;
+    return {
+      index: i, label: label, count: countText, color: color,
+      course: courseText, sl: slText, used: used, tex: tex,
+      weight: weight, pctExact: NaN, pct: NaN, kgsExact: NaN, kgs: NaN,
+      errors: rowErrors
+    };
+  });
+  // Duplicate = identical (tex + color) on two used rows. The file itself
+  // has 30/1 Blue and 40/1 Blue — different tex, so NOT a duplicate.
+  var seen = {};
+  rows.forEach(function (r) {
+    if (!r.used || !Number.isFinite(r.tex) || !r.color) return;
+    var key = r.tex.toFixed(4) + "|" + r.color.toLowerCase();
+    if (seen[key] !== undefined) {
+      var msg = r.label + ": duplicate yarn — same Yarn Count and Color as " + rows[seen[key]].label + ".";
+      r.errors.push(msg);
+      rows[seen[key]].errors.push(rows[seen[key]].label + ": duplicate yarn — same Yarn Count and Color as " + r.label + ".");
+    } else {
+      seen[key] = r.index;
+    }
+  });
+  var usedCount = rows.filter(function (r) { return r.used; }).length;
+  if (usedCount === 0) errors.push("Add at least one yarn (Yarn Count, Color Name and Course / MM).");
+  rows.forEach(function (r) { errors.push.apply(errors, r.errors); });
+  var computable = rows.filter(function (r) { return Number.isFinite(r.weight) && r.weight > 0; });
+  var totalWeight = computable.reduce(function (s, r) { return s + r.weight; }, 0);
+  if (usedCount > 0 && computable.length === 0) {
+    errors.push("Enter a valid Yarn Count and Course / MM for at least one yarn.");
+  }
+  var totalPct = NaN;
+  var totalKgsShown = NaN;
+  if (totalWeight > 0) {
+    computable.forEach(function (r) { r.pctExact = (r.weight / totalWeight) * 100; });
+    var pcts = ydRoundToSum(computable.map(function (r) { return r.pctExact; }), 100);
+    computable.forEach(function (r, k) { r.pct = pcts[k]; });
+    // The displayed values are 2dp; round the total the same way so a
+    // floating-point sum (99.99999999999999) never leaks into the UI.
+    totalPct = Math.round(computable.reduce(function (s, r) { return s + r.pct; }, 0) * 100) / 100;
+    if (Number.isFinite(totalKgs) && totalKgs > 0) {
+      computable.forEach(function (r) { r.kgsExact = (r.pctExact / 100) * totalKgs; });
+      var targetKgs = Math.round(totalKgs * 100) / 100;
+      var kgss = ydRoundToSum(computable.map(function (r) { return r.kgsExact; }), targetKgs);
+      computable.forEach(function (r, k) { r.kgs = kgss[k]; });
+      totalKgsShown = Math.round(computable.reduce(function (s, r) { return s + r.kgs; }, 0) * 100) / 100;
+    }
+  }
+  return {
+    rows: rows, totalPct: totalPct, totalKgs: totalKgsShown,
+    errors: errors, valid: errors.length === 0, canExport: errors.length === 0 && computable.length > 0
+  };
+}
+
+// Rows for the Excel export (values only, no formulas).
+function ydExportRows(result, totalKgs) {
+  var header = ["Material", "Yarn Count", "Color Name", "Course / MM", "Stitch Length (mm)", "Yarn %", "Kgs"];
+  var body = result.rows.filter(function (r) { return r.used; }).map(function (r) {
+    return [
+      r.label, r.count, r.color,
+      r.course === "" ? "" : ydNum(r.course),
+      r.sl === "" ? "" : ydNum(r.sl),
+      Number.isFinite(r.pct) ? r.pct : "",
+      Number.isFinite(r.kgs) ? r.kgs : ""
+    ];
+  });
+  var totalRow = ["Total", "", "", "", "",
+    Number.isFinite(result.totalPct) ? Math.round(result.totalPct * 100) / 100 : "",
+    Number.isFinite(result.totalKgs) ? Math.round(result.totalKgs * 100) / 100 : ""];
+  return { header: header, rows: body, totalRow: totalRow, totalKgs: totalKgs };
+}
+// </YD-STRIPE-ENGINE>
+
+// ---- YD Stripe Calculator (1.0.32) ----
+// Web is session-only: nothing is persisted (desktop keeps the entries in
+// localStorage like the Yarn Calculation).
+let ydStripeState = null;
+function ydLoadState() {
+  if (!ydStripeState) ydStripeState = ydEmptyState();
+  return ydStripeState;
+}
+function ydSaveState() {}
+function ydEsc(value) {
+  return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function renderYdStripeCalculator() {
+  const state = ydLoadState();
+  const totalInput = $("#ydTotalKgs");
+  if (totalInput) totalInput.value = state.totalKgs ?? "";
+  const slInput = $("#ydCommonSl");
+  if (slInput) slInput.value = state.commonSl ?? "";
+  const body = $("#ydStripeBody");
+  if (body) {
+    body.innerHTML = state.rows.map((r, i) => `<tr data-yarn="${i}">
+      <td class="yd-material">Yarn ${i + 1}</td>
+      <td><input data-field="count" value="${ydEsc(r.count ?? "")}" placeholder="e.g. 30/1" aria-label="Yarn Count"></td>
+      <td><input data-field="color" value="${ydEsc(r.color ?? "")}" placeholder="e.g. White" aria-label="Color Name"></td>
+      <td><input data-field="course" type="number" min="0" step="any" value="${ydEsc(r.course ?? "")}" placeholder="Course / MM" aria-label="Course / MM"></td>
+      <td><input data-field="sl" type="number" min="0" step="any" value="${ydEsc(r.sl ?? "")}" placeholder="Optional" aria-label="Stitch Length (mm)"></td>
+      <td class="yd-calc" data-pct="${i}">—</td>
+      <td class="yd-calc" data-kgs="${i}">—</td>
+      <td><button type="button" class="secondary yd-remove-yarn" data-remove-yarn="${i}" title="Remove yarn" ${state.rows.length <= 1 ? "disabled" : ""}>✕</button></td>
+    </tr>`).join("");
+  }
+  ydRecalc();
+}
+// Updates only the calculated cells — never rebuilds the inputs, so typing
+// in a row never loses focus (same pattern as fleeceRecalcMain).
+function ydRecalc() {
+  const state = ydLoadState();
+  const result = ydCompute(state);
+  result.rows.forEach((r, i) => {
+    const pctEl = document.querySelector(`#ydStripeBody [data-pct="${i}"]`);
+    if (pctEl) pctEl.textContent = Number.isFinite(r.pct) ? r.pct.toFixed(2) : "—";
+    const kgsEl = document.querySelector(`#ydStripeBody [data-kgs="${i}"]`);
+    if (kgsEl) kgsEl.textContent = Number.isFinite(r.kgs) ? r.kgs.toFixed(2) : "—";
+    const rowEl = document.querySelector(`#ydStripeBody tr[data-yarn="${i}"]`);
+    if (rowEl) rowEl.classList.toggle("yd-row-error", r.errors.length > 0);
+  });
+  const pctTotal = $("#ydTotalPct");
+  if (pctTotal) pctTotal.textContent = Number.isFinite(result.totalPct) ? result.totalPct.toFixed(2) : "—";
+  const kgsTotal = $("#ydTotalKgsResult");
+  if (kgsTotal) kgsTotal.textContent = Number.isFinite(result.totalKgs) ? result.totalKgs.toFixed(2) : "—";
+  const box = $("#ydValidation");
+  if (box) {
+    if (result.errors.length === 0) { box.classList.add("hidden"); box.innerHTML = ""; }
+    else {
+      box.classList.remove("hidden");
+      box.innerHTML = "<b>Please fix the following before exporting:</b><ul>" + result.errors.map((e) => "<li>" + ydEsc(e) + "</li>").join("") + "</ul>";
+    }
+  }
+  const exportBtn = $("#ydDownloadExcelBtn");
+  if (exportBtn) {
+    exportBtn.disabled = !result.canExport;
+    exportBtn.title = result.canExport ? "" : "Fix the errors above to export.";
+  }
+  const addBtn = $("#ydAddYarn");
+  if (addBtn) addBtn.disabled = state.rows.length >= YD_ROWS_MAX;
+}
+function ydAddRow() {
+  const state = ydLoadState();
+  if (state.rows.length >= YD_ROWS_MAX) return;
+  state.rows.push({ count: "", color: "", course: "", sl: "" });
+  ydSaveState();
+  renderYdStripeCalculator();
+  const last = document.querySelector(`#ydStripeBody tr[data-yarn="${state.rows.length - 1}"] input[data-field="count"]`);
+  if (last) last.focus();
+}
+function ydRemoveRow(index) {
+  const state = ydLoadState();
+  if (state.rows.length <= 1) return;
+  if (index < 0 || index >= state.rows.length) return;
+  state.rows.splice(index, 1);
+  ydSaveState();
+  renderYdStripeCalculator();
+}
+function ydReset() {
+  ydStripeState = ydEmptyState();
+  ydSaveState();
+  renderYdStripeCalculator();
+}
+async function ydDownloadExcel() {
+  const state = ydLoadState();
+  const result = ydCompute(state);
+  if (!result.canExport) { showNotice("Fix the errors above before exporting.", "warning"); return; }
+  const note = document.getElementById("ydExportNote");
+  if (!window.XLSX) { if (note) note.textContent = "Excel support is not available in this version."; return; }
+  const exp = ydExportRows(result, ydNum(state.totalKgs));
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const sheet = [
+    ["YD Stripe Calculator"],
+    ["Total Kgs", exp.totalKgs],
+    ["Date", dateStr],
+    [],
+    exp.header,
+    ...exp.rows,
+    exp.totalRow,
+    [],
+    ["Formula: Yarn % = (Course / MM x tex x Stitch Length) / sum(Course / MM x tex x Stitch Length) x 100; tex = 590.5 x ply / Ne (denier / 9 for denier yarns)."],
+    ["Stitch Length cancels out when it is the same for every yarn — enter a per-yarn value only if a yarn runs at a different stitch length."],
+    ["Totals are rounded so Yarn % adds to exactly 100.00 and Kgs add to exactly Total Kgs."],
+  ];
+  const wb = window.XLSX.utils.book_new();
+  const ws = window.XLSX.utils.aoa_to_sheet(sheet);
+  ws["!cols"] = [{ wch: 12 }, { wch: 12 }, { wch: 14 }, { wch: 12 }, { wch: 18 }, { wch: 10 }, { wch: 12 }];
+  window.XLSX.utils.book_append_sheet(wb, ws, "YD Stripe Calculator");
+  const readme = window.XLSX.utils.aoa_to_sheet([
+    ["How to use this file"],
+    ["Values only — no formulas. Yellow cells in the app are the inputs; blue cells are calculated."],
+    ["Yarn % and Kgs are calculated automatically from Yarn Count, Color Name, Course / MM and Stitch Length."],
+  ]);
+  readme["!cols"] = [{ wch: 100 }];
+  window.XLSX.utils.book_append_sheet(wb, readme, "Read Me");
+  const buf = window.XLSX.write(wb, { bookType: "xlsx", type: "array" });
+  await fleeceDownloadBlob(new Blob([buf], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), `ZBOM-YD-Stripe-Calculator-${dateStr}.xlsx`);
+  if (note) { note.textContent = "Excel downloaded."; setTimeout(() => { note.textContent = ""; }, 3000); }
+}
+
+
 const FLEECE_STORAGE_KEY = "zbom-fleece-calculation-v1";
 const FLEECE_BUILTIN_TYPES = [
   { value: "twoThread", label: "2 Thread" },
@@ -4381,7 +4710,7 @@ function changeView(view) {
     const previousLabel = {
       dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File",
       routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", finishType: "Finish Type Short Name",
-      summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace",
+      summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace",
       administration: "Administration", settings: "Settings",
     }[previousView] || previousView;
     if (previousView && window.erp && typeof window.erp.recordUsage === "function") {
@@ -4415,6 +4744,7 @@ function changeView(view) {
         diaWiseSummary: "Dia Wise Summary",
         manpower: "Manpower",
         productionCalculation: "Production Calculation",
+        ydStripeCalculator: "YD Stripe Calculator",
         fleeceCalculation: "Fleece Fabric Calculation",
         department: state.department || "Department Workspace",
         administration: "Administration",
@@ -4438,6 +4768,7 @@ function changeView(view) {
     if (view === "diaWiseSummary") renderDiaWiseSummary();
     if (view === "manpower") refreshManpowerState();
     if (view === "productionCalculation") renderProductionCalculation();
+    if (view === "ydStripeCalculator") renderYdStripeCalculator();
     if (view === "fleeceCalculation") renderFleeceCalculation();
     if (view === "finishType") renderFinishType();
     if (view === "routingUploadFormat") refreshRoutingState();
@@ -5059,7 +5390,7 @@ function renderAccess() {
   const isFullAdmin = isMainAdmin || state.access.role === "admin";
   const isAuthorizedUploadRole = ["power_user", "master_user", "department_head", "admin", "main_admin"].includes(state.access.role) || (state.access.permissions || []).includes("upload");
   const canUpload = isAuthorizedUploadRole;
-  const allowedFiles = Array.isArray(state.access.filePermissions) ? state.access.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "productionCalculation", "fleeceCalculation", "department"];
+  const allowedFiles = Array.isArray(state.access.filePermissions) ? state.access.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "productionCalculation", "ydStripeCalculator", "fleeceCalculation", "department"];
 
   $$(".admin-upload-btn, [data-admin-upload]").forEach((button) => {
     button.classList.toggle("hidden", !isAuthorizedUploadRole);
@@ -5128,7 +5459,7 @@ function renderAccess() {
   $("#lsmwBomUploadNav")?.classList.remove("hidden");
   $("#characteristicsUploadNav")?.classList.remove("hidden");
   $("#sapAssistantNav")?.classList.remove("hidden");
-  $("#primarySummaryNav")?.classList.toggle("hidden", !["summary", "diaWiseSummary", "manpower", "productionCalculation", "fleeceCalculation"].some((id) => allowedFiles.includes(id)));
+  $("#primarySummaryNav")?.classList.toggle("hidden", !["summary", "diaWiseSummary", "manpower", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"].some((id) => allowedFiles.includes(id)));
   $$('[data-view="department"]').forEach((button) => button.classList.toggle("hidden", !allowedFiles.includes("department")));
   renderSubAdmins();
   renderDepartmentFiles();
@@ -5842,6 +6173,40 @@ $("#fleeceFabricQty")?.addEventListener("input", (event) => {
   saveFleeceCalc();
   fleeceRecalcMain();
 });
+
+$("#ydTotalKgs")?.addEventListener("input", (event) => {
+  const state = ydLoadState();
+  state.totalKgs = event.target.value;
+  ydSaveState();
+  ydRecalc();
+});
+$("#ydCommonSl")?.addEventListener("input", (event) => {
+  const state = ydLoadState();
+  state.commonSl = event.target.value;
+  ydSaveState();
+  ydRecalc();
+});
+$("#ydStripeBody")?.addEventListener("input", (event) => {
+  const input = event.target.closest("input");
+  if (!input) return;
+  const row = event.target.closest("tr[data-yarn]");
+  if (!row) return;
+  const state = ydLoadState();
+  const yarn = state.rows[parseInt(row.dataset.yarn, 10)];
+  if (!yarn) return;
+  yarn[input.dataset.field] = input.value;
+  ydSaveState();
+  ydRecalc();
+});
+$("#ydStripeBody")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-remove-yarn]");
+  if (!btn) return;
+  ydRemoveRow(parseInt(btn.dataset.removeYarn, 10));
+});
+$("#ydAddYarn")?.addEventListener("click", () => ydAddRow());
+$("#ydResetBtn")?.addEventListener("click", () => ydReset());
+$("#ydDownloadExcelBtn")?.addEventListener("click", () => ydDownloadExcel());
+
 $("#fleeceMainBody")?.addEventListener("input", (event) => {
   const input = event.target.closest("input");
   if (!input) return;
@@ -6333,7 +6698,7 @@ async function performLogoutAndSwitchUser() {
     designation: "",
     departments: [],
     permissions: ["view"],
-    filePermissions: ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "productionCalculation", "fleeceCalculation", "department"],
+    filePermissions: ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "productionCalculation", "ydStripeCalculator", "fleeceCalculation", "department"],
   };
   state.profileImageDataUrl = "";
   state.logoutCompletedAt = Date.now();
@@ -6909,7 +7274,7 @@ $$(".export").forEach((button) => button.addEventListener("click", () => exportC
 initialize().catch((error) => showNotice(`Software could not start: ${error.message}`, "warning"));
 window.setInterval(async () => {
   const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
-  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings" }[state.view] || state.view;
+  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings" }[state.view] || state.view;
   window.erp.recordUsage({ module: currentLabel, seconds, count: false, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
   state.viewStartedAt = Date.now();
   const result = await window.erp.accountHeartbeat();

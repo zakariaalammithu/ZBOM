@@ -931,3 +931,18 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .mp-search input{height:28px;font-size:15px}
 .mp-search-hint{color:#52616e;font-size:13px;padding:16px 8px}
 #manpowerFilterChip:empty{display:none}
+
+/* YD Stripe Calculator (1.0.32): yellow = user input (like the source file),
+   blue = calculated automatically. */
+.yd-stripe-table input{width:100%;height:32px;border:1px solid #a8b3bd;background:#fffbe6;padding:0 8px;font-size:10px;outline:0}
+.yd-stripe-table input:focus{border-color:#0a6ed1;box-shadow:0 0 0 1px #0a6ed1}
+.yd-stripe-table td.yd-calc{background:#eef4fa;font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
+.yd-stripe-table td.yd-material{font-weight:600}
+.yd-stripe-table tr.yd-row-error td{border-bottom:1px solid #e0aaa5}
+.yd-stripe-table tr.yd-row-error input{border-color:#bb0000;background:#fff0f0}
+.yd-stripe-table tfoot td{font-weight:700;background:#f2f2f2}
+.yd-validation{margin-top:12px;padding:11px 13px;background:#fff0f0;border:1px solid #e0aaa5;color:#8d2f0b;font-size:10px}
+.yd-validation ul{margin:6px 0 0;padding-left:18px}
+.yd-validation li{margin:2px 0}
+.yd-note{margin:10px 0 0;color:#6a6d70;font-size:9px}
+#ydTotalKgs,#ydCommonSl{background:#fffbe6}

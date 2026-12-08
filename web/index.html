@@ -41,6 +41,7 @@
           <button class="submodule-nav" data-view="diaWiseSummary"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12c.552 0 1.005-.449.95-.998a10 10 0 0 0-8.953-8.951c-.55-.055-.998.398-.998.95v8a1 1 0 0 0 1 1z" /><path d="M21.21 15.89A10 10 0 1 1 8 2.83" /></svg></i> Dia Wise Summary</button>
 <button class="submodule-nav" data-view="manpower"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg></i> Manpower</button>
           <button class="submodule-nav" data-view="productionCalculation"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="16" height="20" x="4" y="2" rx="2" /><line x1="8" x2="16" y1="6" y2="6" /><line x1="16" x2="16" y1="14" y2="18" /><path d="M16 10h.01" /><path d="M12 10h.01" /><path d="M8 10h.01" /><path d="M12 14h.01" /><path d="M8 14h.01" /><path d="M12 18h.01" /><path d="M8 18h.01" /></svg></i> Production Calculation</button>
+          <button class="submodule-nav" data-view="ydStripeCalculator"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M21 9H3" /><path d="M21 15H3" /></svg></i> YD Stripe Calculator</button>
           <button class="submodule-nav" data-view="fleeceCalculation"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 7V5a1 1 0 0 0-1-1H6.5a.5.5 0 0 0-.4.8l4.5 6a2 2 0 0 1 0 2.4l-4.5 6a.5.5 0 0 0 .4.8H17a1 1 0 0 0 1-1v-2" /></svg></i> Yarn Calculation</button>
         </div>
         <div class="department-nav" id="departmentNav"></div>
@@ -497,6 +498,40 @@
       </section>
 
 
+      <section class="view" id="ydStripeCalculator">
+        <div class="dia-summary-heading">
+          <div><span>CIRCULAR KNITTING</span><h2>YD Stripe Calculator</h2><p>Yarn percentage and consumption for yarn-dyed stripes — enter Total Kgs, Yarn Count, Color Name and Course / MM; Yarn % and Kgs are calculated automatically.</p></div>
+        </div>
+        <div class="panel prod-calc-panel">
+          <div class="panel-title"><div><h3>Yarn Inputs</h3><p>Yellow cells are your inputs. Blue cells are calculated automatically — never type into them.</p></div></div>
+          <div class="prod-calc-filter-row">
+            <label class="fleece-qty-label">Total Kgs <input id="ydTotalKgs" type="number" min="0" step="any" placeholder="e.g. 529"></label>
+            <label class="fleece-qty-label">Common Stitch Length (mm) <input id="ydCommonSl" type="number" min="0" step="any" placeholder="Optional"></label>
+          </div>
+          <p class="yd-note">Stitch Length cancels out when it is the same for every yarn — enter a per-yarn value only if a yarn runs at a different stitch length. Leave both blank to calculate from Course / MM and Yarn Count alone.</p>
+        </div>
+        <div class="panel fleece-panel">
+          <div class="panel-title"><div><h3>Yarn Stripes</h3><p>One row per yarn / color. Start with 15 rows — add more or remove the ones you do not need.</p></div></div>
+          <div class="table-card">
+            <div class="table-scroll"><table class="yd-stripe-table">
+              <thead>
+                <tr><th>Material</th><th>Yarn Count</th><th>Color Name</th><th>Course / MM</th><th>Stitch Length (mm)</th><th>Yarn %</th><th>Kgs</th><th></th></tr>
+              </thead>
+              <tbody id="ydStripeBody"></tbody>
+              <tfoot><tr><td>Total</td><td></td><td></td><td></td><td></td><td id="ydTotalPct">—</td><td id="ydTotalKgsResult">—</td><td></td></tr></tfoot>
+            </table></div>
+          </div>
+          <div class="fleece-custom-actions">
+            <button class="secondary" id="ydAddYarn" type="button">+ Add Yarn</button>
+            <button class="secondary" id="ydResetBtn" type="button">Clear / Reset</button>
+            <button class="secondary" id="ydDownloadExcelBtn" type="button">Download Excel</button>
+            <span class="fleece-copy-note" id="ydExportNote"></span>
+          </div>
+          <div class="yd-validation hidden" id="ydValidation"></div>
+        </div>
+        <p class="prod-formula">Yarn % = (Course / MM × tex × Stitch Length) ÷ Σ(Course / MM × tex × Stitch Length) × 100 &nbsp;·&nbsp; tex = 590.5 × ply ÷ Ne (denier ÷ 9 for denier yarns) &nbsp;·&nbsp; Kgs = Yarn % × Total Kgs ÷ 100 &nbsp;·&nbsp; Totals are rounded so Yarn % adds to exactly 100.00 and Kgs add to exactly Total Kgs.</p>
+      </section>
+
       <section class="view" id="fleeceCalculation">
         <div class="dia-summary-heading">
           <div><span>CIRCULAR KNITTING</span><h2>Yarn Calculation</h2><p>Yarn consumption for fleece and other circular knitting fabrics — enter Yarn Count, composition, Feeder and Stitch Length; Ratio, Consuming % and yarn quantities are calculated automatically.</p></div>
@@ -631,7 +666,7 @@
               <label>Role<select id="subAdminRole"><option value="guest">Guest User</option><option value="standard_user">Standard User</option><option value="power_user">Power User</option><option value="master_user">Master User</option><option value="department_head">Department Head</option><option value="admin">Admin</option></select></label>
               <label>Department<select id="subAdminDepartment"></select></label>
               <label>Initial password<div class="password-input"><input type="password" id="subAdminPassword" placeholder="Minimum 6 characters"><button type="button" class="toggle-password" data-password-target="subAdminPassword" title="Show password" aria-label="Show password">◉</button></div></label>
-              <fieldset class="file-permission-field"><legend>File &amp; Module Permission</legend><div id="subAdminFilePermissions"><label><input type="checkbox" value="materials" checked> Fabric Material Code</label><label><input type="checkbox" value="codeRequirement" checked> Code Requirement</label><label><input type="checkbox" value="finishType" checked> Finish Type</label><label><input type="checkbox" value="zkngMaterialUpload" checked> ZKNG Material Upload File</label><label><input type="checkbox" value="lsmwBomUpload" checked> LSMW BOM Upload File</label><label><input type="checkbox" value="routingUploadFormat" checked> Routing Upload File</label><label><input type="checkbox" value="characteristicsUpload" checked> Characteristics Upload File</label><label><input type="checkbox" value="sapAssistant" checked> SAP Assistant</label><label><input type="checkbox" value="summary" checked> Circular Knitting</label><label><input type="checkbox" value="diaWiseSummary" checked> Dia Wise Summary</label><label><input type="checkbox" value="productionCalculation" checked> Production Calculation</label><label><input type="checkbox" value="fleeceCalculation" checked> Yarn Calculation</label><label><input type="checkbox" value="department" checked> Department Files</label></div></fieldset>
+              <fieldset class="file-permission-field"><legend>File &amp; Module Permission</legend><div id="subAdminFilePermissions"><label><input type="checkbox" value="materials" checked> Fabric Material Code</label><label><input type="checkbox" value="codeRequirement" checked> Code Requirement</label><label><input type="checkbox" value="finishType" checked> Finish Type</label><label><input type="checkbox" value="zkngMaterialUpload" checked> ZKNG Material Upload File</label><label><input type="checkbox" value="lsmwBomUpload" checked> LSMW BOM Upload File</label><label><input type="checkbox" value="routingUploadFormat" checked> Routing Upload File</label><label><input type="checkbox" value="characteristicsUpload" checked> Characteristics Upload File</label><label><input type="checkbox" value="sapAssistant" checked> SAP Assistant</label><label><input type="checkbox" value="summary" checked> Circular Knitting</label><label><input type="checkbox" value="diaWiseSummary" checked> Dia Wise Summary</label><label><input type="checkbox" value="productionCalculation" checked> Production Calculation</label><label><input type="checkbox" value="ydStripeCalculator" checked> YD Stripe Calculator</label><label><input type="checkbox" value="fleeceCalculation" checked> Yarn Calculation</label><label><input type="checkbox" value="department" checked> Department Files</label></div></fieldset>
               <button type="button" class="primary" id="saveSubAdmin">Add / Update Account</button>
             </div>
             <div class="subadmin-list" id="subAdminList"></div>
