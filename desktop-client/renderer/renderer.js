@@ -4314,7 +4314,7 @@ async function prodHandleUpload(file) {
 // Other circular knitting fabrics can be added below (same formula, own yarn
 // rows, up to 8 yarns); everything persists in localStorage.
 // <YD-STRIPE-ENGINE>
-// YD Stripe Calculator engine (ZBOM 1.0.32) — pure functions, no DOM.
+// YD Stripe Calculator engine (ZBOM 1.0.34) — pure functions, no DOM.
 // Canonical source. Inlined verbatim into desktop-client/renderer/renderer.js
 // and web/renderer.js between // <YD-STRIPE-ENGINE> markers (see
 // extract-yd-stripe-engine.mjs). Written ES5 on purpose so the same text
@@ -4334,14 +4334,31 @@ async function prodHandleUpload(file) {
 //   x tex / 590.5) and Denier x Feeder x SL / 5315 for denier yarns
 //   (5315 / 9 = 590.56 ~ 590.5). Here "Course / MM" plays the role of
 //   Feeder: the number of courses knitted with that yarn.
-//   When stitch length is the same for every yarn (the normal YD stripe
-//   case — one fabric, one machine), SL cancels out of the ratio, so
-//   Course + Count alone determine the percentage. No stitch-length value
-//   is ever invented: with no SL given anywhere, SL = 1 for every yarn,
-//   which is exactly the Course x tex case.
+//   Stitch length: when it is the same for every yarn (the normal YD
+//   stripe case — one fabric, one machine), SL cancels out of the ratio,
+//   so Course + Count alone determine the percentage. There is NO top-level
+//   common stitch length field (removed in 1.0.34 — it served no purpose,
+//   since a common SL cancels). Each row has an optional per-yarn Stitch
+//   Length: blank means the baseline (1) — leave it blank unless that yarn
+//   runs at a different stitch length. A per-yarn value is used as entered
+//   against blank = 1, so if one yarn differs, enter its stitch length;
+//   for an exact result when the other yarns share a known stitch length,
+//   enter that value in their rows too. No stitch-length value is ever
+//   invented: with no SL given anywhere, SL = 1 for every yarn, which is
+//   exactly the Course x tex case.
 //   Displayed % and Kgs are largest-remainder rounded (the same method as
 //   fleeceRoundToSum) so the shown % adds to exactly 100.00 and the shown
 //   Kgs add to exactly Total Kgs.
+//
+//   Color Name is OPTIONAL (1.0.34): a row with Yarn Count + Course / MM
+//   and no color calculates normally. Duplicate = identical Yarn Count
+//   (same tex) + identical Color (case-insensitive, trimmed) on two used
+//   rows — blank counts as a value, so 30/1 with no color twice IS a
+//   duplicate, while 30/1 White vs 30/1 with no color is NOT.
+//   Common Yarn Count (1.0.34): a top-level field that fills every row's
+//   Yarn Count below (see ydApplyCommonFill). A row the user edited to a
+//   DIFFERENT value keeps its own value; a blank row is filled again on
+//   the next top change.
 const YD_TEX_PER_NE = 590.5;
 const YD_ROWS_INITIAL = 15;
 const YD_ROWS_MAX = 50;
@@ -4402,23 +4419,60 @@ function ydEmptyState() {
   for (var i = 0; i < YD_ROWS_INITIAL; i += 1) {
     rows.push({ count: "", color: "", course: "", sl: "" });
   }
-  return { totalKgs: "", commonSl: "", rows: rows };
+  return { totalKgs: "", commonCount: "", rows: rows };
 }
 
-// Compute the whole table. `state` = { totalKgs, commonSl, rows } where a
+// Fill-down for the top-level Common Yarn Count (1.0.34). `prev` and
+// `next` are states; `next` already holds the newly typed top value.
+// Returns a NEW state (inputs are not mutated).
+// Rule: when the top count changes to a valid count, every row that still
+// holds the OLD top value (string-equal, case-insensitive) or is blank is
+// set to the new value; a row the user edited to a DIFFERENT value keeps
+// its own value (manual override sticks). A row the user cleared (blank)
+// is filled again on the next top change. If the top is blank or invalid,
+// nothing is filled (an invalid top value is flagged by ydCompute).
+function ydApplyCommonFill(prev, next) {
+  var prevState = prev || {};
+  var nextState = next || {};
+  var oldCount = ydTrim(prevState.commonCount);
+  var newCount = ydTrim(nextState.commonCount);
+  if (newCount === "" || !ydParseCount(newCount).ok) return nextState;
+  var oldLower = oldCount.toLowerCase();
+  var rows = (nextState.rows || []).map(function (r) {
+    var row = {
+      count: r.count === null || r.count === undefined ? "" : r.count,
+      color: r.color === null || r.color === undefined ? "" : r.color,
+      course: r.course === null || r.course === undefined ? "" : r.course,
+      sl: r.sl === null || r.sl === undefined ? "" : r.sl
+    };
+    var rc = ydTrim(row.count);
+    if (rc === "" || rc.toLowerCase() === oldLower) row.count = newCount;
+    return row;
+  });
+  return {
+    totalKgs: nextState.totalKgs === null || nextState.totalKgs === undefined ? "" : nextState.totalKgs,
+    commonCount: nextState.commonCount === null || nextState.commonCount === undefined ? "" : nextState.commonCount,
+    rows: rows
+  };
+}
+
+// Compute the whole table. `state` = { totalKgs, commonCount, rows } where a
 // row is { count, color, course, sl } (all raw user strings).
+// Color is OPTIONAL (1.0.34). A row is "used" when it has a Course / MM or
+// a Color Name — a Yarn Count or Stitch Length on its own (e.g. filled down
+// from the top Common Yarn Count) does not make a row used, so the
+// auto-filled rows never raise "missing course" errors.
 // Returns { rows, totalPct, totalKgs, errors, valid, canExport }.
 function ydCompute(state) {
   var totalKgs = ydNum(state && state.totalKgs);
-  var commonSl = ydNum(state && state.commonSl);
   var inputRows = (state && Array.isArray(state.rows)) ? state.rows : [];
   var errors = [];
   if (!Number.isFinite(totalKgs) || totalKgs <= 0) {
     errors.push("Enter Total Kgs (must be greater than 0).");
   }
-  var commonSlText = ydTrim(state && state.commonSl);
-  if (commonSlText !== "" && (!Number.isFinite(commonSl) || commonSl <= 0)) {
-    errors.push("Common Stitch Length must be greater than 0, or left blank.");
+  var commonCountText = ydTrim(state && state.commonCount);
+  if (commonCountText !== "" && !ydParseCount(commonCountText).ok) {
+    errors.push("Common Yarn Count is invalid — use Ne/ply (e.g. 30/1), Ne (e.g. 30) or denier (e.g. 40D).");
   }
   var rows = inputRows.map(function (r, i) {
     var label = "Yarn " + (i + 1);
@@ -4426,7 +4480,11 @@ function ydCompute(state) {
     var color = ydTrim(r && r.color);
     var courseText = ydTrim(r && r.course);
     var slText = ydTrim(r && r.sl);
-    var used = countText !== "" || color !== "" || courseText !== "" || slText !== "";
+    // Color is optional: a row counts as used by Course / MM or Color Name.
+    // (Count / Stitch Length alone never make a row used — the top Common
+    // Yarn Count fills every row, and a filled row with no course is just
+    // an empty stripe, not an error.)
+    var used = courseText !== "" || color !== "";
     var parsed = countText ? ydParseCount(countText) : null;
     var course = courseText ? ydNum(courseText) : NaN;
     var sl = slText ? ydNum(slText) : NaN;
@@ -4434,13 +4492,15 @@ function ydCompute(state) {
     if (used) {
       if (!countText) rowErrors.push(label + ": Yarn Count is missing.");
       else if (!parsed.ok) rowErrors.push(label + ": " + parsed.error);
-      if (!color) rowErrors.push(label + ": Color Name is missing.");
       if (!courseText) rowErrors.push(label + ": Course / MM is missing.");
       else if (!Number.isFinite(course) || course <= 0) rowErrors.push(label + ": Course / MM must be greater than 0.");
       if (slText !== "" && (!Number.isFinite(sl) || sl <= 0)) rowErrors.push(label + ": Stitch Length must be greater than 0, or left blank.");
     }
     var tex = parsed && parsed.ok ? parsed.tex : NaN;
-    var effSl = Number.isFinite(sl) && sl > 0 ? sl : (Number.isFinite(commonSl) && commonSl > 0 ? commonSl : 1);
+    // No common stitch length (removed in 1.0.34): a blank per-yarn SL is
+    // the baseline 1 — stitch length cancels when it is the same for every
+    // yarn. A per-yarn value is used as entered against blank = 1.
+    var effSl = Number.isFinite(sl) && sl > 0 ? sl : 1;
     var weight = (parsed && parsed.ok && Number.isFinite(course) && course > 0)
       ? course * tex * effSl : NaN;
     return {
@@ -4450,22 +4510,26 @@ function ydCompute(state) {
       errors: rowErrors
     };
   });
-  // Duplicate = identical (tex + color) on two used rows. The file itself
-  // has 30/1 Blue and 40/1 Blue — different tex, so NOT a duplicate.
+  // Duplicate = identical Yarn Count (same tex) + identical Color
+  // (case-insensitive, trimmed) on two used rows. Blank counts as a value:
+  // 30/1 with no color twice IS a duplicate; 30/1 White vs 30/1 with no
+  // color is NOT. The file itself has 30/1 Blue and 40/1 Blue — different
+  // tex, so NOT a duplicate.
   var seen = {};
   rows.forEach(function (r) {
-    if (!r.used || !Number.isFinite(r.tex) || !r.color) return;
+    if (!r.used || !Number.isFinite(r.tex)) return;
     var key = r.tex.toFixed(4) + "|" + r.color.toLowerCase();
     if (seen[key] !== undefined) {
-      var msg = r.label + ": duplicate yarn — same Yarn Count and Color as " + rows[seen[key]].label + ".";
+      var colorDesc = r.color ? "Color (" + r.color + ")" : "no Color";
+      var msg = r.label + ": duplicate yarn — same Yarn Count (" + r.count + ") and " + colorDesc + " as " + rows[seen[key]].label + ".";
       r.errors.push(msg);
-      rows[seen[key]].errors.push(rows[seen[key]].label + ": duplicate yarn — same Yarn Count and Color as " + r.label + ".");
+      rows[seen[key]].errors.push(rows[seen[key]].label + ": duplicate yarn — same Yarn Count (" + rows[seen[key]].count + ") and " + colorDesc + " as " + r.label + ".");
     } else {
       seen[key] = r.index;
     }
   });
   var usedCount = rows.filter(function (r) { return r.used; }).length;
-  if (usedCount === 0) errors.push("Add at least one yarn (Yarn Count, Color Name and Course / MM).");
+  if (usedCount === 0) errors.push("Add at least one yarn (Yarn Count and Course / MM).");
   rows.forEach(function (r) { errors.push.apply(errors, r.errors); });
   var computable = rows.filter(function (r) { return Number.isFinite(r.weight) && r.weight > 0; });
   var totalWeight = computable.reduce(function (s, r) { return s + r.weight; }, 0);
@@ -4514,7 +4578,7 @@ function ydExportRows(result, totalKgs) {
 }
 // </YD-STRIPE-ENGINE>
 
-// ---- YD Stripe Calculator (1.0.32) ----
+// ---- YD Stripe Calculator (1.0.34) ----
 const YD_STRIPE_STORAGE_KEY = "zbom-yd-stripe-calculator-v1";
 let ydStripeState = null;
 function ydLoadState() {
@@ -4526,7 +4590,7 @@ function ydLoadState() {
       if (parsed && Array.isArray(parsed.rows) && parsed.rows.length > 0) {
         ydStripeState = {
           totalKgs: parsed.totalKgs ?? "",
-          commonSl: parsed.commonSl ?? "",
+          commonCount: parsed.commonCount ?? "",
           rows: parsed.rows.map((r) => ({ count: r.count ?? "", color: r.color ?? "", course: r.course ?? "", sl: r.sl ?? "" })),
         };
         return ydStripeState;
@@ -4546,14 +4610,14 @@ function renderYdStripeCalculator() {
   const state = ydLoadState();
   const totalInput = $("#ydTotalKgs");
   if (totalInput) totalInput.value = state.totalKgs ?? "";
-  const slInput = $("#ydCommonSl");
-  if (slInput) slInput.value = state.commonSl ?? "";
+  const countInput = $("#ydCommonCount");
+  if (countInput) countInput.value = state.commonCount ?? "";
   const body = $("#ydStripeBody");
   if (body) {
     body.innerHTML = state.rows.map((r, i) => `<tr data-yarn="${i}">
       <td class="yd-material">Yarn ${i + 1}</td>
       <td><input data-field="count" value="${ydEsc(r.count ?? "")}" placeholder="e.g. 30/1" aria-label="Yarn Count"></td>
-      <td><input data-field="color" value="${ydEsc(r.color ?? "")}" placeholder="e.g. White" aria-label="Color Name"></td>
+      <td><input data-field="color" value="${ydEsc(r.color ?? "")}" placeholder="Optional" aria-label="Color Name (optional)"></td>
       <td><input data-field="course" type="number" min="0" step="any" value="${ydEsc(r.course ?? "")}" placeholder="Course / MM" aria-label="Course / MM"></td>
       <td><input data-field="sl" type="number" min="0" step="any" value="${ydEsc(r.sl ?? "")}" placeholder="Optional" aria-label="Stitch Length (mm)"></td>
       <td class="yd-calc" data-pct="${i}">—</td>
@@ -4599,7 +4663,10 @@ function ydRecalc() {
 function ydAddRow() {
   const state = ydLoadState();
   if (state.rows.length >= YD_ROWS_MAX) return;
-  state.rows.push({ count: "", color: "", course: "", sl: "" });
+  // A new row starts with the top Common Yarn Count (if any) — the same
+  // fill-down rule as typing it at the top. Count alone never makes a row
+  // "used", so this raises no validation errors.
+  state.rows.push({ count: state.commonCount ?? "", color: "", course: "", sl: "" });
   ydSaveState();
   renderYdStripeCalculator();
   const last = document.querySelector(`#ydStripeBody tr[data-yarn="${state.rows.length - 1}"] input[data-field="count"]`);
@@ -4649,7 +4716,7 @@ async function ydDownloadExcel() {
   const readme = window.XLSX.utils.aoa_to_sheet([
     ["How to use this file"],
     ["Values only — no formulas. Yellow cells in the app are the inputs; blue cells are calculated."],
-    ["Yarn % and Kgs are calculated automatically from Yarn Count, Color Name, Course / MM and Stitch Length."],
+    ["Yarn % and Kgs are calculated automatically from Yarn Count, Course / MM and Stitch Length (Color Name is optional)."],
   ]);
   readme["!cols"] = [{ wch: 100 }];
   window.XLSX.utils.book_append_sheet(wb, readme, "Read Me");
@@ -8939,9 +9006,23 @@ $("#ydTotalKgs")?.addEventListener("input", (event) => {
   ydSaveState();
   ydRecalc();
 });
-$("#ydCommonSl")?.addEventListener("input", (event) => {
-  const state = ydLoadState();
-  state.commonSl = event.target.value;
+// After a top-level fill-down, show the filled values in the row inputs
+// without rebuilding the table (rebuilding would lose focus).
+function ydSyncYdRowInputs(state) {
+  state.rows.forEach((r, i) => {
+    const countEl = document.querySelector(`#ydStripeBody tr[data-yarn="${i}"] input[data-field="count"]`);
+    if (countEl && countEl.value !== (r.count ?? "")) countEl.value = r.count ?? "";
+  });
+}
+$("#ydCommonCount")?.addEventListener("input", (event) => {
+  const prev = ydLoadState();
+  const next = {
+    totalKgs: prev.totalKgs ?? "",
+    commonCount: event.target.value,
+    rows: prev.rows.map((r) => ({ count: r.count ?? "", color: r.color ?? "", course: r.course ?? "", sl: r.sl ?? "" })),
+  };
+  ydStripeState = ydApplyCommonFill(prev, next);
+  ydSyncYdRowInputs(ydStripeState);
   ydSaveState();
   ydRecalc();
 });

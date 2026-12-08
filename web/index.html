@@ -556,15 +556,16 @@
 
       <section class="view" id="ydStripeCalculator">
         <div class="dia-summary-heading">
-          <div><span>CIRCULAR KNITTING</span><h2>YD Stripe Calculator</h2><p>Yarn percentage and consumption for yarn-dyed stripes — enter Total Kgs, Yarn Count, Color Name and Course / MM; Yarn % and Kgs are calculated automatically.</p></div>
+          <div><span>CIRCULAR KNITTING</span><h2>YD Stripe Calculator</h2><p>Yarn percentage and consumption for yarn-dyed stripes — enter Total Kgs and Course / MM; Yarn Count typed above fills the rows below, Color Name is optional; Yarn % and Kgs are calculated automatically.</p></div>
         </div>
         <div class="panel prod-calc-panel">
           <div class="panel-title"><div><h3>Yarn Inputs</h3><p>Yellow cells are your inputs. Blue cells are calculated automatically — never type into them.</p></div></div>
           <div class="prod-calc-filter-row">
             <label class="fleece-qty-label">Total Kgs <input id="ydTotalKgs" type="number" min="0" step="any" placeholder="e.g. 529"></label>
-            <label class="fleece-qty-label">Common Stitch Length (mm) <input id="ydCommonSl" type="number" min="0" step="any" placeholder="Optional"></label>
+            <label class="fleece-qty-label">Common Yarn Count <input id="ydCommonCount" type="text" placeholder="e.g. 30/1"></label>
           </div>
-          <p class="yd-note">Stitch Length cancels out when it is the same for every yarn — enter a per-yarn value only if a yarn runs at a different stitch length. Leave both blank to calculate from Course / MM and Yarn Count alone.</p>
+          <p class="yd-note">Stitch Length cancels out when it is the same for every yarn — leave a row's Stitch Length blank unless that yarn runs at a different stitch length.</p>
+          <p class="yd-note">Color Name is optional. Yarn Count entered above fills all rows below — edit any row by hand and your value stays.</p>
         </div>
         <div class="panel fleece-panel">
           <div class="panel-title"><div><h3>Yarn Stripes</h3><p>One row per yarn / color. Start with 15 rows — add more or remove the ones you do not need.</p></div></div>
