@@ -619,7 +619,7 @@
     sheet["!cols"] = [10.21, 5.21, 8.93, 6.5, 9.93, 10.36, 11.79, 7.79, 13.93, 6.5, 3.93, 3.64, 6.5, 6.93].map(function (wch) { return { wch: wch }; });
     sheet["!autofilter"] = { ref: "A1:N1" };
     var workbook = XLSXLib.utils.book_new();
-    XLSXLib.utils.book_append_sheet(workbook, sheet, "Routing Upload Format");
+    XLSXLib.utils.book_append_sheet(workbook, sheet, "ROUTING Upload Format");
     return workbook;
   }
 
@@ -803,7 +803,7 @@
   }
   function initialRoutingState() {
     return {
-      masterReady: true, masterFile: "Built-in Routing Master", masterUpdatedAt: null,
+      masterReady: true, masterFile: "Built-in ROUTING Master", masterUpdatedAt: null,
       canManageMaster: true, canImport: true,
       materialFile: null, generatedAt: null,
       importedRows: 0, matchedRows: 0, unmatchedRows: 0, unmatchedKeys: [],
@@ -1649,10 +1649,8 @@ var SAP_SHEET_DISPLAY = {
   fabricShortName: "Fabric short name",
   filamentType: "Filament type",
   fibreTreatment: "FIBRE TYPE & SPECIAL TREATMENT",
-  buyerYarnPct: "Buyer Name & SAP Yarn %",
-  yarnUse: "Yarn Use",
-  routing: "ROUTING",
-  yarnCountGsm: "yarn count wise gsm"
+  buyerYarnPct: "SAP Process loss %",
+  routing: "ROUTING"
 };
 
 var SAP_DATA_TABLES = [
@@ -1663,10 +1661,8 @@ var SAP_DATA_TABLES = [
   { id: "fabricShortName", sheets: ["FABRIC SHORT NAME"], columns: ["FABRICATION Descraption", "FABRICATION SHORT NAME", "FABRICATION FULL NAME", "FABRICATION", "GROUP"], keys: ["FABRICATION Descraption", "FABRICATION", "GROUP", "FABRICATION FULL NAME"] },
   { id: "filamentType", sheets: ["FILAMENT TYPE"], columns: ["Code", "Full Name", "Example"], keys: ["Code"], headerless: true },
   { id: "fibreTreatment", sheets: ["FIBRE TYPE & SPECIAL TREATMENT"], columns: ["Short Name", "Full Name", "Remarks", "Department"], keys: ["Short Name", "Full Name"] },
-  { id: "buyerYarnPct", sheets: ["BUYER NAME & SAP YARN %"], columns: ["Material Type", "Gorup", "Fabrication", "Quantity", "Base Quantity", "Process Loss %"], keys: ["Material Type", "Gorup", "Fabrication"] },
-  { id: "yarnUse", sheets: ["YARN USE"], columns: ["SL NO", "Description of criteria", "Reasons", "Remarks"], keys: ["SL NO"] },
-  { id: "routing", sheets: ["ROUTING"], columns: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE", "MATERIAL BASE UNIT OF MEASURE", "WORK CENTRE", "CONTROL KEY", "OPERATION DESCRIPTION", "BASE QUANTITY"], keys: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE"], keepExtraColumns: true, aliases: { "OPERATION DESCRIPTION": ["OERATION DESCRIPTION"] } },
-  { id: "yarnCountGsm", sheets: ["YARN COUNT WISE GSM"], columns: ["Group", "F/Type", "Yarn Count", "GSM", "After Wash"], keys: ["Group", "F/Type", "Yarn Count"] }
+  { id: "buyerYarnPct", sheets: ["SAP PROCESS LOSS %", "BUYER NAME & SAP YARN %"], columns: ["Material Type", "Gorup", "Fabrication", "Quantity", "Base Quantity", "Process Loss %"], keys: ["Material Type", "Gorup", "Fabrication"] },
+  { id: "routing", sheets: ["ROUTING"], columns: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE", "MATERIAL BASE UNIT OF MEASURE", "WORK CENTRE", "CONTROL KEY", "OPERATION DESCRIPTION", "BASE QUANTITY"], keys: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE"], keepExtraColumns: true, aliases: { "OPERATION DESCRIPTION": ["OERATION DESCRIPTION"] } }
 ];
 
 // Guide sheets were REMOVED in 1.0.28 (user request, 2026-12-07): the
@@ -1689,7 +1685,12 @@ var SAP_DROPPED_SHEET_NAMES = [
   "NOTE", "NOTE - YARN %", "PRODUCATION REPORT", "ORDER SHEET",
   "GROUP CHANGE", "CULCALATION OF KP11", "DESCRIPTION CHANGE",
   "BOM", "STOK CHACK", "CL20N", "CL24N",
-  "CS15-SINGLE LEVLE WHERE", "MAIL"
+  "CS15-SINGLE LEVLE WHERE", "MAIL",
+  // Removed by user request (same drop-by-name pattern as the guides):
+  // "Yarn Use" and "yarn count wise gsm" never enter storage, display,
+  // seed, template or download — not even via a later upload of the
+  // original file (which still HAS them; the file itself is never modified).
+  "YARN USE", "YARN COUNT WISE GSM"
 ];
 
 function normSapSheetName(value) {
@@ -3318,7 +3319,7 @@ async function ensureSapAssistantSeed() {
 
   // SAP Assistant session (1.0.26): in-memory only, like the yarn master —
   // a reload drops the data (documented limit). VIEW is open to everyone;
-  // UPLOAD is admin-only (Phase 2-lite single-admin login).
+  // UPLOAD and DOWNLOAD are admin-only (Phase 2-lite single-admin login).
   var sapAssistantSession = { data: emptySapData(), meta: null, lastUpload: null };
 
   async function getSapAssistantState() {
@@ -3346,6 +3347,7 @@ async function ensureSapAssistantSeed() {
       ok: true,
       masterReady: sheets.length > 0,
       canUpload: await bomCheckV2IsAdmin(),
+      canDownload: await bomCheckV2IsAdmin(),
       masterFile: sapAssistantSession.meta ? sapAssistantSession.meta.filename : null,
       masterUpdatedAt: sapAssistantSession.meta ? sapAssistantSession.meta.uploadedAt : null,
       sourceFile: sapAssistantSession.meta ? sapAssistantSession.meta.filename : null,
@@ -3433,6 +3435,7 @@ async function ensureSapAssistantSeed() {
 
   async function downloadSapAssistantMaster() {
     try {
+      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to download an SAP Assistant file." };
       await ensureSapAssistantSeed();
       var sheets = buildSapAssistantSheets(sapAssistantSession.data);
       if (!sheets.length) return { ok: false, message: "No SAP Assistant master file is available yet. Upload a file first." };
@@ -4035,8 +4038,8 @@ async function ensureSapAssistantSeed() {
       return {
         ok: !hasUnmatched,
         message: hasUnmatched
-          ? matched.unmatchedKeys.length + " Routing link(s) were not found in the Master file. Admin must update the Routing Master."
-          : "Routing processing completed: " + matched.routingRows.length + " SAP-ready rows generated.",
+          ? matched.unmatchedKeys.length + " ROUTING link(s) were not found in the Master file. Admin must update the ROUTING Master."
+          : "ROUTING processing completed: " + matched.routingRows.length + " SAP-ready rows generated.",
         state: Object.assign({}, next, { masterReady: true }),
       };
     } catch (error) {
@@ -4046,7 +4049,7 @@ async function ensureSapAssistantSeed() {
 
   async function downloadRoutingReady() {
     if (!routingSession.workbook || !routingSession.state.ready) {
-      return { ok: false, message: "No ready Routing Upload file available." };
+      return { ok: false, message: "No ready ROUTING Upload file available." };
     }
     var filename = await downloadXlsxWorkbook(routingSession.workbook, routingSession.filename);
     return { ok: true, path: filename, message: "Downloaded " + filename + " to Downloads." };
@@ -4065,7 +4068,7 @@ async function ensureSapAssistantSeed() {
     routingSession.state = initialRoutingState();
     routingSession.workbook = null;
     routingSession.filename = null;
-    return { ok: true, message: "Routing session cleared.", state: routingSession.state };
+    return { ok: true, message: "ROUTING session cleared.", state: routingSession.state };
   }
 
   async function importCharacteristicsMaterial() {

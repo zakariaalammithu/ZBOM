@@ -57,7 +57,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "codeRequirement", label: "Code Requirement File", section: "Fabric Material Code" },
   { id: "zkngMaterialUpload", label: "ZKNG Material Upload File", section: "Fabric Material Code" },
   { id: "lsmwBomUpload", label: "LSMW BOM Upload File", section: "Fabric Material Code" },
-  { id: "routingUploadFormat", label: "Routing Upload File", section: "Fabric Material Code" },
+  { id: "routingUploadFormat", label: "ROUTING Upload File", section: "Fabric Material Code" },
   { id: "characteristicsUpload", label: "Characteristics Upload File", section: "Fabric Material Code" },
   { id: "sapAssistant", label: "SAP Assistant", section: "Fabric Material Code" },
   { id: "summary", label: "Circular Knitting Summary", section: "Circular Knitting" },
@@ -3017,7 +3017,7 @@ function readZSummaryWorkbook(workbook) {
   };
 }
 
-// SAP Assistant engine (1.0.28). SAME logic as sap-assistant-engine-proto.mjs
+// SAP Assistant engine (1.0.37). SAME logic as sap-assistant-engine-proto.mjs
 // and parseSapAssistantGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-sap-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
@@ -3030,10 +3030,8 @@ const SAP_SHEET_DISPLAY = {
   fabricShortName: "Fabric short name",
   filamentType: "Filament type",
   fibreTreatment: "FIBRE TYPE & SPECIAL TREATMENT",
-  buyerYarnPct: "Buyer Name & SAP Yarn %",
-  yarnUse: "Yarn Use",
+  buyerYarnPct: "SAP Process loss %",
   routing: "ROUTING",
-  yarnCountGsm: "yarn count wise gsm",
 };
 
 // Data-table configs. `sheets` lists the normalized sheet names that feed
@@ -3048,10 +3046,8 @@ const SAP_DATA_TABLES = [
   { id: "fabricShortName", sheets: ["FABRIC SHORT NAME"], columns: ["FABRICATION Descraption", "FABRICATION SHORT NAME", "FABRICATION FULL NAME", "FABRICATION", "GROUP"], keys: ["FABRICATION Descraption", "FABRICATION", "GROUP", "FABRICATION FULL NAME"] },
   { id: "filamentType", sheets: ["FILAMENT TYPE"], columns: ["Code", "Full Name", "Example"], keys: ["Code"], headerless: true },
   { id: "fibreTreatment", sheets: ["FIBRE TYPE & SPECIAL TREATMENT"], columns: ["Short Name", "Full Name", "Remarks", "Department"], keys: ["Short Name", "Full Name"] },
-  { id: "buyerYarnPct", sheets: ["BUYER NAME & SAP YARN %"], columns: ["Material Type", "Gorup", "Fabrication", "Quantity", "Base Quantity", "Process Loss %"], keys: ["Material Type", "Gorup", "Fabrication"] },
-  { id: "yarnUse", sheets: ["YARN USE"], columns: ["SL NO", "Description of criteria", "Reasons", "Remarks"], keys: ["SL NO"] },
+  { id: "buyerYarnPct", sheets: ["SAP PROCESS LOSS %", "BUYER NAME & SAP YARN %"], columns: ["Material Type", "Gorup", "Fabrication", "Quantity", "Base Quantity", "Process Loss %"], keys: ["Material Type", "Gorup", "Fabrication"] },
   { id: "routing", sheets: ["ROUTING"], columns: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE", "MATERIAL BASE UNIT OF MEASURE", "WORK CENTRE", "CONTROL KEY", "OPERATION DESCRIPTION", "BASE QUANTITY"], keys: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE"], keepExtraColumns: true, aliases: { "OPERATION DESCRIPTION": ["OERATION DESCRIPTION"] } },
-  { id: "yarnCountGsm", sheets: ["YARN COUNT WISE GSM"], columns: ["Group", "F/Type", "Yarn Count", "GSM", "After Wash"], keys: ["Group", "F/Type", "Yarn Count"] },
 ];
 
 // Guide sheets were REMOVED in 1.0.28 (user request, 2026-12-07): the
@@ -3075,6 +3071,11 @@ const SAP_DROPPED_SHEET_NAMES = [
   "GROUP CHANGE", "CULCALATION OF KP11", "DESCRIPTION CHANGE",
   "BOM", "STOK CHACK", "CL20N", "CL24N",
   "CS15-SINGLE LEVLE WHERE", "MAIL",
+  // Removed by user request (same drop-by-name pattern as the guides):
+  // "Yarn Use" and "yarn count wise gsm" never enter storage, display,
+  // seed, template or download — not even via a later upload of the
+  // original file (which still HAS them; the file itself is never modified).
+  "YARN USE", "YARN COUNT WISE GSM",
 ];
 
 function normSapSheetName(value) {
@@ -6980,7 +6981,8 @@ function summarizeUserActivity(events) {
   // SAP Assistant (1.0.26): searchable SAP reference tables + guides.
   // VIEW is open to every role (a daily lookup for the whole team); only
   // the Module Access deny rules can hide it. UPLOAD merges into the
-  // shared master and is Master User / Admin only.
+  // shared master and DOWNLOAD exports the master file — both are
+  // Master User / Admin only.
   ipcMain.handle("erp:get-sap-assistant-state", async (event) => {
     const moduleDenied = await moduleAccessDenied(event, "sapAssistant");
     if (moduleDenied) return moduleDenied;
@@ -6999,6 +7001,7 @@ function summarizeUserActivity(events) {
       ok: true,
       masterReady: fs.existsSync(path.join(targetDir, SAP_ASSISTANT_MASTER_FILE)),
       canUpload: ["master_user", "admin", "main_admin"].includes(access.role),
+      canDownload: ["master_user", "admin", "main_admin"].includes(access.role),
       masterFile: session.masterFile || null,
       masterUpdatedAt: session.masterUpdatedAt || null,
       sourceFile: session.sourceFile || null,
@@ -7059,7 +7062,7 @@ function summarizeUserActivity(events) {
         ? `SAP Assistant merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.`
         : `SAP Assistant merged locally (${t.added} new, ${t.updated} updated), but could not be published to users: ${saved.published.message || "share unavailable"}`,
       result: mergeResult,
-      state: { ...session, masterReady: true, canUpload: true },
+      state: { ...session, masterReady: true, canUpload: true, canDownload: true },
     };
   });
   ipcMain.handle("erp:download-sap-assistant-master", async (event) => {
@@ -7069,6 +7072,8 @@ function summarizeUserActivity(events) {
     if (validityBlocked) return validityBlocked;
     const moduleDenied = await moduleAccessDenied(event, "sapAssistant");
     if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
     const targetDir = userFile(SAP_ASSISTANT_DIR);
     const source = path.join(targetDir, SAP_ASSISTANT_MASTER_FILE);
     if (!fs.existsSync(source)) return { ok: false, message: "No SAP Assistant master file is available yet. Upload a file first." };
@@ -7569,7 +7574,7 @@ function summarizeUserActivity(events) {
     const builtInMaster = path.join(__dirname, "seed-data", "Routing Upload File Master.xlsx");
     return {
       masterReady: fs.existsSync(masterPath) || fs.existsSync(builtInMaster),
-      masterFile: session.masterFile || (fs.existsSync(masterPath) ? "Routing Master.xlsx" : "Built-in Routing Master"),
+      masterFile: session.masterFile || (fs.existsSync(masterPath) ? "Routing Master.xlsx" : "Built-in ROUTING Master"),
       masterUpdatedAt: session.masterUpdatedAt || null,
       canManageMaster: hasPermission(access, "system_control"),
       canImport: ["master_user", "admin", "main_admin"].includes(access.role),
@@ -7595,7 +7600,7 @@ function summarizeUserActivity(events) {
       return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
     }
     const result = await dialog.showOpenDialog(mainWindow, {
-      title: "Select Routing Master File",
+      title: "Select ROUTING Master File",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
     });
@@ -7609,7 +7614,7 @@ function summarizeUserActivity(events) {
     const previous = await readJson(sessionFile, {});
     const next = { ...previous, masterFile: path.basename(source), masterUpdatedAt: new Date().toISOString() };
     await writeJsonAtomic(sessionFile, next);
-    return { ok: published.ok, message: published.ok ? `Routing Master updated and published to all users: ${path.basename(source)}` : published.message, state: { ...next, masterReady: true, canManageMaster: true, canImport: true, ready: Boolean(next.ready) } };
+    return { ok: published.ok, message: published.ok ? `ROUTING Master updated and published to all users: ${path.basename(source)}` : published.message, state: { ...next, masterReady: true, canManageMaster: true, canImport: true, ready: Boolean(next.ready) } };
   });
   ipcMain.handle("erp:import-routing-material", async (event) => {
     const trialBlocked = trialGate();
@@ -7622,7 +7627,7 @@ function summarizeUserActivity(events) {
     if (!authorization.ok) return authorization;
     const access = authorization.access;
     const result = await dialog.showOpenDialog(mainWindow, {
-      title: "Select Material Code File for Routing",
+      title: "Select Material Code File for ROUTING",
       properties: ["openFile"],
       filters: [{ name: "Excel/CSV files", extensions: ["xlsx", "xls", "csv"] }],
     });
@@ -7648,7 +7653,7 @@ function summarizeUserActivity(events) {
         }
       } catch {}
     }
-    if (!fs.existsSync(masterPath)) return { ok: false, message: "Routing Master is not available. Admin must upload the fixed Routing format file." };
+    if (!fs.existsSync(masterPath)) return { ok: false, message: "ROUTING Master is not available. Admin must upload the fixed ROUTING format file." };
 
     const masterWorkbook = XLSX.readFile(masterPath, { cellFormula: true, cellDates: true });
     const masterSheet = masterWorkbook.Sheets[masterWorkbook.SheetNames[0]];
@@ -7715,7 +7720,7 @@ function summarizeUserActivity(events) {
     sheet["!cols"] = [10.21, 5.21, 8.93, 6.5, 9.93, 10.36, 11.79, 7.79, 13.93, 6.5, 3.93, 3.64, 6.5, 6.93].map((wch) => ({ wch }));
     sheet["!autofilter"] = { ref: "A1:N1" };
     const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, sheet, "Routing Upload Format");
+    XLSX.utils.book_append_sheet(workbook, sheet, "ROUTING Upload Format");
 
     const now = new Date();
     const dateStr = `${String(now.getDate()).padStart(2, "0")}.${String(now.getMonth() + 1).padStart(2, "0")}.${now.getFullYear()}`;
@@ -7725,7 +7730,7 @@ function summarizeUserActivity(events) {
     const previous = await readJson(sessionFile, {});
     const next = {
       ...previous,
-      masterFile: previous.masterFile || "Built-in Routing Master",
+      masterFile: previous.masterFile || "Built-in ROUTING Master",
       canManageMaster: hasPermission(access, "system_control"),
       canImport: true,
       materialFile: path.basename(source),
@@ -7746,8 +7751,8 @@ function summarizeUserActivity(events) {
     return {
       ok: unmatchedKeys.length === 0,
       message: unmatchedKeys.length
-        ? `${unmatchedKeys.length} Routing link(s) were not found in the Master file. Admin must update the Routing Master.`
-        : `Routing processing completed: ${routingRows.length} SAP-ready rows generated.`,
+        ? `${unmatchedKeys.length} ROUTING link(s) were not found in the Master file. Admin must update the ROUTING Master.`
+        : `ROUTING processing completed: ${routingRows.length} SAP-ready rows generated.`,
       state: { ...next, masterReady: true },
     };
   });
@@ -7762,9 +7767,9 @@ function summarizeUserActivity(events) {
     if (!authorization.ok) return authorization;
     const targetDir = userFile("routing");
     const session = await readJson(path.join(targetDir, "session.json"), {});
-    if (!session.ready || !session.readyFile) return { ok: false, message: "No Routing Ready file is available." };
+    if (!session.ready || !session.readyFile) return { ok: false, message: "No ROUTING Ready file is available." };
     const source = path.join(targetDir, path.basename(session.readyFile));
-    if (!fs.existsSync(source)) return { ok: false, message: "Routing Ready file was not found." };
+    if (!fs.existsSync(source)) return { ok: false, message: "ROUTING Ready file was not found." };
     const downloadsFolder = app.getPath("downloads");
     const parsed = path.parse(session.readyFile);
     let destination = path.join(downloadsFolder, session.readyFile);
@@ -7774,7 +7779,7 @@ function summarizeUserActivity(events) {
       copyNumber += 1;
     }
     await fsp.copyFile(source, destination);
-    return { ok: true, path: destination, message: `Routing Upload File downloaded: ${path.basename(destination)}` };
+    return { ok: true, path: destination, message: `ROUTING Upload File downloaded: ${path.basename(destination)}` };
   });
   ipcMain.handle("erp:clear-routing-session", async (event, kind = "routing") => {
     const moduleDenied = await moduleAccessDenied(event, "routingUploadFormat");
@@ -7790,7 +7795,7 @@ function summarizeUserActivity(events) {
       }
       const next = {
         masterReady: true,
-        masterFile: previous.masterFile || "Built-in Routing Master",
+        masterFile: previous.masterFile || "Built-in ROUTING Master",
         masterUpdatedAt: previous.masterUpdatedAt || null,
         canManageMaster: false,
         canImport: true,
@@ -7804,7 +7809,7 @@ function summarizeUserActivity(events) {
         ready: false,
       };
       await writeJsonAtomic(sessionFile, next);
-      return { ok: true, message: "Previous Material Code input and Routing Ready file were removed.", state: next };
+      return { ok: true, message: "Previous Material Code input and ROUTING Ready file were removed.", state: next };
     }
     const targetDir = userFile("zkng");
     const sessionFile = path.join(targetDir, "session.json");

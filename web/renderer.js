@@ -564,7 +564,7 @@ function renderRoutingState() {
   const serviceReady = routing.masterReady;
   $("#routingMasterStatus").textContent = serviceReady ? "Ready" : "Not Available";
   $("#routingMasterStatus").classList.toggle("not-ready", !serviceReady);
-  $("#routingMasterDate").textContent = routing.masterUpdatedAt ? `Template updated ${formatDate(routing.masterUpdatedAt)}` : "Secured routing template";
+  $("#routingMasterDate").textContent = routing.masterUpdatedAt ? `Template updated ${formatDate(routing.masterUpdatedAt)}` : "Secured ROUTING template";
   $("#routingAdminMaster").classList.toggle("hidden", !isFullAdmin);
   $("#routingMasterAdminInfo").textContent = routing.masterFile
     ? `${routing.masterFile} · Updated ${formatDate(routing.masterUpdatedAt)}`
@@ -582,7 +582,7 @@ function renderRoutingState() {
   $("#routingUnmatchedRows").textContent = Number(routing.unmatchedRows || 0).toLocaleString();
   const unmatched = routing.unmatchedKeys || [];
   $("#routingUnmatched").classList.toggle("hidden", !unmatched.length);
-  $("#routingReviewMessage").textContent = routing.canManageMaster ? "Admin review required for the following routing references." : "Some routing rows need Admin review before download.";
+  $("#routingReviewMessage").textContent = routing.canManageMaster ? "Admin review required for the following ROUTING references." : "Some ROUTING rows need Admin review before download.";
   $("#routingUnmatchedList").classList.toggle("hidden", !routing.canManageMaster);
   $("#routingUnmatchedList").replaceChildren(...unmatched.map((item) => {
     const chip = document.createElement("span");
@@ -591,10 +591,10 @@ function renderRoutingState() {
   }));
   $("#downloadRoutingReady").disabled = !routing.ready;
   $("#routingReadyInfo").textContent = routing.ready
-    ? `${Number(routing.importedRows || 0).toLocaleString()} structured Routing rows ready · Excel format`
+    ? `${Number(routing.importedRows || 0).toLocaleString()} structured ROUTING rows ready · Excel format`
     : routing.unmatchedRows
       ? `${Number(routing.unmatchedRows).toLocaleString()} rows need Admin review before the Ready file can be downloaded.`
-      : "Process a Material Code file to prepare the Routing Upload Ready file.";
+      : "Process a Material Code file to prepare the ROUTING Upload Ready file.";
 }
 
 function renderZkngState() {
@@ -892,7 +892,10 @@ function renderSapAssistantState() {
   const uploadBtn = $("#uploadSapAssistantFile");
   if (uploadBtn) uploadBtn.classList.toggle("hidden", !sap.canUpload);
   const downloadBtn = $("#downloadSapAssistantMaster");
-  if (downloadBtn) downloadBtn.disabled = !sap.masterReady;
+  if (downloadBtn) {
+    downloadBtn.classList.toggle("hidden", !sap.canDownload);
+    downloadBtn.disabled = !sap.masterReady || !sap.canDownload;
+  }
   const last = sap.lastUpload;
   const resultEl = $("#sapUploadResult");
   if (resultEl) {
@@ -1240,7 +1243,7 @@ async function refreshRoutingState() {
     state.routing = await window.erp.getRoutingState();
     renderRoutingState();
   } catch (error) {
-    showNotice(`Routing status could not load: ${error.message}`, "warning");
+    showNotice(`ROUTING status could not load: ${error.message}`, "warning");
   }
 }
 
@@ -5404,7 +5407,7 @@ function changeView(view) {
     const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
     const previousLabel = {
       dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File",
-      routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", finishType: "Finish Type Short Name",
+      routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", finishType: "Finish Type Short Name",
       summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace",
       administration: "Administration", settings: "Settings",
     }[previousView] || previousView;
@@ -5428,7 +5431,7 @@ function changeView(view) {
         dashboard: "Overview",
         materials: "Fabric Material Code",
         codeRequirement: "Code Requirement File",
-        routingUploadFormat: "Routing Upload File",
+        routingUploadFormat: "ROUTING Upload File",
         zkngMaterialUpload: "ZKNG Material Upload File",
         lsmwBomUpload: "LSMW BOM Upload File",
         bomCheck: "BOM Check",
@@ -5837,7 +5840,7 @@ function renderUploadFileSlots() {
   select.replaceChildren(...names.map((name) => {
     const option = document.createElement("option");
     option.value = name;
-    option.textContent = name;
+    option.textContent = name === "Routing Upload File" ? "ROUTING Upload File" : name;
     return option;
   }));
   const addNew = document.createElement("option");
@@ -6060,7 +6063,7 @@ function ensureMasterFileControls() {
     materials: "Fabric Material Code",
     codeRequirement: "Code Requirement File",
     finishType: "Finish Type Short Name",
-    routingUploadFormat: "Routing Upload File",
+    routingUploadFormat: "ROUTING Upload File",
     zkngMaterialUpload: "ZKNG Material Upload File",
     lsmwBomUpload: "LSMW BOM Upload File",
     summary: "Circular Knitting Summary",
@@ -6543,7 +6546,7 @@ async function triggerAdminUpload(slot) {
   if (slot === "routingUploadFormat") {
     const btn = $("#uploadRoutingMaster");
     if (btn) btn.click();
-    else showNotice("Admin Routing Master Control active.", "info");
+    else showNotice("Admin ROUTING Master Control active.", "info");
     return;
   }
   
@@ -7457,7 +7460,7 @@ $("#uploadRoutingMaster")?.addEventListener("click", async () => {
     }
   } finally {
     button.disabled = false;
-    button.textContent = "Replace Routing Master";
+    button.textContent = "Replace ROUTING Master";
   }
 });
 $("#uploadZkngMaster")?.addEventListener("click", async () => {
@@ -7494,7 +7497,7 @@ $("#importRoutingMaterial")?.addEventListener("click", async () => {
   const button = $("#importRoutingMaterial");
   button.disabled = true;
   button.innerHTML = '<span class="spinner-icon"></span> Processing...';
-  showProcessingOverlay("Processing Routing Material File", "File is processing, please wait…");
+  showProcessingOverlay("Processing ROUTING Material File", "File is processing, please wait…");
   try {
     const result = await window.erp.importRoutingMaterial();
     hideProcessingOverlay();
@@ -7541,7 +7544,7 @@ $("#downloadRoutingReady")?.addEventListener("click", async () => {
     showNotice(result.message, result.ok ? "success" : "warning");
     if (result.ok) {
       state.lastDownloadedFile = result.path;
-      window.erp.recordUsage({ module: "Routing Ready File Download", seconds: 0, file: result.path.split(/[\\/]/).pop() }).catch(() => {});
+      window.erp.recordUsage({ module: "ROUTING Ready File Download", seconds: 0, file: result.path.split(/[\\/]/).pop() }).catch(() => {});
       $("#downloadedFileName").textContent = result.path.split(/[\\/]/).pop();
       $("#downloadComplete").classList.remove("hidden");
     }
@@ -7560,7 +7563,7 @@ async function downloadZkngFiles(includeRouting) {
       state.lastDownloadedFile = result.path;
       $("#downloadedFileName").textContent = (result.paths || [result.path]).map((file) => file.split(/[\\/]/).pop()).join(" + ");
       $("#downloadComplete").classList.remove("hidden");
-      window.erp.recordUsage({ module: includeRouting ? "Material + Routing Ready Download" : "ZKNG Material Ready Download", seconds: 0, file: $("#downloadedFileName").textContent }).catch(() => {});
+      window.erp.recordUsage({ module: includeRouting ? "Material + ROUTING Ready Download" : "ZKNG Material Ready Download", seconds: 0, file: $("#downloadedFileName").textContent }).catch(() => {});
     }
   } catch (error) {
     showNotice(`Ready file download failed: ${error.message}`, "warning");
@@ -7572,7 +7575,7 @@ async function downloadZkngFiles(includeRouting) {
 $("#downloadZkngReady")?.addEventListener("click", () => downloadZkngFiles(false));
 $("#downloadBothReady")?.addEventListener("click", () => downloadZkngFiles(true));
 $("#clearRoutingMaterial")?.addEventListener("click", async () => {
-  if (!window.confirm("Reset the previous Material Code input and Routing Ready file?")) return;
+  if (!window.confirm("Reset the previous Material Code input and ROUTING Ready file?")) return;
   const button = $("#clearRoutingMaterial");
   button.disabled = true;
   button.textContent = "Removing...";
@@ -7584,7 +7587,7 @@ $("#clearRoutingMaterial")?.addEventListener("click", async () => {
       renderRoutingState();
     }
   } catch (error) {
-    showNotice(`Previous Routing file could not be removed: ${error.message}`, "warning");
+    showNotice(`Previous ROUTING file could not be removed: ${error.message}`, "warning");
   } finally {
     button.textContent = "Reset Input";
     button.disabled = !state.routing?.canImport || !state.routing?.materialFile;
@@ -8107,7 +8110,7 @@ $$(".export").forEach((button) => button.addEventListener("click", () => exportC
 initialize().catch((error) => showNotice(`Software could not start: ${error.message}`, "warning"));
 window.setInterval(async () => {
   const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
-  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings" }[state.view] || state.view;
+  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings" }[state.view] || state.view;
   window.erp.recordUsage({ module: currentLabel, seconds, count: false, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
   state.viewStartedAt = Date.now();
   const result = await window.erp.accountHeartbeat();
