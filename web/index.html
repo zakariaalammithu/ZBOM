@@ -40,6 +40,7 @@
         <div class="submodule-group" id="summarySubmodules">
           <button class="submodule-nav" data-view="diaWiseSummary"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12c.552 0 1.005-.449.95-.998a10 10 0 0 0-8.953-8.951c-.55-.055-.998.398-.998.95v8a1 1 0 0 0 1 1z" /><path d="M21.21 15.89A10 10 0 1 1 8 2.83" /></svg></i> Dia Wise Summary</button>
 <button class="submodule-nav" data-view="manpower"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg></i> Manpower</button>
+<button class="submodule-nav" data-view="machineProfile"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 20a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8l-7 5V8l-7 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z" /><path d="M17 18h1" /><path d="M12 18h1" /><path d="M7 18h1" /></svg></i> Machine Profile</button>
           <button class="submodule-nav" data-view="productionCalculation"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="16" height="20" x="4" y="2" rx="2" /><line x1="8" x2="16" y1="6" y2="6" /><line x1="16" x2="16" y1="14" y2="18" /><path d="M16 10h.01" /><path d="M12 10h.01" /><path d="M8 10h.01" /><path d="M12 14h.01" /><path d="M8 14h.01" /><path d="M12 18h.01" /><path d="M8 18h.01" /></svg></i> Production Calculation</button>
           <button class="submodule-nav" data-view="ydStripeCalculator"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M21 9H3" /><path d="M21 15H3" /></svg></i> YD Stripe Calculator</button>
           <button class="submodule-nav" data-view="fleeceCalculation"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 7V5a1 1 0 0 0-1-1H6.5a.5.5 0 0 0-.4.8l4.5 6a2 2 0 0 1 0 2.4l-4.5 6a.5.5 0 0 0 .4.8H17a1 1 0 0 0 1-1v-2" /></svg></i> Yarn Calculation</button>
@@ -413,6 +414,61 @@
           <div id="manpowerTree"></div>
         </div>
         <div class="z-summary-panel" id="manpowerDetail"><p class="z-summary-empty">Click a person to see their detail here.</p></div>
+      </section>
+      <section class="view" id="machineProfile">
+        <div class="section-head">
+          <div>
+            <h2>Machine Profile</h2>
+            <p class="section-note" id="machineProfileMeta">Seed data — upload a Machine Profile file to replace it</p>
+          </div>
+          <div class="section-actions">
+            <button class="btn primary hidden" id="uploadMachineProfileFile" type="button" title="Merge a Machine Profile file into this browser session (key = Work Center)">Upload Machine Profile File</button>
+            <button class="btn hidden" id="addMachineProfileMachine" type="button">Add Machine</button>
+            <button class="btn" id="downloadMachineProfileMaster" type="button">Download Master</button>
+          </div>
+        </div>
+        <p class="section-note"><span id="machineProfileCounts"></span> · Status was not in the source file — all machines were seeded Active; correct any inactive ones from the machine detail. Machine Capacity (Kg) has no time basis in the source file — it is shown as listed, and the calculator also shows a formula kg/day.</p>
+        <div id="machineProfileUploadResult" class="upload-result hidden"></div>
+        <div id="machineProfileDashboard"></div>
+        <div class="z-summary-panel">
+          <div class="dia-panel-title"><div><h3>Machines</h3><p>Two tabs, data-driven filters, search by Work Center, Type, Model or Brand. Click a machine for its full profile.</p></div><span id="machineProfileCount"></span></div>
+          <div class="mcp-tabs" role="tablist">
+            <button type="button" class="mcp-tab active" data-mcp-tab="Knitting">Circular Knitting</button>
+            <button type="button" class="mcp-tab" data-mcp-tab="Flat Knitting">Flat Knitting</button>
+          </div>
+          <div class="sap-search mp-search">⌕ <input id="machineProfileSearch" placeholder="Search by Work Center, Type, Model or Brand… e.g. CKMC1004"></div>
+          <div class="mcp-filters">
+            <label>Type <select id="mcpFilterType"></select></label>
+            <label>Dia <select id="mcpFilterDia"></select></label>
+            <label>Brand <select id="mcpFilterBrand"></select></label>
+            <label>Model <select id="mcpFilterModel"></select></label>
+            <label>Floor <select id="mcpFilterFloor"></select></label>
+            <label>Status <select id="mcpFilterStatus"><option value="">All</option><option value="Active">Active</option><option value="Inactive">Inactive</option></select></label>
+            <button type="button" class="btn" id="mcpResetFilters">Reset filters</button>
+          </div>
+          <div class="table-scroll sap-table-scroll"><table id="machineProfileTable"></table></div>
+          <div class="sap-pager hidden" id="machineProfilePager"><button type="button" id="machineProfilePrevPage">‹ Prev</button><span id="machineProfilePageInfo"></span><button type="button" id="machineProfileNextPage">Next ›</button></div>
+        </div>
+        <div class="z-summary-panel" id="machineProfileDetail"><p class="z-summary-empty">Click a machine to see its full profile here.</p></div>
+        <div class="z-summary-panel" id="machineProfileCalculator">
+          <div class="dia-panel-title"><div><h3>Machine Requirement Calculator</h3><p>How many machines do you need for a production target? Machine settings (Dia, Gauge, Feeder, RPM, Type) come from the profile — never re-entered. Inactive machines are excluded.</p></div></div>
+          <div class="mcp-form-grid">
+            <label class="mcp-form-field"><span>Required Production (KG) *</span><input id="mcpCalcRequiredKg" inputmode="decimal" value="1500"></label>
+            <label class="mcp-form-field"><span>Required Dia *</span><select id="mcpCalcDia"></select></label>
+            <label class="mcp-form-field"><span>Category</span><select id="mcpCalcDepartment"><option value="Knitting">Circular Knitting</option><option value="Flat Knitting">Flat Knitting</option></select></label>
+            <label class="mcp-form-field"><span>Type (optional)</span><select id="mcpCalcType"></select></label>
+            <label class="mcp-form-field"><span>Brand (optional)</span><select id="mcpCalcBrand"></select></label>
+            <label class="mcp-form-field"><span>Model (optional)</span><select id="mcpCalcModel"></select></label>
+            <label class="mcp-form-field"><span>Floor (optional)</span><select id="mcpCalcFloor"></select></label>
+            <label class="mcp-form-field"><span>Stitch Length (mm)</span><input id="mcpCalcStitchLength" inputmode="decimal" placeholder="e.g. 2.8"></label>
+            <label class="mcp-form-field"><span>Yarn Count (Ne)</span><input id="mcpCalcYarnCount" inputmode="decimal" placeholder="e.g. 30"></label>
+            <label class="mcp-form-field"><span>Efficiency (%)</span><input id="mcpCalcEfficiency" inputmode="decimal" placeholder="e.g. 85"></label>
+            <label class="mcp-form-field"><span>Daily Working Hours</span><input id="mcpCalcDailyHours" inputmode="decimal" placeholder="e.g. 24"></label>
+          </div>
+          <p class="z-summary-note">Capacity per machine: the profile's Machine Capacity (Kg) — its time basis is not stated in the source file, so it is shown as listed. When you enter Stitch Length, Yarn Count, Efficiency and Daily Working Hours, the formula capacity (kg/day) from the Production Calculation formula is shown alongside, and the required machine count and estimated days use the FORMULA capacity only.</p>
+          <div class="mcp-detail-actions"><button type="button" class="btn primary" id="mcpCalcRun">Calculate</button><span class="z-summary-note" id="mcpCalcError"></span></div>
+          <div id="mcpCalcResult"><p class="z-summary-empty">Enter Required Production and Dia, then Calculate — the matching machines, required machine count and estimated days appear here.</p></div>
+        </div>
       </section>
       <section class="view" id="productionCalculation">
         <div class="dia-summary-heading">

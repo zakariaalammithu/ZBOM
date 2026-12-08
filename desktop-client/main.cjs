@@ -63,6 +63,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "summary", label: "Circular Knitting Summary", section: "Circular Knitting" },
   { id: "diaWiseSummary", label: "Dia Wise Summary", section: "Circular Knitting" },
   { id: "manpower", label: "Manpower", section: "Circular Knitting" },
+  { id: "machineProfile", label: "Machine Profile", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
   { id: "ydStripeCalculator", label: "YD Stripe Calculator", section: "Circular Knitting" },
   { id: "fleeceCalculation", label: "Yarn Calculation", section: "Circular Knitting" },
@@ -1775,27 +1776,43 @@ async function loadUserActivity(config) {
   }
   return list;
 }
+// Activity-log writes are SERIALIZED through one promise queue. The
+// load → re-read → merge → write sequence is not atomic: two appends
+// running at the same time (e.g. a handler's audit entry racing the
+// 60-second usage ping from recordUsage) can both load the same base
+// list, and the last writer then clobbers the first writer's entry —
+// the merge only protects against entries written BEFORE the re-read.
+// The loss is silent (every caller swallows errors), so entries vanished
+// with the operation still reporting success. Serializing the appends
+// makes the sequence atomic with respect to other appends on this
+// computer; the re-read merge still protects against other computers.
+let userActivityWriteQueue = Promise.resolve();
 async function appendUserActivity(config, entry) {
-  const list = await loadUserActivity(config);
-  list.unshift(entry);
-  let trimmed = list.slice(0, USER_ACTIVITY_MAX_ENTRIES);
-  // Data preservation (1.0.5): re-read the share copy right before
-  // writing and merge, so entries added by another computer in between
-  // are kept instead of being overwritten.
-  try {
-    const data = await Promise.race([
-      fsp.readFile(userActivityFile(config.sharePath), "utf8"),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500)),
-    ]);
-    const fresh = JSON.parse(data);
-    if (Array.isArray(fresh)) trimmed = mergeAppendLists(trimmed, fresh, USER_ACTIVITY_MAX_ENTRIES);
-  } catch {}
-  await backupSharedFile(config, "user-activity.json", { force: false });
-  try {
-    await writeJsonAtomic(userActivityFile(config.sharePath), trimmed);
-  } catch {}
-  await writeJsonAtomic(userFile("user-activity-cache.json"), trimmed).catch(() => {});
-  return trimmed;
+  const run = async () => {
+    const list = await loadUserActivity(config);
+    list.unshift(entry);
+    let trimmed = list.slice(0, USER_ACTIVITY_MAX_ENTRIES);
+    // Data preservation (1.0.5): re-read the share copy right before
+    // writing and merge, so entries added by another computer in between
+    // are kept instead of being overwritten.
+    try {
+      const data = await Promise.race([
+        fsp.readFile(userActivityFile(config.sharePath), "utf8"),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500)),
+      ]);
+      const fresh = JSON.parse(data);
+      if (Array.isArray(fresh)) trimmed = mergeAppendLists(trimmed, fresh, USER_ACTIVITY_MAX_ENTRIES);
+    } catch {}
+    await backupSharedFile(config, "user-activity.json", { force: false });
+    try {
+      await writeJsonAtomic(userActivityFile(config.sharePath), trimmed);
+    } catch {}
+    await writeJsonAtomic(userFile("user-activity-cache.json"), trimmed).catch(() => {});
+    return trimmed;
+  };
+  const queued = userActivityWriteQueue.then(run, run);
+  userActivityWriteQueue = queued.catch(() => {});
+  return queued;
 }
 
 // User Usage Ranking (Admin panel): the panel was never fed any data —
@@ -4098,6 +4115,599 @@ function manpowerToAoA(rows) {
 }
 // MANPOWER-ENGINE-END
 
+// Machine Profile engine (1.0.33). SAME logic as machine-profile-engine-proto.mjs
+// and parseMachineProfileGrids() in web/web-erp.js — keep the three in sync.
+// Auto-generated from the proto by extract-machine-profile-engine-for-main.mjs; do not
+// hand-edit this block — edit the proto and re-extract.
+// MACHINE-PROFILE-ENGINE-START
+const MCPF_HEADER_COLUMNS = [
+  "Company Name", "Department", "Floor", "Work Center", "M/C Number",
+  "DIA", "Guage", "Extra Cyelender Guage", "Extra Cyelender Pcs",
+  "NO Needle", "Type", "Model", "Capitalized On", "Machine Serial",
+  "Brand", "Origin", "Feeder", "Machine Capacity (Kg)", "Asset",
+  "Stander RPM", "Running RPM",
+];
+
+// Header aliases. Keys are the canonical column names from
+// MCPF_HEADER_COLUMNS (the alias loop maps a normalized alias to its
+// canonical name — never the other way round). The ZBOM-managed master
+// writes clean headers ("Gauge", "Standard RPM", "Extra Cylinder
+// Gauge"); the user's file has the misspelled originals.
+const MCPF_HEADER_ALIASES = {
+  Guage: ["GAUGE"],
+  "Extra Cyelender Guage": ["EXTRA CYLINDER GAUGE", "EXTRA CYLENDER GAUGE"],
+  "Extra Cyelender Pcs": ["EXTRA CYLINDER PCS", "EXTRA CYLENDER PCS"],
+  "NO Needle": ["NEEDLE", "NO OF NEEDLE", "NEEDLE COUNT"],
+  "Machine Capacity (Kg)": ["MACHINE CAPACITY", "CAPACITY", "CAPACITY KG"],
+  "Stander RPM": ["STANDARD RPM", "STD RPM"],
+  "Running RPM": ["RUN RPM"],
+  "M/C Number": ["MC NUMBER", "MACHINE NUMBER"],
+  Status: ["STATUS"],
+  Remarks: ["REMARKS", "REMARK"],
+};
+
+function mcpCellText(value) {
+  if (value === null || value === undefined) return "";
+  if (value instanceof Date) {
+    const d = String(value.getDate()).padStart(2, "0");
+    const m = String(value.getMonth() + 1).padStart(2, "0");
+    return `${d}.${m}.${value.getFullYear()}`;
+  }
+  return String(value).replace(/[\u00A0\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ").trim();
+}
+
+function normMcpText(value) {
+  return mcpCellText(value).toUpperCase().replace(/\s+/g, " ");
+}
+
+function normMcpHeader(value) {
+  return mcpCellText(value).toUpperCase().replace(/[^A-Z0-9]+/g, "");
+}
+
+// Grouping key: case-insensitive, whitespace-collapsed. "S/J Open Width"
+// and "S/J Open width" group together; "Fukuhara" and "FUKUHARA" group
+// together. Original spellings are stored per row; the group's display
+// value is the most frequent original spelling (ties: first seen).
+function mcpGroupKey(value) {
+  return normMcpText(value);
+}
+
+function mcpParseNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  const cleaned = String(value).replace(/[^0-9.\-]/g, "");
+  if (cleaned === "" || cleaned === "-" || cleaned === ".") return null;
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : null;
+}
+
+// DIA: '30"' -> 30, 30 -> 30, '30 inch' -> 30. Null when unparseable.
+function mcpParseDia(value) {
+  return mcpParseNumber(value);
+}
+
+// A date is a CALENDAR date (no time component): the parsed value must
+// equal the date Excel shows, in EVERY timezone. Same approach as the
+// Manpower joining-date fix (1.0.31): SheetJS (cellDates: true) builds
+// the Date from the Excel serial using LOCAL time components, landing
+// within ~1 minute of midnight on the intended date — shift 12h forward
+// so local getters land near local noon on that date in every timezone.
+// A NUMBER is an Excel serial: convert arithmetically to a UTC date.
+function mcpParseDate(value) {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    const shifted = new Date(value.getTime() + 12 * 60 * 60 * 1000);
+    const y = shifted.getFullYear();
+    const m = String(shifted.getMonth() + 1).padStart(2, "0");
+    const d = String(shifted.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+  if (typeof value === "number" && Number.isFinite(value) && value >= 20000 && value < 100000) {
+    const day = new Date(Math.round((value - 25569) * 86400 * 1000));
+    const y = day.getUTCFullYear();
+    const m = String(day.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(day.getUTCDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+  const text = mcpCellText(value);
+  if (!text) return "";
+  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const dmy = text.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+  if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, "0")}-${dmy[1].padStart(2, "0")}`;
+  const mon = text.match(/^(\d{1,2})-([A-Za-z]{3,9})-(\d{2,4})$/);
+  if (mon) {
+    const months = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+    const m = months[mon[2].slice(0, 3).toLowerCase()];
+    if (m) {
+      let y = Number(mon[3]);
+      if (y < 100) y += y < 70 ? 2000 : 1900;
+      return `${y}-${String(m).padStart(2, "0")}-${mon[1].padStart(2, "0")}`;
+    }
+  }
+  return text;
+}
+
+// Find the header row: first row (within the first 6) that contains
+// "Work Center" and "DIA". Returns { headerIndex, headerMap } or null.
+function findMachineProfileHeaderRow(matrix) {
+  const byNorm = new Map(MCPF_HEADER_COLUMNS.map((c) => [normMcpHeader(c), c]));
+  for (const [canon, aliases] of Object.entries(MCPF_HEADER_ALIASES)) {
+    for (const alias of aliases) byNorm.set(normMcpHeader(alias), canon);
+  }
+  for (let i = 0; i < Math.min(matrix.length, 6); i += 1) {
+    const row = matrix[i] || [];
+    const map = new Map();
+    row.forEach((cell, idx) => {
+      const canon = byNorm.get(normMcpHeader(cell));
+      if (canon && !map.has(canon)) map.set(canon, idx);
+    });
+    if (map.has("Work Center") && map.has("DIA") && map.size >= 6) {
+      return { headerIndex: i, headerMap: map };
+    }
+  }
+  return null;
+}
+
+function mcpRowFromCells(cells, headerMap) {
+  const at = (canon) => {
+    const idx = headerMap.get(canon);
+    return idx === undefined ? "" : mcpCellText(cells[idx]);
+  };
+  const atNum = (canon) => {
+    const idx = headerMap.get(canon);
+    return idx === undefined ? null : mcpParseNumber(cells[idx]);
+  };
+  const diaRaw = at("DIA");
+  const statusRaw = at("Status");
+  return {
+    company: at("Company Name"),
+    department: at("Department"),
+    floor: at("Floor"),
+    workCenter: at("Work Center"),
+    mcNumber: at("M/C Number"),
+    dia: diaRaw,
+    diaInches: mcpParseDia(diaRaw),
+    gauge: atNum("Guage"),
+    extraCylinderGauge: atNum("Extra Cyelender Guage"),
+    extraCylinderPcs: atNum("Extra Cyelender Pcs"),
+    needle: atNum("NO Needle"),
+    type: at("Type"),
+    model: at("Model"),
+    capitalizedOn: mcpParseDate(cells[headerMap.get("Capitalized On")]),
+    machineSerial: at("Machine Serial"),
+    brand: at("Brand"),
+    origin: at("Origin"),
+    feeder: atNum("Feeder"),
+    capacityKg: atNum("Machine Capacity (Kg)"),
+    asset: at("Asset"),
+    stdRpm: atNum("Stander RPM"),
+    runRpm: atNum("Running RPM"),
+    // No Status column in the user's file: the parsed status is BLANK
+    // (not "Active") — the merge skips a blank status, so re-uploading
+    // the original file never resets an admin's Inactive back to Active.
+    // A ZBOM-managed master carries Status; new rows default to Active
+    // at merge-insert time (see mergeMachineProfileData).
+    status: statusRaw === "Inactive" ? "Inactive" : (statusRaw === "Active" ? "Active" : ""),
+    remarks: at("Remarks"),
+  };
+}
+
+// Parse one or more sheets (grids: [{ name, aoa }]). Uses the first sheet
+// whose first 6 rows contain the machine-profile header. Rows with a
+// blank Work Center are skipped and counted.
+function parseMachineProfileGrids(grids) {
+  const list = Array.isArray(grids) ? grids : [];
+  let found = null;
+  for (const sheet of list) {
+    const matrix = Array.isArray(sheet?.aoa) ? sheet.aoa : [];
+    const header = findMachineProfileHeaderRow(matrix);
+    if (header) { found = { name: sheet.name, matrix, header }; break; }
+  }
+  if (!found) {
+    return { ok: false, message: "No machine profile table found. The file needs the columns Work Center, DIA, Type, Brand, Model and Floor.", rows: [], meta: {} };
+  }
+  const { matrix, header } = found;
+  const rows = [];
+  let skipped = 0;
+  for (let i = header.headerIndex + 1; i < matrix.length; i += 1) {
+    const cells = matrix[i] || [];
+    if (!cells.some((v) => mcpCellText(v) !== "")) continue;
+    const machine = mcpRowFromCells(cells, header.headerMap);
+    if (!machine.workCenter) { skipped += 1; continue; }
+    machine.sl = rows.length + 1;
+    rows.push(machine);
+  }
+  return {
+    ok: true,
+    rows,
+    meta: { sheetName: found.name, rowCount: rows.length, skippedRows: skipped },
+  };
+}
+
+function emptyMachineProfileData() {
+  return { rows: [], meta: { sourceFile: null, updatedAt: null } };
+}
+
+// The merge key: Work Center, normalized (uppercase, whitespace
+// collapsed). "CKMC1004" and " ckmc1004 " are the same machine.
+function mcpMachineKey(machine) {
+  return normMcpText(machine?.workCenter);
+}
+
+function mcpFieldChanged(oldValue, newValue) {
+  return normMcpText(oldValue) !== normMcpText(newValue);
+}
+
+// Merge: key = Work Center (normalized). A blank incoming value never
+// erases an existing value — including Status (the user's file has no
+// Status column, so re-uploading the original file never resets an
+// admin's Inactive back to Active) and Remarks. Counts added / updated /
+// unchanged / skipped (blank-Work-Center rows).
+function mergeMachineProfileData(existing, uploaded) {
+  const base = existing && Array.isArray(existing.rows) ? existing.rows : [];
+  const rows = base.map((r) => ({ ...r }));
+  const byKey = new Map(rows.map((r) => [mcpMachineKey(r), r]));
+  const totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
+  const fields = ["company", "department", "floor", "mcNumber", "dia", "gauge", "extraCylinderGauge", "extraCylinderPcs", "needle", "type", "model", "capitalizedOn", "machineSerial", "brand", "origin", "feeder", "capacityKg", "asset", "stdRpm", "runRpm", "status", "remarks"];
+  for (const incoming of (uploaded?.rows || [])) {
+    const key = mcpMachineKey(incoming);
+    if (!key) { totals.skipped += 1; continue; }
+    const current = byKey.get(key);
+    if (!current) {
+      const machine = { ...incoming, sl: rows.length + 1 };
+      // New rows default to Active (a parsed row from a file without a
+      // Status column carries status "" — see mcpRowFromCells).
+      if (!machine.status) machine.status = "Active";
+      rows.push(machine);
+      byKey.set(key, machine);
+      totals.added += 1;
+      continue;
+    }
+    let changed = false;
+    for (const field of fields) {
+      const next = incoming[field];
+      if (next === "" || next === null || next === undefined) continue;
+      if (field === "diaInches") continue;
+      if (mcpFieldChanged(current[field], next)) { current[field] = next; changed = true; }
+    }
+    // Dia: keep the raw string in sync with the parsed inches.
+    if (incoming.dia !== "" && incoming.dia !== null && incoming.dia !== undefined
+      && mcpFieldChanged(current.dia, incoming.dia)) {
+      current.dia = incoming.dia;
+      current.diaInches = incoming.diaInches ?? mcpParseDia(incoming.dia);
+      changed = true;
+    }
+    totals[changed ? "updated" : "unchanged"] += 1;
+  }
+  return { data: { rows, meta: existing?.meta || emptyMachineProfileData().meta }, result: { totals } };
+}
+
+// Grouped counts for one field: [{ key (display), norm, rows }], sorted
+// by rows desc, then display asc. Grouping is by normalized value; the
+// display value is the most frequent original spelling in the group.
+function mcpGroupCounts(rows, field) {
+  const map = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const raw = row?.[field];
+    const display = mcpCellText(raw);
+    const norm = mcpGroupKey(raw);
+    const key = display === "" ? "Unclassified" : norm;
+    const entry = map.get(key) || { key: display === "" ? "Unclassified" : display, norm: key, rows: 0, spellings: new Map() };
+    entry.rows += 1;
+    if (display !== "") entry.spellings.set(display, (entry.spellings.get(display) || 0) + 1);
+    map.set(key, entry);
+  }
+  const out = [...map.values()].map((e) => {
+    let display = e.key;
+    let best = -1;
+    for (const [spelling, n] of e.spellings.entries()) {
+      if (n > best) { best = n; display = spelling; }
+    }
+    return { key: display, norm: e.norm, rows: e.rows };
+  });
+  return out.sort((a, b) => b.rows - a.rows || (a.key < b.key ? -1 : 1));
+}
+
+function aggregateMachineProfile(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const circular = list.filter((r) => normMcpText(r.department) === "KNITTING");
+  const flat = list.filter((r) => normMcpText(r.department) === "FLAT KNITTING");
+  const active = list.filter((r) => (r.status || "Active") === "Active");
+  return {
+    total: list.length,
+    circular: circular.length,
+    flat: flat.length,
+    active: active.length,
+    inactive: list.length - active.length,
+    byType: mcpGroupCounts(list, "type"),
+    byDia: mcpGroupCounts(list, "dia"),
+    byBrand: mcpGroupCounts(list, "brand"),
+    byModel: mcpGroupCounts(list, "model"),
+    byFloor: mcpGroupCounts(list, "floor"),
+    byGauge: mcpGroupCounts(list, "gauge"),
+  };
+}
+
+// Distinct filter options for a department's rows: the values a filter
+// dropdown shows, built from the data (never hardcoded) — a new value
+// added via Add/Edit appears automatically. Each option: { value
+// (display), norm, rows }.
+function machineProfileFilterOptions(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  return {
+    types: mcpGroupCounts(list, "type"),
+    dias: mcpGroupCounts(list, "dia"),
+    brands: mcpGroupCounts(list, "brand"),
+    models: mcpGroupCounts(list, "model"),
+    floors: mcpGroupCounts(list, "floor"),
+  };
+}
+
+// Filters combine with AND. type/brand/model/floor match by normalized
+// group (so "S/J Open width" matches the "S/J Open Width" group); dia
+// matches by inches (number) or raw string; query matches Work Center,
+// M/C Number, Machine Serial, Model, Type or Brand (partial,
+// case-insensitive). department: "Knitting" | "Flat Knitting" | "" (all).
+function filterMachines(rows, filters = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  const f = filters || {};
+  const q = normMcpText(f.query);
+  return list.filter((r) => {
+    if (f.department && normMcpText(r.department) !== normMcpText(f.department)) return false;
+    if (f.type && mcpGroupKey(r.type) !== mcpGroupKey(f.type)) return false;
+    if (f.brand && mcpGroupKey(r.brand) !== mcpGroupKey(f.brand)) return false;
+    if (f.model && mcpGroupKey(r.model) !== mcpGroupKey(f.model)) return false;
+    if (f.floor && mcpGroupKey(r.floor) !== mcpGroupKey(f.floor)) return false;
+    if (f.dia !== "" && f.dia !== null && f.dia !== undefined) {
+      const want = mcpParseDia(f.dia);
+      if (want !== null) {
+        if (r.diaInches === null || Math.abs(r.diaInches - want) > 0.001) return false;
+      } else if (mcpGroupKey(r.dia) !== mcpGroupKey(f.dia)) return false;
+    }
+    if (f.status && (r.status || "Active") !== f.status) return false;
+    if (q) {
+      const hay = [r.workCenter, r.mcNumber, r.machineSerial, r.model, r.type, r.brand]
+        .map((v) => normMcpText(v)).join(" ");
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function getMachineByWorkCenter(rows, workCenter) {
+  const key = mcpMachineKey({ workCenter });
+  if (!key) return null;
+  return (Array.isArray(rows) ? rows : []).find((r) => mcpMachineKey(r) === key) || null;
+}
+
+// Validate one machine row for Add (isEdit=false) or Edit (isEdit=true).
+// Returns an array of error strings (empty = valid). Duplicate Work
+// Center is checked against existingRows (for Edit, the row itself is
+// excluded by passing its own workCenter as excludeKey).
+function validateMachineProfileRow(row, existingRows = [], isEdit = false, excludeKey = "") {
+  const errors = [];
+  const r = row || {};
+  if (!mcpCellText(r.workCenter)) errors.push("Work Center (Machine ID) is required.");
+  if (!mcpCellText(r.dia) || mcpParseDia(r.dia) === null) errors.push("Dia is required (e.g. 30\").");
+  if (!mcpCellText(r.department)) {
+    errors.push("Department is required (Knitting or Flat Knitting).");
+  } else if (!["KNITTING", "FLAT KNITTING"].includes(normMcpText(r.department))) {
+    errors.push("Department must be Knitting or Flat Knitting.");
+  }
+  if (!mcpCellText(r.type)) errors.push("Machine Type is required.");
+  if (!mcpCellText(r.floor)) errors.push("Floor is required.");
+  if (r.status && !["Active", "Inactive"].includes(r.status)) errors.push("Status must be Active or Inactive.");
+  for (const [field, label] of [["gauge", "Gauge"], ["needle", "NO Needle"], ["feeder", "Feeder"], ["capacityKg", "Machine Capacity (Kg)"], ["stdRpm", "Standard RPM"], ["runRpm", "Running RPM"], ["extraCylinderGauge", "Extra Cylinder Gauge"], ["extraCylinderPcs", "Extra Cylinder Pcs"]]) {
+    const v = r[field];
+    if (v !== "" && v !== null && v !== undefined && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) {
+      errors.push(`${label} must be a number.`);
+    }
+  }
+  const key = mcpMachineKey(r);
+  if (key && key !== normMcpText(excludeKey)) {
+    const clash = (Array.isArray(existingRows) ? existingRows : []).some((e) => mcpMachineKey(e) === key);
+    if (clash) errors.push(`A machine with Work Center ${mcpCellText(r.workCenter)} already exists.`);
+  }
+  return errors;
+}
+
+// ---------------------------------------------------------------------------
+// Machine Requirement Calculator
+// ---------------------------------------------------------------------------
+// Production formula (existing ZBOM Production Calculation):
+//   Production/Shift (kg) = Needles x StitchLength x Feeders x RPM x 60
+//   x Hours x Efficiency / (25.4 x 36 x 840 x Count x 2.2046)
+// Daily capacity uses Hours = daily working hours. The file's NO Needle
+// is used as-is (it already reflects the machine's beds — no extra
+// production factor). RPM: Running RPM when listed, else Standard RPM
+// (flagged), else no formula capacity.
+const PROD_DENOM = 25.4 * 36 * 840 * 2.2046; // x Count below
+
+function machineFormulaCapacityKgPerDay(machine, fabric = {}) {
+  const m = machine || {};
+  const missing = [];
+  const sl = mcpParseNumber(fabric.stitchLengthMm);
+  const count = mcpParseNumber(fabric.yarnCountNe);
+  const eff = mcpParseNumber(fabric.efficiencyPct);
+  const hours = mcpParseNumber(fabric.dailyHours);
+  if (sl === null || sl <= 0) missing.push("Stitch Length (mm)");
+  if (count === null || count <= 0) missing.push("Yarn Count (Ne)");
+  if (eff === null || eff <= 0 || eff > 100) missing.push("Efficiency (%)");
+  if (hours === null || hours <= 0 || hours > 24) missing.push("Daily Working Hours");
+  if (m.needle === null || m.needle === undefined) missing.push("NO Needle (not listed for this machine)");
+  if (m.feeder === null || m.feeder === undefined) missing.push("Feeder (not listed for this machine)");
+  let rpm = null;
+  let rpmUsed = null;
+  if (typeof m.runRpm === "number" && m.runRpm > 0) { rpm = m.runRpm; rpmUsed = "running"; }
+  else if (typeof m.stdRpm === "number" && m.stdRpm > 0) { rpm = m.stdRpm; rpmUsed = "standard"; }
+  if (rpm === null) missing.push("RPM (neither Running nor Standard RPM is listed)");
+  if (missing.length) return { kgPerDay: null, rpmUsed, missing };
+  const kgPerDay = (m.needle * sl * m.feeder * rpm * 60 * hours * (eff / 100)) / (PROD_DENOM * count);
+  return { kgPerDay, rpmUsed, missing: [] };
+}
+
+// Requirement calculation. `machines` = the already-filtered candidate
+// list (active only — inactive machines never count). `input`:
+//   { requiredKg, requiredDia, fabric: { stitchLengthMm, yarnCountNe,
+//     efficiencyPct, dailyHours } }
+// Returns the matching machines with per-machine capacities, totals,
+// the minimal machine set (greedy, largest formula capacity first),
+// estimated days (with ALL matching machines, and with the minimal set),
+// and shortage/extra capacity. When fabric inputs are missing, formula
+// fields are null and missingInputs names them — required count and days
+// are NOT computed from the listed capacity (its time basis is unknown).
+function calculateMachineRequirement(machines, input = {}) {
+  const list = (Array.isArray(machines) ? machines : []).filter((m) => (m.status || "Active") === "Active");
+  const requiredKg = mcpParseNumber(input.requiredKg);
+  const requiredDia = mcpParseDia(input.requiredDia);
+  const fabric = input.fabric || {};
+  const missingInputs = [];
+  if (requiredKg === null || requiredKg <= 0) missingInputs.push("Required Production (KG)");
+  if (requiredDia === null) missingInputs.push("Required Machine Dia");
+  const fabricMissing = [];
+  if (mcpParseNumber(fabric.stitchLengthMm) === null) fabricMissing.push("Stitch Length (mm)");
+  if (mcpParseNumber(fabric.yarnCountNe) === null) fabricMissing.push("Yarn Count (Ne)");
+  if (mcpParseNumber(fabric.efficiencyPct) === null) fabricMissing.push("Efficiency (%)");
+  if (mcpParseNumber(fabric.dailyHours) === null) fabricMissing.push("Daily Working Hours");
+  const withCapacity = list.map((m) => {
+    const formula = machineFormulaCapacityKgPerDay(m, fabric);
+    return {
+      machine: m,
+      listedKg: typeof m.capacityKg === "number" ? m.capacityKg : null,
+      formulaKgPerDay: formula.kgPerDay,
+      rpmUsed: formula.rpmUsed,
+      formulaMissing: formula.missing,
+    };
+  });
+  const totalListedKg = withCapacity.reduce((s, e) => s + (e.listedKg || 0), 0);
+  const withFormula = withCapacity.filter((e) => e.formulaKgPerDay !== null);
+  const totalFormulaKgPerDay = withFormula.reduce((s, e) => s + e.formulaKgPerDay, 0);
+  const result = {
+    requiredKg,
+    requiredDia,
+    matchingCount: list.length,
+    formulaAvailableCount: withFormula.length,
+    totalListedKg,
+    totalFormulaKgPerDay: withFormula.length ? totalFormulaKgPerDay : null,
+    missingInputs,
+    fabricMissing,
+    entries: withCapacity,
+    selectedWorkCenters: [],
+    requiredCount: null,
+    estimatedDaysAll: null,
+    estimatedDaysMinimal: null,
+    shortageKg: null,
+    extraKgPerDay: null,
+  };
+  if (missingInputs.length || fabricMissing.length || !withFormula.length || requiredKg === null) {
+    return result;
+  }
+  // Greedy minimal set: largest daily formula capacity first; ties break
+  // by Work Center ascending (deterministic — four 36" machines tie at
+  // 526.93 kg/day, so any three of them is a valid minimal set).
+  const sorted = [...withFormula].sort((a, b) => b.formulaKgPerDay - a.formulaKgPerDay || (a.machine.workCenter < b.machine.workCenter ? -1 : 1));
+  let sum = 0;
+  const selected = [];
+  for (const e of sorted) {
+    selected.push(e);
+    sum += e.formulaKgPerDay;
+    if (sum >= requiredKg) break;
+  }
+  result.selectedWorkCenters = selected.map((e) => e.machine.workCenter);
+  result.requiredCount = selected.length;
+  result.estimatedDaysAll = requiredKg / totalFormulaKgPerDay;
+  result.estimatedDaysMinimal = requiredKg / sum;
+  result.shortageKg = Math.max(0, requiredKg - totalFormulaKgPerDay);
+  result.extraKgPerDay = Math.max(0, totalFormulaKgPerDay - requiredKg);
+  return result;
+}
+
+// Serialize to AoA for the master xlsx / download: the 21 file columns
+// (clean headers — the parser accepts them via aliases) + Status +
+// Remarks. Missing values write as blank, never 0.
+function machineProfileMasterHeader() {
+  return [
+    "Company Name", "Department", "Floor", "Work Center", "M/C Number",
+    "DIA", "Gauge", "Extra Cylinder Gauge", "Extra Cylinder Pcs",
+    "NO Needle", "Type", "Model", "Capitalized On", "Machine Serial",
+    "Brand", "Origin", "Feeder", "Machine Capacity (Kg)", "Asset",
+    "Standard RPM", "Running RPM", "Status", "Remarks",
+  ];
+}
+
+function machineProfileToAoA(rows) {
+  const list = [...(Array.isArray(rows) ? rows : [])].sort((a, b) => (a.sl || 0) - (b.sl || 0));
+  const aoa = [machineProfileMasterHeader()];
+  for (const r of list) {
+    aoa.push([
+      r.company ?? "",
+      r.department ?? "",
+      r.floor ?? "",
+      r.workCenter ?? "",
+      r.mcNumber ?? "",
+      r.dia ?? "",
+      r.gauge ?? "",
+      r.extraCylinderGauge ?? "",
+      r.extraCylinderPcs ?? "",
+      r.needle ?? "",
+      r.type ?? "",
+      r.model ?? "",
+      r.capitalizedOn ?? "",
+      r.machineSerial ?? "",
+      r.brand ?? "",
+      r.origin ?? "",
+      r.feeder ?? "",
+      r.capacityKg ?? "",
+      r.asset ?? "",
+      r.stdRpm ?? "",
+      r.runRpm ?? "",
+      r.status ?? "Active",
+      r.remarks ?? "",
+    ]);
+  }
+  return aoa;
+}
+
+// Requirement result as AoA (summary block + one row per machine).
+function machineRequirementToAoA(result, input = {}) {
+  const r = result || {};
+  const aoa = [
+    ["Machine Requirement Calculation"],
+    ["Required Production (KG)", r.requiredKg ?? ""],
+    ["Required Machine Dia", r.requiredDia != null ? `${r.requiredDia}"` : ""],
+    ["Matching machines (Active)", r.matchingCount ?? 0],
+    ["Machines with formula capacity", r.formulaAvailableCount ?? 0],
+    ["Total listed capacity (Kg) — as listed in profile", r.totalListedKg ?? ""],
+    ["Total formula capacity (Kg/Day)", r.totalFormulaKgPerDay != null ? Math.round(r.totalFormulaKgPerDay * 100) / 100 : ""],
+    ["Required machine count", r.requiredCount ?? ""],
+    ["Estimated days (all matching machines)", r.estimatedDaysAll != null ? Math.round(r.estimatedDaysAll * 100) / 100 : ""],
+    ["Estimated days (minimal set)", r.estimatedDaysMinimal != null ? Math.round(r.estimatedDaysMinimal * 100) / 100 : ""],
+    ["Shortage (KG)", r.shortageKg != null ? Math.round(r.shortageKg * 100) / 100 : ""],
+    ["Extra capacity (Kg/Day)", r.extraKgPerDay != null ? Math.round(r.extraKgPerDay * 100) / 100 : ""],
+    [],
+    ["Work Center", "Type", "Dia", "Gauge", "Brand", "Model", "Floor", "Feeder", "Running RPM", "Listed Capacity (Kg)", "Formula Capacity (Kg/Day)", "Selected"],
+  ];
+  for (const e of r.entries || []) {
+    const m = e.machine || {};
+    aoa.push([
+      m.workCenter ?? "",
+      m.type ?? "",
+      m.dia ?? "",
+      m.gauge ?? "",
+      m.brand ?? "",
+      m.model ?? "",
+      m.floor ?? "",
+      m.feeder ?? "",
+      m.runRpm ?? "",
+      e.listedKg ?? "",
+      e.formulaKgPerDay != null ? Math.round(e.formulaKgPerDay * 100) / 100 : "",
+      (r.selectedWorkCenters || []).includes(m.workCenter) ? "Yes" : "",
+    ]);
+  }
+  return aoa;
+}
+// MACHINE-PROFILE-ENGINE-END
+
 
 // SAP Assistant storage (desktop, 1.0.26): the merged master lives at
 // userFile("sap-assistant")/SAP Assistant.xlsx and is published to the LAN
@@ -4373,6 +4983,89 @@ async function saveManpowerData(data, sourceFilename) {
   return { published, session: next };
 }
 
+// Machine Profile persistence (desktop, 1.0.33). Mirrors the Manpower
+// pattern: a LAN-share-backed master (publishSharedMasterFile + backups,
+// last 5) with a bundled seed master under seed-data/ ("Machine
+// Profile.xlsx", 322 machines, Status seeded Active).
+const MACHINE_PROFILE_DIR = "machine-profile";
+const MACHINE_PROFILE_MASTER_FILE = "Machine Profile.xlsx";
+const MACHINE_PROFILE_BACKUPS_KEEP = 5;
+
+function readMachineProfileWorkbook(workbook) {
+  const grids = workbook.SheetNames.map((name) => ({
+    name,
+    // raw: true + cellDates: true — the same read the web upload and the
+    // seed builder use, so the stored master is identical either way.
+    aoa: XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, defval: "", raw: true }),
+  }));
+  return parseMachineProfileGrids(grids);
+}
+
+let cachedMachineProfile = null; // { key, data }
+async function loadMachineProfileData() {
+  const masterPath = userFile(path.join(MACHINE_PROFILE_DIR, MACHINE_PROFILE_MASTER_FILE));
+  let key = null;
+  let sourcePath = masterPath;
+  try {
+    const stat = await fsp.stat(masterPath);
+    key = `${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    const seedPath = path.join(__dirname, "seed-data", MACHINE_PROFILE_MASTER_FILE);
+    try {
+      const seedStat = await fsp.stat(seedPath);
+      key = `seed:${seedStat.size}:${seedStat.mtimeMs}`;
+      sourcePath = seedPath;
+    } catch {
+      return emptyMachineProfileData();
+    }
+  }
+  if (key && cachedMachineProfile && cachedMachineProfile.key === key) {
+    return JSON.parse(JSON.stringify(cachedMachineProfile.data));
+  }
+  try {
+    const workbook = XLSX.readFile(sourcePath, { cellDates: true, dense: true });
+    const parsed = readMachineProfileWorkbook(workbook);
+    if (!parsed.ok) return emptyMachineProfileData();
+    const data = { rows: parsed.rows, meta: { sourceFile: MACHINE_PROFILE_MASTER_FILE, updatedAt: null } };
+    cachedMachineProfile = { key, data };
+    return JSON.parse(JSON.stringify(data));
+  } catch {
+    return emptyMachineProfileData();
+  }
+}
+
+async function saveMachineProfileData(data, sourceFilename) {
+  const targetDir = userFile(MACHINE_PROFILE_DIR);
+  await fsp.mkdir(targetDir, { recursive: true });
+  const masterPath = path.join(targetDir, MACHINE_PROFILE_MASTER_FILE);
+  if (fs.existsSync(masterPath)) {
+    const backupDir = path.join(targetDir, "backups");
+    await fsp.mkdir(backupDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    await fsp.copyFile(masterPath, path.join(backupDir, `Machine Profile-${stamp}.xlsx`));
+    const backups = (await fsp.readdir(backupDir)).filter((f) => /^Machine Profile-.*\.xlsx$/.test(f)).sort();
+    for (const old of backups.slice(0, Math.max(0, backups.length - MACHINE_PROFILE_BACKUPS_KEEP))) {
+      await fsp.unlink(path.join(backupDir, old)).catch(() => {});
+    }
+  }
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(machineProfileToAoA(data.rows)), "Machine Profile");
+  XLSX.writeFile(workbook, masterPath);
+  cachedMachineProfile = null;
+  const published = await publishSharedMasterFile("machineProfile", masterPath);
+  const sessionFile = path.join(targetDir, "session.json");
+  const previous = await readJson(sessionFile, {});
+  const next = {
+    ...previous,
+    masterFile: MACHINE_PROFILE_MASTER_FILE,
+    masterUpdatedAt: new Date().toISOString(),
+    sourceFile: sourceFilename || previous.sourceFile || null,
+    counts: { machines: data.rows.length },
+    publishedOk: published.ok,
+  };
+  await writeJsonAtomic(sessionFile, next);
+  return { published, session: next };
+}
 // Salary visibility (1.0.30): hidden for everyone by default, in three
 // levels. The Main Admin always sees all salaries; anyone else needs an
 // explicit per-user grant (managed in the same admin grants panel as the
@@ -4596,6 +5289,7 @@ const SHARED_MASTER_FILES = {
   yarnBomCheck: { local: ["yarn-master", "Yarn for BOM Check.xlsx"], file: "Yarn for BOM Check.xlsx" },
   sapAssistant: { local: ["sap-assistant", "SAP Assistant.xlsx"], file: "SAP Assistant.xlsx" },
   manpower: { local: ["manpower", "Manpower.xlsx"], file: "Manpower.xlsx" },
+  machineProfile: { local: ["machine-profile", "Machine Profile.xlsx"], file: "Machine Profile.xlsx" },
 };
 
 async function publishSharedMasterFile(section, localPath) {
@@ -6589,6 +7283,281 @@ function summarizeUserActivity(events) {
       message: saved.published.ok ? "SOP saved." : `SOP saved locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
       publishedOk: saved.published.ok,
     };
+  });
+  // Machine Profile (1.0.33). VIEW is open to all (only the Module Access
+  // deny rules can hide it). Add/Edit/Delete/Import are Master User /
+  // Admin only. Work Center is the unique Machine ID; a duplicate is
+  // rejected. Status was not in the source file — seeded Active.
+  ipcMain.handle("erp:get-machine-profile-state", async (event) => {
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    if (moduleDenied) return moduleDenied;
+    const access = await accessForEvent(event);
+    const targetDir = userFile(MACHINE_PROFILE_DIR);
+    const session = await readJson(path.join(targetDir, "session.json"), {});
+    const data = await loadMachineProfileData();
+    const agg = aggregateMachineProfile(data.rows);
+    // Distinct filter values from the live data (never hardcoded), so a
+    // value added via Add/Edit appears as a filter option automatically.
+    const filterOptions = {
+      types: agg.byType.map((e) => e.key),
+      dias: agg.byDia.map((e) => e.key),
+      brands: agg.byBrand.map((e) => e.key),
+      models: agg.byModel.map((e) => e.key),
+      floors: agg.byFloor.map((e) => e.key),
+    };
+    return {
+      ok: true,
+      masterReady: fs.existsSync(path.join(targetDir, MACHINE_PROFILE_MASTER_FILE)) || fs.existsSync(path.join(__dirname, "seed-data", MACHINE_PROFILE_MASTER_FILE)),
+      canUpload: ["master_user", "admin", "main_admin"].includes(access.role),
+      canEdit: ["master_user", "admin", "main_admin"].includes(access.role),
+      masterFile: session.masterFile || (data.rows.length ? MACHINE_PROFILE_MASTER_FILE : null),
+      masterUpdatedAt: session.masterUpdatedAt || null,
+      sourceFile: session.sourceFile || null,
+      lastUpload: session.lastUpload || null,
+      total: data.rows.length,
+      agg,
+      filterOptions,
+    };
+  });
+  ipcMain.handle("erp:get-machine-profile-machines", async (event, payload) => {
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    if (moduleDenied) return moduleDenied;
+    const data = await loadMachineProfileData();
+    const rows = filterMachines(data.rows, {
+      department: payload?.department || "",
+      query: payload?.query || "",
+      type: payload?.type || "",
+      dia: payload?.dia || "",
+      brand: payload?.brand || "",
+      model: payload?.model || "",
+      floor: payload?.floor || "",
+      status: payload?.status || "",
+    });
+    const total = rows.length;
+    const pageSize = Math.min(200, Math.max(1, Number(payload?.pageSize) || 100));
+    const pages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(pages, Math.max(1, Number(payload?.page) || 1));
+    return { ok: true, total, page, pageSize, pages, rows: rows.slice((page - 1) * pageSize, page * pageSize) };
+  });
+  ipcMain.handle("erp:get-machine-profile-machine", async (event, payload) => {
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    if (moduleDenied) return moduleDenied;
+    const data = await loadMachineProfileData();
+    const machine = getMachineByWorkCenter(data.rows, String(payload?.workCenter || ""));
+    if (!machine) return { ok: false, message: "Machine not found." };
+    return { ok: true, machine };
+  });
+  ipcMain.handle("erp:save-machine-profile-machine", async (event, payload) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const machine = { ...(payload?.machine || {}) };
+    machine.workCenter = String(machine.workCenter || "").trim().toUpperCase();
+    const diaInches = mcpParseDia(machine.dia);
+    if (diaInches == null) return { ok: false, message: "DIA must be a number, e.g. 30 or 30\"." };
+    machine.dia = `${diaInches}"`;
+    machine.diaInches = diaInches;
+    if (machine.capitalizedOn) {
+      const parsedDate = mcpParseDate(machine.capitalizedOn);
+      if (!parsedDate) return { ok: false, message: "Capitalized On must be a date (YYYY-MM-DD)." };
+      machine.capitalizedOn = parsedDate;
+    } else {
+      machine.capitalizedOn = "";
+    }
+    machine.status = machine.status === "Inactive" ? "Inactive" : "Active";
+    const data = await loadMachineProfileData();
+    const errors = validateMachineProfileRow(machine, data.rows, !payload?.isAdd, payload?.isAdd ? null : machine.workCenter);
+    if (errors.length) return { ok: false, message: errors.join(" ") };
+    const isAdd = !!payload?.isAdd;
+    if (isAdd) {
+      machine.sl = data.rows.length + 1;
+      data.rows.push(machine);
+    } else {
+      const index = data.rows.findIndex((r) => String(r.workCenter).toUpperCase() === machine.workCenter);
+      if (index < 0) return { ok: false, message: "Machine not found." };
+      machine.sl = data.rows[index].sl;
+      data.rows[index] = machine;
+    }
+    const saved = await saveMachineProfileData(data, null);
+    await logUserActivity(event, {
+      action: isAdd ? "add" : "edit", module: "machineProfile", moduleLabel: "Machine Profile",
+      detail: isAdd ? `Added machine ${machine.workCenter} (${machine.type || ""}, ${machine.dia || ""}, ${machine.brand || ""}).` : `Edited machine ${machine.workCenter} (${machine.type || ""}, ${machine.dia || ""}, ${machine.brand || ""}).`,
+    });
+    return {
+      ok: true,
+      message: saved.published.ok ? (isAdd ? `Machine ${machine.workCenter} added.` : `Machine ${machine.workCenter} updated.`) : `Saved locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
+      machine,
+    };
+  });
+  ipcMain.handle("erp:delete-machine-profile-machine", async (event, payload) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const workCenter = String(payload?.workCenter || "").trim().toUpperCase();
+    const data = await loadMachineProfileData();
+    const index = data.rows.findIndex((r) => String(r.workCenter).toUpperCase() === workCenter);
+    if (index < 0) return { ok: false, message: "Machine not found." };
+    const removed = data.rows[index];
+    data.rows.splice(index, 1);
+    const saved = await saveMachineProfileData(data, null);
+    await logUserActivity(event, {
+      action: "delete", module: "machineProfile", moduleLabel: "Machine Profile",
+      detail: `Deleted machine ${workCenter} (${removed.type || ""}, ${removed.dia || ""}, ${removed.brand || ""}).`,
+    });
+    return {
+      ok: true,
+      message: saved.published.ok ? `Machine ${workCenter} deleted.` : `Deleted locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
+    };
+  });
+  ipcMain.handle("erp:upload-machine-profile-file", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: "Select Machine Profile File (merge — existing data is kept)",
+      properties: ["openFile"],
+      filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
+    });
+    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
+    const source = result.filePaths[0];
+    let parsed;
+    try {
+      const workbook = XLSX.readFile(source, { cellDates: true, dense: true });
+      parsed = readMachineProfileWorkbook(workbook);
+    } catch (error) {
+      return { ok: false, message: `Could not read the file: ${error.message}` };
+    }
+    if (!parsed.ok) return { ok: false, message: parsed.message };
+    const existing = await loadMachineProfileData();
+    const { data, result: mergeResult } = mergeMachineProfileData(existing, parsed);
+    const saved = await saveMachineProfileData(data, path.basename(source));
+    const sessionFile = path.join(userFile(MACHINE_PROFILE_DIR), "session.json");
+    const session = await readJson(sessionFile, {});
+    session.lastUpload = {
+      filename: path.basename(source),
+      at: new Date().toISOString(),
+      added: mergeResult.totals.added,
+      updated: mergeResult.totals.updated,
+      unchanged: mergeResult.totals.unchanged,
+      skipped: mergeResult.totals.skipped,
+    };
+    await writeJsonAtomic(sessionFile, session);
+    await logUserActivity(event, {
+      action: "import", module: "machineProfile", moduleLabel: "Machine Profile",
+      detail: `Imported ${path.basename(source)}: ${mergeResult.totals.added} new, ${mergeResult.totals.updated} updated, ${mergeResult.totals.unchanged} unchanged.`,
+    });
+    const t = mergeResult.totals;
+    return {
+      ok: true,
+      message: saved.published.ok
+        ? `Machine Profile merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.`
+        : `Machine Profile merged locally (${t.added} new, ${t.updated} updated), but could not be published to users: ${saved.published.message || "share unavailable"}`,
+      result: mergeResult,
+      state: { ...session, masterReady: true, canUpload: true },
+    };
+  });
+  ipcMain.handle("erp:download-machine-profile-master", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    if (moduleDenied) return moduleDenied;
+    const data = await loadMachineProfileData();
+    if (!data.rows.length) return { ok: false, message: "No Machine Profile data is available yet." };
+    const downloadsFolder = app.getPath("downloads");
+    const parsedName = path.parse(MACHINE_PROFILE_MASTER_FILE);
+    let destination = path.join(downloadsFolder, MACHINE_PROFILE_MASTER_FILE);
+    let copyNumber = 1;
+    while (fs.existsSync(destination)) {
+      destination = path.join(downloadsFolder, `${parsedName.name}-${copyNumber}${parsedName.ext}`);
+      copyNumber += 1;
+    }
+    try {
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(machineProfileToAoA(data.rows)), "Machine Profile");
+      XLSX.writeFile(workbook, destination);
+    } catch (error) {
+      return { ok: false, message: `Could not write the download: ${error.message}` };
+    }
+    return { ok: true, path: destination, message: `Machine Profile master downloaded: ${path.basename(destination)}` };
+  });
+  ipcMain.handle("erp:calculate-machine-profile-requirement", async (event, payload) => {
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    if (moduleDenied) return moduleDenied;
+    const data = await loadMachineProfileData();
+    const machines = filterMachines(data.rows, {
+      department: payload?.department || "Knitting",
+      query: "",
+      type: payload?.type || "",
+      dia: payload?.requiredDia || "",
+      brand: payload?.brand || "",
+      model: payload?.model || "",
+      floor: payload?.floor || "",
+      status: "Active",
+    });
+    const excluded = new Set((payload?.excludedWorkCenters || []).map((w) => String(w).toUpperCase()));
+    const available = machines.filter((m) => !excluded.has(String(m.workCenter).toUpperCase()));
+    const result = calculateMachineRequirement(available, {
+      requiredKg: Number(payload?.requiredKg) || 0,
+      requiredDia: Number(payload?.requiredDia) || 0,
+      fabric: payload?.fabric || {},
+    });
+    return { ok: true, result: { ...result, excludedCount: machines.length - available.length } };
+  });
+  ipcMain.handle("erp:download-machine-profile-requirement", async (event, payload) => {
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    if (moduleDenied) return moduleDenied;
+    const data = await loadMachineProfileData();
+    const machines = filterMachines(data.rows, {
+      department: payload?.department || "Knitting",
+      query: "",
+      type: payload?.type || "",
+      dia: payload?.requiredDia || "",
+      brand: payload?.brand || "",
+      model: payload?.model || "",
+      floor: payload?.floor || "",
+      status: "Active",
+    });
+    const excluded = new Set((payload?.excludedWorkCenters || []).map((w) => String(w).toUpperCase()));
+    const available = machines.filter((m) => !excluded.has(String(m.workCenter).toUpperCase()));
+    const result = calculateMachineRequirement(available, {
+      requiredKg: Number(payload?.requiredKg) || 0,
+      requiredDia: Number(payload?.requiredDia) || 0,
+      fabric: payload?.fabric || {},
+    });
+    const downloadsFolder = app.getPath("downloads");
+    const stamp = new Date().toISOString().slice(0, 10);
+    const baseName = `Machine Requirement-${stamp}`;
+    let destination = path.join(downloadsFolder, `${baseName}.xlsx`);
+    let copyNumber = 1;
+    while (fs.existsSync(destination)) {
+      destination = path.join(downloadsFolder, `${baseName}-${copyNumber}.xlsx`);
+      copyNumber += 1;
+    }
+    try {
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(machineRequirementToAoA({ ...result, excludedCount: machines.length - available.length }, payload || {})), "Requirement");
+      XLSX.writeFile(workbook, destination);
+    } catch (error) {
+      return { ok: false, message: `Could not write the download: ${error.message}` };
+    }
+    return { ok: true, path: destination, message: `Machine requirement exported: ${path.basename(destination)}` };
   });
   ipcMain.handle("erp:get-routing-state", async (event) => {
     const moduleDenied = await moduleAccessDenied(event, "routingUploadFormat");

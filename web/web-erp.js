@@ -2723,6 +2723,538 @@ function manpowerToAoA(rows) {
 
 // MANPOWER-ENGINE-END
 
+// MACHINE-PROFILE-ENGINE-START
+// Machine Profile engine — WEB copy (ES5 style, like the rest of web-erp.js).
+// Same logic as machine-profile-engine-proto.mjs — keep the two in sync.
+// Re-inline into web/web-erp.js between MACHINE-PROFILE-ENGINE markers
+// with splice-machine-profile-engine.mjs; the blocks are verified
+// byte-identical. (The Node export guard at the bottom is for the test
+// harness only and is NOT inlined.)
+var MCPF_HEADER_COLUMNS = [
+  "Company Name", "Department", "Floor", "Work Center", "M/C Number",
+  "DIA", "Guage", "Extra Cyelender Guage", "Extra Cyelender Pcs",
+  "NO Needle", "Type", "Model", "Capitalized On", "Machine Serial",
+  "Brand", "Origin", "Feeder", "Machine Capacity (Kg)", "Asset",
+  "Stander RPM", "Running RPM"
+];
+var MCPF_HEADER_ALIASES = {
+  Guage: ["GAUGE"],
+  "Extra Cyelender Guage": ["EXTRA CYLINDER GAUGE", "EXTRA CYLENDER GAUGE"],
+  "Extra Cyelender Pcs": ["EXTRA CYLINDER PCS", "EXTRA CYLENDER PCS"],
+  "NO Needle": ["NEEDLE", "NO OF NEEDLE", "NEEDLE COUNT"],
+  "Machine Capacity (Kg)": ["MACHINE CAPACITY", "CAPACITY", "CAPACITY KG"],
+  "Stander RPM": ["STANDARD RPM", "STD RPM"],
+  "Running RPM": ["RUN RPM"],
+  "M/C Number": ["MC NUMBER", "MACHINE NUMBER"],
+  Status: ["STATUS"],
+  Remarks: ["REMARKS", "REMARK"]
+};
+function mcpCellText(value) {
+  if (value === null || value === undefined) return "";
+  if (value instanceof Date) {
+    var d = String(value.getDate());
+    if (d.length < 2) d = "0" + d;
+    var m = String(value.getMonth() + 1);
+    if (m.length < 2) m = "0" + m;
+    return d + "." + m + "." + value.getFullYear();
+  }
+  return String(value).replace(/[\u00A0\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ").trim();
+}
+function normMcpText(value) {
+  return mcpCellText(value).toUpperCase().replace(/\s+/g, " ");
+}
+function normMcpHeader(value) {
+  return mcpCellText(value).toUpperCase().replace(/[^A-Z0-9]+/g, "");
+}
+function mcpGroupKey(value) {
+  return normMcpText(value);
+}
+function mcpParseNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number" && isFinite(value)) return value;
+  var cleaned = String(value).replace(/[^0-9.\-]/g, "");
+  if (cleaned === "" || cleaned === "-" || cleaned === ".") return null;
+  var n = Number(cleaned);
+  return isFinite(n) ? n : null;
+}
+function mcpParseDia(value) {
+  return mcpParseNumber(value);
+}
+function mcpPad2(n) {
+  var s = String(n);
+  return s.length < 2 ? "0" + s : s;
+}
+function mcpParseDate(value) {
+  if (value instanceof Date && !isNaN(value.getTime())) {
+    var shifted = new Date(value.getTime() + 12 * 60 * 60 * 1000);
+    return shifted.getFullYear() + "-" + mcpPad2(shifted.getMonth() + 1) + "-" + mcpPad2(shifted.getDate());
+  }
+  if (typeof value === "number" && isFinite(value) && value >= 20000 && value < 100000) {
+    var day = new Date(Math.round((value - 25569) * 86400 * 1000));
+    return day.getUTCFullYear() + "-" + mcpPad2(day.getUTCMonth() + 1) + "-" + mcpPad2(day.getUTCDate());
+  }
+  var text = mcpCellText(value);
+  if (!text) return "";
+  var iso = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return iso[1] + "-" + iso[2] + "-" + iso[3];
+  var dmy = text.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+  if (dmy) return dmy[3] + "-" + mcpPad2(dmy[2]) + "-" + mcpPad2(dmy[1]);
+  var mon = text.match(/^(\d{1,2})-([A-Za-z]{3,9})-(\d{2,4})$/);
+  if (mon) {
+    var months = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+    var m = months[mon[2].slice(0, 3).toLowerCase()];
+    if (m) {
+      var y = Number(mon[3]);
+      if (y < 100) y += y < 70 ? 2000 : 1900;
+      return y + "-" + mcpPad2(m) + "-" + mcpPad2(mon[1]);
+    }
+  }
+  return text;
+}
+function findMachineProfileHeaderRow(matrix) {
+  var byNorm = {};
+  var i, j, canon, aliases, a;
+  for (i = 0; i < MCPF_HEADER_COLUMNS.length; i += 1) byNorm[normMcpHeader(MCPF_HEADER_COLUMNS[i])] = MCPF_HEADER_COLUMNS[i];
+  for (canon in MCPF_HEADER_ALIASES) {
+    if (!MCPF_HEADER_ALIASES.hasOwnProperty(canon)) continue;
+    aliases = MCPF_HEADER_ALIASES[canon];
+    for (a = 0; a < aliases.length; a += 1) byNorm[normMcpHeader(aliases[a])] = canon;
+  }
+  for (i = 0; i < Math.min(matrix.length, 6); i += 1) {
+    var row = matrix[i] || [];
+    var map = {};
+    var size = 0;
+    for (j = 0; j < row.length; j += 1) {
+      var c = byNorm[normMcpHeader(row[j])];
+      if (c && map[c] === undefined) { map[c] = j; size += 1; }
+    }
+    if (map["Work Center"] !== undefined && map["DIA"] !== undefined && size >= 6) {
+      return { headerIndex: i, headerMap: map };
+    }
+  }
+  return null;
+}
+function mcpRowFromCells(cells, headerMap) {
+  function at(canon) {
+    var idx = headerMap[canon];
+    return idx === undefined ? "" : mcpCellText(cells[idx]);
+  }
+  function atNum(canon) {
+    var idx = headerMap[canon];
+    return idx === undefined ? null : mcpParseNumber(cells[idx]);
+  }
+  var diaRaw = at("DIA");
+  var statusRaw = at("Status");
+  return {
+    company: at("Company Name"),
+    department: at("Department"),
+    floor: at("Floor"),
+    workCenter: at("Work Center"),
+    mcNumber: at("M/C Number"),
+    dia: diaRaw,
+    diaInches: mcpParseDia(diaRaw),
+    gauge: atNum("Guage"),
+    extraCylinderGauge: atNum("Extra Cyelender Guage"),
+    extraCylinderPcs: atNum("Extra Cyelender Pcs"),
+    needle: atNum("NO Needle"),
+    type: at("Type"),
+    model: at("Model"),
+    capitalizedOn: mcpParseDate(cells[headerMap["Capitalized On"]]),
+    machineSerial: at("Machine Serial"),
+    brand: at("Brand"),
+    origin: at("Origin"),
+    feeder: atNum("Feeder"),
+    capacityKg: atNum("Machine Capacity (Kg)"),
+    asset: at("Asset"),
+    stdRpm: atNum("Stander RPM"),
+    runRpm: atNum("Running RPM"),
+    status: statusRaw === "Inactive" ? "Inactive" : (statusRaw === "Active" ? "Active" : ""),
+    remarks: at("Remarks")
+  };
+}
+function parseMachineProfileGrids(grids) {
+  var list = Array.isArray(grids) ? grids : [];
+  var found = null;
+  var s, header, matrix;
+  for (s = 0; s < list.length; s += 1) {
+    matrix = Array.isArray(list[s] && list[s].aoa) ? list[s].aoa : [];
+    header = findMachineProfileHeaderRow(matrix);
+    if (header) { found = { name: list[s].name, matrix: matrix, header: header }; break; }
+  }
+  if (!found) {
+    return { ok: false, message: "No machine profile table found. The file needs the columns Work Center, DIA, Type, Brand, Model and Floor.", rows: [], meta: {} };
+  }
+  matrix = found.matrix;
+  header = found.header;
+  var rows = [];
+  var skipped = 0;
+  var i;
+  for (i = header.headerIndex + 1; i < matrix.length; i += 1) {
+    var cells = matrix[i] || [];
+    var any = false;
+    var k;
+    for (k = 0; k < cells.length; k += 1) { if (mcpCellText(cells[k]) !== "") { any = true; break; } }
+    if (!any) continue;
+    var machine = mcpRowFromCells(cells, header.headerMap);
+    if (!machine.workCenter) { skipped += 1; continue; }
+    machine.sl = rows.length + 1;
+    rows.push(machine);
+  }
+  return { ok: true, rows: rows, meta: { sheetName: found.name, rowCount: rows.length, skippedRows: skipped } };
+}
+function emptyMachineProfileData() {
+  return { rows: [], meta: { sourceFile: null, updatedAt: null } };
+}
+function mcpMachineKey(machine) {
+  return normMcpText(machine && machine.workCenter);
+}
+function mcpFieldChanged(oldValue, newValue) {
+  return normMcpText(oldValue) !== normMcpText(newValue);
+}
+function mcpCopyRow(r) {
+  var copy = {};
+  var k;
+  for (k in r) { if (r.hasOwnProperty(k)) copy[k] = r[k]; }
+  return copy;
+}
+function mergeMachineProfileData(existing, uploaded) {
+  var base = existing && Array.isArray(existing.rows) ? existing.rows : [];
+  var rows = base.map(function (r) { return mcpCopyRow(r); });
+  var byKey = {};
+  var i;
+  for (i = 0; i < rows.length; i += 1) byKey[mcpMachineKey(rows[i])] = rows[i];
+  var totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
+  var fields = ["company", "department", "floor", "mcNumber", "dia", "gauge", "extraCylinderGauge", "extraCylinderPcs", "needle", "type", "model", "capitalizedOn", "machineSerial", "brand", "origin", "feeder", "capacityKg", "asset", "stdRpm", "runRpm", "status", "remarks"];
+  var incomingList = (uploaded && uploaded.rows) || [];
+  for (i = 0; i < incomingList.length; i += 1) {
+    var incoming = incomingList[i];
+    var key = mcpMachineKey(incoming);
+    if (!key) { totals.skipped += 1; continue; }
+    var current = byKey[key];
+    if (!current) {
+      var machine = mcpCopyRow(incoming);
+      machine.sl = rows.length + 1;
+      if (!machine.status) machine.status = "Active";
+      rows.push(machine);
+      byKey[key] = machine;
+      totals.added += 1;
+      continue;
+    }
+    var changed = false;
+    var f;
+    for (f = 0; f < fields.length; f += 1) {
+      var field = fields[f];
+      var next = incoming[field];
+      if (next === "" || next === null || next === undefined) continue;
+      if (mcpFieldChanged(current[field], next)) { current[field] = next; changed = true; }
+    }
+    if (incoming.dia !== "" && incoming.dia !== null && incoming.dia !== undefined && mcpFieldChanged(current.dia, incoming.dia)) {
+      current.dia = incoming.dia;
+      current.diaInches = incoming.diaInches !== null && incoming.diaInches !== undefined ? incoming.diaInches : mcpParseDia(incoming.dia);
+      changed = true;
+    }
+    totals[changed ? "updated" : "unchanged"] += 1;
+  }
+  return { data: { rows: rows, meta: (existing && existing.meta) || emptyMachineProfileData().meta }, result: { totals: totals } };
+}
+function mcpGroupCounts(rows, field) {
+  var map = {};
+  var order = [];
+  var list = Array.isArray(rows) ? rows : [];
+  var i;
+  for (i = 0; i < list.length; i += 1) {
+    var row = list[i] || {};
+    var raw = row[field];
+    var display = mcpCellText(raw);
+    var norm = mcpGroupKey(raw);
+    var key = display === "" ? "Unclassified" : norm;
+    if (!map[key]) { map[key] = { key: display === "" ? "Unclassified" : display, norm: key, rows: 0, spellings: {} }; order.push(key); }
+    map[key].rows += 1;
+    if (display !== "") map[key].spellings[display] = (map[key].spellings[display] || 0) + 1;
+  }
+  var out = [];
+  for (i = 0; i < order.length; i += 1) {
+    var e = map[order[i]];
+    var best = -1;
+    var disp = e.key;
+    var sp;
+    for (sp in e.spellings) {
+      if (e.spellings.hasOwnProperty(sp) && e.spellings[sp] > best) { best = e.spellings[sp]; disp = sp; }
+    }
+    out.push({ key: disp, norm: e.norm, rows: e.rows });
+  }
+  out.sort(function (a, b) { return b.rows - a.rows || (a.key < b.key ? -1 : 1); });
+  return out;
+}
+function aggregateMachineProfile(rows) {
+  var list = Array.isArray(rows) ? rows : [];
+  var circular = list.filter(function (r) { return normMcpText(r.department) === "KNITTING"; });
+  var flat = list.filter(function (r) { return normMcpText(r.department) === "FLAT KNITTING"; });
+  var active = list.filter(function (r) { return (r.status || "Active") === "Active"; });
+  return {
+    total: list.length,
+    circular: circular.length,
+    flat: flat.length,
+    active: active.length,
+    inactive: list.length - active.length,
+    byType: mcpGroupCounts(list, "type"),
+    byDia: mcpGroupCounts(list, "dia"),
+    byBrand: mcpGroupCounts(list, "brand"),
+    byModel: mcpGroupCounts(list, "model"),
+    byFloor: mcpGroupCounts(list, "floor"),
+    byGauge: mcpGroupCounts(list, "gauge")
+  };
+}
+function machineProfileFilterOptions(rows) {
+  var list = Array.isArray(rows) ? rows : [];
+  return {
+    types: mcpGroupCounts(list, "type"),
+    dias: mcpGroupCounts(list, "dia"),
+    brands: mcpGroupCounts(list, "brand"),
+    models: mcpGroupCounts(list, "model"),
+    floors: mcpGroupCounts(list, "floor")
+  };
+}
+function filterMachines(rows, filters) {
+  var list = Array.isArray(rows) ? rows : [];
+  var f = filters || {};
+  var q = normMcpText(f.query);
+  return list.filter(function (r) {
+    if (f.department && normMcpText(r.department) !== normMcpText(f.department)) return false;
+    if (f.type && mcpGroupKey(r.type) !== mcpGroupKey(f.type)) return false;
+    if (f.brand && mcpGroupKey(r.brand) !== mcpGroupKey(f.brand)) return false;
+    if (f.model && mcpGroupKey(r.model) !== mcpGroupKey(f.model)) return false;
+    if (f.floor && mcpGroupKey(r.floor) !== mcpGroupKey(f.floor)) return false;
+    if (f.dia !== "" && f.dia !== null && f.dia !== undefined) {
+      var want = mcpParseDia(f.dia);
+      if (want !== null) {
+        if (r.diaInches === null || Math.abs(r.diaInches - want) > 0.001) return false;
+      } else if (mcpGroupKey(r.dia) !== mcpGroupKey(f.dia)) return false;
+    }
+    if (f.status && (r.status || "Active") !== f.status) return false;
+    if (q) {
+      var hay = [r.workCenter, r.mcNumber, r.machineSerial, r.model, r.type, r.brand].map(function (v) { return normMcpText(v); }).join(" ");
+      if (hay.indexOf(q) < 0) return false;
+    }
+    return true;
+  });
+}
+function getMachineByWorkCenter(rows, workCenter) {
+  var key = mcpMachineKey({ workCenter: workCenter });
+  if (!key) return null;
+  var list = Array.isArray(rows) ? rows : [];
+  var i;
+  for (i = 0; i < list.length; i += 1) {
+    if (mcpMachineKey(list[i]) === key) return list[i];
+  }
+  return null;
+}
+function validateMachineProfileRow(row, existingRows, isEdit, excludeKey) {
+  var errors = [];
+  var r = row || {};
+  if (!mcpCellText(r.workCenter)) errors.push("Work Center (Machine ID) is required.");
+  if (!mcpCellText(r.dia) || mcpParseDia(r.dia) === null) errors.push("Dia is required (e.g. 30\").");
+  if (!mcpCellText(r.department)) {
+    errors.push("Department is required (Knitting or Flat Knitting).");
+  } else if (["KNITTING", "FLAT KNITTING"].indexOf(normMcpText(r.department)) < 0) {
+    errors.push("Department must be Knitting or Flat Knitting.");
+  }
+  if (!mcpCellText(r.type)) errors.push("Machine Type is required.");
+  if (!mcpCellText(r.floor)) errors.push("Floor is required.");
+  if (r.status && ["Active", "Inactive"].indexOf(r.status) < 0) errors.push("Status must be Active or Inactive.");
+  var numericFields = [["gauge", "Gauge"], ["needle", "NO Needle"], ["feeder", "Feeder"], ["capacityKg", "Machine Capacity (Kg)"], ["stdRpm", "Standard RPM"], ["runRpm", "Running RPM"], ["extraCylinderGauge", "Extra Cylinder Gauge"], ["extraCylinderPcs", "Extra Cylinder Pcs"]];
+  var i;
+  for (i = 0; i < numericFields.length; i += 1) {
+    var v = r[numericFields[i][0]];
+    if (v !== "" && v !== null && v !== undefined && (typeof v !== "number" || !isFinite(v) || v < 0)) {
+      errors.push(numericFields[i][1] + " must be a number.");
+    }
+  }
+  var key = mcpMachineKey(r);
+  if (key && key !== normMcpText(excludeKey || "")) {
+    var list = Array.isArray(existingRows) ? existingRows : [];
+    for (i = 0; i < list.length; i += 1) {
+      if (mcpMachineKey(list[i]) === key) { errors.push("A machine with Work Center " + mcpCellText(r.workCenter) + " already exists."); break; }
+    }
+  }
+  return errors;
+}
+var MCP_PROD_DENOM = 25.4 * 36 * 840 * 2.2046;
+function machineFormulaCapacityKgPerDay(machine, fabric) {
+  var m = machine || {};
+  var f = fabric || {};
+  var missing = [];
+  var sl = mcpParseNumber(f.stitchLengthMm);
+  var count = mcpParseNumber(f.yarnCountNe);
+  var eff = mcpParseNumber(f.efficiencyPct);
+  var hours = mcpParseNumber(f.dailyHours);
+  if (sl === null || sl <= 0) missing.push("Stitch Length (mm)");
+  if (count === null || count <= 0) missing.push("Yarn Count (Ne)");
+  if (eff === null || eff <= 0 || eff > 100) missing.push("Efficiency (%)");
+  if (hours === null || hours <= 0 || hours > 24) missing.push("Daily Working Hours");
+  if (m.needle === null || m.needle === undefined) missing.push("NO Needle (not listed for this machine)");
+  if (m.feeder === null || m.feeder === undefined) missing.push("Feeder (not listed for this machine)");
+  var rpm = null;
+  var rpmUsed = null;
+  if (typeof m.runRpm === "number" && m.runRpm > 0) { rpm = m.runRpm; rpmUsed = "running"; }
+  else if (typeof m.stdRpm === "number" && m.stdRpm > 0) { rpm = m.stdRpm; rpmUsed = "standard"; }
+  if (rpm === null) missing.push("RPM (neither Running nor Standard RPM is listed)");
+  if (missing.length) return { kgPerDay: null, rpmUsed: rpmUsed, missing: missing };
+  var kgPerDay = (m.needle * sl * m.feeder * rpm * 60 * hours * (eff / 100)) / (MCP_PROD_DENOM * count);
+  return { kgPerDay: kgPerDay, rpmUsed: rpmUsed, missing: [] };
+}
+function calculateMachineRequirement(machines, input) {
+  var inp = input || {};
+  var list = (Array.isArray(machines) ? machines : []).filter(function (m) { return (m.status || "Active") === "Active"; });
+  var requiredKg = mcpParseNumber(inp.requiredKg);
+  var requiredDia = mcpParseDia(inp.requiredDia);
+  var fabric = inp.fabric || {};
+  var missingInputs = [];
+  if (requiredKg === null || requiredKg <= 0) missingInputs.push("Required Production (KG)");
+  if (requiredDia === null) missingInputs.push("Required Machine Dia");
+  var fabricMissing = [];
+  if (mcpParseNumber(fabric.stitchLengthMm) === null) fabricMissing.push("Stitch Length (mm)");
+  if (mcpParseNumber(fabric.yarnCountNe) === null) fabricMissing.push("Yarn Count (Ne)");
+  if (mcpParseNumber(fabric.efficiencyPct) === null) fabricMissing.push("Efficiency (%)");
+  if (mcpParseNumber(fabric.dailyHours) === null) fabricMissing.push("Daily Working Hours");
+  var withCapacity = list.map(function (m) {
+    var formula = machineFormulaCapacityKgPerDay(m, fabric);
+    return {
+      machine: m,
+      listedKg: typeof m.capacityKg === "number" ? m.capacityKg : null,
+      formulaKgPerDay: formula.kgPerDay,
+      rpmUsed: formula.rpmUsed,
+      formulaMissing: formula.missing
+    };
+  });
+  var totalListedKg = 0;
+  var i;
+  for (i = 0; i < withCapacity.length; i += 1) totalListedKg += withCapacity[i].listedKg || 0;
+  var withFormula = withCapacity.filter(function (e) { return e.formulaKgPerDay !== null; });
+  var totalFormulaKgPerDay = 0;
+  for (i = 0; i < withFormula.length; i += 1) totalFormulaKgPerDay += withFormula[i].formulaKgPerDay;
+  var result = {
+    requiredKg: requiredKg,
+    requiredDia: requiredDia,
+    matchingCount: list.length,
+    formulaAvailableCount: withFormula.length,
+    totalListedKg: totalListedKg,
+    totalFormulaKgPerDay: withFormula.length ? totalFormulaKgPerDay : null,
+    missingInputs: missingInputs,
+    fabricMissing: fabricMissing,
+    entries: withCapacity,
+    selectedWorkCenters: [],
+    requiredCount: null,
+    estimatedDaysAll: null,
+    estimatedDaysMinimal: null,
+    shortageKg: null,
+    extraKgPerDay: null
+  };
+  if (missingInputs.length || fabricMissing.length || !withFormula.length || requiredKg === null) {
+    return result;
+  }
+  var sorted = withFormula.slice().sort(function (a, b) { return b.formulaKgPerDay - a.formulaKgPerDay || (a.machine.workCenter < b.machine.workCenter ? -1 : 1); });
+  var sum = 0;
+  var selected = [];
+  for (i = 0; i < sorted.length; i += 1) {
+    selected.push(sorted[i]);
+    sum += sorted[i].formulaKgPerDay;
+    if (sum >= requiredKg) break;
+  }
+  result.selectedWorkCenters = selected.map(function (e) { return e.machine.workCenter; });
+  result.requiredCount = selected.length;
+  result.estimatedDaysAll = requiredKg / totalFormulaKgPerDay;
+  result.estimatedDaysMinimal = requiredKg / sum;
+  result.shortageKg = Math.max(0, requiredKg - totalFormulaKgPerDay);
+  result.extraKgPerDay = Math.max(0, totalFormulaKgPerDay - requiredKg);
+  return result;
+}
+function machineProfileMasterHeader() {
+  return [
+    "Company Name", "Department", "Floor", "Work Center", "M/C Number",
+    "DIA", "Gauge", "Extra Cylinder Gauge", "Extra Cylinder Pcs",
+    "NO Needle", "Type", "Model", "Capitalized On", "Machine Serial",
+    "Brand", "Origin", "Feeder", "Machine Capacity (Kg)", "Asset",
+    "Standard RPM", "Running RPM", "Status", "Remarks"
+  ];
+}
+function machineProfileToAoA(rows) {
+  var list = (Array.isArray(rows) ? rows : []).slice().sort(function (a, b) { return (a.sl || 0) - (b.sl || 0); });
+  var aoa = [machineProfileMasterHeader()];
+  var i;
+  for (i = 0; i < list.length; i += 1) {
+    var r = list[i];
+    aoa.push([
+      r.company !== undefined && r.company !== null ? r.company : "",
+      r.department !== undefined && r.department !== null ? r.department : "",
+      r.floor !== undefined && r.floor !== null ? r.floor : "",
+      r.workCenter !== undefined && r.workCenter !== null ? r.workCenter : "",
+      r.mcNumber !== undefined && r.mcNumber !== null ? r.mcNumber : "",
+      r.dia !== undefined && r.dia !== null ? r.dia : "",
+      r.gauge !== undefined && r.gauge !== null ? r.gauge : "",
+      r.extraCylinderGauge !== undefined && r.extraCylinderGauge !== null ? r.extraCylinderGauge : "",
+      r.extraCylinderPcs !== undefined && r.extraCylinderPcs !== null ? r.extraCylinderPcs : "",
+      r.needle !== undefined && r.needle !== null ? r.needle : "",
+      r.type !== undefined && r.type !== null ? r.type : "",
+      r.model !== undefined && r.model !== null ? r.model : "",
+      r.capitalizedOn !== undefined && r.capitalizedOn !== null ? r.capitalizedOn : "",
+      r.machineSerial !== undefined && r.machineSerial !== null ? r.machineSerial : "",
+      r.brand !== undefined && r.brand !== null ? r.brand : "",
+      r.origin !== undefined && r.origin !== null ? r.origin : "",
+      r.feeder !== undefined && r.feeder !== null ? r.feeder : "",
+      r.capacityKg !== undefined && r.capacityKg !== null ? r.capacityKg : "",
+      r.asset !== undefined && r.asset !== null ? r.asset : "",
+      r.stdRpm !== undefined && r.stdRpm !== null ? r.stdRpm : "",
+      r.runRpm !== undefined && r.runRpm !== null ? r.runRpm : "",
+      r.status !== undefined && r.status !== null ? r.status : "Active",
+      r.remarks !== undefined && r.remarks !== null ? r.remarks : ""
+    ]);
+  }
+  return aoa;
+}
+function machineRequirementToAoA(result, input) {
+  var r = result || {};
+  function round2(v) { return v === null || v === undefined ? "" : Math.round(v * 100) / 100; }
+  var aoa = [
+    ["Machine Requirement Calculation"],
+    ["Required Production (KG)", r.requiredKg !== null && r.requiredKg !== undefined ? r.requiredKg : ""],
+    ["Required Machine Dia", r.requiredDia !== null && r.requiredDia !== undefined ? r.requiredDia + '"' : ""],
+    ["Matching machines (Active)", r.matchingCount !== null && r.matchingCount !== undefined ? r.matchingCount : 0],
+    ["Machines with formula capacity", r.formulaAvailableCount !== null && r.formulaAvailableCount !== undefined ? r.formulaAvailableCount : 0],
+    ["Total listed capacity (Kg) — as listed in profile", r.totalListedKg !== null && r.totalListedKg !== undefined ? r.totalListedKg : ""],
+    ["Total formula capacity (Kg/Day)", round2(r.totalFormulaKgPerDay)],
+    ["Required machine count", r.requiredCount !== null && r.requiredCount !== undefined ? r.requiredCount : ""],
+    ["Estimated days (all matching machines)", round2(r.estimatedDaysAll)],
+    ["Estimated days (minimal set)", round2(r.estimatedDaysMinimal)],
+    ["Shortage (KG)", round2(r.shortageKg)],
+    ["Extra capacity (Kg/Day)", round2(r.extraKgPerDay)],
+    [],
+    ["Work Center", "Type", "Dia", "Gauge", "Brand", "Model", "Floor", "Feeder", "Running RPM", "Listed Capacity (Kg)", "Formula Capacity (Kg/Day)", "Selected"]
+  ];
+  var entries = r.entries || [];
+  var i;
+  for (i = 0; i < entries.length; i += 1) {
+    var e = entries[i];
+    var m = e.machine || {};
+    aoa.push([
+      m.workCenter !== undefined && m.workCenter !== null ? m.workCenter : "",
+      m.type !== undefined && m.type !== null ? m.type : "",
+      m.dia !== undefined && m.dia !== null ? m.dia : "",
+      m.gauge !== undefined && m.gauge !== null ? m.gauge : "",
+      m.brand !== undefined && m.brand !== null ? m.brand : "",
+      m.model !== undefined && m.model !== null ? m.model : "",
+      m.floor !== undefined && m.floor !== null ? m.floor : "",
+      m.feeder !== undefined && m.feeder !== null ? m.feeder : "",
+      m.runRpm !== undefined && m.runRpm !== null ? m.runRpm : "",
+      e.listedKg !== null && e.listedKg !== undefined ? e.listedKg : "",
+      round2(e.formulaKgPerDay),
+      (r.selectedWorkCenters || []).indexOf(m.workCenter) >= 0 ? "Yes" : ""
+    ]);
+  }
+  return aoa;
+}
+// MACHINE-PROFILE-ENGINE-END
+
 
 // SAP Assistant seed (1.0.27): the live site shows the data for everyone
 // (guests included) without any upload. The seed is the merged/deduped
@@ -3103,6 +3635,247 @@ async function ensureSapAssistantSeed() {
     return { ok: true, message: "SOP saved (this browser session only — a reload returns to the seed)." };
   }
 
+  // Machine Profile session (1.0.33): bundled seed + in-memory admin merge,
+  // like Manpower / SAP Assistant. VIEW is open to everyone (guests
+  // included). UPLOAD, Add/Edit/Delete are admin-only (Phase 2-lite
+  // single-admin login). A reload drops uploads and edits (documented web
+  // limit, same as Manpower / SAP Assistant).
+  var machineProfileSeedState = { tried: false, loading: null };
+  var machineProfileSession = { data: emptyMachineProfileData(), meta: null, lastUpload: null };
+
+  function mcpSeedToData(seed) {
+    var columns = seed.columns || [];
+    var rows = (seed.rows || []).map(function (arr, i) {
+      var r = { sl: i + 1 };
+      columns.forEach(function (c, j) { r[c] = arr[j] == null ? "" : arr[j]; });
+      return r;
+    });
+    return { rows: rows, meta: { sourceFile: seed.file || null, updatedAt: seed.generatedAt || null } };
+  }
+
+  async function ensureMachineProfileSeed() {
+    if ((machineProfileSession.data.rows || []).length) return;
+    if (machineProfileSeedState.tried) return;
+    if (machineProfileSeedState.loading) return machineProfileSeedState.loading;
+    machineProfileSeedState.loading = (async function () {
+      try {
+        var seed = await fetchMasterJson("/web/masters-data/machine-profile.json");
+        var data = mcpSeedToData(seed);
+        if (!data.rows.length) throw new Error("Machine Profile seed is empty.");
+        machineProfileSession.data = data;
+        machineProfileSession.meta = { filename: seed.file || "Machine_profile.xls", uploadedAt: seed.generatedAt || null, size: 0 };
+      } catch (error) {
+        // Graceful: leave the view empty instead of breaking the page.
+        machineProfileSeedState.tried = true;
+      }
+    })();
+    await machineProfileSeedState.loading;
+    machineProfileSeedState.tried = true;
+  }
+
+  function mcpFilterOptions(agg) {
+    return {
+      types: agg.byType.map(function (e) { return e.key; }),
+      dias: agg.byDia.map(function (e) { return e.key; }),
+      brands: agg.byBrand.map(function (e) { return e.key; }),
+      models: agg.byModel.map(function (e) { return e.key; }),
+      floors: agg.byFloor.map(function (e) { return e.key; })
+    };
+  }
+
+  async function getMachineProfileState() {
+    await ensureMachineProfileSeed();
+    var data = machineProfileSession.data;
+    var isAdmin = await bomCheckV2IsAdmin();
+    var agg = aggregateMachineProfile(data.rows);
+    return {
+      ok: true,
+      masterReady: data.rows.length > 0,
+      canUpload: isAdmin,
+      canEdit: isAdmin,
+      masterFile: machineProfileSession.meta ? machineProfileSession.meta.filename : null,
+      masterUpdatedAt: machineProfileSession.meta ? machineProfileSession.meta.uploadedAt : null,
+      sourceFile: machineProfileSession.meta ? machineProfileSession.meta.filename : null,
+      lastUpload: machineProfileSession.lastUpload,
+      total: data.rows.length,
+      agg: agg,
+      filterOptions: mcpFilterOptions(agg)
+    };
+  }
+
+  async function getMachineProfileMachines(payload) {
+    await ensureMachineProfileSeed();
+    var rows = filterMachines(machineProfileSession.data.rows, {
+      department: payload && payload.department || "",
+      query: payload && payload.query || "",
+      type: payload && payload.type || "",
+      dia: payload && payload.dia || "",
+      brand: payload && payload.brand || "",
+      model: payload && payload.model || "",
+      floor: payload && payload.floor || "",
+      status: payload && payload.status || ""
+    });
+    var total = rows.length;
+    var pageSize = Math.min(200, Math.max(1, Number(payload && payload.pageSize) || 100));
+    var pages = Math.max(1, Math.ceil(total / pageSize));
+    var page = Math.min(pages, Math.max(1, Number(payload && payload.page) || 1));
+    return { ok: true, total: total, page: page, pageSize: pageSize, pages: pages, rows: rows.slice((page - 1) * pageSize, page * pageSize) };
+  }
+
+  async function getMachineProfileMachine(payload) {
+    await ensureMachineProfileSeed();
+    var machine = getMachineByWorkCenter(machineProfileSession.data.rows, String(payload && payload.workCenter || ""));
+    if (!machine) return { ok: false, message: "Machine not found." };
+    return { ok: true, machine: machine };
+  }
+
+  async function saveMachineProfileMachine(payload) {
+    if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to add or edit a machine." };
+    await ensureMachineProfileSeed();
+    var machine = {};
+    Object.keys(payload && payload.machine || {}).forEach(function (k) { machine[k] = payload.machine[k]; });
+    machine.workCenter = String(machine.workCenter || "").trim().toUpperCase();
+    var diaInches = mcpParseDia(machine.dia);
+    if (diaInches == null) return { ok: false, message: "DIA must be a number, e.g. 30 or 30\"." };
+    machine.dia = diaInches + "\"";
+    machine.diaInches = diaInches;
+    if (machine.capitalizedOn) {
+      var parsedDate = mcpParseDate(machine.capitalizedOn);
+      if (!parsedDate) return { ok: false, message: "Capitalized On must be a date (YYYY-MM-DD)." };
+      machine.capitalizedOn = parsedDate;
+    } else {
+      machine.capitalizedOn = "";
+    }
+    machine.status = machine.status === "Inactive" ? "Inactive" : "Active";
+    var data = machineProfileSession.data;
+    var errors = validateMachineProfileRow(machine, data.rows, !payload || !payload.isAdd, payload && payload.isAdd ? null : machine.workCenter);
+    if (errors.length) return { ok: false, message: errors.join(" ") };
+    var isAdd = !!(payload && payload.isAdd);
+    if (isAdd) {
+      machine.sl = data.rows.length + 1;
+      data.rows.push(machine);
+    } else {
+      var index = -1;
+      data.rows.forEach(function (r, i) { if (String(r.workCenter).toUpperCase() === machine.workCenter) index = i; });
+      if (index < 0) return { ok: false, message: "Machine not found." };
+      machine.sl = data.rows[index].sl;
+      data.rows[index] = machine;
+    }
+    return { ok: true, message: isAdd ? ("Machine " + machine.workCenter + " added (this browser session only — a reload returns to the seed).") : ("Machine " + machine.workCenter + " updated (this browser session only — a reload returns to the seed)."), machine: machine };
+  }
+
+  async function deleteMachineProfileMachine(payload) {
+    if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to delete a machine." };
+    await ensureMachineProfileSeed();
+    var workCenter = String(payload && payload.workCenter || "").trim().toUpperCase();
+    var data = machineProfileSession.data;
+    var index = -1;
+    data.rows.forEach(function (r, i) { if (String(r.workCenter).toUpperCase() === workCenter) index = i; });
+    if (index < 0) return { ok: false, message: "Machine not found." };
+    data.rows.splice(index, 1);
+    return { ok: true, message: "Machine " + workCenter + " deleted (this browser session only — a reload returns to the seed)." };
+  }
+
+  async function uploadMachineProfileFile() {
+    try {
+      requireSheetJS();
+      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload a Machine Profile file." };
+      var file = await pickFile(".xlsx,.xls");
+      if (!file) return { ok: false, canceled: true };
+      var grids = await readMachineProfileWorkbookGrid(file);
+      var parsed = parseMachineProfileGrids(grids);
+      if (!parsed.ok) return { ok: false, message: parsed.message };
+      await ensureMachineProfileSeed();
+      var merged = mergeMachineProfileData(machineProfileSession.data, parsed);
+      machineProfileSession.data = merged.data;
+      machineProfileSession.meta = { filename: file.name, uploadedAt: new Date().toISOString(), size: file.size || 0 };
+      machineProfileSession.lastUpload = {
+        filename: file.name,
+        at: new Date().toISOString(),
+        added: merged.result.totals.added,
+        updated: merged.result.totals.updated,
+        unchanged: merged.result.totals.unchanged,
+        skipped: merged.result.totals.skipped
+      };
+      var t = merged.result.totals;
+      return {
+        ok: true,
+        message: "Machine Profile merged: " + t.added + " new, " + t.updated + " updated, " + t.unchanged + " unchanged, " + t.skipped + " skipped. The data is kept in this browser session only.",
+        result: merged.result,
+        state: await getMachineProfileState()
+      };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+
+  function readMachineProfileWorkbookGrid(file) {
+    var XLSXLib = requireSheetJS();
+    return file.arrayBuffer().then(function (buf) {
+      var wb = XLSXLib.read(buf, { type: "array", cellDates: true });
+      return wb.SheetNames.map(function (name) {
+        return { name: name, aoa: XLSXLib.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: "", raw: true }) };
+      });
+    });
+  }
+
+  async function downloadMachineProfileMaster() {
+    try {
+      await ensureMachineProfileSeed();
+      var rows = machineProfileSession.data.rows;
+      if (!rows.length) return { ok: false, message: "No Machine Profile data is available yet." };
+      var XLSXLib = requireSheetJS();
+      var wb = XLSXLib.utils.book_new();
+      XLSXLib.utils.book_append_sheet(wb, XLSXLib.utils.aoa_to_sheet(machineProfileToAoA(rows)), "Machine Profile");
+      await downloadXlsxWorkbook(wb, "Machine Profile.xlsx");
+      return { ok: true, message: "Machine Profile master downloaded: Machine Profile.xlsx", path: "Machine Profile.xlsx" };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+
+  function mcpCalcMachines(payload) {
+    var rows = filterMachines(machineProfileSession.data.rows, {
+      department: payload && payload.department || "Knitting",
+      query: "",
+      type: payload && payload.type || "",
+      dia: payload && payload.requiredDia || "",
+      brand: payload && payload.brand || "",
+      model: payload && payload.model || "",
+      floor: payload && payload.floor || "",
+      status: "Active"
+    });
+    var excluded = {};
+    (payload && payload.excludedWorkCenters || []).forEach(function (w) { excluded[String(w).toUpperCase()] = true; });
+    var available = rows.filter(function (m) { return !excluded[String(m.workCenter).toUpperCase()]; });
+    var result = calculateMachineRequirement(available, {
+      requiredKg: Number(payload && payload.requiredKg) || 0,
+      requiredDia: Number(payload && payload.requiredDia) || 0,
+      fabric: payload && payload.fabric || {}
+    });
+    result.excludedCount = rows.length - available.length;
+    return result;
+  }
+
+  async function calculateMachineProfileRequirement(payload) {
+    await ensureMachineProfileSeed();
+    return { ok: true, result: mcpCalcMachines(payload) };
+  }
+
+  async function downloadMachineProfileRequirement(payload) {
+    try {
+      await ensureMachineProfileSeed();
+      var result = mcpCalcMachines(payload);
+      var XLSXLib = requireSheetJS();
+      var wb = XLSXLib.utils.book_new();
+      XLSXLib.utils.book_append_sheet(wb, XLSXLib.utils.aoa_to_sheet(machineRequirementToAoA(result, payload || {})), "Requirement");
+      var stamp = new Date().toISOString().slice(0, 10);
+      await downloadXlsxWorkbook(wb, "Machine Requirement-" + stamp + ".xlsx");
+      return { ok: true, message: "Machine requirement exported: Machine Requirement-" + stamp + ".xlsx", path: "Machine Requirement-" + stamp + ".xlsx" };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
   async function getYarnMasterHistory() {
     return { history: yarnMasterSession.history || [] };
   }
@@ -3357,6 +4130,15 @@ async function ensureSapAssistantSeed() {
     uploadManpowerFile,
     downloadManpowerMaster,
     saveManpowerSop,
+    getMachineProfileState,
+    getMachineProfileMachines,
+    getMachineProfileMachine,
+    saveMachineProfileMachine,
+    deleteMachineProfileMachine,
+    uploadMachineProfileFile,
+    downloadMachineProfileMaster,
+    calculateMachineProfileRequirement,
+    downloadMachineProfileRequirement,
 
     // ---- harmless counters (desktop handlers are stubs too) ----
     recordUsage: async function () { return { ok: true }; },

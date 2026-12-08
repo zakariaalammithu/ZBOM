@@ -88,6 +88,11 @@ const state = {
   manpower: null,
   manpowerPeople: { query: "", page: 1, data: null },
   manpowerPerson: null,
+  machineProfile: null,
+  machineProfileList: { tab: "Knitting", query: "", page: 1, pageSize: 100, data: null },
+  machineProfileDetail: null,
+  machineProfileForm: null,
+  machineProfileCalc: { inputs: null, result: null, excluded: {} },
   pendingDepartmentUpload: null,
   moduleAccess: {},
   moduleAccessRules: null,
@@ -115,6 +120,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "summary", label: "Circular Knitting Summary", section: "Circular Knitting" },
   { id: "diaWiseSummary", label: "Dia Wise Summary", section: "Circular Knitting" },
   { id: "manpower", label: "Manpower", section: "Circular Knitting" },
+  { id: "machineProfile", label: "Machine Profile", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
   { id: "ydStripeCalculator", label: "YD Stripe Calculator", section: "Circular Knitting" },
   { id: "fleeceCalculation", label: "Yarn Calculation", section: "Circular Knitting" },
@@ -4653,6 +4659,476 @@ async function ydDownloadExcel() {
 }
 
 
+// Machine Profile renderer (desktop, 1.0.33). A page INSIDE the Circular
+// Knitting module: two tabs (Circular / Flat Knitting), data-driven
+// filters (Type / Dia / Brand / Model / Floor — option lists come from
+// the data, so a new value added via Add/Edit appears automatically),
+// a dashboard of live counts (click a count to filter), a clickable
+// machine list, a full detail view (all 21 file fields + Status +
+// Remarks), Add/Edit/Delete for Master User / Admin, Import (merge by
+// Work Center) / Export, and a Machine Requirement Calculator section
+// (Required KG + Dia + fabric inputs -> matching machines, required
+// machine count, estimated days, shortage/extra).
+// Status was NOT in the source file: every machine is seeded Active and
+// the page says so; correct any inactive ones from the detail view.
+// Capacity (Kg) has NO time basis in the source file: the calculator
+// shows the listed capacity as "Kg (as listed in profile)" AND the
+// formula capacity (kg/day) from the Production formula; required count
+// and days use the FORMULA capacity only.
+
+async function refreshMachineProfileState() {
+  try {
+    if (typeof window.erp.getMachineProfileState === "function") {
+      state.machineProfile = await window.erp.getMachineProfileState();
+    } else {
+      state.machineProfile = { ok: false, masterReady: false, canUpload: false, canEdit: false, total: 0 };
+    }
+    renderMachineProfileState();
+    if (state.machineProfile?.ok !== false) {
+      await loadMachineProfileMachines();
+    }
+  } catch (error) {
+    showNotice(`Machine Profile status could not load: ${error.message}`, "warning");
+  }
+}
+
+function renderMachineProfileState() {
+  const mp = state.machineProfile || {};
+  const metaEl = $("#machineProfileMeta");
+  if (metaEl) {
+    metaEl.textContent = mp.masterReady
+      ? `${mp.sourceFile || mp.masterFile || "Machine Profile.xlsx"}${mp.masterUpdatedAt ? ` · ${formatDate(mp.masterUpdatedAt)}` : ""}`
+      : "Seed data — upload a Machine Profile file to replace it";
+  }
+  const countsEl = $("#machineProfileCounts");
+  if (countsEl) countsEl.textContent = mp.total ? `${Number(mp.total).toLocaleString()} machines` : "";
+  const uploadBtn = $("#uploadMachineProfileFile");
+  if (uploadBtn) uploadBtn.classList.toggle("hidden", !mp.canUpload);
+  const addBtn = $("#addMachineProfileMachine");
+  if (addBtn) addBtn.classList.toggle("hidden", !mp.canEdit);
+  const downloadBtn = $("#downloadMachineProfileMaster");
+  if (downloadBtn) downloadBtn.disabled = !mp.masterReady;
+  const last = mp.lastUpload;
+  const resultEl = $("#machineProfileUploadResult");
+  if (resultEl) {
+    if (last) {
+      resultEl.classList.remove("hidden");
+      resultEl.innerHTML = `<b>Last merge — ${escapeHtml(last.filename || "")}</b><span>${Number(last.added || 0).toLocaleString()} new · ${Number(last.updated || 0).toLocaleString()} updated · ${Number(last.unchanged || 0).toLocaleString()} unchanged · ${Number(last.skipped || 0).toLocaleString()} skipped${last.at ? ` · ${formatDate(last.at)}` : ""}</span>`;
+    } else {
+      resultEl.classList.add("hidden");
+      resultEl.innerHTML = "";
+    }
+  }
+  renderMachineProfileDashboard(mp.agg);
+  renderMachineProfileFilterOptions(mp.filterOptions);
+}
+
+function renderMachineProfileDashboard(agg) {
+  const el = $("#machineProfileDashboard");
+  if (!el) return;
+  if (!agg) { el.innerHTML = ""; return; }
+  const card = (label, value, note, filter) => `<article class="mcp-card" tabindex="0" data-mcp-filter='${escapeHtml(JSON.stringify(filter))}'><small>${escapeHtml(label)}</small><strong>${Number(value).toLocaleString()}</strong><span>${escapeHtml(note)}</span></article>`;
+  const groupList = (title, entries, key) => {
+    if (!entries?.length) return "";
+    return `<div class="mcp-group"><h4>${escapeHtml(title)}</h4><ul>${entries.map((e) => `<li><button type="button" class="mcp-group-link" data-mcp-filter='${escapeHtml(JSON.stringify({ [key]: e.key }))}'>${escapeHtml(String(e.key))}</button><span>${Number(e.rows).toLocaleString()}</span></li>`).join("")}</ul></div>`;
+  };
+  el.innerHTML =
+    `<div class="z-summary-cards">` +
+    card("Total machines", agg.total || 0, "All machines", {}) +
+    card("Circular Knitting", agg.circular || 0, "Department = Knitting", { department: "Knitting" }) +
+    card("Flat Knitting", agg.flat || 0, "Department = Flat Knitting", { department: "Flat Knitting" }) +
+    card("Active", agg.active || 0, "Ready for work", { status: "Active" }) +
+    card("Inactive", agg.inactive || 0, "Excluded from the calculator", { status: "Inactive" }) +
+    `</div>` +
+    `<div class="mcp-groups">` +
+    groupList("Type-wise", agg.byType, "type") +
+    groupList("Dia-wise", agg.byDia, "dia") +
+    groupList("Brand-wise", agg.byBrand, "brand") +
+    groupList("Model-wise", agg.byModel, "model") +
+    groupList("Floor-wise", agg.byFloor, "floor") +
+    `</div>`;
+}
+
+function renderMachineProfileFilterOptions(options) {
+  const fill = (id, values) => {
+    const el = $(id);
+    if (!el) return;
+    const current = el.value;
+    const opts = ["", ...(values || [])];
+    el.innerHTML = opts.map((v) => `<option value="${escapeHtml(String(v))}"${String(v) === String(current) ? " selected" : ""}>${v === "" ? "All" : escapeHtml(String(v))}</option>`).join("");
+    if (!opts.map(String).includes(String(current))) el.value = "";
+  };
+  fill("#mcpFilterType", options?.types);
+  fill("#mcpFilterDia", options?.dias);
+  fill("#mcpFilterBrand", options?.brands);
+  fill("#mcpFilterModel", options?.models);
+  fill("#mcpFilterFloor", options?.floors);
+  // Calculator filter selects share the same distinct values.
+  fill("#mcpCalcType", options?.types);
+  fill("#mcpCalcBrand", options?.brands);
+  fill("#mcpCalcModel", options?.models);
+  fill("#mcpCalcFloor", options?.floors);
+  const diaEl = $("#mcpCalcDia");
+  if (diaEl) {
+    const current = diaEl.value;
+    diaEl.innerHTML = (options?.dias || []).map((v) => `<option value="${escapeHtml(String(v))}"${String(v) === String(current) ? " selected" : ""}>${escapeHtml(String(v))}</option>`).join("");
+    // Default Dia for the calculator: 36" when nothing is chosen yet
+    // (the user's worked example is 1,500 KG / 36").
+    if (!diaEl.value && (options?.dias || []).includes('36"')) diaEl.value = '36"';
+  }
+}
+
+function mcpCurrentFilters() {
+  const list = state.machineProfileList;
+  return {
+    department: list.tab,
+    query: list.query,
+    type: $("#mcpFilterType")?.value || "",
+    dia: $("#mcpFilterDia")?.value || "",
+    brand: $("#mcpFilterBrand")?.value || "",
+    model: $("#mcpFilterModel")?.value || "",
+    floor: $("#mcpFilterFloor")?.value || "",
+    status: $("#mcpFilterStatus")?.value || "",
+  };
+}
+
+async function loadMachineProfileMachines() {
+  const current = state.machineProfileList;
+  if (!current) return;
+  try {
+    const result = await window.erp.getMachineProfileMachines({ ...mcpCurrentFilters(), page: current.page, pageSize: current.pageSize || 100 });
+    if (!result?.ok) {
+      showNotice(result?.message || "Could not load machines.", "warning");
+      return;
+    }
+    current.data = result;
+    renderMachineProfileMachines();
+  } catch (error) {
+    showNotice(`Could not load machines: ${error.message}`, "warning");
+  }
+}
+
+function renderMachineProfileMachines() {
+  const current = state.machineProfileList;
+  const data = current?.data;
+  const countEl = $("#machineProfileCount");
+  const tableEl = $("#machineProfileTable");
+  const pagerEl = $("#machineProfilePager");
+  if (!data) {
+    if (countEl) countEl.textContent = "";
+    if (tableEl) tableEl.innerHTML = "";
+    if (pagerEl) pagerEl.classList.add("hidden");
+    return;
+  }
+  if (countEl) countEl.textContent = `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "machine" : "machines"}${current.tab === "Knitting" ? " · Circular Knitting" : " · Flat Knitting"}`;
+  const head = `<thead><tr><th>Work Center</th><th>Type</th><th>Dia</th><th>Gauge</th><th>Brand</th><th>Model</th><th>Floor</th><th>Feeder</th><th>Capacity (Kg)</th><th>Status</th></tr></thead>`;
+  const body = data.rows.length
+    ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mcp-machine="${escapeHtml(String(row.workCenter))}"><td><button type="button" class="mp-link" data-mcp-machine="${escapeHtml(String(row.workCenter))}">${escapeHtml(String(row.workCenter))}</button></td><td>${escapeHtml(row.type || "")}</td><td>${escapeHtml(row.dia || "")}</td><td class="numeric-cell">${row.gauge == null ? "" : row.gauge}</td><td>${escapeHtml(row.brand || "")}</td><td>${escapeHtml(row.model || "")}</td><td>${escapeHtml(row.floor || "")}</td><td class="numeric-cell">${row.feeder == null ? "" : row.feeder}</td><td class="numeric-cell">${row.capacityKg == null ? "" : Number(row.capacityKg).toLocaleString()}</td><td>${escapeHtml(row.status || "Active")}</td></tr>`).join("")}</tbody>`
+    : `<tbody><tr><td colspan="10">No machines match these filters. Try clearing a filter or switching tab.</td></tr></tbody>`;
+  if (tableEl) tableEl.innerHTML = head + body;
+  if (pagerEl) {
+    pagerEl.classList.toggle("hidden", !(data.pages > 1));
+    const info = $("#machineProfilePageInfo");
+    if (info) info.textContent = `Page ${data.page} of ${data.pages}`;
+    const prev = $("#machineProfilePrevPage");
+    if (prev) prev.disabled = data.page <= 1;
+    const next = $("#machineProfileNextPage");
+    if (next) next.disabled = data.page >= data.pages;
+  }
+}
+
+async function selectMachineProfileMachine(workCenter) {
+  try {
+    const result = await window.erp.getMachineProfileMachine({ workCenter });
+    if (!result?.ok) {
+      showNotice(result?.message || "Could not load the machine.", "warning");
+      return;
+    }
+    state.machineProfileDetail = result;
+    state.machineProfileForm = null;
+    renderMachineProfileDetail();
+    $("#machineProfileDetail")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (error) {
+    showNotice(`Could not load the machine: ${error.message}`, "warning");
+  }
+}
+
+function mcpField(label, value) {
+  return `<div class="mp-detail-field"><small>${escapeHtml(label)}</small><strong>${escapeHtml(value == null || value === "" ? "—" : String(value))}</strong></div>`;
+}
+
+function renderMachineProfileDetail() {
+  const el = $("#machineProfileDetail");
+  if (!el) return;
+  const detail = state.machineProfileDetail;
+  const form = state.machineProfileForm;
+  if (form) {
+    renderMachineProfileForm(el, form);
+    return;
+  }
+  if (!detail) {
+    el.innerHTML = `<p class="z-summary-empty">Click a machine to see its full profile here.</p>`;
+    return;
+  }
+  const m = detail.machine;
+  const canEdit = !!state.machineProfile?.canEdit;
+  el.innerHTML = `
+    <div class="mp-detail-head"><h3>${escapeHtml(String(m.workCenter))}</h3><span>${escapeHtml(m.type || "")} · ${escapeHtml(m.dia || "")} · ${escapeHtml(m.brand || "")}</span></div>
+    <div class="mp-detail-grid">
+      ${mcpField("Company Name", m.company)}
+      ${mcpField("Department", m.department)}
+      ${mcpField("Floor", m.floor)}
+      ${mcpField("Work Center (Machine ID)", m.workCenter)}
+      ${mcpField("M/C Number", m.mcNumber)}
+      ${mcpField("DIA", m.dia)}
+      ${mcpField("Gauge", m.gauge)}
+      ${mcpField("Extra Cylinder Gauge", m.extraCylinderGauge)}
+      ${mcpField("Extra Cylinder Pcs", m.extraCylinderPcs)}
+      ${mcpField("No. of Needles", m.needle)}
+      ${mcpField("Type", m.type)}
+      ${mcpField("Model", m.model)}
+      ${mcpField("Capitalized On", m.capitalizedOn)}
+      ${mcpField("Machine Serial", m.machineSerial)}
+      ${mcpField("Brand", m.brand)}
+      ${mcpField("Origin", m.origin)}
+      ${mcpField("Feeder", m.feeder)}
+      ${mcpField("Machine Capacity (Kg) — as listed in profile", m.capacityKg == null ? "" : Number(m.capacityKg).toLocaleString())}
+      ${mcpField("Asset", m.asset)}
+      ${mcpField("Standard RPM", m.stdRpm)}
+      ${mcpField("Running RPM", m.runRpm)}
+      ${mcpField("Status", m.status || "Active")}
+    </div>
+    <div class="mp-detail-field"><small>Remarks</small><strong>${escapeHtml(m.remarks || "—")}</strong></div>
+    <div class="mcp-detail-actions">
+      <button type="button" class="btn" id="mcpBackToList">← Back to list</button>
+      ${canEdit ? `<button type="button" class="btn primary" id="mcpEditMachine">Edit</button><button type="button" class="btn danger" id="mcpDeleteMachine">Delete</button>` : `<p class="z-summary-note">Add / Edit / Delete is for Master User / Admin only.</p>`}
+    </div>`;
+  $("#mcpBackToList")?.addEventListener("click", () => {
+    state.machineProfileDetail = null;
+    renderMachineProfileDetail();
+  });
+  $("#mcpEditMachine")?.addEventListener("click", () => {
+    state.machineProfileForm = { workCenter: m.workCenter, machine: JSON.parse(JSON.stringify(m)) };
+    renderMachineProfileDetail();
+  });
+  const delBtn = $("#mcpDeleteMachine");
+  delBtn?.addEventListener("click", async () => {
+    if (delBtn.dataset.confirm !== "1") {
+      delBtn.dataset.confirm = "1";
+      delBtn.textContent = "Click again to confirm delete";
+      return;
+    }
+    try {
+      const result = await window.erp.deleteMachineProfileMachine({ workCenter: m.workCenter });
+      if (!result?.ok) {
+        showNotice(result?.message || "Could not delete the machine.", "warning");
+        return;
+      }
+      showNotice(`Machine ${m.workCenter} deleted.`, "success");
+      state.machineProfileDetail = null;
+      renderMachineProfileDetail();
+      await refreshMachineProfileState();
+    } catch (error) {
+      showNotice(`Could not delete the machine: ${error.message}`, "warning");
+    }
+  });
+}
+
+function mcpFormInput(id, label, value, attrs = "") {
+  return `<label class="mcp-form-field"><span>${escapeHtml(label)}</span><input id="${id}" value="${escapeHtml(value == null ? "" : String(value))}" ${attrs}></label>`;
+}
+
+function renderMachineProfileForm(el, form) {
+  const m = form.machine || {};
+  const isAdd = !form.workCenter;
+  el.innerHTML = `
+    <div class="mp-detail-head"><h3>${isAdd ? "Add a machine" : `Edit ${escapeHtml(String(form.workCenter))}`}</h3><span>${isAdd ? "Work Center is the unique Machine ID — a duplicate is rejected." : "Blank never erases on import; here a blank clears the field."}</span></div>
+    <div class="mcp-form-grid">
+      ${mcpFormInput("mcpF_company", "Company Name", m.company)}
+      <label class="mcp-form-field"><span>Department</span><select id="mcpF_department"><option value="Knitting"${m.department === "Knitting" ? " selected" : ""}>Knitting (Circular)</option><option value="Flat Knitting"${m.department === "Flat Knitting" ? " selected" : ""}>Flat Knitting</option></select></label>
+      ${mcpFormInput("mcpF_floor", "Floor *", m.floor)}
+      ${mcpFormInput("mcpF_workCenter", "Work Center (Machine ID) *", m.workCenter, isAdd ? "" : "readonly")}
+      ${mcpFormInput("mcpF_mcNumber", "M/C Number", m.mcNumber)}
+      ${mcpFormInput("mcpF_dia", "DIA (e.g. 30\") *", m.dia)}
+      ${mcpFormInput("mcpF_gauge", "Gauge", m.gauge, 'inputmode="numeric"')}
+      ${mcpFormInput("mcpF_extraCylinderGauge", "Extra Cylinder Gauge", m.extraCylinderGauge, 'inputmode="numeric"')}
+      ${mcpFormInput("mcpF_extraCylinderPcs", "Extra Cylinder Pcs", m.extraCylinderPcs, 'inputmode="numeric"')}
+      ${mcpFormInput("mcpF_needle", "No. of Needles", m.needle, 'inputmode="numeric"')}
+      ${mcpFormInput("mcpF_type", "Type *", m.type)}
+      ${mcpFormInput("mcpF_model", "Model", m.model)}
+      ${mcpFormInput("mcpF_capitalizedOn", "Capitalized On", m.capitalizedOn, 'placeholder="YYYY-MM-DD"')}
+      ${mcpFormInput("mcpF_machineSerial", "Machine Serial", m.machineSerial)}
+      ${mcpFormInput("mcpF_brand", "Brand", m.brand)}
+      ${mcpFormInput("mcpF_origin", "Origin", m.origin)}
+      ${mcpFormInput("mcpF_feeder", "Feeder", m.feeder, 'inputmode="numeric"')}
+      ${mcpFormInput("mcpF_capacityKg", "Machine Capacity (Kg)", m.capacityKg, 'inputmode="decimal"')}
+      ${mcpFormInput("mcpF_asset", "Asset", m.asset)}
+      ${mcpFormInput("mcpF_stdRpm", "Standard RPM", m.stdRpm, 'inputmode="numeric"')}
+      ${mcpFormInput("mcpF_runRpm", "Running RPM", m.runRpm, 'inputmode="numeric"')}
+      <label class="mcp-form-field"><span>Status</span><select id="mcpF_status"><option value="Active"${(m.status || "Active") === "Active" ? " selected" : ""}>Active</option><option value="Inactive"${m.status === "Inactive" ? " selected" : ""}>Inactive</option></select></label>
+      <label class="mcp-form-field mcp-form-field-wide"><span>Remarks</span><textarea id="mcpF_remarks" rows="2">${escapeHtml(m.remarks || "")}</textarea></label>
+    </div>
+    <div class="mcp-detail-actions">
+      <button type="button" class="btn" id="mcpCancelForm">Cancel</button>
+      <button type="button" class="btn primary" id="mcpSaveForm">${isAdd ? "Add machine" : "Save changes"}</button>
+      <span class="z-summary-note" id="mcpFormError"></span>
+    </div>`;
+  $("#mcpCancelForm")?.addEventListener("click", () => {
+    state.machineProfileForm = null;
+    renderMachineProfileDetail();
+  });
+  $("#mcpSaveForm")?.addEventListener("click", async () => {
+    const val = (id) => $(`#${id}`)?.value ?? "";
+    const num = (id) => { const v = val(id).trim(); return v === "" ? null : Number(v); };
+    const machine = {
+      company: val("mcpF_company").trim(),
+      department: val("mcpF_department"),
+      floor: val("mcpF_floor").trim(),
+      workCenter: val("mcpF_workCenter").trim().toUpperCase(),
+      mcNumber: val("mcpF_mcNumber").trim(),
+      dia: val("mcpF_dia").trim(),
+      gauge: num("mcpF_gauge"),
+      extraCylinderGauge: num("mcpF_extraCylinderGauge"),
+      extraCylinderPcs: num("mcpF_extraCylinderPcs"),
+      needle: num("mcpF_needle"),
+      type: val("mcpF_type").trim(),
+      model: val("mcpF_model").trim(),
+      capitalizedOn: val("mcpF_capitalizedOn").trim(),
+      machineSerial: val("mcpF_machineSerial").trim(),
+      brand: val("mcpF_brand").trim(),
+      origin: val("mcpF_origin").trim(),
+      feeder: num("mcpF_feeder"),
+      capacityKg: num("mcpF_capacityKg"),
+      asset: val("mcpF_asset").trim(),
+      stdRpm: num("mcpF_stdRpm"),
+      runRpm: num("mcpF_runRpm"),
+      status: val("mcpF_status"),
+      remarks: val("mcpF_remarks").trim(),
+    };
+    const errEl = $("#mcpFormError");
+    if (!machine.workCenter || !machine.dia || !machine.type || !machine.floor) {
+      if (errEl) errEl.textContent = "Work Center, DIA, Type and Floor are required.";
+      return;
+    }
+    try {
+      const result = await window.erp.saveMachineProfileMachine({ machine, isAdd });
+      if (!result?.ok) {
+        if (errEl) errEl.textContent = result?.message || "Could not save the machine.";
+        return;
+      }
+      showNotice(isAdd ? `Machine ${machine.workCenter} added.` : `Machine ${machine.workCenter} updated.`, "success");
+      state.machineProfileForm = null;
+      await refreshMachineProfileState();
+      await selectMachineProfileMachine(machine.workCenter);
+    } catch (error) {
+      if (errEl) errEl.textContent = `Could not save the machine: ${error.message}`;
+    }
+  });
+}
+
+// ---- Requirement Calculator ----
+
+function mcpCalcInputs() {
+  const calc = state.machineProfileCalc;
+  const val = (id) => $(`#${id}`)?.value ?? "";
+  const num = (id) => { const v = val(id).trim(); return v === "" ? null : Number(v); };
+  // Dia options carry the inch mark (e.g. '36"') — Number('36"') is NaN,
+  // so strip it before parsing. (The list filter passes the raw string
+  // to the engine, which parses it — only this Number() call needs it.)
+  const diaNum = (id) => { const v = val(id).trim().replace(/"/g, ""); return v === "" ? null : Number(v); };
+  return {
+    requiredKg: num("mcpCalcRequiredKg"),
+    requiredDia: diaNum("mcpCalcDia"),
+    department: val("mcpCalcDepartment"),
+    type: val("mcpCalcType"),
+    brand: val("mcpCalcBrand"),
+    model: val("mcpCalcModel"),
+    floor: val("mcpCalcFloor"),
+    fabric: {
+      stitchLengthMm: num("mcpCalcStitchLength"),
+      yarnCountNe: num("mcpCalcYarnCount"),
+      efficiencyPct: num("mcpCalcEfficiency"),
+      dailyHours: num("mcpCalcDailyHours"),
+    },
+    excludedWorkCenters: Object.keys(calc.excluded || {}).filter((w) => calc.excluded[w]),
+  };
+}
+
+async function runMachineProfileCalculation() {
+  const inputs = mcpCalcInputs();
+  const errEl = $("#mcpCalcError");
+  if (errEl) errEl.textContent = "";
+  if (!inputs.requiredKg || inputs.requiredKg <= 0 || !inputs.requiredDia) {
+    if (errEl) errEl.textContent = "Enter a Required Production (KG) above 0 and pick a Dia.";
+    return;
+  }
+  try {
+    const result = await window.erp.calculateMachineProfileRequirement(inputs);
+    if (!result?.ok) {
+      if (errEl) errEl.textContent = result?.message || "Could not calculate.";
+      return;
+    }
+    state.machineProfileCalc.result = result;
+    state.machineProfileCalc.inputs = inputs;
+    renderMachineProfileCalculation();
+  } catch (error) {
+    if (errEl) errEl.textContent = `Could not calculate: ${error.message}`;
+  }
+}
+
+function renderMachineProfileCalculation() {
+  const el = $("#mcpCalcResult");
+  if (!el) return;
+  const result = state.machineProfileCalc.result;
+  if (!result) {
+    el.innerHTML = `<p class="z-summary-empty">Enter Required Production and Dia, then Calculate — the matching machines, required machine count and estimated days appear here.</p>`;
+    return;
+  }
+  const r = result.result;
+  const fmtKg = (v) => (v == null ? "—" : `${Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 })} kg`);
+  const fmtDays = (v) => (v == null ? "—" : `${Number(v).toFixed(2)} days`);
+  const missingFabric = (r.fabricMissing || []).length ? `<p class="z-summary-note">Formula capacity is not shown — missing fabric inputs: ${r.fabricMissing.map((m) => escapeHtml(m)).join(", ")}. Enter them above to see kg/day from the Production formula.</p>` : "";
+  const noMatch = r.matchingCount === 0
+    ? `<p class="z-summary-note">No machines match Dia ${escapeHtml(String(state.machineProfileCalc.inputs?.requiredDia || ""))} in ${escapeHtml(state.machineProfileCalc.inputs?.department || "")}${state.machineProfileCalc.inputs?.type ? `, Type ${escapeHtml(state.machineProfileCalc.inputs.type)}` : ""}${state.machineProfileCalc.inputs?.brand ? `, Brand ${escapeHtml(state.machineProfileCalc.inputs.brand)}` : ""}${state.machineProfileCalc.inputs?.model ? `, Model ${escapeHtml(state.machineProfileCalc.inputs.model)}` : ""}${state.machineProfileCalc.inputs?.floor ? `, Floor ${escapeHtml(state.machineProfileCalc.inputs.floor)}` : ""}. Loosen a filter or check the Dia.</p>`
+    : "";
+  const selectedEntries = (r.entries || []).filter((e) => (r.selectedWorkCenters || []).includes(e.machine?.workCenter));
+  const selectedRows = selectedEntries.map((e) => `<tr><td>${escapeHtml(String(e.machine?.workCenter || ""))}</td><td>${escapeHtml(e.machine?.type || "")}</td><td class="numeric-cell">${fmtKg(e.formulaKgPerDay)}</td><td class="numeric-cell">${e.listedKg == null ? "" : Number(e.listedKg).toLocaleString()}</td></tr>`).join("");
+  const machineRows = (r.entries || []).map((e) => {
+    const m = e.machine || {};
+    const excluded = !!state.machineProfileCalc.excluded[m.workCenter];
+    return `<tr class="${excluded ? "mcp-excluded-row" : ""}"><td><input type="checkbox" data-mcp-exclude="${escapeHtml(String(m.workCenter))}" ${excluded ? "" : "checked"} aria-label="Include ${escapeHtml(String(m.workCenter))}"></td><td><button type="button" class="mp-link" data-mcp-machine="${escapeHtml(String(m.workCenter))}">${escapeHtml(String(m.workCenter))}</button></td><td>${escapeHtml(m.type || "")}</td><td>${escapeHtml(m.brand || "")}</td><td class="numeric-cell">${e.listedKg == null ? "" : Number(e.listedKg).toLocaleString()}</td><td class="numeric-cell">${fmtKg(e.formulaKgPerDay)}</td><td>${escapeHtml(e.rpmUsed || "")}</td></tr>`;
+  }).join("");
+  el.innerHTML = `
+    ${noMatch}
+    <div class="z-summary-cards">
+      <article><small>Matching machines</small><strong>${Number(r.matchingCount || 0).toLocaleString()}</strong><span>${Number(r.excludedCount || 0)} excluded by you</span></article>
+      <article><small>Available capacity (listed)</small><strong>${fmtKg(r.totalListedKg)}</strong><span>Sum of profile Capacity (Kg), basis not stated in file</span></article>
+      <article><small>Available capacity (formula)</small><strong>${fmtKg(r.totalFormulaKgPerDay)}</strong><span>kg/day from the Production formula${r.formulaAvailableCount != null && r.matchingCount ? ` · ${r.formulaAvailableCount} of ${r.matchingCount} machines` : ""}</span></article>
+      <article><small>Required machines</small><strong>${r.requiredCount == null ? "—" : Number(r.requiredCount).toLocaleString()}</strong><span>Greedy by formula capacity, largest first</span></article>
+      <article><small>Estimated days (all machines)</small><strong>${fmtDays(r.estimatedDaysAll)}</strong><span>Required KG ÷ total formula kg/day</span></article>
+      <article><small>Estimated days (minimal set)</small><strong>${fmtDays(r.estimatedDaysMinimal)}</strong><span>Required KG ÷ minimal-set kg/day</span></article>
+      <article><small>${r.shortageKg ? "Shortage" : "Extra capacity"}</small><strong>${fmtKg(r.shortageKg ? r.shortageKg : r.extraKgPerDay)}</strong><span>${r.shortageKg ? "Required KG exceeds total formula capacity" : "kg/day above the required production"}</span></article>
+    </div>
+    ${missingFabric}
+    ${selectedRows ? `<h4>Minimal set — ${(r.selectedWorkCenters || []).length} machine${(r.selectedWorkCenters || []).length === 1 ? "" : "s"} to cover ${Number(state.machineProfileCalc.inputs?.requiredKg || 0).toLocaleString()} kg</h4><div class="table-scroll sap-table-scroll"><table><thead><tr><th>Work Center</th><th>Type</th><th>Formula kg/day</th><th>Listed Kg</th></tr></thead><tbody>${selectedRows}</tbody></table></div>` : ""}
+    ${machineRows ? `<h4>Matching machines — uncheck to exclude a machine, then Calculate again</h4><div class="table-scroll sap-table-scroll"><table><thead><tr><th>Use</th><th>Work Center</th><th>Type</th><th>Brand</th><th>Listed Kg</th><th>Formula kg/day</th><th>RPM</th></tr></thead><tbody>${machineRows}</tbody></table></div>` : ""}
+    <div class="mcp-detail-actions"><button type="button" class="btn" id="mcpCalcExport">Export result to Excel</button><span class="z-summary-note" id="mcpCalcExportNote"></span></div>`;
+  el.querySelectorAll("[data-mcp-exclude]").forEach((box) => {
+    box.addEventListener("change", () => {
+      state.machineProfileCalc.excluded[box.dataset.mcpExclude] = !box.checked;
+    });
+  });
+  $("#mcpCalcExport")?.addEventListener("click", async () => {
+    const note = $("#mcpCalcExportNote");
+    try {
+      const res = await window.erp.downloadMachineProfileRequirement(state.machineProfileCalc.inputs || {});
+      if (note) note.textContent = res?.ok ? (res.message || "Exported.") : (res?.message || "Export failed.");
+      if (!res?.ok) showNotice(res?.message || "Export failed.", "warning");
+    } catch (error) {
+      if (note) note.textContent = `Export failed: ${error.message}`;
+    }
+  });
+}
 const FLEECE_STORAGE_KEY = "zbom-fleece-calculation-v1";
 const FLEECE_BUILTIN_TYPES = [
   { value: "twoThread", label: "2 Thread" },
@@ -6161,6 +6637,7 @@ function renderState() {
   }
   if (state.view === "diaWiseSummary") renderDiaWiseSummary();
   if (state.view === "manpower") refreshManpowerState();
+  if (state.view === "machineProfile") refreshMachineProfileState();
   if (state.view === "finishType") renderFinishType();
   renderOverviewStatus();
   updateHeaderLastUpdated();
@@ -6286,7 +6763,7 @@ function changeView(view, opts = {}) {
       dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File",
       routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", finishType: "Finish Type Short Name",
       zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check",
-      summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace",
+      summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace",
       administration: "Administration", settings: "Settings", userMessages: "Messages",
     }[previousView] || previousView;
     if (previousView && window.erp && typeof window.erp.recordUsage === "function") {
@@ -6318,7 +6795,7 @@ function changeView(view, opts = {}) {
         finishType: "Finish Type Short Name",
         summary: state.departments[0] || "Circular Knitting",
         diaWiseSummary: "Dia Wise Summary",
-        manpower: "Manpower",
+        manpower: "Manpower", machineProfile: "Machine Profile",
         productionCalculation: "Production Calculation",
         ydStripeCalculator: "YD Stripe Calculator",
         fleeceCalculation: "Fleece Fabric Calculation",
@@ -6345,6 +6822,7 @@ function changeView(view, opts = {}) {
     }
     if (view === "diaWiseSummary") renderDiaWiseSummary();
     if (view === "manpower") refreshManpowerState();
+    if (view === "machineProfile") refreshMachineProfileState();
     if (view === "productionCalculation") renderProductionCalculation();
     if (view === "ydStripeCalculator") renderYdStripeCalculator();
     if (view === "fleeceCalculation") renderFleeceCalculation();
@@ -6998,7 +7476,7 @@ function renderAccess() {
   const isFullAdmin = isMainAdmin || state.access.role === "admin";
   const isAuthorizedUploadRole = ["power_user", "master_user", "department_head", "admin", "main_admin"].includes(state.access.role) || (state.access.permissions || []).includes("upload");
   const canUpload = isAuthorizedUploadRole;
-  const allowedFiles = Array.isArray(state.access.filePermissions) ? state.access.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "productionCalculation", "ydStripeCalculator", "fleeceCalculation", "department"];
+  const allowedFiles = Array.isArray(state.access.filePermissions) ? state.access.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation", "department"];
 
   $$(".admin-upload-btn, [data-admin-upload]").forEach((button) => {
     button.classList.toggle("hidden", !isAuthorizedUploadRole);
@@ -7081,7 +7559,7 @@ function renderAccess() {
   $("#bomCheckNav")?.classList.remove("hidden");
   $("#characteristicsUploadNav")?.classList.remove("hidden");
   $("#sapAssistantNav")?.classList.remove("hidden");
-  $("#primarySummaryNav")?.classList.toggle("hidden", !["summary", "diaWiseSummary", "manpower", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"].some((id) => allowedFiles.includes(id)));
+  $("#primarySummaryNav")?.classList.toggle("hidden", !["summary", "diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"].some((id) => allowedFiles.includes(id)));
   $$('[data-view="department"]').forEach((button) => button.classList.toggle("hidden", !allowedFiles.includes("department")));
   // Module Access Control (Admin): hide nav entries for disabled modules,
   // and hide a whole section group when every module inside it is disabled.
@@ -7106,7 +7584,7 @@ function renderAccess() {
     $("#bomCheckNav")?.classList.add("hidden");
   }
   const materialViews = ["materials", "codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload", "sapAssistant"];
-  const summaryViews = ["summary", "diaWiseSummary", "manpower", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"];
+  const summaryViews = ["summary", "diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"];
   if (materialViews.every((id) => moduleAccess[id] === false) && !materialViews.some((id) => lockedModules.has(id))) {
     $("#materialModuleToggle")?.classList.add("hidden");
     $("#materialSubmodules")?.classList.add("hidden");
@@ -9252,7 +9730,7 @@ async function performLogoutAndSwitchUser() {
     designation: "",
     departments: [],
     permissions: ["view"],
-    filePermissions: ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "productionCalculation", "ydStripeCalculator", "fleeceCalculation", "department"],
+    filePermissions: ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation", "department"],
   };
   state.profileImageDataUrl = "";
   state.logoutCompletedAt = Date.now();
@@ -9863,6 +10341,127 @@ $("#manpower")?.addEventListener("keydown", (event) => {
   event.preventDefault();
   row.click();
 });
+
+// Machine Profile (1.0.33): upload merges into the shared master (desktop)
+// / session (web); tabs, filters and search reload the list; dashboard
+// cards and group links apply a filter; table rows drill down to the
+// detail through event delegation on the section.
+$("#uploadMachineProfileFile")?.addEventListener("click", async () => {
+  if (typeof window.erp.uploadMachineProfileFile !== "function") return;
+  const button = $("#uploadMachineProfileFile");
+  button.disabled = true;
+  showProcessingOverlay("Merging Machine Profile File", "New rows are being merged, please wait…");
+  try {
+    const result = await window.erp.uploadMachineProfileFile();
+    hideProcessingOverlay();
+    if (result.canceled) return;
+    showNotice(result.message, result.ok ? "success" : "warning");
+    if (result.ok) await refreshMachineProfileState();
+  } catch (error) {
+    hideProcessingOverlay();
+    showNotice(`Machine Profile upload failed: ${error.message}`, "warning");
+  } finally {
+    hideProcessingOverlay();
+    button.disabled = false;
+  }
+});
+$("#downloadMachineProfileMaster")?.addEventListener("click", async () => {
+  if (typeof window.erp.downloadMachineProfileMaster === "function") {
+    const result = await window.erp.downloadMachineProfileMaster();
+    showNotice(result.message, result.ok ? "success" : "warning");
+    if (result.ok) {
+      state.lastDownloadedFile = result.path;
+      $("#downloadedFileName").textContent = result.path.split(/[\\/]/).pop();
+      $("#downloadComplete").classList.remove("hidden");
+    }
+  }
+});
+$("#addMachineProfileMachine")?.addEventListener("click", () => {
+  state.machineProfileDetail = null;
+  state.machineProfileForm = { workCenter: null, machine: { department: state.machineProfileList.tab, status: "Active" } };
+  renderMachineProfileDetail();
+  $("#machineProfileDetail")?.scrollIntoView({ behavior: "smooth", block: "start" });
+});
+let machineProfileSearchTimer = null;
+$("#machineProfileSearch")?.addEventListener("input", () => {
+  clearTimeout(machineProfileSearchTimer);
+  machineProfileSearchTimer = setTimeout(() => {
+    state.machineProfileList.query = $("#machineProfileSearch").value.trim();
+    state.machineProfileList.page = 1;
+    loadMachineProfileMachines();
+  }, 250);
+});
+$$(".mcp-tab")?.forEach((tab) => tab.addEventListener("click", () => {
+  state.machineProfileList.tab = tab.dataset.mcpTab;
+  state.machineProfileList.page = 1;
+  $$(".mcp-tab").forEach((t) => t.classList.toggle("active", t === tab));
+  loadMachineProfileMachines();
+}));
+["#mcpFilterType", "#mcpFilterDia", "#mcpFilterBrand", "#mcpFilterModel", "#mcpFilterFloor", "#mcpFilterStatus"].forEach((sel) => {
+  $(sel)?.addEventListener("change", () => {
+    state.machineProfileList.page = 1;
+    loadMachineProfileMachines();
+  });
+});
+$("#mcpResetFilters")?.addEventListener("click", () => {
+  state.machineProfileList.query = "";
+  const search = $("#machineProfileSearch");
+  if (search) search.value = "";
+  ["#mcpFilterType", "#mcpFilterDia", "#mcpFilterBrand", "#mcpFilterModel", "#mcpFilterFloor", "#mcpFilterStatus"].forEach((sel) => { const el = $(sel); if (el) el.value = ""; });
+  state.machineProfileList.page = 1;
+  loadMachineProfileMachines();
+});
+$("#machineProfilePrevPage")?.addEventListener("click", () => {
+  if (state.machineProfileList.page > 1) {
+    state.machineProfileList.page -= 1;
+    loadMachineProfileMachines();
+  }
+});
+$("#machineProfileNextPage")?.addEventListener("click", () => {
+  const data = state.machineProfileList.data;
+  if (data && state.machineProfileList.page < data.pages) {
+    state.machineProfileList.page += 1;
+    loadMachineProfileMachines();
+  }
+});
+$("#machineProfile")?.addEventListener("click", (event) => {
+  // Dashboard cards and group links: a clean filter each time — reset
+  // the selects and search first, then apply the clicked filter.
+  const filterEl = event.target.closest("[data-mcp-filter]");
+  if (filterEl) {
+    try {
+      const filter = JSON.parse(filterEl.dataset.mcpFilter || "{}");
+      state.machineProfileList.query = "";
+      const search = $("#machineProfileSearch");
+      if (search) search.value = "";
+      ["#mcpFilterType", "#mcpFilterDia", "#mcpFilterBrand", "#mcpFilterModel", "#mcpFilterFloor", "#mcpFilterStatus"].forEach((sel) => { const el = $(sel); if (el) el.value = ""; });
+      if (filter.department) {
+        state.machineProfileList.tab = filter.department;
+        $$(".mcp-tab").forEach((t) => t.classList.toggle("active", t.dataset.mcpTab === filter.department));
+      }
+      const setSelect = (id, value) => { const el = $(id); if (el && value != null) el.value = String(value); };
+      setSelect("#mcpFilterType", filter.type);
+      setSelect("#mcpFilterDia", filter.dia);
+      setSelect("#mcpFilterBrand", filter.brand);
+      setSelect("#mcpFilterModel", filter.model);
+      setSelect("#mcpFilterFloor", filter.floor);
+      setSelect("#mcpFilterStatus", filter.status);
+      state.machineProfileList.page = 1;
+      loadMachineProfileMachines();
+    } catch {}
+    return;
+  }
+  const row = event.target.closest("[data-mcp-machine]");
+  if (row) selectMachineProfileMachine(row.dataset.mcpMachine);
+});
+$("#machineProfile")?.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const row = event.target.closest("[data-mcp-machine]");
+  if (!row) return;
+  event.preventDefault();
+  row.click();
+});
+$("#mcpCalcRun")?.addEventListener("click", () => { runMachineProfileCalculation(); });
 $("#clearCharacteristicsMaterial")?.addEventListener("click", async () => {
   if (typeof window.erp.clearCharacteristicsSession === "function") {
     const result = await window.erp.clearCharacteristicsSession();
@@ -9875,7 +10474,7 @@ $$(".export").forEach((button) => button.addEventListener("click", () => exportC
 initialize().catch((error) => showNotice(`Software could not start: ${error.message}`, "warning"));
 window.setInterval(async () => {
   const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
-  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
+  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "Routing Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
   window.erp.recordUsage({ module: currentLabel, seconds, count: false, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
   state.viewStartedAt = Date.now();
   const result = await window.erp.accountHeartbeat();
