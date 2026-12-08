@@ -2823,6 +2823,18 @@ async function prodHandleUpload(file) {
 //   to a DIFFERENT count (different tex) keeps its own value; a blank row
 //   is filled again on the next top change. "30" and "30/1" are the same
 //   count (same tex) for this comparison.
+//
+//   Row types (1.0.36): each row has a type — "yarn" (Count as Ne/ply),
+//   "lycra" (Count as denier, button default 40D) or "filament" (Count as
+//   denier, NO default — the user must type it). Mirrors the Yarn
+//   Calculation, where yarn rows have a kind ("Ne" / "Denier" / "Lycra")
+//   and the Lycra / Filament buttons add a denier row (Lycra 40D, SL
+//   0.75; Filament 75D, SL 2.75 — the 3 Thread Fleece binder). Difference:
+//   Yarn Calculation's buttons TOGGLE a single row; YD Stripe's ADD a row
+//   on every click, because a stripe can hold two Lycra stripes. The
+//   Common Yarn Count only fills Yarn rows, never Lycra / Filament rows,
+//   and a denier top (e.g. 40D) fills nothing. Duplicate = same tex +
+//   same Type + same Color.
 const YD_TEX_PER_NE = 590.5;
 const YD_ROWS_INITIAL = 15;
 const YD_ROWS_MAX = 50;
@@ -2866,6 +2878,51 @@ function ydParseCount(text) {
   return { ok: false, error: "Invalid Yarn Count — use Ne/ply (e.g. 30/1), Ne (e.g. 30) or denier (e.g. 40D)." };
 }
 
+// Row types (1.0.36) — mirrors the Yarn Calculation, where each yarn row
+// has a kind ("Ne" / "Denier" / "Lycra") and the Lycra / Filament buttons
+// add a denier row. A stripe row is a normal "yarn" (Count as Ne/ply),
+// a "lycra" row (Count as denier, button default 40D — the project's
+// Lycra convention) or a "filament" row (Count as denier, NO default —
+// the user must type it; blank denier = incomplete row). tex for denier
+// rows is denier / 9, exactly as for normal yarns, so Lycra / Filament
+// rows take part in Yarn % and Kgs like any other row.
+// Difference from Yarn Calculation: there the Lycra / Filament buttons
+// TOGGLE a single row (remove it if present); here they ADD a row on every
+// click, because a stripe can hold two Lycra stripes (e.g. two colours) —
+// and the duplicate test needs two identical 40D Lycra rows to exist.
+// The row's kind is set at creation by the button used; remove the row
+// with its ✕ to change it.
+function ydRowType(row) {
+  var t = row && row.type;
+  return (t === "lycra" || t === "filament") ? t : "yarn";
+}
+function ydTypeLabel(type) {
+  return type === "lycra" ? "Lycra" : type === "filament" ? "Filament" : "Yarn";
+}
+
+// Parse a count for a row of the given type. Yarn rows take Ne counts
+// only ("30/1", "30"); Lycra / Filament rows take denier counts only
+// ("40D", or a bare number which means denier for these rows). Returns
+// the same shape as ydParseCount.
+function ydParseCountFor(text, type) {
+  var raw = ydTrim(text);
+  if (!raw) return { ok: false, error: "Yarn Count is missing." };
+  if (type === "lycra" || type === "filament") {
+    var label = type === "lycra" ? "Lycra" : "Filament";
+    var denier = raw.match(/^(\d+(?:\.\d+)?)\s*d?$/i);
+    if (denier) {
+      var d = Number(denier[1]);
+      if (!(d > 0)) return { ok: false, error: "Denier must be greater than 0." };
+      return { ok: true, kind: "Denier", ne: 5315 / d, ply: 1, denier: d, tex: d / 9, error: "" };
+    }
+    return { ok: false, error: "A " + label + " row takes a denier count (e.g. 40D)." };
+  }
+  var p = ydParseCount(raw);
+  if (!p.ok) return p;
+  if (p.kind === "Denier") return { ok: false, error: "A denier count (" + raw + ") belongs on a Lycra / Filament row — use the Lycra / Filament buttons below." };
+  return p;
+}
+
 // Largest-remainder rounding to 2 decimals: the returned values add up to
 // exactly `target` (same method as fleeceRoundToSum in the renderers).
 function ydRoundToSum(values, target) {
@@ -2881,7 +2938,7 @@ function ydRoundToSum(values, target) {
 function ydEmptyState() {
   var rows = [];
   for (var i = 0; i < YD_ROWS_INITIAL; i += 1) {
-    rows.push({ count: "", color: "", course: "", sl: "" });
+    rows.push({ count: "", color: "", course: "", sl: "", type: "yarn" });
   }
   // lastFilledCount (1.0.35): the last valid top value actually applied as
   // a fill. It is the anchor for "which rows follow the next top change"
@@ -2920,7 +2977,8 @@ function ydApplyCommonFill(prev, next) {
       count: r.count === null || r.count === undefined ? "" : r.count,
       color: r.color === null || r.color === undefined ? "" : r.color,
       course: r.course === null || r.course === undefined ? "" : r.course,
-      sl: r.sl === null || r.sl === undefined ? "" : r.sl
+      sl: r.sl === null || r.sl === undefined ? "" : r.sl,
+      type: ydRowType(r)
     };
   });
   var out = {
@@ -2929,12 +2987,17 @@ function ydApplyCommonFill(prev, next) {
     lastFilledCount: lastFilled,
     rows: rows
   };
-  if (newCount === "" || !ydParseCount(newCount).ok) return out;
+  // 1.0.36: the top field only fills normal Yarn rows, and only with an Ne
+  // count. A denier top (e.g. 40D) fills nothing — denier counts belong on
+  // Lycra / Filament rows (added with the buttons below), never on yarn
+  // rows. The denier top is flagged by ydCompute.
+  var newParsed = ydParseCount(newCount);
+  if (newCount === "" || !newParsed.ok || newParsed.kind === "Denier") return out;
   var followTex = [];
   var oldParsed = ydParseCount(ydTrim(prevState.commonCount));
-  if (oldParsed.ok) followTex.push(oldParsed.tex);
+  if (oldParsed.ok && oldParsed.kind === "Ne") followTex.push(oldParsed.tex);
   var lastParsed = ydParseCount(lastFilled);
-  if (lastParsed.ok) followTex.push(lastParsed.tex);
+  if (lastParsed.ok && lastParsed.kind === "Ne") followTex.push(lastParsed.tex);
   var follows = function (tex) {
     if (!Number.isFinite(tex)) return false;
     for (var k = 0; k < followTex.length; k += 1) {
@@ -2943,10 +3006,13 @@ function ydApplyCommonFill(prev, next) {
     return false;
   };
   out.rows = rows.map(function (row) {
+    // Lycra / Filament rows are never overwritten by the fill — their
+    // denier is their own value, not the common yarn count.
+    if (ydRowType(row) !== "yarn") return row;
     var rc = ydTrim(row.count);
     if (rc === "") { row.count = newCount; return row; }
     var rp = ydParseCount(rc);
-    if (rp.ok && follows(rp.tex)) row.count = newCount;
+    if (rp.ok && rp.kind === "Ne" && follows(rp.tex)) row.count = newCount;
     return row;
   });
   out.lastFilledCount = newCount;
@@ -2968,11 +3034,19 @@ function ydCompute(state) {
     errors.push("Enter Total Kgs (must be greater than 0).");
   }
   var commonCountText = ydTrim(state && state.commonCount);
-  if (commonCountText !== "" && !ydParseCount(commonCountText).ok) {
-    errors.push("Common Yarn Count is invalid — use Ne/ply (e.g. 30/1), Ne (e.g. 30) or denier (e.g. 40D).");
+  if (commonCountText !== "") {
+    var commonParsed = ydParseCount(commonCountText);
+    if (!commonParsed.ok) {
+      errors.push("Common Yarn Count is invalid — use Ne/ply (e.g. 30/1) or Ne (e.g. 30).");
+    } else if (commonParsed.kind === "Denier") {
+      // 1.0.36: a denier top never fills yarn rows — denier counts belong
+      // on Lycra / Filament rows, added with the buttons below.
+      errors.push("Common Yarn Count is a denier count (e.g. 40D) — denier counts do not fill yarn rows. Add Lycra / Filament rows with the buttons below.");
+    }
   }
   var rows = inputRows.map(function (r, i) {
     var label = "Yarn " + (i + 1);
+    var type = ydRowType(r);
     var countText = ydTrim(r && r.count);
     var color = ydTrim(r && r.color);
     var courseText = ydTrim(r && r.course);
@@ -2982,7 +3056,10 @@ function ydCompute(state) {
     // Yarn Count fills every row, and a filled row with no course is just
     // an empty stripe, not an error.)
     var used = courseText !== "" || color !== "";
-    var parsed = countText ? ydParseCount(countText) : null;
+    // 1.0.36: the count is parsed for the row's type — yarn rows take Ne
+    // counts only, Lycra / Filament rows take denier counts only (a bare
+    // number on those rows means denier).
+    var parsed = countText ? ydParseCountFor(countText, type) : null;
     var course = courseText ? ydNum(courseText) : NaN;
     var sl = slText ? ydNum(slText) : NaN;
     var rowErrors = [];
@@ -3001,26 +3078,30 @@ function ydCompute(state) {
     var weight = (parsed && parsed.ok && Number.isFinite(course) && course > 0)
       ? course * tex * effSl : NaN;
     return {
-      index: i, label: label, count: countText, color: color,
+      index: i, label: label, type: type, count: countText, color: color,
       course: courseText, sl: slText, used: used, tex: tex,
+      denier: parsed && parsed.ok && parsed.kind === "Denier" ? parsed.denier : NaN,
       weight: weight, pctExact: NaN, pct: NaN, kgsExact: NaN, kgs: NaN,
       errors: rowErrors
     };
   });
-  // Duplicate = identical Yarn Count (same tex) + identical Color
-  // (case-insensitive, trimmed) on two used rows. Blank counts as a value:
-  // 30/1 with no color twice IS a duplicate; 30/1 White vs 30/1 with no
-  // color is NOT. The file itself has 30/1 Blue and 40/1 Blue — different
-  // tex, so NOT a duplicate.
+  // Duplicate = identical Yarn Count (same tex) + identical Type +
+  // identical Color (case-insensitive, trimmed) on two used rows. Blank
+  // counts as a value: 30/1 with no color twice IS a duplicate; 30/1
+  // White vs 30/1 with no color is NOT. 40D Lycra and 40D Filament have
+  // the same tex but different types, so they are NOT duplicates of each
+  // other — and neither duplicates a 30/1 yarn. The file itself has 30/1
+  // Blue and 40/1 Blue — different tex, so NOT a duplicate.
   var seen = {};
   rows.forEach(function (r) {
     if (!r.used || !Number.isFinite(r.tex)) return;
-    var key = r.tex.toFixed(4) + "|" + r.color.toLowerCase();
+    var key = r.tex.toFixed(4) + "|" + r.type + "|" + r.color.toLowerCase();
     if (seen[key] !== undefined) {
       var colorDesc = r.color ? "Color (" + r.color + ")" : "no Color";
-      var msg = r.label + ": duplicate yarn — same Yarn Count (" + r.count + ") and " + colorDesc + " as " + rows[seen[key]].label + ".";
+      var typeDesc = r.type === "yarn" ? "Yarn Count" : ydTypeLabel(r.type) + " count";
+      var msg = r.label + ": duplicate yarn — same " + typeDesc + " (" + r.count + ") and " + colorDesc + " as " + rows[seen[key]].label + ".";
       r.errors.push(msg);
-      rows[seen[key]].errors.push(rows[seen[key]].label + ": duplicate yarn — same Yarn Count (" + rows[seen[key]].count + ") and " + colorDesc + " as " + r.label + ".");
+      rows[seen[key]].errors.push(rows[seen[key]].label + ": duplicate yarn — same " + typeDesc + " (" + rows[seen[key]].count + ") and " + colorDesc + " as " + r.label + ".");
     } else {
       seen[key] = r.index;
     }
@@ -3057,18 +3138,23 @@ function ydCompute(state) {
 }
 
 // Rows for the Excel export (values only, no formulas).
+// 1.0.36: a Type column (Yarn / Lycra / Filament) after Material; the
+// Yarn Count of a Lycra / Filament row is shown as denier with the "D"
+// suffix (a row typed as bare "40" exports as "40D").
 function ydExportRows(result, totalKgs) {
-  var header = ["Material", "Yarn Count", "Color Name", "Course / MM", "Stitch Length (mm)", "Yarn %", "Kgs"];
+  var header = ["Material", "Type", "Yarn Count", "Color Name", "Course / MM", "Stitch Length (mm)", "Yarn %", "Kgs"];
   var body = result.rows.filter(function (r) { return r.used; }).map(function (r) {
+    var countDisplay = (r.type === "lycra" || r.type === "filament") && Number.isFinite(r.denier)
+      ? (r.denier + "D") : r.count;
     return [
-      r.label, r.count, r.color,
+      r.label, ydTypeLabel(r.type), countDisplay, r.color,
       r.course === "" ? "" : ydNum(r.course),
       r.sl === "" ? "" : ydNum(r.sl),
       Number.isFinite(r.pct) ? r.pct : "",
       Number.isFinite(r.kgs) ? r.kgs : ""
     ];
   });
-  var totalRow = ["Total", "", "", "", "",
+  var totalRow = ["Total", "", "", "", "", "",
     Number.isFinite(result.totalPct) ? Math.round(result.totalPct * 100) / 100 : "",
     Number.isFinite(result.totalKgs) ? Math.round(result.totalKgs * 100) / 100 : ""];
   return { header: header, rows: body, totalRow: totalRow, totalKgs: totalKgs };
@@ -3095,9 +3181,14 @@ function renderYdStripeCalculator() {
   if (countInput) countInput.value = state.commonCount ?? "";
   const body = $("#ydStripeBody");
   if (body) {
+    // 1.0.36: a Type column (badge) shows whether the row is a Yarn, a
+    // Lycra or a Filament row — the type is set at creation by the button
+    // used (+ Add Yarn / Lycra / Filament). Denier rows take a denier
+    // count (placeholder "Denier"); yarn rows take Ne ("e.g. 30/1").
     body.innerHTML = state.rows.map((r, i) => `<tr data-yarn="${i}">
       <td class="yd-material">Yarn ${i + 1}</td>
-      <td><input data-field="count" value="${ydEsc(r.count ?? "")}" placeholder="e.g. 30/1" aria-label="Yarn Count"></td>
+      <td class="yd-type"><span class="yd-type-badge yd-type-${ydRowType(r)}">${ydTypeLabel(ydRowType(r))}</span></td>
+      <td><input data-field="count" value="${ydEsc(r.count ?? "")}" placeholder="${ydRowType(r) === "yarn" ? "e.g. 30/1" : "Denier"}" aria-label="Yarn Count"></td>
       <td><input data-field="color" value="${ydEsc(r.color ?? "")}" placeholder="Optional" aria-label="Color Name (optional)"></td>
       <td><input data-field="course" type="number" min="0" step="any" value="${ydEsc(r.course ?? "")}" placeholder="Course / MM" aria-label="Course / MM"></td>
       <td><input data-field="sl" type="number" min="0" step="any" value="${ydEsc(r.sl ?? "")}" placeholder="Optional" aria-label="Stitch Length (mm)"></td>
@@ -3140,14 +3231,38 @@ function ydRecalc() {
   }
   const addBtn = $("#ydAddYarn");
   if (addBtn) addBtn.disabled = state.rows.length >= YD_ROWS_MAX;
+  const addLycraBtn = $("#ydAddLycra");
+  if (addLycraBtn) addLycraBtn.disabled = state.rows.length >= YD_ROWS_MAX;
+  const addFilamentBtn = $("#ydAddFilament");
+  if (addFilamentBtn) addFilamentBtn.disabled = state.rows.length >= YD_ROWS_MAX;
 }
 function ydAddRow() {
   const state = ydLoadState();
   if (state.rows.length >= YD_ROWS_MAX) return;
   // A new row starts with the top Common Yarn Count (if any) — the same
   // fill-down rule as typing it at the top. Count alone never makes a row
-  // "used", so this raises no validation errors.
-  state.rows.push({ count: state.commonCount ?? "", color: "", course: "", sl: "" });
+  // "used", so this raises no validation errors. Only a valid Ne top
+  // count is carried over — a denier top never fills yarn rows (1.0.36).
+  const top = state.commonCount ?? "";
+  const topParsed = ydParseCount(top);
+  state.rows.push({ count: topParsed.ok && topParsed.kind === "Ne" ? top : "", color: "", course: "", sl: "", type: "yarn" });
+  ydSaveState();
+  renderYdStripeCalculator();
+  const last = document.querySelector(`#ydStripeBody tr[data-yarn="${state.rows.length - 1}"] input[data-field="count"]`);
+  if (last) last.focus();
+}
+// Add a Lycra / Filament row (1.0.36) — mirrors the Yarn Calculation's
+// Lycra / Filament buttons (same secondary style, same placement next to
+// + Add Yarn). Lycra starts at 40D, the project's Lycra convention;
+// Filament has NO default denier — the user must type it (blank denier
+// is flagged by validation once the row is used). Unlike Yarn
+// Calculation's buttons, which TOGGLE a single row, these ADD a row on
+// every click — a stripe can hold two Lycra stripes.
+function ydAddTypedRow(type) {
+  const state = ydLoadState();
+  if (state.rows.length >= YD_ROWS_MAX) return;
+  if (type !== "lycra" && type !== "filament") return;
+  state.rows.push({ count: type === "lycra" ? "40D" : "", color: "", course: "", sl: "", type: type });
   ydSaveState();
   renderYdStripeCalculator();
   const last = document.querySelector(`#ydStripeBody tr[data-yarn="${state.rows.length - 1}"] input[data-field="count"]`);
@@ -3187,16 +3302,18 @@ async function ydDownloadExcel() {
     [],
     ["Formula: Yarn % = (Course / MM x tex x Stitch Length) / sum(Course / MM x tex x Stitch Length) x 100; tex = 590.5 x ply / Ne (denier / 9 for denier yarns)."],
     ["Stitch Length cancels out when it is the same for every yarn — enter a per-yarn value only if a yarn runs at a different stitch length."],
+    ["Lycra rows start at 40D (change the denier by hand); Filament rows need a denier typed in. The Type column shows Yarn / Lycra / Filament."],
     ["Totals are rounded so Yarn % adds to exactly 100.00 and Kgs add to exactly Total Kgs."],
   ];
   const wb = window.XLSX.utils.book_new();
   const ws = window.XLSX.utils.aoa_to_sheet(sheet);
-  ws["!cols"] = [{ wch: 12 }, { wch: 12 }, { wch: 14 }, { wch: 12 }, { wch: 18 }, { wch: 10 }, { wch: 12 }];
+  ws["!cols"] = [{ wch: 12 }, { wch: 10 }, { wch: 12 }, { wch: 14 }, { wch: 12 }, { wch: 18 }, { wch: 10 }, { wch: 12 }];
   window.XLSX.utils.book_append_sheet(wb, ws, "YD Stripe Calculator");
   const readme = window.XLSX.utils.aoa_to_sheet([
     ["How to use this file"],
     ["Values only — no formulas. Yellow cells in the app are the inputs; blue cells are calculated."],
     ["Yarn % and Kgs are calculated automatically from Yarn Count, Course / MM and Stitch Length (Color Name is optional)."],
+    ["Lycra rows start at 40D (change the denier by hand); Filament rows need a denier typed in."],
   ]);
   readme["!cols"] = [{ wch: 100 }];
   window.XLSX.utils.book_append_sheet(wb, readme, "Read Me");
@@ -6772,7 +6889,7 @@ $("#ydCommonCount")?.addEventListener("input", (event) => {
   const next = {
     totalKgs: prev.totalKgs ?? "",
     commonCount: event.target.value,
-    rows: prev.rows.map((r) => ({ count: r.count ?? "", color: r.color ?? "", course: r.course ?? "", sl: r.sl ?? "" })),
+    rows: prev.rows.map((r) => ({ count: r.count ?? "", color: r.color ?? "", course: r.course ?? "", sl: r.sl ?? "", type: ydRowType(r) })),
   };
   ydStripeState = ydApplyCommonFill(prev, next);
   ydSyncYdRowInputs(ydStripeState);
@@ -6797,6 +6914,8 @@ $("#ydStripeBody")?.addEventListener("click", (event) => {
   ydRemoveRow(parseInt(btn.dataset.removeYarn, 10));
 });
 $("#ydAddYarn")?.addEventListener("click", () => ydAddRow());
+$("#ydAddLycra")?.addEventListener("click", () => ydAddTypedRow("lycra"));
+$("#ydAddFilament")?.addEventListener("click", () => ydAddTypedRow("filament"));
 $("#ydResetBtn")?.addEventListener("click", () => ydReset());
 $("#ydDownloadExcelBtn")?.addEventListener("click", () => ydDownloadExcel());
 

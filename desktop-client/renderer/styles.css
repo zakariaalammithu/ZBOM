@@ -967,6 +967,10 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .yd-stripe-table tr.yd-row-error td{border-bottom:1px solid #e0aaa5}
 .yd-stripe-table tr.yd-row-error input{border-color:#bb0000;background:#fff0f0}
 .yd-stripe-table tfoot td{font-weight:700;background:#f2f2f2}
+.yd-stripe-table td.yd-type{text-align:center}
+.yd-type-badge{display:inline-block;padding:2px 8px;border-radius:10px;border:1px solid #c9ced3;background:#f2f2f2;color:#5b5f63;font-size:9px;font-weight:600;white-space:nowrap}
+.yd-type-badge.yd-type-lycra{border-color:#9cc2e8;background:#eef4fa;color:#0a5cb8}
+.yd-type-badge.yd-type-filament{border-color:#c3b2de;background:#f3effa;color:#5b3a9e}
 .yd-validation{margin-top:12px;padding:11px 13px;background:#fff0f0;border:1px solid #e0aaa5;color:#8d2f0b;font-size:10px}
 .yd-validation ul{margin:6px 0 0;padding-left:18px}
 .yd-validation li{margin:2px 0}

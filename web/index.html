@@ -556,7 +556,7 @@
 
       <section class="view" id="ydStripeCalculator">
         <div class="dia-summary-heading">
-          <div><span>CIRCULAR KNITTING</span><h2>YD Stripe Calculator</h2><p>Yarn percentage and consumption for yarn-dyed stripes — enter Total Kgs and Course / MM; Yarn Count typed above fills the rows below, Color Name is optional; Yarn % and Kgs are calculated automatically.</p></div>
+          <div><span>CIRCULAR KNITTING</span><h2>YD Stripe Calculator</h2><p>Yarn percentage and consumption for yarn-dyed stripes — enter Total Kgs and Course / MM; Yarn Count typed above fills the rows below, Color Name is optional; use the Lycra / Filament buttons for denier yarns; Yarn % and Kgs are calculated automatically.</p></div>
         </div>
         <div class="panel prod-calc-panel">
           <div class="panel-title"><div><h3>Yarn Inputs</h3><p>Yellow cells are your inputs. Blue cells are calculated automatically — never type into them.</p></div></div>
@@ -566,20 +566,23 @@
           </div>
           <p class="yd-note">Stitch Length cancels out when it is the same for every yarn — leave a row's Stitch Length blank unless that yarn runs at a different stitch length.</p>
           <p class="yd-note">Color Name is optional. Yarn Count entered above fills all rows below — edit any row by hand and your value stays.</p>
+          <p class="yd-note">Lycra rows start at 40D — change the denier by hand. Filament rows need a denier typed in. The Common Yarn Count above only fills Yarn rows, never Lycra / Filament rows.</p>
         </div>
         <div class="panel fleece-panel">
           <div class="panel-title"><div><h3>Yarn Stripes</h3><p>One row per yarn / color. Start with 15 rows — add more or remove the ones you do not need.</p></div></div>
           <div class="table-card">
             <div class="table-scroll"><table class="yd-stripe-table">
               <thead>
-                <tr><th>Material</th><th>Yarn Count</th><th>Color Name</th><th>Course / MM</th><th>Stitch Length (mm)</th><th>Yarn %</th><th>Kgs</th><th></th></tr>
+                <tr><th>Material</th><th>Type</th><th>Yarn Count</th><th>Color Name</th><th>Course / MM</th><th>Stitch Length (mm)</th><th>Yarn %</th><th>Kgs</th><th></th></tr>
               </thead>
               <tbody id="ydStripeBody"></tbody>
-              <tfoot><tr><td>Total</td><td></td><td></td><td></td><td></td><td id="ydTotalPct">—</td><td id="ydTotalKgsResult">—</td><td></td></tr></tfoot>
+              <tfoot><tr><td>Total</td><td></td><td></td><td></td><td></td><td></td><td id="ydTotalPct">—</td><td id="ydTotalKgsResult">—</td><td></td></tr></tfoot>
             </table></div>
           </div>
           <div class="fleece-custom-actions">
             <button class="secondary" id="ydAddYarn" type="button">+ Add Yarn</button>
+            <button class="secondary" id="ydAddLycra" type="button" title="Add a Lycra yarn row (40D) below the current yarns">Lycra</button>
+            <button class="secondary" id="ydAddFilament" type="button" title="Add a Filament yarn row (enter the denier) below the current yarns">Filament</button>
             <button class="secondary" id="ydResetBtn" type="button">Clear / Reset</button>
             <button class="secondary" id="ydDownloadExcelBtn" type="button">Download Excel</button>
             <span class="fleece-copy-note" id="ydExportNote"></span>
