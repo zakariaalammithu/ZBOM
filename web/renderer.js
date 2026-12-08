@@ -2817,10 +2817,12 @@ async function prodHandleUpload(file) {
 //   (same tex) + identical Color (case-insensitive, trimmed) on two used
 //   rows — blank counts as a value, so 30/1 with no color twice IS a
 //   duplicate, while 30/1 White vs 30/1 with no color is NOT.
-//   Common Yarn Count (1.0.34): a top-level field that fills every row's
-//   Yarn Count below (see ydApplyCommonFill). A row the user edited to a
-//   DIFFERENT value keeps its own value; a blank row is filled again on
-//   the next top change.
+//   Common Yarn Count (1.0.34, fixed 1.0.35): a top-level field that
+//   fills every row's Yarn Count below (see ydApplyCommonFill). Rows are
+//   filled with the EXACT string typed at the top. A row the user edited
+//   to a DIFFERENT count (different tex) keeps its own value; a blank row
+//   is filled again on the next top change. "30" and "30/1" are the same
+//   count (same tex) for this comparison.
 const YD_TEX_PER_NE = 590.5;
 const YD_ROWS_INITIAL = 15;
 const YD_ROWS_MAX = 50;
@@ -2881,41 +2883,74 @@ function ydEmptyState() {
   for (var i = 0; i < YD_ROWS_INITIAL; i += 1) {
     rows.push({ count: "", color: "", course: "", sl: "" });
   }
-  return { totalKgs: "", commonCount: "", rows: rows };
+  // lastFilledCount (1.0.35): the last valid top value actually applied as
+  // a fill. It is the anchor for "which rows follow the next top change"
+  // — see ydApplyCommonFill.
+  return { totalKgs: "", commonCount: "", lastFilledCount: "", rows: rows };
 }
 
-// Fill-down for the top-level Common Yarn Count (1.0.34). `prev` and
-// `next` are states; `next` already holds the newly typed top value.
-// Returns a NEW state (inputs are not mutated).
-// Rule: when the top count changes to a valid count, every row that still
-// holds the OLD top value (string-equal, case-insensitive) or is blank is
-// set to the new value; a row the user edited to a DIFFERENT value keeps
+// Fill-down for the top-level Common Yarn Count (1.0.34, fixed 1.0.35).
+// `prev` and `next` are states; `next` already holds the newly typed top
+// value. Returns a NEW state (inputs are not mutated), always carrying
+// `lastFilledCount` — callers build `next` without that field, so it must
+// never be dropped by returning `next` as-is.
+// Rule: when the top count changes to a valid count, every row that is
+// blank or whose parsed count has the SAME tex as the last value actually
+// filled (prev.lastFilledCount, or the old top value when that parses) is
+// set to the new value; a row the user edited to a DIFFERENT count keeps
 // its own value (manual override sticks). A row the user cleared (blank)
 // is filled again on the next top change. If the top is blank or invalid,
-// nothing is filled (an invalid top value is flagged by ydCompute).
+// nothing is filled (an invalid top value is flagged by ydCompute) and
+// lastFilledCount is preserved.
+// Why tex, not the raw string (1.0.35 bug): typing "30/1" passes through
+// the intermediate invalid value "30/" — at that keystroke the 1.0.34
+// code returned early, so rows kept "30" while the stored top became
+// "30/"; on the next keystroke the string comparison ("30" vs "30/")
+// failed, every row looked manually overridden, and no later top change
+// ever updated them again. Comparing parsed tex ("30" == "30/1") and
+// anchoring on the last value actually applied makes the intermediate
+// invalid keystroke harmless.
 function ydApplyCommonFill(prev, next) {
   var prevState = prev || {};
   var nextState = next || {};
-  var oldCount = ydTrim(prevState.commonCount);
   var newCount = ydTrim(nextState.commonCount);
-  if (newCount === "" || !ydParseCount(newCount).ok) return nextState;
-  var oldLower = oldCount.toLowerCase();
+  var lastFilled = ydTrim(prevState.lastFilledCount);
   var rows = (nextState.rows || []).map(function (r) {
-    var row = {
+    return {
       count: r.count === null || r.count === undefined ? "" : r.count,
       color: r.color === null || r.color === undefined ? "" : r.color,
       course: r.course === null || r.course === undefined ? "" : r.course,
       sl: r.sl === null || r.sl === undefined ? "" : r.sl
     };
-    var rc = ydTrim(row.count);
-    if (rc === "" || rc.toLowerCase() === oldLower) row.count = newCount;
-    return row;
   });
-  return {
+  var out = {
     totalKgs: nextState.totalKgs === null || nextState.totalKgs === undefined ? "" : nextState.totalKgs,
     commonCount: nextState.commonCount === null || nextState.commonCount === undefined ? "" : nextState.commonCount,
+    lastFilledCount: lastFilled,
     rows: rows
   };
+  if (newCount === "" || !ydParseCount(newCount).ok) return out;
+  var followTex = [];
+  var oldParsed = ydParseCount(ydTrim(prevState.commonCount));
+  if (oldParsed.ok) followTex.push(oldParsed.tex);
+  var lastParsed = ydParseCount(lastFilled);
+  if (lastParsed.ok) followTex.push(lastParsed.tex);
+  var follows = function (tex) {
+    if (!Number.isFinite(tex)) return false;
+    for (var k = 0; k < followTex.length; k += 1) {
+      if (Math.abs(followTex[k] - tex) < 0.00005) return true;
+    }
+    return false;
+  };
+  out.rows = rows.map(function (row) {
+    var rc = ydTrim(row.count);
+    if (rc === "") { row.count = newCount; return row; }
+    var rp = ydParseCount(rc);
+    if (rp.ok && follows(rp.tex)) row.count = newCount;
+    return row;
+  });
+  out.lastFilledCount = newCount;
+  return out;
 }
 
 // Compute the whole table. `state` = { totalKgs, commonCount, rows } where a
