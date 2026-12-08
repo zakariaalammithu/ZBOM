@@ -4358,12 +4358,10 @@ async function prodHandleUpload(file) {
 //   (same tex) + identical Color (case-insensitive, trimmed) on two used
 //   rows — blank counts as a value, so 30/1 with no color twice IS a
 //   duplicate, while 30/1 White vs 30/1 with no color is NOT.
-//   Common Yarn Count (1.0.34, fixed 1.0.35): a top-level field that
-//   fills every row's Yarn Count below (see ydApplyCommonFill). Rows are
-//   filled with the EXACT string typed at the top. A row the user edited
-//   to a DIFFERENT count (different tex) keeps its own value; a blank row
-//   is filled again on the next top change. "30" and "30/1" are the same
-//   count (same tex) for this comparison.
+//   Top common-count field (1.0.34, fixed 1.0.35, REMOVED 1.0.39 on the
+//   user's order): a top-level field that filled every row's Yarn Count
+//   below. Removed — each row's own Yarn Count drives its % / Kgs; there
+//   is no fill-down any more.
 //
 //   Row types (1.0.36): each row has a type — "yarn" (Count as Ne/ply),
 //   "lycra" (Count as denier, button default 40D) or "filament" (Count as
@@ -4373,9 +4371,7 @@ async function prodHandleUpload(file) {
 //   0.75; Filament 75D, SL 2.75 — the 3 Thread Fleece binder). Difference:
 //   Yarn Calculation's buttons TOGGLE a single row; YD Stripe's ADD a row
 //   on every click, because a stripe can hold two Lycra stripes. The
-//   Common Yarn Count only fills Yarn rows, never Lycra / Filament rows,
-//   and a denier top (e.g. 40D) fills nothing. Duplicate = same tex +
-//   same Type + same Color.
+//   Duplicate = same tex + same Type + same Color.
 const YD_TEX_PER_NE = 590.5;
 const YD_ROWS_INITIAL = 15;
 const YD_ROWS_MAX = 50;
@@ -4481,91 +4477,17 @@ function ydEmptyState() {
   for (var i = 0; i < YD_ROWS_INITIAL; i += 1) {
     rows.push({ count: "", color: "", course: "", sl: "", type: "yarn" });
   }
-  // lastFilledCount (1.0.35): the last valid top value actually applied as
-  // a fill. It is the anchor for "which rows follow the next top change"
-  // — see ydApplyCommonFill.
-  return { totalKgs: "", commonCount: "", lastFilledCount: "", rows: rows };
+  return { totalKgs: "", rows: rows };
 }
 
-// Fill-down for the top-level Common Yarn Count (1.0.34, fixed 1.0.35).
-// `prev` and `next` are states; `next` already holds the newly typed top
-// value. Returns a NEW state (inputs are not mutated), always carrying
-// `lastFilledCount` — callers build `next` without that field, so it must
-// never be dropped by returning `next` as-is.
-// Rule: when the top count changes to a valid count, every row that is
-// blank or whose parsed count has the SAME tex as the last value actually
-// filled (prev.lastFilledCount, or the old top value when that parses) is
-// set to the new value; a row the user edited to a DIFFERENT count keeps
-// its own value (manual override sticks). A row the user cleared (blank)
-// is filled again on the next top change. If the top is blank or invalid,
-// nothing is filled (an invalid top value is flagged by ydCompute) and
-// lastFilledCount is preserved.
-// Why tex, not the raw string (1.0.35 bug): typing "30/1" passes through
-// the intermediate invalid value "30/" — at that keystroke the 1.0.34
-// code returned early, so rows kept "30" while the stored top became
-// "30/"; on the next keystroke the string comparison ("30" vs "30/")
-// failed, every row looked manually overridden, and no later top change
-// ever updated them again. Comparing parsed tex ("30" == "30/1") and
-// anchoring on the last value actually applied makes the intermediate
-// invalid keystroke harmless.
-function ydApplyCommonFill(prev, next) {
-  var prevState = prev || {};
-  var nextState = next || {};
-  var newCount = ydTrim(nextState.commonCount);
-  var lastFilled = ydTrim(prevState.lastFilledCount);
-  var rows = (nextState.rows || []).map(function (r) {
-    return {
-      count: r.count === null || r.count === undefined ? "" : r.count,
-      color: r.color === null || r.color === undefined ? "" : r.color,
-      course: r.course === null || r.course === undefined ? "" : r.course,
-      sl: r.sl === null || r.sl === undefined ? "" : r.sl,
-      type: ydRowType(r)
-    };
-  });
-  var out = {
-    totalKgs: nextState.totalKgs === null || nextState.totalKgs === undefined ? "" : nextState.totalKgs,
-    commonCount: nextState.commonCount === null || nextState.commonCount === undefined ? "" : nextState.commonCount,
-    lastFilledCount: lastFilled,
-    rows: rows
-  };
-  // 1.0.36: the top field only fills normal Yarn rows, and only with an Ne
-  // count. A denier top (e.g. 40D) fills nothing — denier counts belong on
-  // Lycra / Filament rows (added with the buttons below), never on yarn
-  // rows. The denier top is flagged by ydCompute.
-  var newParsed = ydParseCount(newCount);
-  if (newCount === "" || !newParsed.ok || newParsed.kind === "Denier") return out;
-  var followTex = [];
-  var oldParsed = ydParseCount(ydTrim(prevState.commonCount));
-  if (oldParsed.ok && oldParsed.kind === "Ne") followTex.push(oldParsed.tex);
-  var lastParsed = ydParseCount(lastFilled);
-  if (lastParsed.ok && lastParsed.kind === "Ne") followTex.push(lastParsed.tex);
-  var follows = function (tex) {
-    if (!Number.isFinite(tex)) return false;
-    for (var k = 0; k < followTex.length; k += 1) {
-      if (Math.abs(followTex[k] - tex) < 0.00005) return true;
-    }
-    return false;
-  };
-  out.rows = rows.map(function (row) {
-    // Lycra / Filament rows are never overwritten by the fill — their
-    // denier is their own value, not the common yarn count.
-    if (ydRowType(row) !== "yarn") return row;
-    var rc = ydTrim(row.count);
-    if (rc === "") { row.count = newCount; return row; }
-    var rp = ydParseCount(rc);
-    if (rp.ok && rp.kind === "Ne" && follows(rp.tex)) row.count = newCount;
-    return row;
-  });
-  out.lastFilledCount = newCount;
-  return out;
-}
+// The top common-count field (1.0.34, fixed 1.0.35) was REMOVED in 1.0.39
+// on the user's order — each row's own Yarn Count drives its % / Kgs.
 
-// Compute the whole table. `state` = { totalKgs, commonCount, rows } where a
+// Compute the whole table. `state` = { totalKgs, rows } where a
 // row is { count, color, course, sl } (all raw user strings).
 // Color is OPTIONAL (1.0.34). A row is "used" when it has a Course / MM or
-// a Color Name — a Yarn Count or Stitch Length on its own (e.g. filled down
-// from the top Common Yarn Count) does not make a row used, so the
-// auto-filled rows never raise "missing course" errors.
+// a Color Name — a Yarn Count or Stitch Length on its own does not make a
+// row used, so a row with only a count never raises "missing course" errors.
 // Returns { rows, totalPct, totalKgs, errors, valid, canExport }.
 function ydCompute(state) {
   var totalKgs = ydNum(state && state.totalKgs);
@@ -4573,17 +4495,6 @@ function ydCompute(state) {
   var errors = [];
   if (!Number.isFinite(totalKgs) || totalKgs <= 0) {
     errors.push("Enter Total Kgs (must be greater than 0).");
-  }
-  var commonCountText = ydTrim(state && state.commonCount);
-  if (commonCountText !== "") {
-    var commonParsed = ydParseCount(commonCountText);
-    if (!commonParsed.ok) {
-      errors.push("Common Yarn Count is invalid — use Ne/ply (e.g. 30/1) or Ne (e.g. 30).");
-    } else if (commonParsed.kind === "Denier") {
-      // 1.0.36: a denier top never fills yarn rows — denier counts belong
-      // on Lycra / Filament rows, added with the buttons below.
-      errors.push("Common Yarn Count is a denier count (e.g. 40D) — denier counts do not fill yarn rows. Add Lycra / Filament rows with the buttons below.");
-    }
   }
   var rows = inputRows.map(function (r, i) {
     var label = "Yarn " + (i + 1);
@@ -4593,9 +4504,8 @@ function ydCompute(state) {
     var courseText = ydTrim(r && r.course);
     var slText = ydTrim(r && r.sl);
     // Color is optional: a row counts as used by Course / MM or Color Name.
-    // (Count / Stitch Length alone never make a row used — the top Common
-    // Yarn Count fills every row, and a filled row with no course is just
-    // an empty stripe, not an error.)
+    // (Count / Stitch Length alone never make a row used — a row with only
+    // a count and no course is just an empty stripe, not an error.)
     var used = courseText !== "" || color !== "";
     // 1.0.36: the count is parsed for the row's type — yarn rows take Ne
     // counts only, Lycra / Filament rows take denier counts only (a bare
@@ -4712,14 +4622,10 @@ function ydLoadState() {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && Array.isArray(parsed.rows) && parsed.rows.length > 0) {
-        // 1.0.35: lastFilledCount is the anchor for fill-down. Old (1.0.34)
-        // states have none — derive it from the stored top value when
-        // that parses, so rows filled from it still follow the next change.
-        const storedTop = ydTrim(parsed.commonCount ?? "");
+        // 1.0.39: the top common-count field is gone — old saved states
+        // may still carry its fields; they are ignored.
         ydStripeState = {
           totalKgs: parsed.totalKgs ?? "",
-          commonCount: parsed.commonCount ?? "",
-          lastFilledCount: parsed.lastFilledCount ?? (ydParseCount(storedTop).ok ? storedTop : ""),
           // 1.0.36: rows carry a type (yarn / lycra / filament); rows saved
           // before types existed default to "yarn".
           rows: parsed.rows.map((r) => ({ count: r.count ?? "", color: r.color ?? "", course: r.course ?? "", sl: r.sl ?? "", type: ydRowType(r) })),
@@ -4741,8 +4647,6 @@ function renderYdStripeCalculator() {
   const state = ydLoadState();
   const totalInput = $("#ydTotalKgs");
   if (totalInput) totalInput.value = state.totalKgs ?? "";
-  const countInput = $("#ydCommonCount");
-  if (countInput) countInput.value = state.commonCount ?? "";
   const body = $("#ydStripeBody");
   if (body) {
     // 1.0.36: a Type column (badge) shows whether the row is a Yarn, a
@@ -4803,13 +4707,10 @@ function ydRecalc() {
 function ydAddRow() {
   const state = ydLoadState();
   if (state.rows.length >= YD_ROWS_MAX) return;
-  // A new row starts with the top Common Yarn Count (if any) — the same
-  // fill-down rule as typing it at the top. Count alone never makes a row
-  // "used", so this raises no validation errors. Only a valid Ne top
-  // count is carried over — a denier top never fills yarn rows (1.0.36).
-  const top = state.commonCount ?? "";
-  const topParsed = ydParseCount(top);
-  state.rows.push({ count: topParsed.ok && topParsed.kind === "Ne" ? top : "", color: "", course: "", sl: "", type: "yarn" });
+  // A new row starts blank (1.0.39: the top common-count fill-down was
+  // removed — each row's own Yarn Count drives its % / Kgs). Count alone
+  // never makes a row "used", so this raises no validation errors.
+  state.rows.push({ count: "", color: "", course: "", sl: "", type: "yarn" });
   ydSaveState();
   renderYdStripeCalculator();
   const last = document.querySelector(`#ydStripeBody tr[data-yarn="${state.rows.length - 1}"] input[data-field="count"]`);
@@ -6959,13 +6860,24 @@ function showAccessDenied() {
   else showNotice("Access Denied! You are not authorized to access this module. Please contact the Admin to request access.", "warning");
 }
 
-function setMaterialMenuExpanded(expanded) {
-  const group = $("#materialSubmodules");
-  const parent = $("#materialModuleToggle");
-  if (!group || !parent) return;
+// Sidebar groups (1.0.39): ONE rule for every group — one click expands
+// (children below, arrow points down), next click collapses (arrow points
+// right). The arrow is the .nav-expand-arrow inside the toggle button; it
+// rotates via the .expanded class (see styles.css). Every writer of a
+// group's visibility must go through this helper, so arrow and visibility
+// never disagree again (before: Circular Knitting's handler only ever
+// expanded, and its arrow had no rotation rule, so it showed ">" while
+// its children were visible).
+function setNavGroupExpanded(toggleId, groupId, expanded) {
+  const group = $("#" + groupId);
+  const toggle = $("#" + toggleId);
+  if (!group || !toggle) return;
   group.classList.toggle("hidden", !expanded);
-  parent.classList.toggle("expanded", expanded);
-  parent.setAttribute("aria-expanded", String(expanded));
+  toggle.classList.toggle("expanded", expanded);
+  toggle.setAttribute("aria-expanded", String(expanded));
+}
+function setMaterialMenuExpanded(expanded) {
+  setNavGroupExpanded("materialModuleToggle", "materialSubmodules", expanded);
 }
 
 function changeView(view, opts = {}) {
@@ -7007,6 +6919,9 @@ function changeView(view, opts = {}) {
     state.viewStartedAt = Date.now();
     const materialChildViews = new Set(["codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "bomCheck", "routingUploadFormat", "characteristicsUpload", "sapAssistant"]);
     if (materialChildViews.has(view) || view === "materials") setMaterialMenuExpanded(true);
+    const summaryChildViews = new Set(["diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"]);
+    if (summaryChildViews.has(view) || view === "summary") setNavGroupExpanded("primarySummaryNav", "summarySubmodules", true);
+    if (view === "administration") setNavGroupExpanded("administrationNav", "administrationSubmodules", true);
     $$(".view").forEach((element) => element.classList.toggle("active", element.id === view));
     $$("nav button, .submodule-nav").forEach((button) => button.classList.toggle(
       "active",
@@ -7723,12 +7638,12 @@ function renderAccess() {
     button.classList.remove("hidden");
   });
   $("#materialModuleToggle")?.classList.remove("hidden");
-  $("#materialSubmodules")?.classList.remove("hidden");
+  setNavGroupExpanded("materialModuleToggle", "materialSubmodules", true);
   $("#zkngMaterialUploadNav")?.classList.remove("hidden");
   $("#lsmwBomUploadNav")?.classList.remove("hidden");
   $("#bomCheckNav")?.classList.remove("hidden");
   $("#primarySummaryNav")?.classList.remove("hidden");
-  $("#summarySubmodules")?.classList.remove("hidden");
+  setNavGroupExpanded("primarySummaryNav", "summarySubmodules", true);
   const roleLabels = {
     guest: "Guest User",
     user: "Standard User",
@@ -7772,8 +7687,7 @@ function renderAccess() {
   // message from, so the entry stays hidden until sign-in.
   $("#userMessagesNav")?.classList.toggle("hidden", !state.authenticated);
   if (!(canUpload || isFullAdmin)) {
-    $("#administrationSubmodules")?.classList.add("hidden");
-    $("#administrationNav")?.classList.remove("expanded");
+    setNavGroupExpanded("administrationNav", "administrationSubmodules", false);
   }
   $$(".main-admin-only").forEach((element) => element.classList.toggle("hidden", !isFullAdmin));
   $$('[data-admin-section]:not([data-admin-section="departmentUploadPanel"])').forEach((element) =>
@@ -7819,11 +7733,11 @@ function renderAccess() {
   const summaryViews = ["summary", "diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"];
   if (materialViews.every((id) => moduleAccess[id] === false) && !materialViews.some((id) => lockedModules.has(id))) {
     $("#materialModuleToggle")?.classList.add("hidden");
-    $("#materialSubmodules")?.classList.add("hidden");
+    setNavGroupExpanded("materialModuleToggle", "materialSubmodules", false);
   }
   if (summaryViews.every((id) => moduleAccess[id] === false) && !summaryViews.some((id) => lockedModules.has(id))) {
     $("#primarySummaryNav")?.classList.add("hidden");
-    $("#summarySubmodules")?.classList.add("hidden");
+    setNavGroupExpanded("primarySummaryNav", "summarySubmodules", false);
   }
   if (isMainAdmin) loadModuleAccessPanel();
   if (isMainAdmin) loadModuleGrantsPanel();
@@ -8946,24 +8860,28 @@ document.addEventListener("click", async (event) => {
   }
   if (btn.id === "materialModuleToggle") {
     const group = $("#materialSubmodules");
-    const expanded = Boolean(group && group.classList.contains("hidden"));
-    setMaterialMenuExpanded(expanded);
-    // No return here: fall through to changeView(targetView) below so
-    // the button also opens the material search (data-view="materials"),
-    // like primarySummaryNav and administrationNav do.
+    const opening = Boolean(group && group.classList.contains("hidden"));
+    setMaterialMenuExpanded(opening);
+    // A collapse click stops here: falling through to changeView below
+    // would re-expand the group for the materials page, so the group
+    // could never be collapsed. An expand click falls through so the
+    // button also opens the material search (data-view="materials").
+    if (!opening) return;
   }
   if (btn.id === "primarySummaryNav") {
     const group = $("#summarySubmodules");
-    if (group) group.classList.remove("hidden");
-    btn.classList.add("expanded");
+    const opening = Boolean(group && group.classList.contains("hidden"));
+    setNavGroupExpanded("primarySummaryNav", "summarySubmodules", opening);
+    // Same collapse rule as the material group (see above): an expand
+    // click falls through to changeView("summary") below.
+    if (!opening) return;
   }
   if (btn.id === "administrationNav") {
     const group = $("#administrationSubmodules");
-    if (group) {
-      const opening = group.classList.contains("hidden");
-      group.classList.toggle("hidden", !opening);
-      btn.classList.toggle("expanded", opening);
-    }
+    const opening = Boolean(group && group.classList.contains("hidden"));
+    setNavGroupExpanded("administrationNav", "administrationSubmodules", opening);
+    // Same collapse rule as the other groups (see above).
+    if (!opening) return;
   }
   if (targetView) {
     changeView(targetView);
@@ -9168,26 +9086,6 @@ $("#fleeceFabricQty")?.addEventListener("input", (event) => {
 $("#ydTotalKgs")?.addEventListener("input", (event) => {
   const state = ydLoadState();
   state.totalKgs = event.target.value;
-  ydSaveState();
-  ydRecalc();
-});
-// After a top-level fill-down, show the filled values in the row inputs
-// without rebuilding the table (rebuilding would lose focus).
-function ydSyncYdRowInputs(state) {
-  state.rows.forEach((r, i) => {
-    const countEl = document.querySelector(`#ydStripeBody tr[data-yarn="${i}"] input[data-field="count"]`);
-    if (countEl && countEl.value !== (r.count ?? "")) countEl.value = r.count ?? "";
-  });
-}
-$("#ydCommonCount")?.addEventListener("input", (event) => {
-  const prev = ydLoadState();
-  const next = {
-    totalKgs: prev.totalKgs ?? "",
-    commonCount: event.target.value,
-    rows: prev.rows.map((r) => ({ count: r.count ?? "", color: r.color ?? "", course: r.course ?? "", sl: r.sl ?? "", type: ydRowType(r) })),
-  };
-  ydStripeState = ydApplyCommonFill(prev, next);
-  ydSyncYdRowInputs(ydStripeState);
   ydSaveState();
   ydRecalc();
 });
