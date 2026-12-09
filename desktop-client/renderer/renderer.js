@@ -2557,7 +2557,7 @@ async function refreshManpowerState() {
     if (typeof window.erp.getManpowerState === "function") {
       state.manpower = await window.erp.getManpowerState();
     } else {
-      state.manpower = { ok: false, masterReady: false, canUpload: false, total: 0 };
+      state.manpower = { ok: false, masterReady: false, canUpload: false, canDownload: false, total: 0 };
     }
     renderManpowerState();
     if (state.manpower?.ok !== false) {
@@ -2581,7 +2581,10 @@ function renderManpowerState() {
   const uploadBtn = $("#uploadManpowerFile");
   if (uploadBtn) uploadBtn.classList.toggle("hidden", !mp.canUpload);
   const downloadBtn = $("#downloadManpowerMaster");
-  if (downloadBtn) downloadBtn.disabled = !mp.masterReady;
+  if (downloadBtn) {
+    downloadBtn.classList.toggle("hidden", !mp.canDownload);
+    downloadBtn.disabled = !mp.masterReady || !mp.canDownload;
+  }
   const last = mp.lastUpload;
   const resultEl = $("#manpowerUploadResult");
   if (resultEl) {

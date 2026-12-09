@@ -3508,6 +3508,7 @@ async function ensureSapAssistantSeed() {
       masterReady: data.rows.length > 0,
       canUpload: isAdmin,
       canEditSop: isAdmin,
+      canDownload: isAdmin,
       salaryAllowed: false,
       masterFile: manpowerSession.meta ? manpowerSession.meta.filename : null,
       masterUpdatedAt: manpowerSession.meta ? manpowerSession.meta.uploadedAt : null,
@@ -3615,6 +3616,7 @@ async function ensureSapAssistantSeed() {
 
   async function downloadManpowerMaster() {
     try {
+      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to download the Manpower master." };
       await ensureManpowerSeed();
       var rows = manpowerSession.data.rows;
       if (!rows.length) return { ok: false, message: "No Manpower data is available yet." };

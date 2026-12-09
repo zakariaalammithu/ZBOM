@@ -7112,6 +7112,7 @@ function summarizeUserActivity(events) {
       masterReady: fs.existsSync(path.join(targetDir, MANPOWER_MASTER_FILE)) || fs.existsSync(path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE)),
       canUpload: ["master_user", "admin", "main_admin"].includes(access.role),
       canEditSop: ["master_user", "admin", "main_admin"].includes(access.role),
+      canDownload: ["master_user", "admin", "main_admin"].includes(access.role),
       salaryAllowed,
       // Salary years present in the data (["2026"], later ["2026","2027"]).
       // Year labels only — no values; the renderer uses the latest year
@@ -7239,6 +7240,8 @@ function summarizeUserActivity(events) {
     if (validityBlocked) return validityBlocked;
     const moduleDenied = await moduleAccessDenied(event, "manpower");
     if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
     const targetDir = userFile(MANPOWER_DIR);
     const source = path.join(targetDir, MANPOWER_MASTER_FILE);
     const seedPath = path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE);
