@@ -717,14 +717,9 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 @media(max-width:850px){.sap-layout{grid-template-columns:1fr}.sap-sheet-list{position:static;max-height:220px}}
 
 /* Manpower (1.0.29): org tree, filter chip, person detail + SOP. */
-.mp-tree{list-style:none;margin:0;padding:0}
-.mp-tree ul{list-style:none;margin:0;padding-left:22px}
-.mp-tree-row{display:flex;align-items:center;gap:4px}
-.mp-tree-toggle{width:20px;height:20px;padding:0;border:0;background:transparent;color:#52616e;font-size:12px;cursor:pointer}
-.mp-tree-toggle-empty{cursor:default;color:#c3ccd3}
-.mp-tree-name{border:0;background:transparent;color:#223548;font-size:11px;text-align:left;padding:4px 6px;border-radius:4px;cursor:pointer}
-.mp-tree-name:hover{background:#f0f7ff;color:#0a6ed1}
-.mp-tree-children.hidden{display:none}
+.mp-filters{display:flex;gap:8px;align-items:center;margin:10px 0 4px}
+.mp-filters label{font-size:11px;font-weight:600;color:#52616e}
+.mp-filters select{padding:6px 8px;border:1px solid var(--line);border-radius:6px;font-size:12px;background:#fff;min-width:150px}
 .mp-chip{display:inline-flex;align-items:center;gap:6px;margin:0 0 10px;padding:4px 6px 4px 10px;border:1px solid #c9d8e7;border-radius:20px;background:#f0f7ff;color:#17324d;font-size:11px;font-weight:600}
 .mp-chip button{border:0;background:transparent;color:#0a6ed1;font-size:14px;line-height:1;cursor:pointer;padding:0 2px}
 .mp-link{border:0;background:transparent;color:#0a6ed1;font-size:12px;font-weight:700;padding:0;cursor:pointer;text-align:left}

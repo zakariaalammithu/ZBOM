@@ -3585,6 +3585,10 @@ function sapGuideLineMatches(row, query) {
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
+// Manpower engine (1.0.31). SAME logic as manpower-engine-proto.mjs
+// and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
+// Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
+// hand-edit this block — edit the proto and re-extract.
 // MANPOWER-ENGINE-START
 const MP_HEADER_COLUMNS = [
   "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
@@ -4108,6 +4112,17 @@ function manpowerRowMatches(row, query) {
   if (id && (id === q || id.startsWith(q))) return true;
   const name = normMpText(row.name);
   return !!name && name.includes(q);
+}
+
+// People listing: ID/name search AND an optional exact floor filter —
+// both must match. Empty query + no floor matches everything (the
+// renderer still shows the hint and makes no call in that case).
+function filterManpowerPeople(rows, { query, floor } = {}) {
+  const f = (floor || "").trim();
+  return (Array.isArray(rows) ? rows : []).filter((r) => {
+    if (f && (r.floor || "").trim() !== f) return false;
+    return manpowerRowMatches(r, query);
+  });
 }
 
 // Salary must never reach the renderer for a non-granted user, and never
@@ -7184,10 +7199,10 @@ function summarizeUserActivity(events) {
     const scope = await manpowerSalaryScope(event);
     const salaryAllowed = scope.level !== "none";
     const data = await loadManpowerData();
-    // Search-first (1.0.30): the only way in is the ID/name search.
-    // No filter tables remain, so no filter branch here either.
-    let rows = data.rows;
-    if (payload?.query) rows = rows.filter((r) => manpowerRowMatches(r, payload.query));
+    // Search-first (1.0.30) + floor filter: ID/name search AND an
+    // optional exact floor filter — both must match. A floor with no
+    // text lists that floor's people.
+    const rows = filterManpowerPeople(data.rows, payload);
     const total = rows.length;
     const pageSize = Math.min(200, Math.max(1, Number(payload?.pageSize) || 100));
     const pages = Math.max(1, Math.ceil(total / pageSize));

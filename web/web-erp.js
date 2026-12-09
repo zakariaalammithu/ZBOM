@@ -2667,6 +2667,17 @@ function manpowerRowMatches(row, query) {
   return !!name && name.indexOf(q) >= 0;
 }
 
+// People listing: ID/name search AND an optional exact floor filter —
+// both must match. Empty query + no floor matches everything (the
+// renderer still shows the hint and makes no call in that case).
+function filterManpowerPeople(rows, opts) {
+  var f = ((opts && opts.floor) || "").trim();
+  return (Array.isArray(rows) ? rows : []).filter(function (r) {
+    if (f && (r.floor || "").trim() !== f) return false;
+    return manpowerRowMatches(r, opts && opts.query);
+  });
+}
+
 function stripManpowerSalary(rows) {
   return (Array.isArray(rows) ? rows : []).map(function (r) {
     var copy = {};
@@ -3524,10 +3535,10 @@ async function ensureSapAssistantSeed() {
 
   async function getManpowerPeople(payload) {
     await ensureManpowerSeed();
-    // Search-first (1.0.30): the only way in is the ID/name search.
-    // No filter tables remain, so no filter branch here either.
-    var rows = manpowerSession.data.rows;
-    if (payload && payload.query) rows = rows.filter(function (r) { return manpowerRowMatches(r, payload.query); });
+    // Search-first (1.0.30) + floor filter: ID/name search AND an
+    // optional exact floor filter — both must match. A floor with no
+    // text lists that floor's people.
+    var rows = filterManpowerPeople(manpowerSession.data.rows, payload);
     var total = rows.length;
     var pageSize = Math.min(200, Math.max(1, Number(payload && payload.pageSize) || 100));
     var pages = Math.max(1, Math.ceil(total / pageSize));

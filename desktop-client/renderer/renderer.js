@@ -86,7 +86,7 @@ const state = {
   sapAssistant: null,
   sapAssistantSheet: { id: null, query: "", page: 1, data: null },
   manpower: null,
-  manpowerPeople: { query: "", page: 1, data: null },
+  manpowerPeople: { query: "", floor: "", page: 1, data: null },
   manpowerPerson: null,
   machineProfile: null,
   machineProfileList: { tab: "Knitting", query: "", page: 1, pageSize: 100, data: null },
@@ -2597,7 +2597,7 @@ function renderManpowerState() {
     }
   }
   renderManpowerCards(mp.agg);
-  renderManpowerTree(mp);
+  renderManpowerFloorFilter(mp);
 }
 
 function renderManpowerCards(agg) {
@@ -2615,42 +2615,30 @@ function renderManpowerCards(agg) {
   el.innerHTML = cards.map(([label, value, note]) => `<article><small>${escapeHtml(label)}</small><strong>${Number(value).toLocaleString()}</strong><span>${escapeHtml(note)}</span></article>`).join("");
 }
 
-function mpTreeNodeHtml(mp, id, depth) {
-  const person = (mp.treePeople || {})[String(id)] || [id, "", "", ""];
-  const kids = (mp.tree?.children || {})[String(id)] || [];
-  const hasKids = kids.length > 0;
-  // Collapsed by default: only the top levels are visible (the AGM and
-  // their direct reports); deeper teams open on click.
-  const expanded = depth === 0;
-  const label = `${person[0]} — ${person[1]}${person[3] ? ` · ${person[3]}` : ""}${person[2] ? ` · ${person[2]}` : ""}${hasKids ? ` (${kids.length})` : ""}`;
-  return `<li><div class="mp-tree-row"><button type="button" class="mp-tree-toggle${hasKids ? "" : " mp-tree-toggle-empty"}" data-mp-toggle="${escapeHtml(String(id))}" aria-label="${hasKids ? "Expand team" : ""}">${hasKids ? (expanded ? "▾" : "▸") : "·"}</button><button type="button" class="mp-tree-name" data-mp-person="${escapeHtml(String(id))}">${escapeHtml(label)}</button></div>${hasKids ? `<ul class="mp-tree-children${expanded ? "" : " hidden"}">${kids.map((kid) => mpTreeNodeHtml(mp, kid, depth + 1)).join("")}</ul>` : ""}</li>`;
-}
-
-function renderManpowerTree(mp) {
-  const el = $("#manpowerTree");
-  if (!el) return;
-  const rootId = mp.tree?.rootId;
-  if (!rootId) {
-    el.innerHTML = `<p class="z-summary-empty">No hierarchy yet.</p>`;
-    return;
-  }
-  el.innerHTML = `<ul class="mp-tree">${mpTreeNodeHtml(mp, rootId, 0)}</ul>` +
-    (mp.unresolvedSupervisors?.length
-      ? `<p class="z-summary-note">Supervisor names not matched to a person: ${mp.unresolvedSupervisors.map((n) => escapeHtml(n)).join(", ")} — those people report to their Floor Incharge instead.</p>`
-      : "");
+// Floor filter: options built from the data itself (agg.byFloor), so a
+// new floor value added later appears automatically. The selection
+// survives state re-renders.
+function renderManpowerFloorFilter(mp) {
+  const sel = $("#manpowerFloor");
+  if (!sel) return;
+  const floors = (mp.agg?.byFloor || []).map((e) => e.key).filter(Boolean).sort();
+  const current = state.manpowerPeople?.floor || "";
+  sel.innerHTML = `<option value="">All floors</option>` + floors.map((f) => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join("");
+  sel.value = floors.includes(current) ? current : "";
+  if (sel.value !== current) state.manpowerPeople.floor = "";
 }
 
 async function loadManpowerPeople() {
   const current = state.manpowerPeople;
   if (!current) return;
-  // Empty search shows the hint, not all 573 people — no IPC call.
-  if (!current.query) {
+  // Empty search and no floor shows the hint, not all 573 people — no IPC call.
+  if (!current.query && !current.floor) {
     current.data = { ok: true, total: 0, page: 1, pageSize: 100, pages: 1, rows: [] };
     renderManpowerPeople();
     return;
   }
   try {
-    const result = await window.erp.getManpowerPeople({ query: current.query, page: current.page, pageSize: 100 });
+    const result = await window.erp.getManpowerPeople({ query: current.query, floor: current.floor, page: current.page, pageSize: 100 });
     if (!result?.ok) {
       showNotice(result?.message || "Could not load people.", "warning");
       return;
@@ -2667,6 +2655,14 @@ function mpLatestSalaryYear(data) {
   return years.length ? years[years.length - 1] : "2026";
 }
 
+// No-match message for the people table: reflects the search text, the
+// floor filter, or both — whichever the user set.
+function mpNoMatchText(current) {
+  const floorLabel = current.floor ? ` on Floor ${escapeHtml(current.floor)}` : "";
+  if (current.query) return `No one matches "${escapeHtml(current.query)}"${floorLabel}. Check the ID or the spelling of the name.`;
+  return `No one${floorLabel}.`;
+}
+
 function renderManpowerPeople() {
   const current = state.manpowerPeople;
   const data = current?.data;
@@ -2679,7 +2675,7 @@ function renderManpowerPeople() {
     if (pagerEl) pagerEl.classList.add("hidden");
     return;
   }
-  if (!current.query) {
+  if (!current.query && !current.floor) {
     if (countEl) countEl.textContent = "";
     if (tableEl) {
       tableEl.innerHTML = `<tbody><tr><td colspan="7" class="mp-search-hint">Search by ID or name — type an ID (e.g. 31001625) or a name (e.g. Zakaria) to find one person.</td></tr></tbody>`;
@@ -2687,13 +2683,18 @@ function renderManpowerPeople() {
     if (pagerEl) pagerEl.classList.add("hidden");
     return;
   }
-  if (countEl) countEl.textContent = `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"} matching "${current.query}"`;
+  const floorLabel = current.floor ? ` on Floor ${current.floor}` : "";
+  if (countEl) {
+    countEl.textContent = current.query
+      ? `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"} matching "${current.query}"${floorLabel}`
+      : `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"}${floorLabel}`;
+  }
   const salaryAllowed = !!data.salaryAllowed;
   const salaryYear = mpLatestSalaryYear(data);
   const head = `<thead><tr><th>ID</th><th>Name</th><th>Designation</th><th>Department</th><th>Floor</th><th>Shift</th>${salaryAllowed ? `<th>Salary ${escapeHtml(salaryYear)}</th>` : ""}</tr></thead>`;
   const body = data.rows.length
     ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtml(String(row.id))}"><td>${escapeHtml(String(row.id))}</td><td>${escapeHtml(row.name || "")}</td><td>${escapeHtml(row.designation || "")}</td><td>${escapeHtml(row.department || "")}</td><td>${escapeHtml(row.floor || "")}</td><td>${escapeHtml(row.shift || "")}</td>${salaryAllowed ? `<td class="numeric-cell">${row.salary == null ? "" : Number(row.salary).toLocaleString()}</td>` : ""}</tr>`).join("")}</tbody>`
-    : `<tbody><tr><td colspan="${salaryAllowed ? 7 : 6}">No one matches "${escapeHtml(current.query)}". Check the ID or the spelling of the name.</td></tr></tbody>`;
+    : `<tbody><tr><td colspan="${salaryAllowed ? 7 : 6}">${mpNoMatchText(current)}</td></tr></tbody>`;
   if (tableEl) tableEl.innerHTML = head + body;
   if (pagerEl) {
     pagerEl.classList.toggle("hidden", !(data.pages > 1));
@@ -10497,6 +10498,22 @@ $("#manpowerSearch")?.addEventListener("input", () => {
     loadManpowerPeople();
   }, 250);
 });
+$("#manpowerFloor")?.addEventListener("change", () => {
+  state.manpowerPeople.floor = $("#manpowerFloor").value || "";
+  state.manpowerPeople.page = 1;
+  loadManpowerPeople();
+});
+$("#manpowerClearFilter")?.addEventListener("click", () => {
+  const s = $("#manpowerSearch");
+  if (s) s.value = "";
+  const f = $("#manpowerFloor");
+  if (f) f.value = "";
+  state.manpowerPeople.query = "";
+  state.manpowerPeople.floor = "";
+  state.manpowerPeople.page = 1;
+  loadManpowerPeople();
+  s?.focus();
+});
 $("#manpowerPrevPage")?.addEventListener("click", () => {
   if (state.manpowerPeople.page > 1) {
     state.manpowerPeople.page -= 1;
@@ -10514,15 +10531,6 @@ $("#manpower")?.addEventListener("click", (event) => {
   const personBtn = event.target.closest("[data-mp-person]");
   if (personBtn) {
     selectManpowerPerson(personBtn.dataset.mpPerson);
-    return;
-  }
-  const toggleBtn = event.target.closest("[data-mp-toggle]");
-  if (toggleBtn) {
-    const list = toggleBtn.closest(".mp-tree-row")?.nextElementSibling;
-    if (list && list.classList.contains("mp-tree-children")) {
-      list.classList.toggle("hidden");
-      toggleBtn.textContent = list.classList.contains("hidden") ? "▸" : "▾";
-    }
     return;
   }
 });
