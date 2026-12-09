@@ -955,7 +955,10 @@ function accessFile(sharePath) {
 
 // ---------------------------------------------------------------------------
 // Remember Me: a random per-computer session token, stored encrypted.
-// The password itself is NEVER stored. On Windows the token is encrypted
+// The token restores the SESSION on launch. The sign-in FIELDS are filled
+// separately: when Remember Me is checked, the Employee ID and password
+// are saved (encrypted, never plain text) in saved-signin.json — see
+// saveSavedSignin below. On Windows the secrets are encrypted
 // with the OS credential store (DPAPI via Electron safeStorage), so only
 // the signed-in Windows user can read it back — an Admin or another user
 // on the same computer cannot see it, and copying the file to another
@@ -1027,6 +1030,50 @@ async function clearRememberMe() {
 async function hasRememberedLogin() {
   const record = await readJson(rememberMeFile(), null);
   return Boolean(record && typeof record === "object" && record.username);
+}
+
+// Saved sign-in credentials (field prefill, NOT session restore).
+// When Remember Me is checked at sign-in, the Employee ID and password
+// are stored here so the sign-in fields are filled on the next launch.
+// The password is NEVER written in plain text: it lives only inside
+// the encrypted blob (same mechanism as the session token — DPAPI via
+// safeStorage on Windows, AES-256-GCM with a machine-derived key as
+// the fallback). The file is separate from remember-me.json on purpose:
+// a failed session restore (e.g. the LAN share briefly unreachable)
+// deletes the token record, but the saved fields must survive that.
+// Signing in with Remember Me off, forgetting the saved login, or
+// changing the password clears this file.
+const savedSigninFile = () => userFile("saved-signin.json");
+async function saveSavedSignin(username, password) {
+  const record = {
+    version: 1,
+    username: String(username).trim().toLowerCase(),
+    credentials: encryptRememberToken(JSON.stringify({ username: String(username).trim(), password: String(password || "") })),
+    savedAt: new Date().toISOString(),
+  };
+  await writeJsonAtomic(savedSigninFile(), record);
+  return { ok: true };
+}
+async function clearSavedSignin(onlyUsername) {
+  if (onlyUsername) {
+    const record = await readJson(savedSigninFile(), null);
+    if (!record || String(record.username || "").toLowerCase() !== String(onlyUsername).trim().toLowerCase()) return { ok: true };
+  }
+  try { await fsp.unlink(savedSigninFile()); } catch {}
+  return { ok: true };
+}
+async function getSavedSignin() {
+  const record = await readJson(savedSigninFile(), null);
+  if (!record || typeof record !== "object" || !record.credentials) return { hasSaved: false };
+  const plain = decryptRememberToken(record.credentials);
+  if (!plain) return { hasSaved: false };
+  try {
+    const creds = JSON.parse(plain);
+    if (creds && typeof creds.username === "string" && typeof creds.password === "string") {
+      return { hasSaved: true, username: creds.username, password: creds.password };
+    }
+  } catch { /* corrupted record — treat as no saved sign-in */ }
+  return { hasSaved: false };
 }
 async function tryRememberedLogin(event) {
   const record = await readJson(rememberMeFile(), null);
@@ -7871,8 +7918,10 @@ function summarizeUserActivity(events) {
     // set a new password first.
     if (payload?.rememberMe === true && !result.tempPasswordUsed) {
       await saveRememberMe(result.access.username).catch(() => {});
+      await saveSavedSignin(result.access.username, payload?.password).catch(() => {});
     } else {
       await clearRememberMe().catch(() => {});
+      await clearSavedSignin().catch(() => {});
     }
 
     recordAccountActivity(result.access.username, { login: true }).catch((error) => {
@@ -7891,7 +7940,8 @@ function summarizeUserActivity(events) {
   });
   ipcMain.handle("erp:try-remembered-login", async (event) => tryRememberedLogin(event));
   ipcMain.handle("erp:has-remembered-login", async () => ({ hasSavedLogin: await hasRememberedLogin() }));
-  ipcMain.handle("erp:forget-remembered-login", async () => clearRememberMe());
+  ipcMain.handle("erp:forget-remembered-login", async () => { await clearRememberMe(); await clearSavedSignin(); return { ok: true }; });
+  ipcMain.handle("erp:get-saved-signin", async () => getSavedSignin());
   ipcMain.handle("erp:generate-temp-password", async (event, payload) => {
     const access = await accessForEvent(event);
     if (!(access.role === "main_admin" || access.role === "admin") || !adminAuthorized(event, access)) {
@@ -7960,6 +8010,10 @@ function summarizeUserActivity(events) {
     }
     const result = await setAdminPassword(username, payload.newPassword);
     if (result.ok && session) session.mustChangePassword = false;
+    // The saved password is now stale — clear it so the next sign-in
+    // does not prefill a password that no longer works. (Only this
+    // user's saved record is cleared; another user's is untouched.)
+    if (result.ok) await clearSavedSignin(username).catch(() => {});
     return result;
   });
   ipcMain.handle("erp:set-admin-password", async (event, payload) => {

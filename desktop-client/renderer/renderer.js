@@ -8598,11 +8598,25 @@ async function openAdminLogin() {
   const errorMsg = $("#adminLoginError");
 
   if (errorMsg) errorMsg.classList.add("hidden");
-  // Show "Forget saved login" only when this computer has a saved login.
+  // Show "Forget saved login" only when this computer has a saved login
+  // (a remembered session token or saved sign-in credentials).
   try {
     const saved = await window.erp.hasRememberedLogin();
     state.hasSavedLogin = saved?.hasSavedLogin === true;
   } catch { state.hasSavedLogin = false; }
+  // Saved sign-in: if Remember Me was checked at the last sign-in, the
+  // Employee ID and password are stored encrypted on this computer —
+  // fill the fields so the user does not retype them after a restart.
+  try {
+    const creds = await window.erp.getSavedSignin();
+    if (creds?.hasSaved) {
+      if (usernameInput && creds.username) usernameInput.value = creds.username;
+      if (passwordInput && creds.password) passwordInput.value = creds.password;
+      const rememberBox = $("#rememberMeCheckbox");
+      if (rememberBox) rememberBox.checked = true;
+      state.hasSavedLogin = true;
+    }
+  } catch { /* no saved credentials — the fields stay blank */ }
   $("#forgetSavedLogin")?.classList.toggle("hidden", !state.hasSavedLogin);
 
 
