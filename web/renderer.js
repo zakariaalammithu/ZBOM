@@ -1202,28 +1202,53 @@ function renderManpowerPerson() {
     ? `<button type="button" class="mp-link" data-mp-person="${escapeHtmlLocal(String(detail.supervisor.id))}">${escapeHtmlLocal(detail.supervisor.name)}</button>`
     : escapeHtmlLocal(p.supervisor || "—");
   el.innerHTML = `
-    <div class="mp-detail-head"><h3>${escapeHtmlLocal(p.name || "")}</h3><span>${escapeHtmlLocal(p.designation || "")} · ID ${escapeHtmlLocal(String(p.id))}</span></div>
-    <div class="mp-detail-grid">
-      ${field("Department", p.department)}
-      ${field("Work Location", p.workLocation)}
-      ${field("Floor", p.floor)}
-      ${field("Section (G)", p.section)}
-      ${field("Group (I)", p.group)}
-      ${field("Work Place / Job", p.workPlace)}
-      ${field("Shift", p.shift)}
-      ${field("Joining Date", p.joiningDate)}
-      ${field("Phone", p.phone)}
-    </div>
-    <div class="mp-detail-field"><small>Supervisor (J)</small><strong>${supervisorHtml}</strong></div>
-    <div class="mp-detail-field"><small>SOP — what this person does and how</small>
-      <textarea id="manpowerSop" rows="4" ${canEditSop ? "" : "readonly"} placeholder="No SOP yet — seeded from the Work Place label. An admin can write the SOP here.">${escapeHtmlLocal(p.sop || "")}</textarea>
-      ${canEditSop ? `<button type="button" class="btn primary" id="manpowerSaveSop">Save SOP</button><span class="z-summary-note" id="manpowerSopSaved"></span>` : `<p class="z-summary-note">SOP is editable by Admin only (and kept in this browser session only).</p>`}
-    </div>
-    <div class="mp-detail-field"><small>Team below ${escapeHtmlLocal(p.name || "")} (${Number(detail.teamCount || 0)})</small>
-      ${detail.team?.length
-        ? `<div class="table-scroll z-summary-table-scroll"><table><thead><tr><th>Name</th><th>Designation</th><th>Floor</th><th>Group</th></tr></thead><tbody>${detail.team.map((t) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtmlLocal(String(t.id))}"><td>${escapeHtmlLocal(t.name || "")}</td><td>${escapeHtmlLocal(t.designation || "")}</td><td>${escapeHtmlLocal(t.floor || "")}</td><td>${escapeHtmlLocal(t.group || "")}</td></tr>`).join("")}</tbody></table></div>`
-        : `<strong>—</strong>`}
+    <div class="mp-profile">
+      <button type="button" class="mp-profile-back" id="manpowerBackToSearch">← Back to search</button>
+      <div class="mp-profile-head">
+        <span class="mp-profile-avatar" aria-hidden="true">${escapeHtmlLocal(initials(p.name || "User"))}</span>
+        <div class="mp-profile-id">
+          <h3>${escapeHtmlLocal(p.name || "")}</h3>
+          <div class="mp-profile-chips"><span class="mp-chip">${escapeHtmlLocal(p.designation || "—")}</span><span class="mp-chip">ID ${escapeHtmlLocal(String(p.id))}</span></div>
+          <span class="mp-profile-dept">${escapeHtmlLocal(p.department || "")}</span>
+        </div>
+      </div>
+      <section class="mp-profile-section"><h4>Work</h4>
+        <div class="mp-detail-grid">
+          ${field("Department", p.department)}
+          ${field("Work Location", p.workLocation)}
+          ${field("Floor", p.floor)}
+          ${field("Section (G)", p.section)}
+          ${field("Group (I)", p.group)}
+          ${field("Work Place / Job", p.workPlace)}
+          ${field("Shift", p.shift)}
+        </div>
+      </section>
+      <section class="mp-profile-section"><h4>Contact &amp; Dates</h4>
+        <div class="mp-detail-grid">
+          ${field("Phone", p.phone)}
+          ${field("Joining Date", p.joiningDate)}
+        </div>
+      </section>
+      <section class="mp-profile-section"><h4>Supervisor</h4>
+        <div class="mp-detail-field"><small>Supervisor (J)</small><strong>${supervisorHtml}</strong></div>
+      </section>
+      <section class="mp-profile-section"><h4>SOP — what this person does and how</h4>
+        <div class="mp-detail-field">
+          <textarea id="manpowerSop" rows="4" ${canEditSop ? "" : "readonly"} placeholder="No SOP yet — seeded from the Work Place label. An admin can write the SOP here.">${escapeHtmlLocal(p.sop || "")}</textarea>
+          ${canEditSop ? `<button type="button" class="btn primary" id="manpowerSaveSop">Save SOP</button><span class="z-summary-note" id="manpowerSopSaved"></span>` : `<p class="z-summary-note">SOP is editable by Admin only (and kept in this browser session only).</p>`}
+        </div>
+      </section>
+      <section class="mp-profile-section"><h4>Team below ${escapeHtmlLocal(p.name || "")} (${Number(detail.teamCount || 0)})</h4>
+        ${detail.team?.length
+          ? `<div class="table-scroll z-summary-table-scroll"><table><thead><tr><th>Name</th><th>Designation</th><th>Floor</th><th>Group</th></tr></thead><tbody>${detail.team.map((t) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtmlLocal(String(t.id))}"><td>${escapeHtmlLocal(t.name || "")}</td><td>${escapeHtmlLocal(t.designation || "")}</td><td>${escapeHtmlLocal(t.floor || "")}</td><td>${escapeHtmlLocal(t.group || "")}</td></tr>`).join("")}</tbody></table></div>`
+          : `<strong>—</strong>`}
+      </section>
     </div>`;
+  $("#manpowerBackToSearch")?.addEventListener("click", () => {
+    const q = $("#manpowerSearch");
+    q?.scrollIntoView({ behavior: "smooth", block: "start" });
+    q?.focus();
+  });
   $("#manpowerSaveSop")?.addEventListener("click", async () => {
     const sop = $("#manpowerSop")?.value || "";
     try {

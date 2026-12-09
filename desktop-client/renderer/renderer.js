@@ -2738,39 +2738,68 @@ function renderManpowerPerson() {
     : escapeHtml(p.supervisor || "—");
   // Salary, per year, labelled "Salary 2026" / "Salary 2027" — only the
   // years the main process left visible for this user (and this person).
-  let salaryFields = "";
+  // The whole Salary section is omitted when nothing is visible, so the
+  // word "Salary" never appears in the detail for a hidden user.
+  let salarySection = "";
   if (salaryAllowed) {
     const years = Object.keys(p.salaryByYear || {}).filter((y) => /^\d{4}$/.test(y)).sort();
+    let salaryFields = "";
     if (years.length) {
       salaryFields = years.map((y) => field(`Salary ${y}`, Number(p.salaryByYear[y]).toLocaleString())).join("");
     } else if (p.salary != null) {
       salaryFields = field(`Salary ${mpLatestSalaryYear(detail)}`, Number(p.salary).toLocaleString());
     }
+    if (salaryFields) salarySection = `<section class="mp-profile-section"><h4>Salary</h4><div class="mp-detail-grid">${salaryFields}</div></section>`;
   }
   el.innerHTML = `
-    <div class="mp-detail-head"><h3>${escapeHtml(p.name || "")}</h3><span>${escapeHtml(p.designation || "")} · ID ${escapeHtml(String(p.id))}</span></div>
-    <div class="mp-detail-grid">
-      ${field("Department", p.department)}
-      ${field("Work Location", p.workLocation)}
-      ${field("Floor", p.floor)}
-      ${field("Section (G)", p.section)}
-      ${field("Group (I)", p.group)}
-      ${field("Work Place / Job", p.workPlace)}
-      ${field("Shift", p.shift)}
-      ${field("Joining Date", p.joiningDate)}
-      ${field("Phone", p.phone)}
-      ${salaryFields}
-    </div>
-    <div class="mp-detail-field"><small>Supervisor (J)</small><strong>${supervisorHtml}</strong></div>
-    <div class="mp-detail-field"><small>SOP — what this person does and how</small>
-      <textarea id="manpowerSop" rows="4" ${canEditSop ? "" : "readonly"} placeholder="No SOP yet — seeded from the Work Place label. An admin can write the SOP here.">${escapeHtml(p.sop || "")}</textarea>
-      ${canEditSop ? `<button type="button" class="btn primary" id="manpowerSaveSop">Save SOP</button><span class="z-summary-note" id="manpowerSopSaved"></span>` : `<p class="z-summary-note">SOP is editable by Master User / Admin only.</p>`}
-    </div>
-    <div class="mp-detail-field"><small>Team below ${escapeHtml(p.name || "")} (${Number(detail.teamCount || 0)})</small>
-      ${detail.team?.length
-        ? `<div class="table-scroll z-summary-table-scroll"><table><thead><tr><th>Name</th><th>Designation</th><th>Floor</th><th>Group</th></tr></thead><tbody>${detail.team.map((t) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtml(String(t.id))}"><td>${escapeHtml(t.name || "")}</td><td>${escapeHtml(t.designation || "")}</td><td>${escapeHtml(t.floor || "")}</td><td>${escapeHtml(t.group || "")}</td></tr>`).join("")}</tbody></table></div>`
-        : `<strong>—</strong>`}
+    <div class="mp-profile">
+      <button type="button" class="mp-profile-back" id="manpowerBackToSearch">← Back to search</button>
+      <div class="mp-profile-head">
+        <span class="mp-profile-avatar" aria-hidden="true">${escapeHtml(initials(p.name || "User"))}</span>
+        <div class="mp-profile-id">
+          <h3>${escapeHtml(p.name || "")}</h3>
+          <div class="mp-profile-chips"><span class="mp-chip">${escapeHtml(p.designation || "—")}</span><span class="mp-chip">ID ${escapeHtml(String(p.id))}</span></div>
+          <span class="mp-profile-dept">${escapeHtml(p.department || "")}</span>
+        </div>
+      </div>
+      <section class="mp-profile-section"><h4>Work</h4>
+        <div class="mp-detail-grid">
+          ${field("Department", p.department)}
+          ${field("Work Location", p.workLocation)}
+          ${field("Floor", p.floor)}
+          ${field("Section (G)", p.section)}
+          ${field("Group (I)", p.group)}
+          ${field("Work Place / Job", p.workPlace)}
+          ${field("Shift", p.shift)}
+        </div>
+      </section>
+      <section class="mp-profile-section"><h4>Contact &amp; Dates</h4>
+        <div class="mp-detail-grid">
+          ${field("Phone", p.phone)}
+          ${field("Joining Date", p.joiningDate)}
+        </div>
+      </section>
+      ${salarySection}
+      <section class="mp-profile-section"><h4>Supervisor</h4>
+        <div class="mp-detail-field"><small>Supervisor (J)</small><strong>${supervisorHtml}</strong></div>
+      </section>
+      <section class="mp-profile-section"><h4>SOP — what this person does and how</h4>
+        <div class="mp-detail-field">
+          <textarea id="manpowerSop" rows="4" ${canEditSop ? "" : "readonly"} placeholder="No SOP yet — seeded from the Work Place label. An admin can write the SOP here.">${escapeHtml(p.sop || "")}</textarea>
+          ${canEditSop ? `<button type="button" class="btn primary" id="manpowerSaveSop">Save SOP</button><span class="z-summary-note" id="manpowerSopSaved"></span>` : `<p class="z-summary-note">SOP is editable by Master User / Admin only.</p>`}
+        </div>
+      </section>
+      <section class="mp-profile-section"><h4>Team below ${escapeHtml(p.name || "")} (${Number(detail.teamCount || 0)})</h4>
+        ${detail.team?.length
+          ? `<div class="table-scroll z-summary-table-scroll"><table><thead><tr><th>Name</th><th>Designation</th><th>Floor</th><th>Group</th></tr></thead><tbody>${detail.team.map((t) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtml(String(t.id))}"><td>${escapeHtml(t.name || "")}</td><td>${escapeHtml(t.designation || "")}</td><td>${escapeHtml(t.floor || "")}</td><td>${escapeHtml(t.group || "")}</td></tr>`).join("")}</tbody></table></div>`
+          : `<strong>—</strong>`}
+      </section>
     </div>`;
+  $("#manpowerBackToSearch")?.addEventListener("click", () => {
+    const q = $("#manpowerSearch");
+    q?.scrollIntoView({ behavior: "smooth", block: "start" });
+    q?.focus();
+  });
   $("#manpowerSaveSop")?.addEventListener("click", async () => {
     const sop = $("#manpowerSop")?.value || "";
     try {
