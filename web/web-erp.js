@@ -1641,6 +1641,14 @@
 // after editing it, re-inline between these markers and re-run
 // test-sap-assistant-engine-web.mjs.
 // SAP-ASSISTANT-ENGINE-START
+// SAP Assistant engine — WEB copy (ES5 style, like the rest of web-erp.js).
+// SAME logic as sap-assistant-engine-proto.mjs and the block in
+// desktop-client/main.cjs — keep the three in sync. This file is the
+// editable source for the web copy: after editing, inline it into
+// web/web-erp.js between the SAP-ASSISTANT-ENGINE markers (strip the
+// module.exports line at the bottom) and re-run
+// test-sap-assistant-engine-web.mjs.
+// (Node test hook only; the browser never loads this file directly.)
 var SAP_SHEET_DISPLAY = {
   buyerNames: "Buyer names",
   yarnColor: "Yarn Color",
@@ -2127,17 +2135,56 @@ function buildSapAssistantSheets(data) {
   return out;
 }
 
-// Case-insensitive substring match across all columns of a data row.
+// Multi-term search — the SAME rule as Fabric Material Code
+// (normalizedSearchText / searchValueMatches / searchTerms /
+// rowMatchesQuery in the renderers, and api/materials.js): the query is
+// split into terms (a "quoted phrase" stays one term) and a row matches
+// only if EVERY term matches SOME column value (any column,
+// case-insensitive substring; a pure-number term matches a pure-number
+// cell only when equal, so "16001" does not match "160012").
+function normalizedSearchText(value) {
+  return String(value == null ? "" : value).trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function searchValueMatches(value, query) {
+  var text = normalizedSearchText(value);
+  var term = normalizedSearchText(query);
+  if (!term) return true;
+  if (/^\d+(?:\.\d+)?$/.test(term)) {
+    var compactNumber = text.replace(/,/g, "");
+    if (/^\d+(?:\.\d+)?$/.test(compactNumber)) return compactNumber === term;
+    var escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp("(^|[^0-9.])" + escaped + "([^0-9.]|$)").test(text);
+  }
+  return text.indexOf(term) >= 0
+    || text.replace(/\s+/g, "").indexOf(term.replace(/\s+/g, "")) >= 0;
+}
+
+function searchTerms(query) {
+  var terms = [];
+  var expression = /"([^"]+)"|(\S+)/g;
+  var match;
+  while ((match = expression.exec(String(query || ""))) !== null) {
+    var term = normalizedSearchText(match[1] || match[2]);
+    if (term) terms.push(term);
+  }
+  return terms;
+}
+
 function sapRowMatches(row, columns, query) {
-  var q = String(query || "").trim().toLowerCase();
-  if (!q) return true;
-  return columns.some(function (c) { return sapCellText(row[c]).toLowerCase().indexOf(q) >= 0; });
+  var terms = searchTerms(query);
+  if (!terms.length) return true;
+  return terms.every(function (term) {
+    return columns.some(function (c) { return searchValueMatches(row[c], term); });
+  });
 }
 
 function sapGuideLineMatches(row, query) {
-  var q = String(query || "").trim().toLowerCase();
-  if (!q) return true;
-  return row.some(function (v) { return sapCellText(v).toLowerCase().indexOf(q) >= 0; });
+  var terms = searchTerms(query);
+  if (!terms.length) return true;
+  return terms.every(function (term) {
+    return row.some(function (v) { return searchValueMatches(v, term); });
+  });
 }
 
 // One page of a sheet for the UI: data tables are filtered across all
@@ -2164,8 +2211,7 @@ function sapAssistantSheetPage(data, id, query, page, pageSize) {
     return { id: id, name: guide.name, kind: "guide", columns: [], rows: lines.slice((p2 - 1) * size, p2 * size), total: total2, page: p2, pageCount: pageCount2, pageSize: size };
   }
   return null;
-}
-// SAP-ASSISTANT-ENGINE-END
+}// SAP-ASSISTANT-ENGINE-END
 // Manpower engine (1.0.29). SAME logic as manpower-engine-web.js
 // (ES5 source) and manpower-engine-proto.mjs — keep the three in sync.
 // Auto-inlined from manpower-engine-web.js; edit that file and re-inline.
@@ -2239,31 +2285,11 @@ function normMpHeader(value) {
   return mpCellText(value).toUpperCase().replace(/[^A-Z0-9]+/g, "");
 }
 
-function normMpName(value) {
-  return mpCellText(value)
-    .toLowerCase()
-    .replace(/\b(md|mohammad|mohd|muhammad|mr|mrs|ms)\b\.?/g, "")
-    .replace(/[^a-z ]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function mpNameTokens(value) {
-  return normMpName(value).split(" ").filter(function (t) { return !!t; });
-}
-
-function mpNamesMatch(a, b) {
-  var ta = mpNameTokens(a);
-  var tb = mpNameTokens(b);
-  if (!ta.length || !tb.length) return false;
-  if (ta.join(" ") === tb.join(" ")) return true;
-  var shorter = ta.length <= tb.length ? ta : tb;
-  var longer = ta.length <= tb.length ? tb : ta;
-  if (shorter.length < 2) return false;
-  var head = longer.slice(0, shorter.length);
-  var tail = longer.slice(longer.length - shorter.length);
-  return head.join(" ") === shorter.join(" ") || tail.join(" ") === shorter.join(" ");
-}
+// Supervisor name matching (1.0.44): EXACT match only. The J value,
+// trimmed, must equal an employee's name exactly. No "Md." stripping,
+// no token prefix/suffix matching, no guessing — the old fuzzy matcher
+// attached people to the wrong supervisor. A J value that matches
+// nobody is shown as plain text, never linked.
 
 function cleanMpShift(value) {
   var raw = mpCellText(value);
@@ -2493,7 +2519,7 @@ function mergeManpowerData(existing, uploaded) {
   });
   var byKey = new Map(rows.map(function (r) { return [mpPersonKey(r), r]; }));
   var totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  var fields = ["name", "designation", "department", "workLocation", "section", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "phone", "sop"];
+  var fields = ["name", "designation", "department", "workLocation", "section", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "sop"];
   (uploaded && uploaded.rows || []).forEach(function (incoming) {
     var key = mpPersonKey(incoming);
     if (!key) { totals.skipped += 1; return; }
@@ -2512,6 +2538,13 @@ function mergeManpowerData(existing, uploaded) {
       return;
     }
     var changed = false;
+    // Supervisor (column J) is authoritative and wholesale-replaced,
+    // INCLUDING blank incoming (blank J = no supervisor). Every other
+    // field below keeps "blank never erases".
+    if ((current.supervisor || "") !== (incoming.supervisor || "")) {
+      current.supervisor = incoming.supervisor || "";
+      changed = true;
+    }
     fields.forEach(function (field) {
       var next = incoming[field];
       if (next === "" || next === null || next === undefined) return;
@@ -2575,85 +2608,46 @@ function resolveManpowerSupervisors(rows) {
   var list = Array.isArray(rows) ? rows : [];
   var byName = new Map();
   list.forEach(function (person) {
-    var key = normMpName(person.name);
+    var key = (person.name || "").trim();
     if (key && !byName.has(key)) byName.set(key, person.id);
   });
   var resolved = {};
   list.forEach(function (person) {
     var sup = (person.supervisor || "").trim();
     if (!sup) { resolved[person.id] = null; return; }
-    if (mpNamesMatch(sup, person.name)) { resolved[person.id] = null; return; }
-    var found = null;
-    byName.forEach(function (id, nameKey) {
-      if (!found && id !== person.id && mpNamesMatch(sup, nameKey)) found = id;
-    });
-    resolved[person.id] = found;
+    if (sup === (person.name || "").trim()) { resolved[person.id] = null; return; }
+    resolved[person.id] = byName.has(sup) ? byName.get(sup) : null;
   });
   return resolved;
 }
 
-function buildManpowerTree(rows) {
-  var list = Array.isArray(rows) ? rows : [];
-  var byId = new Map(list.map(function (r) { return [String(r.id), r]; }));
-  var bySl = list.slice().sort(function (a, b) { return (a.sl || 0) - (b.sl || 0); });
-  var agm = null;
-  for (var i = 0; i < bySl.length; i += 1) {
-    if (normMpText(bySl[i].group) === "HEAD OF DEPARTMENT") { agm = bySl[i]; break; }
-  }
-  if (!agm) agm = bySl[0] || null;
-  var rootId = agm ? String(agm.id) : null;
-  var floorIncharge = new Map();
-  bySl.forEach(function (person) {
-    if (normMpText(person.group) !== "FLOOR INCHANGE") return;
-    var floor = (person.floor || "").trim();
-    if (floor && !floorIncharge.has(floor)) floorIncharge.set(floor, String(person.id));
+// Team below, from real J links only (1.0.44): person X's team is every
+// person whose resolved supervisor is X. No inference — a blank J puts
+// nobody anywhere, and an unresolvable J puts nobody anywhere.
+function manpowerTeamBelow(rows, resolved) {
+  var team = {};
+  var map = resolved || resolveManpowerSupervisors(rows);
+  (Array.isArray(rows) ? rows : []).forEach(function (person) {
+    var supId = map[person.id];
+    if (!supId || supId === person.id) return;
+    if (!team[supId]) team[supId] = [];
+    team[supId].push(person.id);
   });
-  var resolved = resolveManpowerSupervisors(list);
-  var parent = {};
-  var unresolved = {};
-  list.forEach(function (person) {
-    var id = String(person.id);
+  return team;
+}
+
+// J names that appear in the file but match no employee exactly,
+// excluding self-supervisors (J == own name). Sorted, for diagnostics.
+function unresolvedManpowerSupervisors(rows, resolved) {
+  var map = resolved || resolveManpowerSupervisors(rows);
+  var out = {};
+  (Array.isArray(rows) ? rows : []).forEach(function (person) {
     var sup = (person.supervisor || "").trim();
-    if (sup && !resolved[id] && !mpNamesMatch(sup, person.name)) unresolved[sup] = true;
-    if (id === rootId) { parent[id] = null; return; }
-    if (resolved[id] && resolved[id] !== id) { parent[id] = resolved[id]; return; }
-    var group = normMpText(person.group);
-    if (group === "HEAD OF EAST JAMIRDIA" || group === "KNITTING PRODUCTION PLANNING" || group === "FLOOR INCHANGE") {
-      parent[id] = rootId;
-      return;
-    }
-    parent[id] = floorIncharge.get((person.floor || "").trim()) || rootId;
+    if (!sup) return;
+    if (sup === (person.name || "").trim()) return;
+    if (!map[person.id]) out[sup] = true;
   });
-  list.forEach(function (person) {
-    var id = String(person.id);
-    var seen = {};
-    seen[id] = true;
-    var cur = parent[id];
-    while (cur && !seen[cur]) { seen[cur] = true; cur = parent[cur]; }
-    if (cur) parent[id] = floorIncharge.get((person.floor || "").trim()) || rootId;
-  });
-  var children = {};
-  var depth = {};
-  list.forEach(function (person) { children[String(person.id)] = []; });
-  list.forEach(function (person) {
-    var id = String(person.id);
-    if (parent[id] && byId.has(parent[id])) children[parent[id]].push(id);
-  });
-  var walk = function (id, d) {
-    depth[id] = d;
-    (children[id] || []).forEach(function (child) { walk(child, d + 1); });
-  };
-  if (rootId) walk(rootId, 0);
-  list.forEach(function (person) {
-    var id = String(person.id);
-    if (depth[id] === undefined) { depth[id] = 1; if (rootId && id !== rootId) children[rootId].push(id); }
-  });
-  return {
-    rootId: rootId,
-    children: children,
-    depth: depth,
-    unresolvedSupervisors: Object.keys(unresolved).sort()
-  };
+  return Object.keys(out).sort();
 }
 
 // Search (1.0.30): ID (exact or prefix) or NAME (partial,
@@ -3510,10 +3504,8 @@ async function ensureSapAssistantSeed() {
   async function getManpowerState() {
     await ensureManpowerSeed();
     var data = manpowerSession.data;
-    var tree = buildManpowerTree(data.rows);
+    var resolved = resolveManpowerSupervisors(data.rows);
     var isAdmin = await bomCheckV2IsAdmin();
-    var treePeople = {};
-    data.rows.forEach(function (r) { treePeople[String(r.id)] = [r.name, r.designation, r.floor, r.group]; });
     return {
       ok: true,
       masterReady: data.rows.length > 0,
@@ -3527,9 +3519,7 @@ async function ensureSapAssistantSeed() {
       lastUpload: manpowerSession.lastUpload,
       total: data.rows.length,
       agg: aggregateManpower(data.rows),
-      tree: { rootId: tree.rootId, children: tree.children, depth: tree.depth },
-      treePeople: treePeople,
-      unresolvedSupervisors: tree.unresolvedSupervisors
+      unresolvedSupervisors: unresolvedManpowerSupervisors(data.rows, resolved)
     };
   }
 
@@ -3560,15 +3550,13 @@ async function ensureSapAssistantSeed() {
     var person = null;
     data.rows.forEach(function (r) { if (String(r.id) === String(payload && payload.id)) person = r; });
     if (!person) return { ok: false, message: "Person not found." };
-    var tree = buildManpowerTree(data.rows);
-    var teamIds = tree.children[String(person.id)] || [];
+    // 1.0.44: supervisor + team below come ONLY from exact J links.
+    var resolved = resolveManpowerSupervisors(data.rows);
+    var teamIds = manpowerTeamBelow(data.rows, resolved)[String(person.id)] || [];
     var byId = {};
     data.rows.forEach(function (r) { byId[String(r.id)] = r; });
     var team = teamIds.map(function (id) { return byId[id]; }).filter(function (r) { return !!r; });
-    var supervisorId = null;
-    Object.keys(tree.children).forEach(function (id) {
-      if (tree.children[id].indexOf(String(person.id)) >= 0) supervisorId = id;
-    });
+    var supervisorId = resolved[String(person.id)] || null;
     var supervisor = supervisorId ? byId[supervisorId] : null;
     return {
       ok: true,

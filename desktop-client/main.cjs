@@ -3064,7 +3064,7 @@ function readZSummaryWorkbook(workbook) {
   };
 }
 
-// SAP Assistant engine (1.0.37). SAME logic as sap-assistant-engine-proto.mjs
+// SAP Assistant engine (1.0.44). SAME logic as sap-assistant-engine-proto.mjs
 // and parseSapAssistantGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-sap-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
@@ -3555,17 +3555,52 @@ function buildSapAssistantSheets(data) {
   return out;
 }
 
-// Case-insensitive substring match across all columns of a data row.
+// Multi-term search — the SAME rule as Fabric Material Code
+// (normalizedSearchText / searchValueMatches / searchTerms /
+// rowMatchesQuery in the renderers, and api/materials.js): the query is
+// split into terms (a "quoted phrase" stays one term) and a row matches
+// only if EVERY term matches SOME column value (any column,
+// case-insensitive substring; a pure-number term matches a pure-number
+// cell only when equal, so "16001" does not match "160012").
+function normalizedSearchText(value) {
+  return String(value ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function searchValueMatches(value, query) {
+  const text = normalizedSearchText(value);
+  const term = normalizedSearchText(query);
+  if (!term) return true;
+  if (/^\d+(?:\.\d+)?$/.test(term)) {
+    const compactNumber = text.replace(/,/g, "");
+    if (/^\d+(?:\.\d+)?$/.test(compactNumber)) return compactNumber === term;
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(^|[^0-9.])${escaped}([^0-9.]|$)`).test(text);
+  }
+  return text.includes(term)
+    || text.replace(/\s+/g, "").includes(term.replace(/\s+/g, ""));
+}
+
+function searchTerms(query) {
+  const terms = [];
+  const expression = /"([^"]+)"|(\S+)/g;
+  let match;
+  while ((match = expression.exec(String(query || ""))) !== null) {
+    const term = normalizedSearchText(match[1] || match[2]);
+    if (term) terms.push(term);
+  }
+  return terms;
+}
+
 function sapRowMatches(row, columns, query) {
-  const q = String(query || "").trim().toLowerCase();
-  if (!q) return true;
-  return columns.some((c) => sapCellText(row[c]).toLowerCase().includes(q));
+  const terms = searchTerms(query);
+  if (!terms.length) return true;
+  return terms.every((term) => columns.some((c) => searchValueMatches(row[c], term)));
 }
 
 function sapGuideLineMatches(row, query) {
-  const q = String(query || "").trim().toLowerCase();
-  if (!q) return true;
-  return row.some((v) => sapCellText(v).toLowerCase().includes(q));
+  const terms = searchTerms(query);
+  if (!terms.length) return true;
+  return terms.every((term) => row.some((v) => searchValueMatches(v, term)));
 }
 // SAP-ASSISTANT-ENGINE-END
 
@@ -3578,6 +3613,10 @@ function sapGuideLineMatches(row, query) {
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
 // Manpower engine (1.0.29). SAME logic as manpower-engine-proto.mjs
+// and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
+// Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
+// hand-edit this block — edit the proto and re-extract.
+// Manpower engine (1.0.31). SAME logic as manpower-engine-proto.mjs
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
@@ -3637,42 +3676,12 @@ function normMpHeader(value) {
   return mpCellText(value).toUpperCase().replace(/[^A-Z0-9]+/g, "");
 }
 
-// Name matching for the Supervisor column: "Md. Minas Uddin" must match
-// "Minas Uddin" (the file drops the "Md." prefix), and "Md. Piar Ali"
-// must match "Piar Ali". "shahin" does NOT match "Md. Sahin Sordar"
-// (different spelling) — those stay unresolved, honestly.
-function normMpName(value) {
-  return mpCellText(value)
-    .toLowerCase()
-    .replace(/\b(md|mohammad|mohd|muhammad|mr|mrs|ms)\b\.?/g, "")
-    .replace(/[^a-z ]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function mpNameTokens(value) {
-  return normMpName(value).split(" ").filter(Boolean);
-}
-
-// Two names match when their normalized token lists are equal, or a
-// MULTI-token shorter one is a token-prefix or token-suffix of the
-// longer one ("minas uddin" vs "md minas uddin"; "zakaria alam" vs
-// "zakaria alam mithu"). A single-token nickname never prefix-matches:
-// "shahin" stays unresolved even though "Shahin Alam" exists in the
-// file — it could equally be Sahin Sordar or Shahinur, and guessing
-// wrong would attach 24 people to the wrong supervisor.
-function mpNamesMatch(a, b) {
-  const ta = mpNameTokens(a);
-  const tb = mpNameTokens(b);
-  if (!ta.length || !tb.length) return false;
-  if (ta.join(" ") === tb.join(" ")) return true;
-  const shorter = ta.length <= tb.length ? ta : tb;
-  const longer = ta.length <= tb.length ? tb : ta;
-  if (shorter.length < 2) return false;
-  const head = longer.slice(0, shorter.length);
-  const tail = longer.slice(longer.length - shorter.length);
-  return head.join(" ") === shorter.join(" ") || tail.join(" ") === shorter.join(" ");
-}
+// Supervisor name matching (1.0.44): EXACT match only. The J value,
+// trimmed, must equal an employee's name exactly. No "Md." stripping,
+// no token prefix/suffix matching, no guessing — the old fuzzy matcher
+// attached people to the wrong supervisor (e.g. 'Mizanur Rahman' is
+// NOT 'Md. Mizanur Rahman', and three similar names made it ambiguous).
+// A J value that matches nobody is shown as plain text, never linked.
 
 function cleanMpShift(value) {
   const raw = mpCellText(value);
@@ -3907,10 +3916,12 @@ function mpFieldChanged(oldValue, newValue) {
 }
 
 // Merge: key = ID (normalized). A blank incoming value never erases an
-// existing value (including salary and empty SOP). Salary merges PER YEAR:
-// an incoming year value overwrites that year only; a missing year never
-// erases an existing year. Counts added / updated / unchanged / skipped
-// (blank-ID rows).
+// existing value (including salary and empty SOP) — EXCEPT the supervisor
+// (column J), which is wholesale-replaced from the incoming file: the
+// file's J is authoritative, and a blank J means "no supervisor" (1.0.44).
+// Salary merges PER YEAR: an incoming year value overwrites that year
+// only; a missing year never erases an existing year. Counts added /
+// updated / unchanged / skipped (blank-ID rows).
 function mergeManpowerData(existing, uploaded) {
   const base = existing && Array.isArray(existing.rows) ? existing.rows : [];
   // Copy rows WITHOUT materializing an empty salaryByYear: a row with no
@@ -3927,7 +3938,7 @@ function mergeManpowerData(existing, uploaded) {
   });
   const byKey = new Map(rows.map((r) => [mpPersonKey(r), r]));
   const totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  const fields = ["name", "designation", "department", "workLocation", "section", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "phone", "sop"];
+  const fields = ["name", "designation", "department", "workLocation", "section", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "sop"];
   for (const incoming of (uploaded?.rows || [])) {
     const key = mpPersonKey(incoming);
     if (!key) { totals.skipped += 1; continue; }
@@ -3943,6 +3954,13 @@ function mergeManpowerData(existing, uploaded) {
       continue;
     }
     let changed = false;
+    // Supervisor (column J) is authoritative and wholesale-replaced,
+    // INCLUDING blank incoming (blank J = no supervisor). Every other
+    // field below keeps "blank never erases".
+    if ((current.supervisor || "") !== (incoming.supervisor || "")) {
+      current.supervisor = incoming.supervisor || "";
+      changed = true;
+    }
     for (const field of fields) {
       const next = incoming[field];
       if (next === "" || next === null || next === undefined) continue;
@@ -4005,100 +4023,59 @@ function aggregateManpower(rows) {
 }
 
 // Resolve each person's supervisor to an employee ID in the file, by
-// normalized name match (see mpNamesMatch). Self-supervisors (J == own
-// name — the Technical Masters) resolve to null: they head their group.
+// EXACT name match only (1.0.44): the J value, trimmed, must equal an
+// employee's name exactly. Self-supervisors (J == own name — the
+// Technical Masters) resolve to null: they head their group, they are
+// not their own team. A J value that matches nobody resolves to null
+// and is shown as plain text. Duplicate names (3 J names match 2+
+// employees) resolve to the FIRST by file order (Sl) — the pre-existing
+// deterministic rule; flagged for the user, never guessed.
+// Returns { [personId]: supervisorId | null }.
 function resolveManpowerSupervisors(rows) {
   const list = Array.isArray(rows) ? rows : [];
   const byName = new Map();
   for (const person of list) {
-    const key = normMpName(person.name);
+    const key = (person.name || "").trim();
     if (key && !byName.has(key)) byName.set(key, person.id);
   }
   const resolved = {};
   for (const person of list) {
     const sup = (person.supervisor || "").trim();
     if (!sup) { resolved[person.id] = null; continue; }
-    if (mpNamesMatch(sup, person.name)) { resolved[person.id] = null; continue; }
-    let found = null;
-    for (const [nameKey, id] of byName.entries()) {
-      if (id !== person.id && mpNamesMatch(sup, nameKey)) { found = id; break; }
-    }
-    resolved[person.id] = found;
+    if (sup === (person.name || "").trim()) { resolved[person.id] = null; continue; }
+    resolved[person.id] = byName.get(sup) ?? null;
   }
   return resolved;
 }
 
-// Hierarchy tree. Parent rule (documented, verifiable):
-//   1. Resolved supervisor (J names a person in the file) — wins.
-//   2. "Head of Department" (AGM) is the root.
-//   3. "Head of East Jamirdia" / "Knitting Production Planning" report to the AGM.
-//   4. "Floor Inchange" (Floor Incharge) reports to the AGM.
-//   5. Everyone else reports to the first Floor Incharge of their own
-//      floor (lowest Sl); if a floor has none, to the AGM.
-// Cycles (a supervisor chain that loops) are broken at the AGM.
-// Returns { rootId, children: { [id]: [childIds] }, depth: { [id]: n },
-//   unresolvedSupervisors: [names that appear in J but match nobody] }.
-function buildManpowerTree(rows) {
-  const list = Array.isArray(rows) ? rows : [];
-  const byId = new Map(list.map((r) => [String(r.id), r]));
-  const bySl = [...list].sort((a, b) => (a.sl || 0) - (b.sl || 0));
-  const agm = bySl.find((r) => normMpText(r.group) === "HEAD OF DEPARTMENT") || bySl[0] || null;
-  const rootId = agm ? String(agm.id) : null;
-  const floorIncharge = new Map();
-  for (const person of bySl) {
-    if (normMpText(person.group) !== "FLOOR INCHANGE") continue;
-    const floor = (person.floor || "").trim();
-    if (floor && !floorIncharge.has(floor)) floorIncharge.set(floor, String(person.id));
+// Team below, from real J links only (1.0.44): person X's team is every
+// person whose resolved supervisor is X. No inference — a blank J
+// puts nobody anywhere, and an unresolvable J puts nobody anywhere.
+// Returns { [supervisorId]: [personId, ...] } (only supervisors with
+// at least one report appear).
+function manpowerTeamBelow(rows, resolved) {
+  const team = {};
+  const map = resolved || resolveManpowerSupervisors(rows);
+  for (const person of (Array.isArray(rows) ? rows : [])) {
+    const supId = map[person.id];
+    if (!supId || supId === person.id) continue;
+    (team[supId] || (team[supId] = [])).push(person.id);
   }
-  const resolved = resolveManpowerSupervisors(list);
-  const parent = {};
-  const unresolved = new Set();
-  for (const person of list) {
-    const id = String(person.id);
+  return team;
+}
+
+// J names that appear in the file but match no employee exactly,
+// excluding self-supervisors (J == own name). Sorted, for diagnostics.
+function unresolvedManpowerSupervisors(rows, resolved) {
+  const map = resolved || resolveManpowerSupervisors(rows);
+  const out = new Set();
+  for (const person of (Array.isArray(rows) ? rows : [])) {
     const sup = (person.supervisor || "").trim();
-    // Self-supervisors (J == own name: the Technical Masters) are not
-    // "unresolved" — they head their own group.
-    if (sup && !resolved[id] && !mpNamesMatch(sup, person.name)) unresolved.add(sup);
-    if (id === rootId) { parent[id] = null; continue; }
-    if (resolved[id] && resolved[id] !== id) { parent[id] = resolved[id]; continue; }
-    const group = normMpText(person.group);
-    if (group === "HEAD OF EAST JAMIRDIA" || group === "KNITTING PRODUCTION PLANNING" || group === "FLOOR INCHANGE") {
-      parent[id] = rootId;
-      continue;
-    }
-    parent[id] = floorIncharge.get((person.floor || "").trim()) || rootId;
+    if (!sup) continue;
+    if (sup === (person.name || "").trim()) continue;
+    if (!map[person.id]) out.add(sup);
   }
-  // Break cycles: walk each chain; a repeated node means a loop — attach
-  // the looping node to its floor's Floor Incharge (or the AGM).
-  for (const person of list) {
-    const id = String(person.id);
-    const seen = new Set([id]);
-    let cur = parent[id];
-    while (cur && !seen.has(cur)) { seen.add(cur); cur = parent[cur]; }
-    if (cur) parent[id] = floorIncharge.get((person.floor || "").trim()) || rootId;
-  }
-  const children = {};
-  const depth = {};
-  for (const person of list) children[String(person.id)] = [];
-  for (const person of list) {
-    const id = String(person.id);
-    if (parent[id] && byId.has(parent[id])) children[parent[id]].push(id);
-  }
-  const walk = (id, d) => {
-    depth[id] = d;
-    for (const child of children[id] || []) walk(child, d + 1);
-  };
-  if (rootId) walk(rootId, 0);
-  for (const person of list) {
-    const id = String(person.id);
-    if (depth[id] === undefined) { depth[id] = 1; if (rootId && id !== rootId) children[rootId].push(id); }
-  }
-  return {
-    rootId,
-    children,
-    depth,
-    unresolvedSupervisors: [...unresolved].sort(),
-  };
+  return [...out].sort();
 }
 
 // Search (1.0.30): ID (exact or prefix) or NAME (partial,
@@ -7168,7 +7145,10 @@ function summarizeUserActivity(events) {
     const scope = await manpowerSalaryScope(event);
     const salaryAllowed = scope.level !== "none";
     const rows = stripManpowerSalaryScoped(data.rows, scope);
-    const tree = buildManpowerTree(data.rows);
+    // 1.0.44: supervisors come ONLY from column J (exact match) — no
+    // hierarchy inference. The tree is gone; unresolved J names are
+    // listed for diagnostics.
+    const resolved = resolveManpowerSupervisors(data.rows);
     return {
       ok: true,
       masterReady: fs.existsSync(path.join(targetDir, MANPOWER_MASTER_FILE)) || fs.existsSync(path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE)),
@@ -7186,11 +7166,7 @@ function summarizeUserActivity(events) {
       lastUpload: session.lastUpload || null,
       total: rows.length,
       agg: aggregateManpower(rows),
-      tree: { rootId: tree.rootId, children: tree.children, depth: tree.depth },
-      // Compact id -> [name, designation, floor, group] index so the
-      // renderer can draw the tree without a second round-trip (salary-free).
-      treePeople: Object.fromEntries(data.rows.map((r) => [String(r.id), [r.name, r.designation, r.floor, r.group]])),
-      unresolvedSupervisors: tree.unresolvedSupervisors,
+      unresolvedSupervisors: unresolvedManpowerSupervisors(data.rows, resolved),
     };
   });
   ipcMain.handle("erp:get-manpower-people", async (event, payload) => {
@@ -7227,11 +7203,14 @@ function summarizeUserActivity(events) {
     const data = await loadManpowerData();
     const person = data.rows.find((r) => String(r.id) === String(payload?.id));
     if (!person) return { ok: false, message: "Person not found." };
-    const tree = buildManpowerTree(data.rows);
-    const teamIds = tree.children[String(person.id)] || [];
+    // 1.0.44: supervisor + team below come ONLY from exact J links.
+    // Blank or unresolvable J => supervisor null (the renderer shows
+    // "—" for blank, or the J value as plain text when unresolvable).
+    const resolved = resolveManpowerSupervisors(data.rows);
+    const teamIds = manpowerTeamBelow(data.rows, resolved)[String(person.id)] || [];
     const byId = new Map(data.rows.map((r) => [String(r.id), r]));
     const team = teamIds.map((id) => byId.get(id)).filter(Boolean);
-    const supervisorId = (Object.entries(tree.children).find(([, kids]) => kids.includes(String(person.id))) || [])[0] || null;
+    const supervisorId = resolved[person.id] || null;
     const supervisor = supervisorId ? byId.get(supervisorId) : null;
     // Per-row strip: the person's own salary shows only if the caller
     // may see THIS person (own / their floor / their department / all);

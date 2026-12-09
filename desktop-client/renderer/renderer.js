@@ -2547,7 +2547,8 @@ function renderSapAssistantSheet() {
 // Manpower renderer (desktop, 1.0.30). Search-first: a big ID/name
 // search box is the way in — type an ID or a name, click a result for
 // the full detail. No floor-wise tables, no filter drill-down (removed
-// 1.0.30 on the user's order). The org tree stays, collapsed by default.
+// 1.0.30 on the user's order). The org tree was removed 1.0.43; the
+// supervisor shown in a detail comes ONLY from column J (1.0.44).
 // Salary renders per year ("Salary 2026", "Salary 2027") and ONLY for
 // rows the main process left visible for this user (the main process
 // strips the value for everyone else, so a renderer bug cannot leak it).
@@ -4406,7 +4407,7 @@ async function prodHandleUpload(file) {
 //   on every click, because a stripe can hold two Lycra stripes. The
 //   Duplicate = same tex + same Type + same Color.
 const YD_TEX_PER_NE = 590.5;
-const YD_ROWS_INITIAL = 15;
+const YD_ROWS_INITIAL = 5;
 const YD_ROWS_MAX = 50;
 
 function ydNum(value) {
