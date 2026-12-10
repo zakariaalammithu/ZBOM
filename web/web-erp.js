@@ -2580,8 +2580,13 @@ function mergeManpowerData(existing, uploaded) {
   return { data: { rows: rows, meta: (existing && existing.meta) || emptyManpowerData().meta }, result: { totals: totals } };
 }
 
-function aggregateManpower(rows) {
+function aggregateManpower(rows, scope) {
   var list = Array.isArray(rows) ? rows : [];
+  var s = scope || {};
+  var hasScope = !!(s.department || s.floor || s.designation || s.supervisor || s.shift);
+  var scoped = hasScope
+    ? filterManpowerPeople(list, { query: "", department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "" })
+    : list;
   var group = function (keyOf) {
     var map = new Map();
     list.forEach(function (row) {
@@ -2594,13 +2599,16 @@ function aggregateManpower(rows) {
   };
   return {
     total: list.length,
+    scopeTotal: scoped.length,
+    scope: hasScope ? { department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "" } : null,
     byFloor: group(function (r) { return r.floor; }),
     byShift: group(function (r) { return r.shift; }),
     byDesignation: group(function (r) { return r.designation; }),
     byGroup: group(function (r) { return r.group; }),
-    bySupervisor: group(function (r) { return r.supervisor || "No supervisor"; }),
+    bySupervisor: group(function (r) { return r.supervisor || MP_NO_SUPERVISOR; }),
     byJoiningYear: group(function (r) { return (r.joiningDate || "").slice(0, 4) || "Unknown"; }),
-    bySection: group(function (r) { return r.section; })
+    bySection: group(function (r) { return r.section; }),
+    byDepartmentFloor: manpowerDepartmentFloors(list)
   };
 }
 
@@ -2619,6 +2627,18 @@ function resolveManpowerSupervisors(rows) {
     resolved[person.id] = byName.has(sup) ? byName.get(sup) : null;
   });
   return resolved;
+}
+
+// Supervisor name -> employee ID for the Supervisor-wise box (1.0.47).
+function manpowerSupervisorIds(rows, resolved) {
+  var map = resolved || resolveManpowerSupervisors(rows);
+  var out = {};
+  (Array.isArray(rows) ? rows : []).forEach(function (person) {
+    var sup = (person.supervisor || "").trim();
+    if (!sup || map[person.id] == null) return;
+    if (!(sup in out)) out[sup] = map[person.id];
+  });
+  return out;
 }
 
 // Team below, from real J links only (1.0.44): person X's team is every
@@ -2652,6 +2672,56 @@ function unresolvedManpowerSupervisors(rows, resolved) {
 
 // Search (1.0.30): ID (exact or prefix) or NAME (partial,
 // case-insensitive) only — nothing else.
+var MP_NO_SUPERVISOR = "No supervisor";
+
+// Natural sort for floor names: "Unit-1" < "Unit-2" < "Unit-3".
+function mpNaturalCompare(a, b) {
+  var pa = String(a == null ? "" : a).split(/(\d+)/);
+  var pb = String(b == null ? "" : b).split(/(\d+)/);
+  for (var i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    var x = pa[i] == null ? "" : pa[i];
+    var y = pb[i] == null ? "" : pb[i];
+    if (x === y) continue;
+    var nx = Number(x);
+    var ny = Number(y);
+    if (x !== "" && y !== "" && isFinite(nx) && isFinite(ny)) return nx - ny;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+// Floor-wise tree for the dashboard picker (1.0.47): Knitting
+// (Circular knitting) first, Flat Knitting second, anything else after
+// by rows desc — each with its floors nested underneath, floors in
+// natural order. Built from the data, never hardcoded.
+function manpowerDepartmentFloors(rows) {
+  var list = Array.isArray(rows) ? rows : [];
+  var deptKey = function (r) { return (r.department || "").trim() || "Unclassified"; };
+  var floorKey = function (r) { return (r.floor || "").trim() || "Unclassified"; };
+  var rank = function (key) { return key === "Knitting" ? 0 : key === "Flat Knitting" ? 1 : 2; };
+  var deptCounts = {};
+  list.forEach(function (r) {
+    var k = deptKey(r);
+    deptCounts[k] = (deptCounts[k] || 0) + 1;
+  });
+  var depts = Object.keys(deptCounts).map(function (key) { return { key: key, rows: deptCounts[key] }; })
+    .sort(function (a, b) { return rank(a.key) - rank(b.key) || b.rows - a.rows; });
+  return depts.map(function (d) {
+    var floors = {};
+    list.forEach(function (r) {
+      if (deptKey(r) !== d.key) return;
+      var k = floorKey(r);
+      floors[k] = (floors[k] || 0) + 1;
+    });
+    return {
+      department: d.key,
+      rows: d.rows,
+      floors: Object.keys(floors).map(function (key) { return { key: key, rows: floors[key] }; })
+        .sort(function (a, b) { return mpNaturalCompare(a.key, b.key); })
+    };
+  });
+}
+
 function manpowerRowMatches(row, query) {
   var q = normMpText(query);
   if (!q) return true;
@@ -2661,13 +2731,23 @@ function manpowerRowMatches(row, query) {
   return !!name && name.indexOf(q) >= 0;
 }
 
-// People listing: ID/name search AND an optional exact floor filter —
-// both must match. Empty query + no floor matches everything (the
-// renderer still shows the hint and makes no call in that case).
+// People listing: ID/name search AND optional exact department /
+// floor / designation / supervisor / shift filters — all must match.
+// Empty query + no filters matches everything (the renderer still
+// shows the hint and makes no call in that case). A supervisor filter
+// of "No supervisor" matches people with a blank supervisor.
 function filterManpowerPeople(rows, opts) {
   var f = ((opts && opts.floor) || "").trim();
+  var d = ((opts && opts.department) || "").trim();
+  var dg = ((opts && opts.designation) || "").trim();
+  var sv = ((opts && opts.supervisor) || "").trim();
+  var sh = ((opts && opts.shift) || "").trim();
   return (Array.isArray(rows) ? rows : []).filter(function (r) {
     if (f && (r.floor || "").trim() !== f) return false;
+    if (d && (r.department || "").trim() !== d) return false;
+    if (dg && (r.designation || "").trim() !== dg) return false;
+    if (sv && (sv === MP_NO_SUPERVISOR ? (r.supervisor || "").trim() !== "" : (r.supervisor || "").trim() !== sv)) return false;
+    if (sh && (r.shift || "").trim() !== sh) return false;
     return manpowerRowMatches(r, opts && opts.query);
   });
 }
@@ -3660,7 +3740,7 @@ async function ensureSapAssistantSeed() {
     manpowerSeedState.tried = true;
   }
 
-  async function getManpowerState() {
+  async function getManpowerState(payload) {
     await ensureManpowerSeed();
     var data = manpowerSession.data;
     var resolved = resolveManpowerSupervisors(data.rows);
@@ -3677,16 +3757,18 @@ async function ensureSapAssistantSeed() {
       sourceFile: manpowerSession.meta ? manpowerSession.meta.filename : null,
       lastUpload: manpowerSession.lastUpload,
       total: data.rows.length,
-      agg: aggregateManpower(data.rows),
-      unresolvedSupervisors: unresolvedManpowerSupervisors(data.rows, resolved)
+      agg: aggregateManpower(data.rows, payload && payload.scope),
+      unresolvedSupervisors: unresolvedManpowerSupervisors(data.rows, resolved),
+      supervisorIds: manpowerSupervisorIds(data.rows, resolved)
     };
   }
 
   async function getManpowerPeople(payload) {
     await ensureManpowerSeed();
-    // Search-first (1.0.30) + floor filter: ID/name search AND an
-    // optional exact floor filter — both must match. A floor with no
-    // text lists that floor's people.
+    // Search-first (1.0.30) + dashboard scope (1.0.47): ID/name
+    // search AND optional department / floor / designation / supervisor
+    // / shift filters — all must match. A scope with no text lists
+    // that group's people.
     var rows = filterManpowerPeople(manpowerSession.data.rows, payload);
     var total = rows.length;
     var pageSize = Math.min(200, Math.max(1, Number(payload && payload.pageSize) || 100));

@@ -86,7 +86,11 @@ const state = {
   sapAssistant: null,
   sapAssistantSheet: { id: null, query: "", page: 1, data: null },
   manpower: null,
-  manpowerPeople: { query: "", floor: "", page: 1, data: null },
+  manpowerPeople: { query: "", page: 1, data: null },
+  // Dashboard scope (1.0.47): null = all people; { department, floor,
+  // designation, supervisor, shift } = a dashboard click. The boxes
+  // keep global counts; only the people list below changes.
+  manpowerScope: null,
   manpowerPerson: null,
   machineProfile: null,
   machineProfileList: { tab: "Knitting", query: "", page: 1, pageSize: 100, data: null },
@@ -2561,7 +2565,7 @@ function renderSapAssistantSheet() {
 async function refreshManpowerState() {
   try {
     if (typeof window.erp.getManpowerState === "function") {
-      state.manpower = await window.erp.getManpowerState();
+      state.manpower = await window.erp.getManpowerState({ scope: state.manpowerScope || null });
     } else {
       state.manpower = { ok: false, masterReady: false, canUpload: false, canDownload: false, total: 0 };
     }
@@ -2576,14 +2580,6 @@ async function refreshManpowerState() {
 
 function renderManpowerState() {
   const mp = state.manpower || {};
-  const metaEl = $("#manpowerMeta");
-  if (metaEl) {
-    metaEl.textContent = mp.masterReady
-      ? `${mp.sourceFile || mp.masterFile || "Manpower.xlsx"}${mp.masterUpdatedAt ? ` · ${formatDate(mp.masterUpdatedAt)}` : ""}`
-      : "Seed data — upload a Manpower file to replace it";
-  }
-  const countsEl = $("#manpowerCounts");
-  if (countsEl) countsEl.textContent = mp.total ? `${Number(mp.total).toLocaleString()} people` : "";
   const uploadBtn = $("#uploadManpowerFile");
   if (uploadBtn) uploadBtn.classList.toggle("hidden", !mp.canUpload);
   const downloadBtn = $("#downloadManpowerMaster");
@@ -2603,48 +2599,162 @@ function renderManpowerState() {
     }
   }
   renderManpowerCards(mp.agg);
+  renderManpowerDashboard(mp.agg, mp.supervisorIds);
   renderManpowerFloorFilter(mp);
+}
+
+// Dashboard scope (1.0.47): the summary cards + the three breakdown
+// boxes below them are scope pickers, like Machine Profile's dashboard
+// (1.0.45/1.0.46). The scope has five independent parts
+// { department, floor, designation, supervisor, shift }; clicking a
+// control toggles ONLY its own part (re-clicking the selected Shift card
+// clears just the shift, the floor scope stays), and the Total card /
+// "All floors" / Clear clears everything. The boxes themselves keep
+// GLOBAL counts; only the people list below changes. The search text
+// combines with the scope (AND) — it is NOT cleared by a scope click.
+function applyManpowerScope(want) {
+  const current = state.manpowerScope || null;
+  const cur = {
+    department: current?.department || "",
+    floor: current?.floor || "",
+    designation: current?.designation || "",
+    supervisor: current?.supervisor || "",
+    shift: current?.shift || "",
+  };
+  let next;
+  if (!want.department && !want.floor && !want.designation && !want.supervisor && !want.shift) {
+    next = null;
+  } else if (want.shift || want.designation || want.supervisor) {
+    // Single-part toggles: re-clicking the selected part clears just it.
+    const key = want.shift ? "shift" : want.designation ? "designation" : "supervisor";
+    next = { ...cur, [key]: cur[key] === want[key] ? "" : want[key] };
+    if (!next.department && !next.floor && !next.designation && !next.supervisor && !next.shift) next = null;
+  } else {
+    // Department / floor part: a floor row sets both; a department
+    // category sets the department and clears the floor (widening);
+    // re-clicking the same department+floor clears both.
+    const sameDeptFloor = cur.department === (want.department || "") && cur.floor === (want.floor || "");
+    next = { ...cur, department: sameDeptFloor ? "" : (want.department || ""), floor: sameDeptFloor ? "" : (want.floor || "") };
+    if (!next.department && !next.floor && !next.designation && !next.supervisor && !next.shift) next = null;
+  }
+  state.manpowerScope = next;
+  state.manpowerPeople.page = 1;
+  refreshManpowerState();
+}
+
+function renderManpowerDashboard(agg, supervisorIds) {
+  const el = $("#manpowerDashboard");
+  if (!el) return;
+  if (!agg) { el.innerHTML = ""; return; }
+  const scope = state.manpowerScope || null;
+  const deptTitle = (dept) => (dept === "Knitting" ? "Circular Knitting" : dept === "Flat Knitting" ? "Flat Knitting" : dept);
+  const deptPickerLabel = (dept) => (dept === "Knitting" ? "Circular knitting" : dept === "Flat Knitting" ? "Flat knitting" : dept);
+  // The nested floor under Flat Knitting is the floor value "Flat
+  // Knitting" itself — display it as "Flat knit" (like Machine Profile)
+  // so the category and the row do not read identically.
+  const floorLabel = (dept, floor) => (dept === "Flat Knitting" && floor === "Flat Knitting" ? "Flat knit" : floor);
+  const groupList = (title, entries, key) => {
+    if (!entries?.length) return "";
+    return `<div class="mcp-group"><h4>${escapeHtml(title)}</h4><ul>${entries.map((e) => `<li><button type="button" class="mcp-group-link" data-mp-scope='${escapeHtml(JSON.stringify({ [key]: e.key }))}'>${escapeHtml(String(e.key))}</button><span>${Number(e.rows).toLocaleString()}</span></li>`).join("")}</ul></div>`;
+  };
+  // Supervisor rows: the NAME is a link to the supervisor's detail
+  // when the J value resolves to a person (exact match); unresolvable
+  // names are plain text. Clicking the ROW (not the name link) scopes
+  // the people list to that supervisor's team — the section click
+  // handler checks data-mp-person first, so the name link wins.
+  const supervisorList = (entries) => {
+    if (!entries?.length) return "";
+    const rows = entries.map((e) => {
+      const id = supervisorIds?.[e.key];
+      const name = id
+        ? `<button type="button" class="mcp-group-link" data-mp-person="${escapeHtml(String(id))}">${escapeHtml(String(e.key))}</button>`
+        : `<span>${escapeHtml(String(e.key))}</span>`;
+      return `<li data-mp-scope='${escapeHtml(JSON.stringify({ supervisor: e.key }))}'>${name}<span>${Number(e.rows).toLocaleString()}</span></li>`;
+    }).join("");
+    return `<div class="mcp-group"><h4>${escapeHtml("Supervisor-wise")}</h4><ul>${rows}</ul></div>`;
+  };
+  // Floor-wise FIRST: two top-level categories — Circular knitting on
+  // top, Flat knitting below (user order 2026-12-10) — each with its
+  // floors nested underneath. Clicking a category filters to that
+  // department; clicking a floor filters to that floor.
+  const floorWise = (tree) => {
+    if (!tree?.length) return "";
+    const rows = tree.map((d) => {
+      const deptSelected = !!scope && scope.department === d.department && !scope.floor;
+      const cat = `<li><button type="button" class="mcp-group-link mcp-floor-cat${deptSelected ? " selected" : ""}" data-mp-scope='${escapeHtml(JSON.stringify({ department: d.department }))}'>${escapeHtml(deptPickerLabel(d.department))}</button><span>${Number(d.rows).toLocaleString()}</span></li>`;
+      const floors = (d.floors || []).map((f) => {
+        const selected = !!scope && scope.department === d.department && scope.floor === f.key;
+        return `<li class="mcp-floor-sub"><button type="button" class="mcp-group-link${selected ? " selected" : ""}" data-mp-scope='${escapeHtml(JSON.stringify({ department: d.department, floor: f.key }))}'>${escapeHtml(floorLabel(d.department, f.key))}</button><span>${Number(f.rows).toLocaleString()}</span></li>`;
+      }).join("");
+      return cat + floors;
+    }).join("");
+    return `<div class="mcp-group"><h4>${escapeHtml("Floor-wise")}</h4><ul>${rows}<li><button type="button" class="mcp-group-link mcp-floor-all${!scope ? " selected" : ""}" data-mp-scope='{}'>${escapeHtml("All floors")}</button><span>${Number(agg.total || 0).toLocaleString()}</span></li></ul></div>`;
+  };
+  // Scope note names every part of the combined scope, e.g. "Unit-1 ·
+  // Supervisor Faisal Reza Shahajahan · 15 people".
+  const scopeParts = [];
+  if (scope?.floor) scopeParts.push(floorLabel(scope.department, scope.floor));
+  else if (scope?.department) scopeParts.push(deptTitle(scope.department));
+  if (scope?.designation) scopeParts.push(scope.designation);
+  if (scope?.supervisor) scopeParts.push(`Supervisor ${scope.supervisor}`);
+  if (scope?.shift) scopeParts.push(scope.shift);
+  const scopeNote = scope
+    ? `<p class="mcp-scope-note">Showing ${escapeHtml(scopeParts.join(" · "))} · ${Number(agg.scopeTotal || 0).toLocaleString()} ${agg.scopeTotal === 1 ? "person" : "people"} — click the selected row or card again, or "Clear", to show all people.</p>`
+    : "";
+  el.innerHTML = scopeNote +
+    `<div class="mcp-groups">` +
+    floorWise(agg.byDepartmentFloor) +
+    groupList("Designation-wise", agg.byDesignation, "designation") +
+    supervisorList(agg.bySupervisor) +
+    `</div>`;
 }
 
 function renderManpowerCards(agg) {
   const el = $("#manpowerCards");
   if (!el) return;
   if (!agg) { el.innerHTML = ""; return; }
-  // Total + time-wise (shift) counts only — no per-Unit cards (the user
-  // asked for no floor-wise manpower).
-  const cards = [
-    ["Total people", agg.total || 0, "All departments"],
-    ["Shift", (agg.byShift || []).find((e) => e.key === "Shift")?.rows || 0, "Shift duty"],
-    ["General", (agg.byShift || []).find((e) => e.key === "General")?.rows || 0, "General duty"],
-    ["B Shift", (agg.byShift || []).find((e) => e.key === "B Shift")?.rows || 0, "B Shift duty"],
-  ];
-  el.innerHTML = cards.map(([label, value, note]) => `<article><small>${escapeHtml(label)}</small><strong>${Number(value).toLocaleString()}</strong><span>${escapeHtml(note)}</span></article>`).join("");
+  const scope = state.manpowerScope || null;
+  // Summary counts only — no per-Unit cards (the floor breakdown lives
+  // in the dashboard boxes below). The cards are scope controls, like
+  // Machine Profile's top cards: Total clears, the shift cards scope.
+  const card = (label, value, note, filter, selected) => `<article class="mp-card${selected ? " selected" : ""}" tabindex="0" data-mp-scope='${escapeHtml(JSON.stringify(filter))}'><small>${escapeHtml(label)}</small><strong>${Number(value).toLocaleString()}</strong><span>${escapeHtml(note)}</span></article>`;
+  el.innerHTML =
+    card("Total people", agg.total || 0, "All departments", {}, !scope) +
+    card("Shift", (agg.byShift || []).find((e) => e.key === "Shift")?.rows || 0, "Shift duty", { shift: "Shift" }, !!scope && scope.shift === "Shift") +
+    card("General", (agg.byShift || []).find((e) => e.key === "General")?.rows || 0, "General duty", { shift: "General" }, !!scope && scope.shift === "General") +
+    card("B Shift", (agg.byShift || []).find((e) => e.key === "B Shift")?.rows || 0, "B Shift duty", { shift: "B Shift" }, !!scope && scope.shift === "B Shift");
 }
 
 // Floor filter: options built from the data itself (agg.byFloor), so a
-// new floor value added later appears automatically. The selection
-// survives state re-renders.
+// new floor value added later appears automatically. The selection is
+// the dashboard scope's floor part — it stays in sync with the
+// Floor-wise box (picking a floor there sets this select, and picking
+// here scopes the dashboard).
 function renderManpowerFloorFilter(mp) {
   const sel = $("#manpowerFloor");
   if (!sel) return;
   const floors = (mp.agg?.byFloor || []).map((e) => e.key).filter(Boolean).sort();
-  const current = state.manpowerPeople?.floor || "";
+  const current = state.manpowerScope?.floor || "";
   sel.innerHTML = `<option value="">All floors</option>` + floors.map((f) => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join("");
   sel.value = floors.includes(current) ? current : "";
-  if (sel.value !== current) state.manpowerPeople.floor = "";
+  if (sel.value !== current && state.manpowerScope) {
+    const next = { ...state.manpowerScope, floor: "" };
+    state.manpowerScope = (!next.department && !next.designation && !next.supervisor && !next.shift) ? null : next;
+  }
 }
 
 async function loadManpowerPeople() {
   const current = state.manpowerPeople;
   if (!current) return;
-  // Empty search and no floor shows the hint, not all 573 people — no IPC call.
-  if (!current.query && !current.floor) {
+  const scope = state.manpowerScope || null;
+  // Empty search and no scope shows the hint, not all 573 people — no IPC call.
+  if (!current.query && !scope) {
     current.data = { ok: true, total: 0, page: 1, pageSize: 100, pages: 1, rows: [] };
     renderManpowerPeople();
     return;
   }
   try {
-    const result = await window.erp.getManpowerPeople({ query: current.query, floor: current.floor, page: current.page, pageSize: 100 });
+    const result = await window.erp.getManpowerPeople({ query: current.query, ...(scope || {}), page: current.page, pageSize: 100 });
     if (!result?.ok) {
       showNotice(result?.message || "Could not load people.", "warning");
       return;
@@ -2664,9 +2774,16 @@ function mpLatestSalaryYear(data) {
 // No-match message for the people table: reflects the search text, the
 // floor filter, or both — whichever the user set.
 function mpNoMatchText(current) {
-  const floorLabel = current.floor ? ` on Floor ${escapeHtml(current.floor)}` : "";
-  if (current.query) return `No one matches "${escapeHtml(current.query)}"${floorLabel}. Check the ID or the spelling of the name.`;
-  return `No one${floorLabel}.`;
+  const scope = state.manpowerScope || null;
+  const scopeParts = [];
+  if (scope?.floor) scopeParts.push(scope.floor);
+  else if (scope?.department) scopeParts.push(scope.department === "Knitting" ? "Circular Knitting" : scope.department);
+  if (scope?.designation) scopeParts.push(scope.designation);
+  if (scope?.supervisor) scopeParts.push(`Supervisor ${scope.supervisor}`);
+  if (scope?.shift) scopeParts.push(scope.shift);
+  const scopeLabel = scopeParts.length ? ` (${scopeParts.join(" · ")})` : "";
+  if (current.query) return `No one matches "${escapeHtml(current.query)}"${scopeLabel}. Check the ID or the spelling of the name.`;
+  return `No one${scopeLabel}.`;
 }
 
 function renderManpowerPeople() {
@@ -2681,19 +2798,26 @@ function renderManpowerPeople() {
     if (pagerEl) pagerEl.classList.add("hidden");
     return;
   }
-  if (!current.query && !current.floor) {
+  if (!current.query && !state.manpowerScope) {
     if (countEl) countEl.textContent = "";
     if (tableEl) {
-      tableEl.innerHTML = `<tbody><tr><td colspan="7" class="mp-search-hint">Search by ID or name — type an ID (e.g. 31001625) or a name (e.g. Zakaria) to find one person.</td></tr></tbody>`;
+      tableEl.innerHTML = `<tbody><tr><td colspan="7" class="mp-search-hint">Search by ID or name — type an ID (e.g. 31001625) or a name (e.g. Zakaria) to find one person, or click a card or a dashboard row above to browse a group.</td></tr></tbody>`;
     }
     if (pagerEl) pagerEl.classList.add("hidden");
     return;
   }
-  const floorLabel = current.floor ? ` on Floor ${current.floor}` : "";
+  const scope = state.manpowerScope || null;
+  const scopeParts = [];
+  if (scope?.floor) scopeParts.push(scope.floor);
+  else if (scope?.department) scopeParts.push(scope.department === "Knitting" ? "Circular Knitting" : scope.department);
+  if (scope?.designation) scopeParts.push(scope.designation);
+  if (scope?.supervisor) scopeParts.push(`Supervisor ${scope.supervisor}`);
+  if (scope?.shift) scopeParts.push(scope.shift);
+  const scopeSuffix = scopeParts.length ? ` · ${scopeParts.join(" · ")}` : "";
   if (countEl) {
     countEl.textContent = current.query
-      ? `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"} matching "${current.query}"${floorLabel}`
-      : `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"}${floorLabel}`;
+      ? `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"} matching "${current.query}"${scopeSuffix}`
+      : `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"}${scopeSuffix}`;
   }
   const salaryAllowed = !!data.salaryAllowed;
   const salaryYear = mpLatestSalaryYear(data);
@@ -10636,9 +10760,21 @@ $("#manpowerSearch")?.addEventListener("input", () => {
   }, 250);
 });
 $("#manpowerFloor")?.addEventListener("change", () => {
-  state.manpowerPeople.floor = $("#manpowerFloor").value || "";
+  const value = $("#manpowerFloor").value || "";
+  const scope = state.manpowerScope || null;
+  // The Floor dropdown is the dashboard scope too: picking a floor
+  // scopes to it (same as clicking the Floor-wise row); clearing it
+  // steps back to the department scope, or to all people.
+  if (value) {
+    const tree = state.manpower?.agg?.byDepartmentFloor || [];
+    const dept = tree.find((d) => (d.floors || []).some((fl) => fl.key === value))?.department || "";
+    state.manpowerScope = { ...(scope || {}), department: dept, floor: value };
+  } else if (scope) {
+    const next = { ...scope, floor: "" };
+    state.manpowerScope = (!next.department && !next.designation && !next.supervisor && !next.shift) ? null : next;
+  }
   state.manpowerPeople.page = 1;
-  loadManpowerPeople();
+  refreshManpowerState();
 });
 $("#manpowerClearFilter")?.addEventListener("click", () => {
   const s = $("#manpowerSearch");
@@ -10646,9 +10782,9 @@ $("#manpowerClearFilter")?.addEventListener("click", () => {
   const f = $("#manpowerFloor");
   if (f) f.value = "";
   state.manpowerPeople.query = "";
-  state.manpowerPeople.floor = "";
+  state.manpowerScope = null;
   state.manpowerPeople.page = 1;
-  loadManpowerPeople();
+  refreshManpowerState();
   s?.focus();
 });
 $("#manpowerPrevPage")?.addEventListener("click", () => {
@@ -10670,13 +10806,36 @@ $("#manpower")?.addEventListener("click", (event) => {
     selectManpowerPerson(personBtn.dataset.mpPerson);
     return;
   }
+  // Dashboard scope controls (1.0.47): cards, Floor-wise /
+  // Designation-wise / Supervisor-wise rows. The supervisor name link
+  // (data-mp-person) above takes precedence — clicking it opens the
+  // supervisor's detail; clicking the row itself scopes to the team.
+  const scopeEl = event.target.closest("[data-mp-scope]");
+  if (scopeEl) {
+    try {
+      applyManpowerScope(JSON.parse(scopeEl.dataset.mpScope || "{}"));
+    } catch {}
+    return;
+  }
 });
 $("#manpower")?.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" && event.key !== " ") return;
   const row = event.target.closest("[data-mp-person]");
-  if (!row) return;
-  event.preventDefault();
-  row.click();
+  if (row) {
+    event.preventDefault();
+    row.click();
+    return;
+  }
+  // Summary cards are <article> elements (not buttons), so Enter/Space
+  // does not fire a click natively — apply the scope here. Buttons
+  // (group links) fire click natively and must NOT be double-applied.
+  const scopeEl = event.target.closest("[data-mp-scope]");
+  if (scopeEl && scopeEl.tagName !== "BUTTON") {
+    event.preventDefault();
+    try {
+      applyManpowerScope(JSON.parse(scopeEl.dataset.mpScope || "{}"));
+    } catch {}
+  }
 });
 
 // Machine Profile (1.0.33): upload merges into the shared master (desktop)

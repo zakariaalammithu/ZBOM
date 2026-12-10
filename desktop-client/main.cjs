@@ -3628,6 +3628,10 @@ function sapGuideLineMatches(row, query) {
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
+// Manpower engine (1.0.47). SAME logic as manpower-engine-proto.mjs
+// and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
+// Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
+// hand-edit this block — edit the proto and re-extract.
 // MANPOWER-ENGINE-START
 const MP_HEADER_COLUMNS = [
   "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
@@ -3996,9 +4000,80 @@ function mergeManpowerData(existing, uploaded) {
   return { data: { rows, meta: existing?.meta || emptyManpowerData().meta }, result: { totals } };
 }
 
-// Cards + filter groupings. Each group: { key, rows } sorted by rows desc.
-function aggregateManpower(rows) {
+// The aggregate key for people with no supervisor (blank J): the
+// Supervisor-wise box shows it as a row ("No supervisor", 213) that
+// scopes to those people; the filter matches it to a blank supervisor.
+const MP_NO_SUPERVISOR = "No supervisor";
+
+// Natural sort for floor names: "Unit-1" < "Unit-2" < "Unit-3"
+// (plain string sort would put "Unit-10" before "Unit-2").
+function mpNaturalCompare(a, b) {
+  const pa = String(a ?? "").split(/(\d+)/);
+  const pb = String(b ?? "").split(/(\d+)/);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const x = pa[i] ?? "";
+    const y = pb[i] ?? "";
+    if (x === y) continue;
+    const nx = Number(x);
+    const ny = Number(y);
+    if (x !== "" && y !== "" && Number.isFinite(nx) && Number.isFinite(ny)) return nx - ny;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+// Floor-wise tree for the dashboard picker (1.0.47): two top-level
+// departments — Knitting (Circular knitting) first, Flat Knitting
+// second (user order 2026-12-10), anything else after by rows desc —
+// each with its floors nested underneath, floors in natural order.
+// Built from the data (never hardcoded), so a new floor or a new
+// department appears automatically. Shape: [{ department (display),
+// rows, floors: [{ key (display), rows }] }].
+function manpowerDepartmentFloors(rows) {
   const list = Array.isArray(rows) ? rows : [];
+  const deptKey = (r) => (r.department || "").trim() || "Unclassified";
+  const floorKey = (r) => (r.floor || "").trim() || "Unclassified";
+  const rank = (key) => (key === "Knitting" ? 0 : key === "Flat Knitting" ? 1 : 2);
+  const deptCounts = new Map();
+  for (const r of list) {
+    const k = deptKey(r);
+    deptCounts.set(k, (deptCounts.get(k) || 0) + 1);
+  }
+  const depts = [...deptCounts.entries()]
+    .map(([key, rows]) => ({ key, rows }))
+    .sort((a, b) => rank(a.key) - rank(b.key) || b.rows - a.rows);
+  return depts.map((d) => {
+    const floors = new Map();
+    for (const r of list) {
+      if (deptKey(r) !== d.key) continue;
+      const k = floorKey(r);
+      floors.set(k, (floors.get(k) || 0) + 1);
+    }
+    return {
+      department: d.key,
+      rows: d.rows,
+      floors: [...floors.entries()]
+        .map(([key, rows]) => ({ key, rows }))
+        .sort((a, b) => mpNaturalCompare(a.key, b.key)),
+    };
+  });
+}
+
+// Cards + filter groupings. Each group: { key, rows } sorted by rows desc.
+// The top cards and ALL boxes (Floor-wise tree, Designation-wise,
+// Supervisor-wise) are ALWAYS global (all people) — the boxes are scope
+// pickers, only the people list below changes. With a scope
+// { department, floor, designation, supervisor, shift } (1.0.47
+// dashboard clicks), scopeTotal is the scoped people count and scope
+// echoes the scope; without a scope scopeTotal is the total and scope
+// is null.
+function aggregateManpower(rows, scope) {
+  const list = Array.isArray(rows) ? rows : [];
+  const s = scope || {};
+  const hasScope = !!(s.department || s.floor || s.designation || s.supervisor || s.shift);
+  const scoped = hasScope
+    ? filterManpowerPeople(list, { query: "", department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "" })
+    : list;
   const group = (keyOf) => {
     const map = new Map();
     for (const row of list) {
@@ -4012,13 +4087,16 @@ function aggregateManpower(rows) {
   const byJoiningYear = group((r) => (r.joiningDate || "").slice(0, 4) || "Unknown");
   return {
     total: list.length,
+    scopeTotal: scoped.length,
+    scope: hasScope ? { department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "" } : null,
     byFloor: group((r) => r.floor),
     byShift: group((r) => r.shift),
     byDesignation: group((r) => r.designation),
     byGroup: group((r) => r.group),
-    bySupervisor: group((r) => r.supervisor || "No supervisor"),
+    bySupervisor: group((r) => r.supervisor || MP_NO_SUPERVISOR),
     byJoiningYear,
     bySection: group((r) => r.section),
+    byDepartmentFloor: manpowerDepartmentFloors(list),
   };
 }
 
@@ -4046,6 +4124,21 @@ function resolveManpowerSupervisors(rows) {
     resolved[person.id] = byName.get(sup) ?? null;
   }
   return resolved;
+}
+
+// Supervisor name -> employee ID for the Supervisor-wise box (1.0.47):
+// a row's name is a link to the supervisor's detail when the J value
+// resolves to a person (exact match, first by file order); the 6
+// unresolvable names are absent — their rows show as plain text.
+function manpowerSupervisorIds(rows, resolved) {
+  const map = resolved || resolveManpowerSupervisors(rows);
+  const out = {};
+  for (const person of (Array.isArray(rows) ? rows : [])) {
+    const sup = (person.supervisor || "").trim();
+    if (!sup || map[person.id] == null) continue;
+    if (!(sup in out)) out[sup] = map[person.id];
+  }
+  return out;
 }
 
 // Team below, from real J links only (1.0.44): person X's team is every
@@ -4091,13 +4184,23 @@ function manpowerRowMatches(row, query) {
   return !!name && name.includes(q);
 }
 
-// People listing: ID/name search AND an optional exact floor filter —
-// both must match. Empty query + no floor matches everything (the
-// renderer still shows the hint and makes no call in that case).
-function filterManpowerPeople(rows, { query, floor } = {}) {
+// People listing: ID/name search AND optional exact department /
+// floor / designation / supervisor / shift filters — all must match.
+// Empty query + no filters matches everything (the renderer still
+// shows the hint and makes no call in that case). A supervisor filter
+// of "No supervisor" matches people with a blank supervisor.
+function filterManpowerPeople(rows, { query, floor, department, designation, supervisor, shift } = {}) {
   const f = (floor || "").trim();
+  const d = (department || "").trim();
+  const dg = (designation || "").trim();
+  const sv = (supervisor || "").trim();
+  const sh = (shift || "").trim();
   return (Array.isArray(rows) ? rows : []).filter((r) => {
     if (f && (r.floor || "").trim() !== f) return false;
+    if (d && (r.department || "").trim() !== d) return false;
+    if (dg && (r.designation || "").trim() !== dg) return false;
+    if (sv && (sv === MP_NO_SUPERVISOR ? (r.supervisor || "").trim() !== "" : (r.supervisor || "").trim() !== sv)) return false;
+    if (sh && (r.shift || "").trim() !== sh) return false;
     return manpowerRowMatches(r, query);
   });
 }
@@ -7324,7 +7427,7 @@ function summarizeUserActivity(events) {
   // only. SALARY is hidden for everyone by default: it is stripped
   // from EVERY response unless the caller holds the "manpowerSalary"
   // per-user grant (Main Admin always holds it).
-  ipcMain.handle("erp:get-manpower-state", async (event) => {
+  ipcMain.handle("erp:get-manpower-state", async (event, payload) => {
     const moduleDenied = await moduleAccessDenied(event, "manpower");
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
@@ -7354,8 +7457,12 @@ function summarizeUserActivity(events) {
       sourceFile: session.sourceFile || null,
       lastUpload: session.lastUpload || null,
       total: rows.length,
-      agg: aggregateManpower(rows),
+      agg: aggregateManpower(rows, payload?.scope),
       unresolvedSupervisors: unresolvedManpowerSupervisors(data.rows, resolved),
+      // Supervisor name -> employee ID for the Supervisor-wise box:
+      // a row's name links to the supervisor's detail when the J value
+      // resolves (exact match); unresolvable names are absent.
+      supervisorIds: manpowerSupervisorIds(data.rows, resolved),
     };
   });
   ipcMain.handle("erp:get-manpower-people", async (event, payload) => {
@@ -7364,9 +7471,10 @@ function summarizeUserActivity(events) {
     const scope = await manpowerSalaryScope(event);
     const salaryAllowed = scope.level !== "none";
     const data = await loadManpowerData();
-    // Search-first (1.0.30) + floor filter: ID/name search AND an
-    // optional exact floor filter — both must match. A floor with no
-    // text lists that floor's people.
+    // Search-first (1.0.30) + dashboard scope (1.0.47): ID/name
+    // search AND optional department / floor / designation / supervisor
+    // / shift filters — all must match. A scope with no text lists
+    // that group's people.
     const rows = filterManpowerPeople(data.rows, payload);
     const total = rows.length;
     const pageSize = Math.min(200, Math.max(1, Number(payload?.pageSize) || 100));

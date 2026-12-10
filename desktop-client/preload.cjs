@@ -98,7 +98,7 @@ contextBridge.exposeInMainWorld("erp", {
   getSapAssistantSheet: (payload) => ipcRenderer.invoke("erp:get-sap-assistant-sheet", payload),
   uploadSapAssistantFile: () => ipcRenderer.invoke("erp:upload-sap-assistant-file"),
   downloadSapAssistantMaster: () => ipcRenderer.invoke("erp:download-sap-assistant-master"),
-  getManpowerState: () => ipcRenderer.invoke("erp:get-manpower-state"),
+  getManpowerState: (payload) => ipcRenderer.invoke("erp:get-manpower-state", payload),
   getManpowerPeople: (payload) => ipcRenderer.invoke("erp:get-manpower-people", payload),
   getManpowerPerson: (payload) => ipcRenderer.invoke("erp:get-manpower-person", payload),
   uploadManpowerFile: () => ipcRenderer.invoke("erp:upload-manpower-file"),

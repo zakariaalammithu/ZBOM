@@ -423,18 +423,17 @@
         <div class="section-head">
           <div>
             <h2>Manpower</h2>
-            <p class="section-note" id="manpowerMeta">Seed data — upload a Manpower file to replace it</p>
           </div>
           <div class="section-actions">
             <button class="btn primary hidden" id="uploadManpowerFile" type="button" title="Merge a Manpower file into the shared master (key = ID)">Upload Manpower File</button>
             <button class="btn hidden" id="downloadManpowerMaster" type="button">Download Master</button>
           </div>
         </div>
-        <p class="section-note"><span id="manpowerCounts"></span> · Salary 2026 is hidden unless the Main Admin grants you Manpower Salary permission.</p>
         <div id="manpowerUploadResult" class="upload-result hidden"></div>
         <div class="z-summary-cards" id="manpowerCards"></div>
+        <div id="manpowerDashboard"></div>
         <div class="z-summary-panel">
-          <div class="dia-panel-title"><div><h3>Find a person</h3><p>Search by ID or name, or filter by floor. Click a person for detail, team and SOP.</p></div><span id="manpowerCount"></span></div>
+          <div class="dia-panel-title"><div><h3>Find a person</h3><p>Search by ID or name, or browse the dashboard above by floor, designation or supervisor. Click a person for detail, team and SOP.</p></div><span id="manpowerCount"></span></div>
           <div class="sap-search mp-search">⌕ <input id="manpowerSearch" placeholder="Search by ID or name… e.g. 31001625 or Zakaria"></div>
           <div class="mp-filters"><label for="manpowerFloor">Floor</label><select id="manpowerFloor"><option value="">All floors</option></select><button type="button" class="btn" id="manpowerClearFilter">Clear</button></div>
           <div class="table-scroll sap-table-scroll"><table id="manpowerTable"></table></div>
