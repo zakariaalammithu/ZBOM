@@ -2632,8 +2632,8 @@ function renderManpowerState() {
 // boxes below them are scope pickers, like Machine Profile's dashboard
 // (1.0.45/1.0.46). The scope has five independent parts
 // { department, floor, designation, supervisor, shift }; clicking a
-// control toggles ONLY its own part (re-clicking the selected Shift card
-// clears just the shift, the floor scope stays), and the Total card /
+// control toggles ONLY its own part (re-clicking the selected card
+// clears just its own part, the other parts stay), and the Total card /
 // "All floors" / Clear clears everything. The boxes themselves keep
 // GLOBAL counts; only the people list below changes. The search text
 // combines with the scope (AND) — it is NOT cleared by a scope click.
@@ -2737,13 +2737,14 @@ function renderManpowerCards(agg) {
   const scope = state.manpowerScope || null;
   // Summary counts only — no per-Unit cards (the floor breakdown lives
   // in the dashboard boxes below). The cards are scope controls, like
-  // Machine Profile's top cards: Total clears, the shift cards scope.
+  // Machine Profile's top cards: Total clears, the department cards
+  // scope (1.0.50: Circular Knitting / Flat Knitting replaced the
+  // Shift / General / B Shift cards on the user's order).
   const card = (label, value, note, filter, selected) => `<article class="mp-card${selected ? " selected" : ""}" tabindex="0" data-mp-scope='${escapeHtml(JSON.stringify(filter))}'><small>${escapeHtml(label)}</small><strong>${Number(value).toLocaleString()}</strong><span>${escapeHtml(note)}</span></article>`;
   el.innerHTML =
     card("Total people", agg.total || 0, "All departments", {}, !scope) +
-    card("Shift", (agg.byShift || []).find((e) => e.key === "Shift")?.rows || 0, "Shift duty", { shift: "Shift" }, !!scope && scope.shift === "Shift") +
-    card("General", (agg.byShift || []).find((e) => e.key === "General")?.rows || 0, "General duty", { shift: "General" }, !!scope && scope.shift === "General") +
-    card("B Shift", (agg.byShift || []).find((e) => e.key === "B Shift")?.rows || 0, "B Shift duty", { shift: "B Shift" }, !!scope && scope.shift === "B Shift");
+    card("Circular Knitting", agg.circular || 0, "Department = Knitting", { department: "Knitting" }, !!scope && scope.department === "Knitting" && !scope.floor) +
+    card("Flat Knitting", agg.flat || 0, "Department = Flat Knitting", { department: "Flat Knitting" }, !!scope && scope.department === "Flat Knitting" && !scope.floor);
 }
 
 // Floor filter: options built from the data itself (agg.byFloor), so a

@@ -2597,8 +2597,18 @@ function aggregateManpower(rows, scope) {
     });
     return Array.from(map.values()).sort(function (a, b) { return b.rows - a.rows || (a.key < b.key ? -1 : 1); });
   };
+  // Department counts for the summary cards (1.0.50, like Machine
+  // Profile's agg.circular / agg.flat): Knitting = Circular Knitting.
+  var circular = 0, flat = 0;
+  list.forEach(function (r) {
+    var d = (r.department || "").trim();
+    if (d === "Knitting") circular += 1;
+    else if (d === "Flat Knitting") flat += 1;
+  });
   return {
     total: list.length,
+    circular: circular,
+    flat: flat,
     scopeTotal: scoped.length,
     scope: hasScope ? { department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "" } : null,
     byFloor: group(function (r) { return r.floor; }),

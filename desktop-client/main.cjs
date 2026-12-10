@@ -3632,6 +3632,10 @@ function sapGuideLineMatches(row, query) {
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
+// Manpower engine (1.0.50). SAME logic as manpower-engine-proto.mjs
+// and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
+// Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
+// hand-edit this block — edit the proto and re-extract.
 // MANPOWER-ENGINE-START
 const MP_HEADER_COLUMNS = [
   "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
@@ -4085,8 +4089,18 @@ function aggregateManpower(rows, scope) {
     return [...map.values()].sort((a, b) => b.rows - a.rows || (a.key < b.key ? -1 : 1));
   };
   const byJoiningYear = group((r) => (r.joiningDate || "").slice(0, 4) || "Unknown");
+  // Department counts for the summary cards (1.0.50, like Machine
+  // Profile's agg.circular / agg.flat): Knitting = Circular Knitting.
+  let circular = 0, flat = 0;
+  for (const r of list) {
+    const d = (r.department || "").trim();
+    if (d === "Knitting") circular += 1;
+    else if (d === "Flat Knitting") flat += 1;
+  }
   return {
     total: list.length,
+    circular,
+    flat,
     scopeTotal: scoped.length,
     scope: hasScope ? { department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "" } : null,
     byFloor: group((r) => r.floor),
