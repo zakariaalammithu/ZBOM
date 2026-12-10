@@ -698,16 +698,40 @@ function arrayBufferToBase64(buffer) {
   for (let i = 0; i < bytes.length; i += chunk) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
   return btoa(binary);
 }
+// Shared attachment intake for the Messages composer: the attach button
+// and paste both feed files here, so the 5-file / 10 MB limits and the
+// chip rendering are identical on both paths (paste added in 1.0.49).
+async function messageFilesAddFiles(files, target, renderChips) {
+  for (const file of files || []) {
+    const name = file.name || "pasted-image.png";
+    if (state[target].length >= 5) { showNotice("Attach up to 5 files per message.", "warning"); break; }
+    if (file.size > 10 * 1024 * 1024) { showNotice(`"${name}" is larger than 10 MB.`, "warning"); continue; }
+    const buffer = await file.arrayBuffer();
+    state[target].push({ name, size: file.size, mime: file.type || "", data: arrayBufferToBase64(buffer) });
+  }
+  renderChips();
+}
 async function messageFilesFromInput(input, target, renderChips) {
   const files = [...(input.files || [])];
   input.value = "";
-  for (const file of files) {
-    if (state[target].length >= 5) { showNotice("Attach up to 5 files per message.", "warning"); break; }
-    if (file.size > 10 * 1024 * 1024) { showNotice(`"${file.name}" is larger than 10 MB.`, "warning"); continue; }
-    const buffer = await file.arrayBuffer();
-    state[target].push({ name: file.name, size: file.size, mime: file.type || "", data: arrayBufferToBase64(buffer) });
+  await messageFilesAddFiles(files, target, renderChips);
+}
+// Paste support (1.0.49): like WhatsApp, a screenshot copied with the
+// Snipping Tool (or any copied file, e.g. a zip from Explorer) pasted
+// into the composer becomes an attachment. Plain-text pastes are left
+// alone so pasting text still works.
+async function userMessagesOnPaste(event) {
+  const items = event.clipboardData?.items || [];
+  const files = [];
+  for (const item of items) {
+    if (item.kind === "file") {
+      const file = item.getAsFile?.();
+      if (file) files.push(file);
+    }
   }
-  renderChips();
+  if (!files.length) return;
+  event.preventDefault();
+  await messageFilesAddFiles(files, "userMessagesPendingFiles", renderUserMessagesFileChips);
 }
 
 // User-to-User Messages: any signed-in user <-> any other user.
@@ -973,7 +997,8 @@ async function loadUserMessagesConversation() {
     showNotice(`The conversation could not be opened: ${error.message}`, "warning");
   }
 }
-// Messages composer: auto-growing box, emoji picker, file attachments.
+// Messages composer: auto-growing box, emoji picker, file attachments,
+// paste to attach (1.0.49).
 // Limits: up to 5 files per message, 10 MB per file (enforced by
 // messageFilesFromInput on pick, and again in main).
 const USER_MESSAGE_EMOJIS = ["😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇", "🙂", "🙃", "😉", "😌", "😍", "🥰", "😘", "😗", "😙", "😚", "😋", "😛", "😝", "😜", "🤪", "🤨", "🧐", "🤓", "😎", "🤩", "🥳", "😏", "😒", "😞", "😔", "😟", "😕", "🙁", "☹️", "😣", "😖", "😫", "😩", "🥺", "😢", "😭", "😤", "😠", "😡", "🤯", "😳", "🥵", "🥶", "😱", "😨", "😰", "😥", "😓", "🤗", "🤔", "🤭", "🤫", "🤥", "😶", "😐", "😑", "😬", "🙄", "😯", "😦", "😧", "😮", "😲", "🥱", "😴", "🤤", "😪", "😷", "🤒", "🤕", "🤢", "🤮", "🤧", "🥴", "😵", "🤐", "🤠", "👍", "👎", "👏", "🙌", "🙏", "💪", "❤️", "💛", "💚", "💙", "💜", "💯", "✨", "🎉", "🎊", "🎁", "🌹", "🌸", "🌻", "🌞", "🌙", "⭐", "🔥", "👋", "✌️", "🤞", "👌"];
@@ -9951,6 +9976,7 @@ $("#userMessagesInput")?.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendUserMessage(); }
 });
 $("#userMessagesInput")?.addEventListener("input", userMessagesAutoGrow);
+$("#userMessagesInput")?.addEventListener("paste", userMessagesOnPaste);
 $("#userMessagesEmojiBtn")?.addEventListener("click", (event) => { event.stopPropagation(); toggleUserMessagesEmojiPanel(); });
 $("#userMessagesEmojiPanel")?.addEventListener("click", (event) => {
   const btn = event.target.closest("[data-user-message-emoji]");
