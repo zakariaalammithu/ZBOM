@@ -4905,33 +4905,51 @@ function renderMachineProfileState() {
   renderMachineProfileFilterOptions(mp.filterOptions);
 }
 
-// Dashboard scope (1.0.45): apply a Floor-wise / department-card scope.
-// Clicking the already-selected row or card again, or "All floors" ({}),
-// clears the scope. Sets the tab + floor select to match so the Machines
-// table filters to the same scope, resets the other filters for a clean
-// filter (like every other dashboard click), then re-fetches the state
+// Dashboard scope (1.0.45, extended 1.0.46 with a status part): apply a
+// Floor-wise / department-card / status-card scope. The scope has three
+// independent parts { department, floor, status }; clicking a control
+// toggles ONLY its own part (re-clicking the selected Active/Inactive
+// card clears just the status, the department/floor scope stays), and
+// "All floors" / the Total card ({}) clears everything. The tab + floor
+// + status selects are kept as mirrors of the scope so the Machines
+// table filters to the same scope; the other filters reset for a clean
+// filter (like every other dashboard click). Re-fetches the state
 // (scoped breakdown boxes) and the list.
 function applyMachineProfileScope(want) {
   const list = state.machineProfileList;
-  const current = state.machineProfileScope;
-  const same = !!current && (current.department || "") === (want.department || "") && (current.floor || "") === (want.floor || "");
-  const search = $("#machineProfileSearch");
-  if (same || (!want.department && !want.floor)) {
-    state.machineProfileScope = null;
-    const floorSel = $("#mcpFilterFloor");
-    if (floorSel) floorSel.value = "";
+  const current = state.machineProfileScope || null;
+  const cur = { department: current?.department || "", floor: current?.floor || "", status: current?.status || "" };
+  let next;
+  if (!want.department && !want.floor && !want.status) {
+    next = null;
+  } else if (want.status) {
+    next = { ...cur, status: cur.status === want.status ? "" : want.status };
+    if (!next.department && !next.floor && !next.status) next = null;
   } else {
-    state.machineProfileScope = { department: want.department || "", floor: want.floor || "" };
-    if (want.department) {
-      list.tab = want.department;
-      $$(".mcp-tab").forEach((t) => t.classList.toggle("active", t.dataset.mcpTab === want.department));
-    }
-    const floorSel = $("#mcpFilterFloor");
-    if (floorSel) floorSel.value = want.floor || "";
+    const sameDeptFloor = cur.department === (want.department || "") && cur.floor === (want.floor || "");
+    next = { ...cur, department: sameDeptFloor ? "" : (want.department || ""), floor: sameDeptFloor ? "" : (want.floor || "") };
+    if (!next.department && !next.floor && !next.status) next = null;
   }
+  state.machineProfileScope = next;
+  if (next?.department) {
+    list.tab = next.department;
+    $$(".mcp-tab").forEach((t) => t.classList.toggle("active", t.dataset.mcpTab === next.department));
+  } else if (next) {
+    // Status-only scope: the table spans departments, so no tab is the
+    // table's department — clear the tab highlight, but keep list.tab as
+    // the last chosen tab so clearing the scope restores it.
+    $$(".mcp-tab").forEach((t) => t.classList.remove("active"));
+  } else {
+    $$(".mcp-tab").forEach((t) => t.classList.toggle("active", t.dataset.mcpTab === list.tab));
+  }
+  const floorSel = $("#mcpFilterFloor");
+  if (floorSel) floorSel.value = next?.floor || "";
+  const statusSel = $("#mcpFilterStatus");
+  if (statusSel) statusSel.value = next?.status || "";
   list.query = "";
+  const search = $("#machineProfileSearch");
   if (search) search.value = "";
-  ["#mcpFilterType", "#mcpFilterDia", "#mcpFilterBrand", "#mcpFilterModel", "#mcpFilterStatus"].forEach((sel) => { const el = $(sel); if (el) el.value = ""; });
+  ["#mcpFilterType", "#mcpFilterDia", "#mcpFilterBrand", "#mcpFilterModel"].forEach((sel) => { const el = $(sel); if (el) el.value = ""; });
   list.page = 1;
   refreshMachineProfileState();
 }
@@ -4965,16 +4983,22 @@ function renderMachineProfileDashboard(agg) {
     }).join("");
     return `<div class="mcp-group"><h4>${escapeHtml("Floor-wise")}</h4><ul>${rows}<li><button type="button" class="mcp-group-link mcp-floor-all${!scope ? " selected" : ""}" data-mcp-scope='{}'>${escapeHtml("All floors")}</button><span>${Number(agg.total || 0).toLocaleString()}</span></li></ul></div>`;
   };
+  // Scope note names every part of the combined scope, e.g. "Floor-1 ·
+  // Inactive · 7 machines" or "Circular Knitting · Inactive · 11 machines".
+  const scopeParts = [];
+  if (scope?.floor) scopeParts.push(scope.floor);
+  else if (scope?.department) scopeParts.push(deptTitle(scope.department));
+  if (scope?.status) scopeParts.push(scope.status);
   const scopeNote = scope
-    ? `<p class="mcp-scope-note">Showing ${escapeHtml(scope.floor || deptTitle(scope.department))} · ${Number(agg.scopeTotal || 0).toLocaleString()} machines — click the selected row or card again, or "All floors", to show all machines.</p>`
+    ? `<p class="mcp-scope-note">Showing ${escapeHtml(scopeParts.join(" · "))} · ${Number(agg.scopeTotal || 0).toLocaleString()} machines — click the selected row or card again, or "All floors", to show all machines.</p>`
     : "";
   el.innerHTML =
     `<div class="z-summary-cards">` +
     card("Total machines", agg.total || 0, "All machines", {}, !scope) +
     card("Circular Knitting", agg.circular || 0, "Department = Knitting", { department: "Knitting" }, !!scope && scope.department === "Knitting" && !scope.floor) +
     card("Flat Knitting", agg.flat || 0, "Department = Flat Knitting", { department: "Flat Knitting" }, !!scope && scope.department === "Flat Knitting" && !scope.floor) +
-    card("Active", agg.active || 0, "Ready for work", { status: "Active" }, false) +
-    card("Inactive", agg.inactive || 0, "Excluded from the calculator", { status: "Inactive" }, false) +
+    card("Active", agg.active || 0, "Ready for work", { status: "Active" }, !!scope && scope.status === "Active") +
+    card("Inactive", agg.inactive || 0, "Excluded from the calculator", { status: "Inactive" }, !!scope && scope.status === "Inactive") +
     `</div>` +
     scopeNote +
     `<div class="mcp-groups">` +
@@ -5017,15 +5041,19 @@ function renderMachineProfileFilterOptions(options) {
 
 function mcpCurrentFilters() {
   const list = state.machineProfileList;
+  const scope = state.machineProfileScope || null;
+  // When a dashboard scope is active, the table follows the scope (a
+  // status-only scope spans departments, so department is "" = all);
+  // without a scope it follows the tab + the filter selects, as before.
   return {
-    department: list.tab,
+    department: scope ? (scope.department || "") : list.tab,
     query: list.query,
     type: $("#mcpFilterType")?.value || "",
     dia: $("#mcpFilterDia")?.value || "",
     brand: $("#mcpFilterBrand")?.value || "",
     model: $("#mcpFilterModel")?.value || "",
-    floor: $("#mcpFilterFloor")?.value || "",
-    status: $("#mcpFilterStatus")?.value || "",
+    floor: scope ? (scope.floor || "") : ($("#mcpFilterFloor")?.value || ""),
+    status: scope ? (scope.status || "") : ($("#mcpFilterStatus")?.value || ""),
   };
 }
 
@@ -5057,8 +5085,15 @@ function renderMachineProfileMachines() {
     if (pagerEl) pagerEl.classList.add("hidden");
     return;
   }
-  if (countEl) countEl.textContent = `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "machine" : "machines"}${current.tab === "Knitting" ? " · Circular Knitting" : " · Flat Knitting"}`;
-  const head = `<thead><tr><th>Work Center</th><th>Type</th><th>Dia</th><th>Gauge</th><th>Brand</th><th>Model</th><th>Floor</th><th>Feeder</th><th>Capacity (${current.tab === "Knitting" ? "Kg" : "Pcs"})</th><th>Status</th></tr></thead>`;
+  // The count suffix and the Capacity unit follow the table's effective
+  // department (1.0.46): a status-only scope spans departments, so there
+  // is no department suffix and the unit reads "Kg / Pcs".
+  const scope = state.machineProfileScope || null;
+  const tableDept = scope ? scope.department || "" : current.tab;
+  const deptSuffix = tableDept === "Knitting" ? " · Circular Knitting" : tableDept === "Flat Knitting" ? " · Flat Knitting" : "";
+  const capUnit = tableDept ? mcpCapacityUnit(tableDept) : "Kg / Pcs";
+  if (countEl) countEl.textContent = `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "machine" : "machines"}${deptSuffix}`;
+  const head = `<thead><tr><th>Work Center</th><th>Type</th><th>Dia</th><th>Gauge</th><th>Brand</th><th>Model</th><th>Floor</th><th>Feeder</th><th>Capacity (${capUnit})</th><th>Status</th></tr></thead>`;
   const body = data.rows.length
     ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mcp-machine="${escapeHtml(String(row.workCenter))}"><td><button type="button" class="mp-link" data-mcp-machine="${escapeHtml(String(row.workCenter))}">${escapeHtml(String(row.workCenter))}</button></td><td>${escapeHtml(row.type || "")}</td><td>${escapeHtml(row.dia || "")}</td><td class="numeric-cell">${row.gauge == null ? "" : row.gauge}</td><td>${escapeHtml(row.brand || "")}</td><td>${escapeHtml(row.model || "")}</td><td>${escapeHtml(row.floor || "")}</td><td class="numeric-cell">${row.feeder == null ? "" : row.feeder}</td><td class="numeric-cell">${row.capacityKg == null ? "" : Number(row.capacityKg).toLocaleString()}</td><td>${mcpStatusCell(row.status)}</td></tr>`).join("")}</tbody>`
     : `<tbody><tr><td colspan="10">No machines match these filters. Try clearing a filter or switching tab.</td></tr></tbody>`;
@@ -10703,22 +10738,37 @@ $$(".mcp-tab")?.forEach((tab) => tab.addEventListener("click", () => {
   state.machineProfileScope = null;
   const floorSel = $("#mcpFilterFloor");
   if (floorSel) floorSel.value = "";
+  const statusSel = $("#mcpFilterStatus");
+  if (statusSel) statusSel.value = "";
   refreshMachineProfileState();
 }));
-["#mcpFilterType", "#mcpFilterDia", "#mcpFilterBrand", "#mcpFilterModel", "#mcpFilterStatus"].forEach((sel) => {
+["#mcpFilterType", "#mcpFilterDia", "#mcpFilterBrand", "#mcpFilterModel"].forEach((sel) => {
   $(sel)?.addEventListener("change", () => {
     state.machineProfileList.page = 1;
     loadMachineProfileMachines();
   });
+});
+// The Status dropdown is the dashboard scope too (like the Floor
+// dropdown): picking a status scopes the breakdown boxes to it, combined
+// with any department/floor scope; clearing it drops only the status part.
+$("#mcpFilterStatus")?.addEventListener("change", () => {
+  const value = $("#mcpFilterStatus")?.value || "";
+  const scope = state.machineProfileScope || null;
+  state.machineProfileScope = (scope?.department || scope?.floor || value)
+    ? { department: scope?.department || "", floor: scope?.floor || "", status: value }
+    : null;
+  state.machineProfileList.page = 1;
+  refreshMachineProfileState();
 });
 // The Floor dropdown is the dashboard scope too: picking a floor scopes
 // the breakdown boxes to it (same as clicking the Floor-wise row);
 // clearing it steps back to the department scope, or to all machines.
 $("#mcpFilterFloor")?.addEventListener("change", () => {
   const value = $("#mcpFilterFloor")?.value || "";
+  const scope = state.machineProfileScope || null;
   state.machineProfileScope = value
-    ? { department: state.machineProfileList.tab, floor: value }
-    : (state.machineProfileScope?.department ? { department: state.machineProfileScope.department, floor: "" } : null);
+    ? { department: state.machineProfileList.tab, floor: value, status: scope?.status || "" }
+    : (scope?.department || scope?.status ? { department: scope?.department || "", floor: "", status: scope?.status || "" } : null);
   state.machineProfileList.page = 1;
   refreshMachineProfileState();
 });
@@ -10759,10 +10809,11 @@ $("#machineProfile")?.addEventListener("click", (event) => {
   if (filterEl) {
     try {
       const filter = JSON.parse(filterEl.dataset.mcpFilter || "{}");
-      // Department cards set the dashboard scope (the Floor-wise row
-      // highlights with them); the Total card clears it.
-      if (filterEl.classList.contains("mcp-card") && (filter.department || Object.keys(filter).length === 0)) {
-        applyMachineProfileScope(filter.department ? { department: filter.department } : {});
+      // Department / status cards set the dashboard scope (the Floor-wise
+      // row highlights with them); the Total card clears it. A status
+      // card toggles only the status part of the scope (1.0.46).
+      if (filterEl.classList.contains("mcp-card") && (filter.department || filter.status || Object.keys(filter).length === 0)) {
+        applyMachineProfileScope(filter.status ? { status: filter.status } : filter.department ? { department: filter.department } : {});
         return;
       }
       state.machineProfileList.query = "";

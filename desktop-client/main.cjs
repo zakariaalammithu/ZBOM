@@ -4542,14 +4542,16 @@ function mcpNaturalCompare(a, b) {
 }
 
 // Floor-wise tree for the dashboard picker (1.0.45): two top-level
-// departments — Flat Knitting first, Knitting second, anything else after
-// by rows desc — each with its floors nested underneath, floors in natural
+// departments — Knitting (Circular knitting) first, Flat Knitting second
+// (user order 2026-12-10, flipped from the 1.0.45 order), anything else
+// after by rows desc — each with its floors nested underneath, floors in
+// natural
 // order. Built from the data (never hardcoded), so a new floor or a new
 // department appears automatically. Shape: [{ department (display),
 // norm, rows, floors: [{ key (display), norm, rows }] }].
 function mcpDepartmentFloors(rows) {
   const list = Array.isArray(rows) ? rows : [];
-  const rank = (norm) => (norm === "FLAT KNITTING" ? 0 : norm === "KNITTING" ? 1 : 2);
+  const rank = (norm) => (norm === "KNITTING" ? 0 : norm === "FLAT KNITTING" ? 1 : 2);
   const depts = mcpGroupCounts(list, "department");
   depts.sort((a, b) => rank(a.norm) - rank(b.norm) || b.rows - a.rows);
   return depts.map((d) => ({
@@ -4568,15 +4570,16 @@ function mcpDepartmentFloors(rows) {
 // Dashboard aggregation. The top cards (total / circular / flat / active /
 // inactive), byFloor and byDepartmentFloor are ALWAYS global (all
 // machines) — the Floor-wise box is the scope picker and the cards are the
-// overall totals. With a scope { department, floor } (1.0.45, Floor-wise
-// click or department card click), the four breakdown boxes (byType /
+// overall totals. With a scope { department, floor, status } (1.0.45,
+// Floor-wise click or department card click; 1.0.46 adds the status part
+// via the Active / Inactive cards), the four breakdown boxes (byType /
 // byDia / byBrand / byModel / byGauge) are recomputed over the scoped
 // machines only; scopeTotal is the scoped machine count. Without a scope
 // the breakdowns cover all machines, exactly as before.
 function aggregateMachineProfile(rows, scope) {
   const list = Array.isArray(rows) ? rows : [];
   const s = scope || {};
-  const scoped = s.department || s.floor
+  const scoped = s.department || s.floor || s.status
     ? filterMachines(list, {
       department: s.department || "",
       floor: s.floor || "",
@@ -4585,7 +4588,7 @@ function aggregateMachineProfile(rows, scope) {
       dia: "",
       brand: "",
       model: "",
-      status: "",
+      status: s.status || "",
     })
     : list;
   const circular = list.filter((r) => normMcpText(r.department) === "KNITTING");
@@ -4598,7 +4601,7 @@ function aggregateMachineProfile(rows, scope) {
     active: active.length,
     inactive: list.length - active.length,
     scopeTotal: scoped.length,
-    scope: s.department || s.floor ? { department: s.department || "", floor: s.floor || "" } : null,
+    scope: s.department || s.floor || s.status ? { department: s.department || "", floor: s.floor || "", status: s.status || "" } : null,
     byType: mcpGroupCounts(scoped, "type"),
     byDia: mcpGroupCounts(scoped, "dia"),
     byBrand: mcpGroupCounts(scoped, "brand"),

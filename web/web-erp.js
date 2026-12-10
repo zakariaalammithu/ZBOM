@@ -3077,7 +3077,7 @@ function mcpNaturalCompare(a, b) {
 }
 function mcpDepartmentFloors(rows) {
   var list = Array.isArray(rows) ? rows : [];
-  function rank(norm) { return norm === "FLAT KNITTING" ? 0 : norm === "KNITTING" ? 1 : 2; }
+  function rank(norm) { return norm === "KNITTING" ? 0 : norm === "FLAT KNITTING" ? 1 : 2; }
   var depts = mcpGroupCounts(list, "department");
   depts.sort(function (a, b) { return rank(a.norm) - rank(b.norm) || b.rows - a.rows; });
   return depts.map(function (d) {
@@ -3092,7 +3092,7 @@ function mcpDepartmentFloors(rows) {
 function aggregateMachineProfile(rows, scope) {
   var list = Array.isArray(rows) ? rows : [];
   var s = scope || {};
-  var scoped = (s.department || s.floor)
+  var scoped = (s.department || s.floor || s.status)
     ? filterMachines(list, {
       department: s.department || "",
       floor: s.floor || "",
@@ -3101,7 +3101,7 @@ function aggregateMachineProfile(rows, scope) {
       dia: "",
       brand: "",
       model: "",
-      status: ""
+      status: s.status || ""
     })
     : list;
   var circular = list.filter(function (r) { return normMcpText(r.department) === "KNITTING"; });
@@ -3114,7 +3114,7 @@ function aggregateMachineProfile(rows, scope) {
     active: active.length,
     inactive: list.length - active.length,
     scopeTotal: scoped.length,
-    scope: (s.department || s.floor) ? { department: s.department || "", floor: s.floor || "" } : null,
+    scope: (s.department || s.floor || s.status) ? { department: s.department || "", floor: s.floor || "", status: s.status || "" } : null,
     byType: mcpGroupCounts(scoped, "type"),
     byDia: mcpGroupCounts(scoped, "dia"),
     byBrand: mcpGroupCounts(scoped, "brand"),
