@@ -2657,21 +2657,17 @@ function renderManpowerDashboard(agg, supervisorIds) {
     if (!entries?.length) return "";
     return `<div class="mcp-group"><h4>${escapeHtml(title)}</h4><ul>${entries.map((e) => `<li><button type="button" class="mcp-group-link" data-mp-scope='${escapeHtml(JSON.stringify({ [key]: e.key }))}'>${escapeHtml(String(e.key))}</button><span>${Number(e.rows).toLocaleString()}</span></li>`).join("")}</ul></div>`;
   };
-  // Supervisor rows: the NAME is a link to the supervisor's detail
-  // when the J value resolves to a person (exact match); unresolvable
-  // names are plain text. Clicking the ROW (not the name link) scopes
-  // the people list to that supervisor's team — the section click
-  // handler checks data-mp-person first, so the name link wins.
+  // Supervisor rows (1.0.48): the WHOLE row is a scope button,
+  // exactly like Designation-wise — clicking the NAME scopes the people
+  // list to that supervisor's team. The 1.0.47 name-as-detail-link
+  // swallowed the click (the section handler checks data-mp-person
+  // first), so a real user clicking the name opened the detail instead
+  // of scoping. Supervisor detail stays reachable from the people-list
+  // rows and from the Supervisor link in a person's detail. Resolved
+  // and unresolvable names behave identically here.
   const supervisorList = (entries) => {
     if (!entries?.length) return "";
-    const rows = entries.map((e) => {
-      const id = supervisorIds?.[e.key];
-      const name = id
-        ? `<button type="button" class="mcp-group-link" data-mp-person="${escapeHtml(String(id))}">${escapeHtml(String(e.key))}</button>`
-        : `<span>${escapeHtml(String(e.key))}</span>`;
-      return `<li data-mp-scope='${escapeHtml(JSON.stringify({ supervisor: e.key }))}'>${name}<span>${Number(e.rows).toLocaleString()}</span></li>`;
-    }).join("");
-    return `<div class="mcp-group"><h4>${escapeHtml("Supervisor-wise")}</h4><ul>${rows}</ul></div>`;
+    return `<div class="mcp-group"><h4>${escapeHtml("Supervisor-wise")}</h4><ul>${entries.map((e) => `<li><button type="button" class="mcp-group-link" data-mp-scope='${escapeHtml(JSON.stringify({ supervisor: e.key }))}'>${escapeHtml(String(e.key))}</button><span>${Number(e.rows).toLocaleString()}</span></li>`).join("")}</ul></div>`;
   };
   // Floor-wise FIRST: two top-level categories — Circular knitting on
   // top, Flat knitting below (user order 2026-12-10) — each with its
@@ -10806,10 +10802,11 @@ $("#manpower")?.addEventListener("click", (event) => {
     selectManpowerPerson(personBtn.dataset.mpPerson);
     return;
   }
-  // Dashboard scope controls (1.0.47): cards, Floor-wise /
-  // Designation-wise / Supervisor-wise rows. The supervisor name link
-  // (data-mp-person) above takes precedence — clicking it opens the
-  // supervisor's detail; clicking the row itself scopes to the team.
+  // Dashboard scope controls (1.0.47/1.0.48): cards, Floor-wise /
+  // Designation-wise / Supervisor-wise rows. data-mp-person above
+  // takes precedence for people-list rows and the supervisor link in
+  // a person's detail — the Supervisor-wise box itself carries no
+  // data-mp-person since 1.0.48, so its rows always scope.
   const scopeEl = event.target.closest("[data-mp-scope]");
   if (scopeEl) {
     try {
