@@ -2741,7 +2741,7 @@ var MCPF_HEADER_COLUMNS = [
   "DIA", "Guage", "Extra Cyelender Guage", "Extra Cyelender Pcs",
   "NO Needle", "Type", "Model", "Capitalized On", "Machine Serial",
   "Brand", "Origin", "Feeder", "Machine Capacity (Kg)", "Asset",
-  "Stander RPM", "Running RPM"
+  "Stander RPM", "Running RPM", "M/C Status"
 ];
 var MCPF_HEADER_ALIASES = {
   Guage: ["GAUGE"],
@@ -2752,6 +2752,7 @@ var MCPF_HEADER_ALIASES = {
   "Stander RPM": ["STANDARD RPM", "STD RPM"],
   "Running RPM": ["RUN RPM"],
   "M/C Number": ["MC NUMBER", "MACHINE NUMBER"],
+  "M/C Status": ["MACHINE STATUS", "MACHINESTATUS", "MCSTATUS"],
   Status: ["STATUS"],
   Remarks: ["REMARKS", "REMARK"]
 };
@@ -2817,6 +2818,33 @@ function mcpParseDate(value) {
   }
   return text;
 }
+// Parse one M/C Status cell (column V of the 2026-12-10 file).
+// Blank -> Active; "Active" -> Active; "Inactive" -> Inactive with no
+// reason/date; anything else -> Inactive, reason = text before "from-",
+// stoppedSince = the DD.MM.YYYY after "from-" as ISO ("" when it cannot
+// be parsed). The raw text is always kept verbatim (trimmed).
+function mcpParseStoppedStatus(rawValue) {
+  var text = mcpCellText(rawValue);
+  if (!text) return { status: "Active", stopReason: "", stoppedSince: "", statusRaw: "" };
+  var norm = text.toUpperCase();
+  if (norm === "ACTIVE") return { status: "Active", stopReason: "", stoppedSince: "", statusRaw: text };
+  if (norm === "INACTIVE") return { status: "Inactive", stopReason: "", stoppedSince: "", statusRaw: text };
+  var parts = text.split(/from\s*-/i);
+  var reason = (parts[0] || "").replace(/^\s+|\s+$/g, "");
+  var stoppedSince = "";
+  if (parts.length > 1) {
+    var iso = mcpParseDate(parts.slice(1).join("-").replace(/^\s+|\s+$/g, ""));
+    if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) stoppedSince = iso;
+  }
+  return { status: "Inactive", stopReason: reason, stoppedSince: stoppedSince, statusRaw: text };
+}
+// "2025-11-01" -> "01 Nov 2025" (display form for the detail page).
+function mcpFormatStoppedSince(isoDate) {
+  var m = String(isoDate || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return "";
+  var months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return m[3] + " " + months[Number(m[2]) - 1] + " " + m[1];
+}
 function findMachineProfileHeaderRow(matrix) {
   var byNorm = {};
   var i, j, canon, aliases, a;
@@ -2850,7 +2878,29 @@ function mcpRowFromCells(cells, headerMap) {
     return idx === undefined ? null : mcpParseNumber(cells[idx]);
   }
   var diaRaw = at("DIA");
-  var statusRaw = at("Status");
+  // Status resolution (1.0.45). The file's M/C Status column (V) is
+  // authoritative when present: blank V = Active, non-blank V =
+  // Inactive with reason + stopped-since date parsed from the text.
+  // A file WITHOUT a V column carries no status information: fall back
+  // to the ZBOM-managed Status column ("Active"/"Inactive") when it
+  // exists, else BLANK — the merge skips a blank status, so re-uploading
+  // the original file never resets an admin's Inactive back to Active.
+  var hasStatusColumn = headerMap["M/C Status"] !== undefined;
+  var statusRaw = at("M/C Status");
+  var managedStatus = at("Status");
+  var status = "";
+  var stopReason = "";
+  var stoppedSince = "";
+  if (hasStatusColumn) {
+    var parsedStatus = mcpParseStoppedStatus(statusRaw);
+    status = parsedStatus.status;
+    stopReason = parsedStatus.stopReason;
+    stoppedSince = parsedStatus.stoppedSince;
+  } else if (managedStatus === "Inactive") {
+    status = "Inactive";
+  } else if (managedStatus === "Active") {
+    status = "Active";
+  }
   return {
     company: at("Company Name"),
     department: at("Department"),
@@ -2874,7 +2924,10 @@ function mcpRowFromCells(cells, headerMap) {
     asset: at("Asset"),
     stdRpm: atNum("Stander RPM"),
     runRpm: atNum("Running RPM"),
-    status: statusRaw === "Inactive" ? "Inactive" : (statusRaw === "Active" ? "Active" : ""),
+    status: status,
+    statusRaw: hasStatusColumn ? mcpCellText(statusRaw) : "",
+    stopReason: stopReason,
+    stoppedSince: stoppedSince,
     remarks: at("Remarks")
   };
 }
@@ -2906,7 +2959,7 @@ function parseMachineProfileGrids(grids) {
     machine.sl = rows.length + 1;
     rows.push(machine);
   }
-  return { ok: true, rows: rows, meta: { sheetName: found.name, rowCount: rows.length, skippedRows: skipped } };
+  return { ok: true, rows: rows, meta: { sheetName: found.name, rowCount: rows.length, skippedRows: skipped, hasStatusColumn: header.headerMap["M/C Status"] !== undefined } };
 }
 function emptyMachineProfileData() {
   return { rows: [], meta: { sourceFile: null, updatedAt: null } };
@@ -2930,7 +2983,8 @@ function mergeMachineProfileData(existing, uploaded) {
   var i;
   for (i = 0; i < rows.length; i += 1) byKey[mcpMachineKey(rows[i])] = rows[i];
   var totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  var fields = ["company", "department", "floor", "mcNumber", "dia", "gauge", "extraCylinderGauge", "extraCylinderPcs", "needle", "type", "model", "capitalizedOn", "machineSerial", "brand", "origin", "feeder", "capacityKg", "asset", "stdRpm", "runRpm", "status", "remarks"];
+  var statusAuthoritative = !!(uploaded && uploaded.meta && uploaded.meta.hasStatusColumn);
+  var fields = ["company", "department", "floor", "mcNumber", "dia", "gauge", "extraCylinderGauge", "extraCylinderPcs", "needle", "type", "model", "capitalizedOn", "machineSerial", "brand", "origin", "feeder", "capacityKg", "asset", "stdRpm", "runRpm", "remarks"];
   var incomingList = (uploaded && uploaded.rows) || [];
   for (i = 0; i < incomingList.length; i += 1) {
     var incoming = incomingList[i];
@@ -2941,6 +2995,9 @@ function mergeMachineProfileData(existing, uploaded) {
       var machine = mcpCopyRow(incoming);
       machine.sl = rows.length + 1;
       if (!machine.status) machine.status = "Active";
+      if (machine.statusRaw === undefined) machine.statusRaw = "";
+      if (machine.stopReason === undefined) machine.stopReason = "";
+      if (machine.stoppedSince === undefined) machine.stoppedSince = "";
       rows.push(machine);
       byKey[key] = machine;
       totals.added += 1;
@@ -2953,6 +3010,18 @@ function mergeMachineProfileData(existing, uploaded) {
       var next = incoming[field];
       if (next === "" || next === null || next === undefined) continue;
       if (mcpFieldChanged(current[field], next)) { current[field] = next; changed = true; }
+    }
+    // Status: authoritative only when the uploaded file has an M/C
+    // Status column — then blank V (Active) and reason/date clear too.
+    // Otherwise the stored status/reason/date are left untouched.
+    if (statusAuthoritative) {
+      var statusFields = ["status", "statusRaw", "stopReason", "stoppedSince"];
+      var sf;
+      for (sf = 0; sf < statusFields.length; sf += 1) {
+        var sfield = statusFields[sf];
+        var snext = incoming[sfield] === undefined || incoming[sfield] === null ? "" : incoming[sfield];
+        if (mcpFieldChanged(current[sfield] || "", snext)) { current[sfield] = snext; changed = true; }
+      }
     }
     if (incoming.dia !== "" && incoming.dia !== null && incoming.dia !== undefined && mcpFieldChanged(current.dia, incoming.dia)) {
       current.dia = incoming.dia;
@@ -2992,8 +3061,49 @@ function mcpGroupCounts(rows, field) {
   out.sort(function (a, b) { return b.rows - a.rows || (a.key < b.key ? -1 : 1); });
   return out;
 }
-function aggregateMachineProfile(rows) {
+function mcpNaturalCompare(a, b) {
+  var pa = String(a == null ? "" : a).split(/(\d+)/);
+  var pb = String(b == null ? "" : b).split(/(\d+)/);
+  for (var i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    var x = pa[i] == null ? "" : pa[i];
+    var y = pb[i] == null ? "" : pb[i];
+    if (x === y) continue;
+    var nx = Number(x);
+    var ny = Number(y);
+    if (x !== "" && y !== "" && isFinite(nx) && isFinite(ny)) return nx - ny;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+function mcpDepartmentFloors(rows) {
   var list = Array.isArray(rows) ? rows : [];
+  function rank(norm) { return norm === "FLAT KNITTING" ? 0 : norm === "KNITTING" ? 1 : 2; }
+  var depts = mcpGroupCounts(list, "department");
+  depts.sort(function (a, b) { return rank(a.norm) - rank(b.norm) || b.rows - a.rows; });
+  return depts.map(function (d) {
+    var floors = mcpGroupCounts(
+      list.filter(function (r) { return normMcpText(r.department) === d.norm; }),
+      "floor"
+    ).map(function (f) { return { key: f.key, norm: f.norm, rows: f.rows }; });
+    floors.sort(function (a, b) { return mcpNaturalCompare(a.key, b.key); });
+    return { department: d.key, norm: d.norm, rows: d.rows, floors: floors };
+  });
+}
+function aggregateMachineProfile(rows, scope) {
+  var list = Array.isArray(rows) ? rows : [];
+  var s = scope || {};
+  var scoped = (s.department || s.floor)
+    ? filterMachines(list, {
+      department: s.department || "",
+      floor: s.floor || "",
+      query: "",
+      type: "",
+      dia: "",
+      brand: "",
+      model: "",
+      status: ""
+    })
+    : list;
   var circular = list.filter(function (r) { return normMcpText(r.department) === "KNITTING"; });
   var flat = list.filter(function (r) { return normMcpText(r.department) === "FLAT KNITTING"; });
   var active = list.filter(function (r) { return (r.status || "Active") === "Active"; });
@@ -3003,12 +3113,15 @@ function aggregateMachineProfile(rows) {
     flat: flat.length,
     active: active.length,
     inactive: list.length - active.length,
-    byType: mcpGroupCounts(list, "type"),
-    byDia: mcpGroupCounts(list, "dia"),
-    byBrand: mcpGroupCounts(list, "brand"),
-    byModel: mcpGroupCounts(list, "model"),
+    scopeTotal: scoped.length,
+    scope: (s.department || s.floor) ? { department: s.department || "", floor: s.floor || "" } : null,
+    byType: mcpGroupCounts(scoped, "type"),
+    byDia: mcpGroupCounts(scoped, "dia"),
+    byBrand: mcpGroupCounts(scoped, "brand"),
+    byModel: mcpGroupCounts(scoped, "model"),
     byFloor: mcpGroupCounts(list, "floor"),
-    byGauge: mcpGroupCounts(list, "gauge")
+    byGauge: mcpGroupCounts(scoped, "gauge"),
+    byDepartmentFloor: mcpDepartmentFloors(list)
   };
 }
 function machineProfileFilterOptions(rows) {
@@ -3115,6 +3228,13 @@ function calculateMachineRequirement(machines, input) {
   var requiredKg = mcpParseNumber(inp.requiredKg);
   var requiredDia = mcpParseDia(inp.requiredDia);
   var fabric = inp.fabric || {};
+  // User-excluded machines (uncheck in the UI) stay in `entries` — greyed
+  // out, unchecked, re-includable — but never count toward the totals, the
+  // minimal set, or matchingCount. (Before 1.0.45 the IPC pre-filtered them
+  // out, so their checkbox vanished with the row and an excluded machine
+  // could never be re-included without reloading the page.)
+  var excludedSet = {};
+  (inp.excludedWorkCenters || []).forEach(function (w) { excludedSet[String(w).toUpperCase()] = true; });
   var missingInputs = [];
   if (requiredKg === null || requiredKg <= 0) missingInputs.push("Required Production (KG)");
   if (requiredDia === null) missingInputs.push("Required Machine Dia");
@@ -3127,28 +3247,33 @@ function calculateMachineRequirement(machines, input) {
     var formula = machineFormulaCapacityKgPerDay(m, fabric);
     return {
       machine: m,
+      excluded: !!excludedSet[String(m.workCenter).toUpperCase()],
       listedKg: typeof m.capacityKg === "number" ? m.capacityKg : null,
       formulaKgPerDay: formula.kgPerDay,
       rpmUsed: formula.rpmUsed,
       formulaMissing: formula.missing
     };
   });
+  // Totals, minimal set and counts use the available (non-excluded) entries
+  // only; the excluded entries are carried along for display only.
+  var available = withCapacity.filter(function (e) { return !e.excluded; });
   var totalListedKg = 0;
   var i;
-  for (i = 0; i < withCapacity.length; i += 1) totalListedKg += withCapacity[i].listedKg || 0;
-  var withFormula = withCapacity.filter(function (e) { return e.formulaKgPerDay !== null; });
+  for (i = 0; i < available.length; i += 1) totalListedKg += available[i].listedKg || 0;
+  var withFormula = available.filter(function (e) { return e.formulaKgPerDay !== null; });
   var totalFormulaKgPerDay = 0;
   for (i = 0; i < withFormula.length; i += 1) totalFormulaKgPerDay += withFormula[i].formulaKgPerDay;
   var result = {
     requiredKg: requiredKg,
     requiredDia: requiredDia,
-    matchingCount: list.length,
+    matchingCount: available.length,
     formulaAvailableCount: withFormula.length,
     totalListedKg: totalListedKg,
     totalFormulaKgPerDay: withFormula.length ? totalFormulaKgPerDay : null,
     missingInputs: missingInputs,
     fabricMissing: fabricMissing,
     entries: withCapacity,
+    excludedCount: withCapacity.length - available.length,
     selectedWorkCenters: [],
     requiredCount: null,
     estimatedDaysAll: null,
@@ -3181,7 +3306,7 @@ function machineProfileMasterHeader() {
     "DIA", "Gauge", "Extra Cylinder Gauge", "Extra Cylinder Pcs",
     "NO Needle", "Type", "Model", "Capitalized On", "Machine Serial",
     "Brand", "Origin", "Feeder", "Machine Capacity (Kg)", "Asset",
-    "Standard RPM", "Running RPM", "Status", "Remarks"
+    "Standard RPM", "Running RPM", "M/C Status", "Status", "Remarks"
   ];
 }
 function machineProfileToAoA(rows) {
@@ -3190,6 +3315,15 @@ function machineProfileToAoA(rows) {
   var i;
   for (i = 0; i < list.length; i += 1) {
     var r = list[i];
+    // M/C Status (V) and Status must agree in every file we write: the
+    // parser reads V only, so an Inactive machine with an empty raw V
+    // would come back Active on reload. That is exactly what an admin
+    // form edit produces (the form has no stop-reason/date fields, so
+    // statusRaw stays "") — write "Inactive" into V then, so the status
+    // survives the round-trip. A file-originated Inactive keeps its raw
+    // "Electrical Problem from- ..." text untouched; Active stays blank.
+    var statusRaw = (r.statusRaw !== undefined && r.statusRaw !== null ? r.statusRaw : "");
+    if (!statusRaw && r.status === "Inactive") statusRaw = "Inactive";
     aoa.push([
       r.company !== undefined && r.company !== null ? r.company : "",
       r.department !== undefined && r.department !== null ? r.department : "",
@@ -3212,6 +3346,7 @@ function machineProfileToAoA(rows) {
       r.asset !== undefined && r.asset !== null ? r.asset : "",
       r.stdRpm !== undefined && r.stdRpm !== null ? r.stdRpm : "",
       r.runRpm !== undefined && r.runRpm !== null ? r.runRpm : "",
+      statusRaw,
       r.status !== undefined && r.status !== null ? r.status : "Active",
       r.remarks !== undefined && r.remarks !== null ? r.remarks : ""
     ]);
@@ -3220,6 +3355,26 @@ function machineProfileToAoA(rows) {
 }
 function machineRequirementToAoA(result, input) {
   var r = result || {};
+  // Listed capacity unit (1.0.45): Flat Knitting counts pieces, Circular
+  // Knitting counts kg. Numbers never change — only the label.
+  var aoaEntries = r.entries || [];
+  var aoaHasFlat = false;
+  var aoaHasCircular = false;
+  var aoaI;
+  for (aoaI = 0; aoaI < aoaEntries.length; aoaI += 1) {
+    if ((aoaEntries[aoaI].machine || {}).department === "Flat Knitting") aoaHasFlat = true;
+    if ((aoaEntries[aoaI].machine || {}).department === "Knitting") aoaHasCircular = true;
+  }
+  var listedUnit = (input || {}).department === "Flat Knitting" ? "Pcs"
+    : (input || {}).department === "Knitting" ? "Kg"
+    : aoaHasFlat && !aoaHasCircular ? "Pcs"
+    : aoaHasCircular && !aoaHasFlat ? "Kg"
+    : aoaHasFlat && aoaHasCircular ? "Kg / Pcs" : "Kg";
+  function listedCell(e) {
+    if (e.listedKg === null || e.listedKg === undefined) return "";
+    var n = Number(e.listedKg).toLocaleString();
+    return listedUnit === "Kg / Pcs" ? n + " " + ((e.machine || {}).department === "Flat Knitting" ? "pcs" : "kg") : e.listedKg;
+  }
   function round2(v) { return v === null || v === undefined ? "" : Math.round(v * 100) / 100; }
   var aoa = [
     ["Machine Requirement Calculation"],
@@ -3227,7 +3382,7 @@ function machineRequirementToAoA(result, input) {
     ["Required Machine Dia", r.requiredDia !== null && r.requiredDia !== undefined ? r.requiredDia + '"' : ""],
     ["Matching machines (Active)", r.matchingCount !== null && r.matchingCount !== undefined ? r.matchingCount : 0],
     ["Machines with formula capacity", r.formulaAvailableCount !== null && r.formulaAvailableCount !== undefined ? r.formulaAvailableCount : 0],
-    ["Total listed capacity (Kg) — as listed in profile", r.totalListedKg !== null && r.totalListedKg !== undefined ? r.totalListedKg : ""],
+    ["Total listed capacity (" + listedUnit + ") — as listed in profile", r.totalListedKg !== null && r.totalListedKg !== undefined ? r.totalListedKg : ""],
     ["Total formula capacity (Kg/Day)", round2(r.totalFormulaKgPerDay)],
     ["Required machine count", r.requiredCount !== null && r.requiredCount !== undefined ? r.requiredCount : ""],
     ["Estimated days (all matching machines)", round2(r.estimatedDaysAll)],
@@ -3235,12 +3390,16 @@ function machineRequirementToAoA(result, input) {
     ["Shortage (KG)", round2(r.shortageKg)],
     ["Extra capacity (Kg/Day)", round2(r.extraKgPerDay)],
     [],
-    ["Work Center", "Type", "Dia", "Gauge", "Brand", "Model", "Floor", "Feeder", "Running RPM", "Listed Capacity (Kg)", "Formula Capacity (Kg/Day)", "Selected"]
+    ["Work Center", "Type", "Dia", "Gauge", "Brand", "Model", "Floor", "Feeder", "Running RPM", "Listed Capacity (" + listedUnit + ")", "Formula Capacity (Kg/Day)", "Selected"]
   ];
   var entries = r.entries || [];
   var i;
+  // The export lists the calculated result only — user-excluded machines
+  // are left out (they are still visible, greyed out, in the on-screen
+  // result so they can be re-included).
   for (i = 0; i < entries.length; i += 1) {
     var e = entries[i];
+    if (e.excluded) continue;
     var m = e.machine || {};
     aoa.push([
       m.workCenter !== undefined && m.workCenter !== null ? m.workCenter : "",
@@ -3252,7 +3411,7 @@ function machineRequirementToAoA(result, input) {
       m.floor !== undefined && m.floor !== null ? m.floor : "",
       m.feeder !== undefined && m.feeder !== null ? m.feeder : "",
       m.runRpm !== undefined && m.runRpm !== null ? m.runRpm : "",
-      e.listedKg !== null && e.listedKg !== undefined ? e.listedKg : "",
+      listedCell(e),
       round2(e.formulaKgPerDay),
       (r.selectedWorkCenters || []).indexOf(m.workCenter) >= 0 ? "Yes" : ""
     ]);
@@ -3687,11 +3846,19 @@ async function ensureSapAssistantSeed() {
     };
   }
 
-  async function getMachineProfileState() {
+  async function getMachineProfileState(scope) {
     await ensureMachineProfileSeed();
     var data = machineProfileSession.data;
     var isAdmin = await bomCheckV2IsAdmin();
-    var agg = aggregateMachineProfile(data.rows);
+    // Dashboard scope (1.0.45, Floor-wise click / department card click):
+    // the breakdown boxes recompute over the scoped machines; the top
+    // cards and the filter dropdown options stay global (all machines).
+    // The renderer passes the desktop IPC payload shape { scope: {...} }
+    // (the desktop handler unwraps payload.scope); unwrap it here too —
+    // without this the scope was ignored and scopeTotal stayed 322.
+    var realScope = (scope && scope.scope !== undefined) ? scope.scope : scope;
+    var agg = aggregateMachineProfile(data.rows, realScope || null);
+    var aggAll = aggregateMachineProfile(data.rows);
     return {
       ok: true,
       masterReady: data.rows.length > 0,
@@ -3704,7 +3871,7 @@ async function ensureSapAssistantSeed() {
       lastUpload: machineProfileSession.lastUpload,
       total: data.rows.length,
       agg: agg,
-      filterOptions: mcpFilterOptions(agg)
+      filterOptions: mcpFilterOptions(aggAll)
     };
   }
 
@@ -3756,6 +3923,25 @@ async function ensureSapAssistantSeed() {
     var errors = validateMachineProfileRow(machine, data.rows, !payload || !payload.isAdd, payload && payload.isAdd ? null : machine.workCenter);
     if (errors.length) return { ok: false, message: errors.join(" ") };
     var isAdd = !!(payload && payload.isAdd);
+    // The Edit form has no stop-reason/date fields: keep the stored ones
+    // when the machine stays Inactive, clear them when it is set Active.
+    if (isAdd) {
+      machine.statusRaw = "";
+      machine.stopReason = "";
+      machine.stoppedSince = "";
+    } else {
+      var existingRow = null;
+      data.rows.forEach(function (r) { if (String(r.workCenter).toUpperCase() === machine.workCenter) existingRow = r; });
+      if (machine.status === "Active" || !existingRow) {
+        machine.statusRaw = "";
+        machine.stopReason = "";
+        machine.stoppedSince = "";
+      } else {
+        machine.statusRaw = existingRow.statusRaw || "";
+        machine.stopReason = existingRow.stopReason || "";
+        machine.stoppedSince = existingRow.stoppedSince || "";
+      }
+    }
     if (isAdd) {
       machine.sl = data.rows.length + 1;
       data.rows.push(machine);
@@ -3851,15 +4037,12 @@ async function ensureSapAssistantSeed() {
       floor: payload && payload.floor || "",
       status: "Active"
     });
-    var excluded = {};
-    (payload && payload.excludedWorkCenters || []).forEach(function (w) { excluded[String(w).toUpperCase()] = true; });
-    var available = rows.filter(function (m) { return !excluded[String(m.workCenter).toUpperCase()]; });
-    var result = calculateMachineRequirement(available, {
+    var result = calculateMachineRequirement(rows, {
       requiredKg: Number(payload && payload.requiredKg) || 0,
       requiredDia: Number(payload && payload.requiredDia) || 0,
-      fabric: payload && payload.fabric || {}
+      fabric: payload && payload.fabric || {},
+      excludedWorkCenters: payload && payload.excludedWorkCenters || []
     });
-    result.excludedCount = rows.length - available.length;
     return result;
   }
 

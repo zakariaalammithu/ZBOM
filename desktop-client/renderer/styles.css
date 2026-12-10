@@ -960,6 +960,19 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .mcp-form-field-wide{grid-column:1/-1}
 .mcp-detail-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
 .mcp-excluded-row{opacity:.55}
+.mcp-status-badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:700}
+.mcp-status-inactive{background:#fde8e8;color:#b42318}
+.mcp-inactive-banner{margin:10px 0;padding:10px 12px;border:1px solid #f5c2c2;border-left:4px solid #d92d20;border-radius:6px;background:#fef3f2;color:#7a271a;font-size:13px;font-weight:600}
+/* Machine Profile dashboard scope (1.0.45): bigger, semibold card labels
+   (the big numbers are unchanged) + selected states for the scope cards
+   and Floor-wise rows, and indented nested floor rows. */
+#machineProfileDashboard .mcp-card small{font-size:13px;font-weight:700;color:#223548}
+.mcp-card.selected{border-color:#0a6ed1;background:#eaf3fb;box-shadow:0 0 0 1px #0a6ed1}
+.mcp-group-link.selected{font-weight:700;color:#084a8a}
+.mcp-floor-cat{font-weight:700}
+.mcp-group li.mcp-floor-sub{padding-left:14px}
+.mcp-scope-note{margin:0 0 10px;font-size:12px;color:#223548}
+
 .mp-search-hint{color:#52616e;font-size:13px;padding:16px 8px}
 #manpowerFilterChip:empty{display:none}
 

@@ -104,7 +104,7 @@ contextBridge.exposeInMainWorld("erp", {
   uploadManpowerFile: () => ipcRenderer.invoke("erp:upload-manpower-file"),
   downloadManpowerMaster: () => ipcRenderer.invoke("erp:download-manpower-master"),
   saveManpowerSop: (payload) => ipcRenderer.invoke("erp:save-manpower-sop", payload),
-  getMachineProfileState: () => ipcRenderer.invoke("erp:get-machine-profile-state"),
+  getMachineProfileState: (payload) => ipcRenderer.invoke("erp:get-machine-profile-state", payload),
   getMachineProfileMachines: (payload) => ipcRenderer.invoke("erp:get-machine-profile-machines", payload),
   getMachineProfileMachine: (payload) => ipcRenderer.invoke("erp:get-machine-profile-machine", payload),
   saveMachineProfileMachine: (payload) => ipcRenderer.invoke("erp:save-machine-profile-machine", payload),

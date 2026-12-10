@@ -58,6 +58,11 @@ const state = {
   manpowerPerson: null,
   machineProfile: null,
   machineProfileList: { tab: "Knitting", query: "", page: 1, pageSize: 100, data: null },
+  // Dashboard scope (1.0.45): null = all machines; { department, floor } =
+  // a Floor-wise row or department card click. The four breakdown boxes
+  // (Type/Dia/Brand/Model-wise) recompute for the scope; the top cards
+  // and the Floor-wise picker itself always show global counts.
+  machineProfileScope: null,
   machineProfileDetail: null,
   machineProfileForm: null,
   machineProfileCalc: { inputs: null, result: null, excluded: {} },
@@ -3271,17 +3276,27 @@ async function ydDownloadExcel() {
 // Work Center) / Export, and a Machine Requirement Calculator section
 // (Required KG + Dia + fabric inputs -> matching machines, required
 // machine count, estimated days, shortage/extra).
-// Status was NOT in the source file: every machine is seeded Active and
-// the page says so; correct any inactive ones from the detail view.
-// Capacity (Kg) has NO time basis in the source file: the calculator
-// shows the listed capacity as "Kg (as listed in profile)" AND the
+// Machine Status comes from the source file (column V, "M/C Status"):
+// blank = Active; a value (e.g. "Electrical Problem from- 01.11.2025")
+// means Inactive, with the reason and the date production stopped.
+// The detail page shows the reason and the stopped-since date.
+// Capacity has NO time basis in the source file: the calculator shows
+// the listed capacity as "Kg (as listed in profile)" for Circular
+// Knitting and "Pcs (as listed in profile)" for Flat Knitting, AND the
 // formula capacity (kg/day) from the Production formula; required count
 // and days use the FORMULA capacity only.
+// Listed capacity unit (1.0.45) follows the department: Flat Knitting
+// machines count pieces (collar/cuff), Circular Knitting counts kg.
+// The source file's column R stays "Machine Capacity (Kg)"; only the
+// display unit changes — the numbers never change.
+function mcpCapacityUnit(department) {
+  return department === "Flat Knitting" ? "Pcs" : "Kg";
+}
 
 async function refreshMachineProfileState() {
   try {
     if (typeof window.erp.getMachineProfileState === "function") {
-      state.machineProfile = await window.erp.getMachineProfileState();
+      state.machineProfile = await window.erp.getMachineProfileState({ scope: state.machineProfileScope || null });
     } else {
       state.machineProfile = { ok: false, masterReady: false, canUpload: false, canEdit: false, canDownload: false, total: 0 };
     }
@@ -3328,29 +3343,84 @@ function renderMachineProfileState() {
   renderMachineProfileFilterOptions(mp.filterOptions);
 }
 
+// Dashboard scope (1.0.45): apply a Floor-wise / department-card scope.
+// Clicking the already-selected row or card again, or "All floors" ({}),
+// clears the scope. Sets the tab + floor select to match so the Machines
+// table filters to the same scope, resets the other filters for a clean
+// filter (like every other dashboard click), then re-fetches the state
+// (scoped breakdown boxes) and the list.
+function applyMachineProfileScope(want) {
+  const list = state.machineProfileList;
+  const current = state.machineProfileScope;
+  const same = !!current && (current.department || "") === (want.department || "") && (current.floor || "") === (want.floor || "");
+  const search = $("#machineProfileSearch");
+  if (same || (!want.department && !want.floor)) {
+    state.machineProfileScope = null;
+    const floorSel = $("#mcpFilterFloor");
+    if (floorSel) floorSel.value = "";
+  } else {
+    state.machineProfileScope = { department: want.department || "", floor: want.floor || "" };
+    if (want.department) {
+      list.tab = want.department;
+      $$(".mcp-tab").forEach((t) => t.classList.toggle("active", t.dataset.mcpTab === want.department));
+    }
+    const floorSel = $("#mcpFilterFloor");
+    if (floorSel) floorSel.value = want.floor || "";
+  }
+  list.query = "";
+  if (search) search.value = "";
+  ["#mcpFilterType", "#mcpFilterDia", "#mcpFilterBrand", "#mcpFilterModel", "#mcpFilterStatus"].forEach((sel) => { const el = $(sel); if (el) el.value = ""; });
+  list.page = 1;
+  refreshMachineProfileState();
+}
+
 function renderMachineProfileDashboard(agg) {
   const el = $("#machineProfileDashboard");
   if (!el) return;
   if (!agg) { el.innerHTML = ""; return; }
-  const card = (label, value, note, filter) => `<article class="mcp-card" tabindex="0" data-mcp-filter='${escapeHtmlLocal(JSON.stringify(filter))}'><small>${escapeHtmlLocal(label)}</small><strong>${Number(value).toLocaleString()}</strong><span>${escapeHtmlLocal(note)}</span></article>`;
+  const scope = state.machineProfileScope || null;
+  const deptTitle = (dept) => (dept === "Knitting" ? "Circular Knitting" : dept === "Flat Knitting" ? "Flat Knitting" : dept);
+  const deptPickerLabel = (dept) => (dept === "Knitting" ? "Circular knitting" : dept === "Flat Knitting" ? "Flat knitting" : dept);
+  const card = (label, value, note, filter, selected) => `<article class="mcp-card${selected ? " selected" : ""}" tabindex="0" data-mcp-filter='${escapeHtmlLocal(JSON.stringify(filter))}'><small>${escapeHtmlLocal(label)}</small><strong>${Number(value).toLocaleString()}</strong><span>${escapeHtmlLocal(note)}</span></article>`;
   const groupList = (title, entries, key) => {
     if (!entries?.length) return "";
     return `<div class="mcp-group"><h4>${escapeHtmlLocal(title)}</h4><ul>${entries.map((e) => `<li><button type="button" class="mcp-group-link" data-mcp-filter='${escapeHtmlLocal(JSON.stringify({ [key]: e.key }))}'>${escapeHtmlLocal(String(e.key))}</button><span>${Number(e.rows).toLocaleString()}</span></li>`).join("")}</ul></div>`;
   };
+  // Floor-wise FIRST (1.0.45): two top-level categories — Flat knitting,
+  // then Circular knitting — each with its floors nested underneath.
+  // Clicking a category filters to that department; clicking a floor
+  // filters to that floor; the four boxes after it recompute for the scope.
+  const floorWise = (tree) => {
+    if (!tree?.length) return "";
+    const rows = tree.map((d) => {
+      const deptSelected = !!scope && scope.department === d.department && !scope.floor;
+      const cat = `<li><button type="button" class="mcp-group-link mcp-floor-cat${deptSelected ? " selected" : ""}" data-mcp-scope='${escapeHtmlLocal(JSON.stringify({ department: d.department }))}'>${escapeHtmlLocal(deptPickerLabel(d.department))}</button><span>${Number(d.rows).toLocaleString()}</span></li>`;
+      const floors = (d.floors || []).map((f) => {
+        const selected = !!scope && scope.department === d.department && scope.floor === f.key;
+        return `<li class="mcp-floor-sub"><button type="button" class="mcp-group-link${selected ? " selected" : ""}" data-mcp-scope='${escapeHtmlLocal(JSON.stringify({ department: d.department, floor: f.key }))}'>${escapeHtmlLocal(String(f.key))}</button><span>${Number(f.rows).toLocaleString()}</span></li>`;
+      }).join("");
+      return cat + floors;
+    }).join("");
+    return `<div class="mcp-group"><h4>${escapeHtmlLocal("Floor-wise")}</h4><ul>${rows}<li><button type="button" class="mcp-group-link mcp-floor-all${!scope ? " selected" : ""}" data-mcp-scope='{}'>${escapeHtmlLocal("All floors")}</button><span>${Number(agg.total || 0).toLocaleString()}</span></li></ul></div>`;
+  };
+  const scopeNote = scope
+    ? `<p class="mcp-scope-note">Showing ${escapeHtmlLocal(scope.floor || deptTitle(scope.department))} · ${Number(agg.scopeTotal || 0).toLocaleString()} machines — click the selected row or card again, or "All floors", to show all machines.</p>`
+    : "";
   el.innerHTML =
     `<div class="z-summary-cards">` +
-    card("Total machines", agg.total || 0, "All machines", {}) +
-    card("Circular Knitting", agg.circular || 0, "Department = Knitting", { department: "Knitting" }) +
-    card("Flat Knitting", agg.flat || 0, "Department = Flat Knitting", { department: "Flat Knitting" }) +
-    card("Active", agg.active || 0, "Ready for work", { status: "Active" }) +
-    card("Inactive", agg.inactive || 0, "Excluded from the calculator", { status: "Inactive" }) +
+    card("Total machines", agg.total || 0, "All machines", {}, !scope) +
+    card("Circular Knitting", agg.circular || 0, "Department = Knitting", { department: "Knitting" }, !!scope && scope.department === "Knitting" && !scope.floor) +
+    card("Flat Knitting", agg.flat || 0, "Department = Flat Knitting", { department: "Flat Knitting" }, !!scope && scope.department === "Flat Knitting" && !scope.floor) +
+    card("Active", agg.active || 0, "Ready for work", { status: "Active" }, false) +
+    card("Inactive", agg.inactive || 0, "Excluded from the calculator", { status: "Inactive" }, false) +
     `</div>` +
+    scopeNote +
     `<div class="mcp-groups">` +
+    floorWise(agg.byDepartmentFloor) +
     groupList("Type-wise", agg.byType, "type") +
     groupList("Dia-wise", agg.byDia, "dia") +
     groupList("Brand-wise", agg.byBrand, "brand") +
     groupList("Model-wise", agg.byModel, "model") +
-    groupList("Floor-wise", agg.byFloor, "floor") +
     `</div>`;
 }
 
@@ -3426,9 +3496,9 @@ function renderMachineProfileMachines() {
     return;
   }
   if (countEl) countEl.textContent = `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "machine" : "machines"}${current.tab === "Knitting" ? " · Circular Knitting" : " · Flat Knitting"}`;
-  const head = `<thead><tr><th>Work Center</th><th>Type</th><th>Dia</th><th>Gauge</th><th>Brand</th><th>Model</th><th>Floor</th><th>Feeder</th><th>Capacity (Kg)</th><th>Status</th></tr></thead>`;
+  const head = `<thead><tr><th>Work Center</th><th>Type</th><th>Dia</th><th>Gauge</th><th>Brand</th><th>Model</th><th>Floor</th><th>Feeder</th><th>Capacity (${current.tab === "Knitting" ? "Kg" : "Pcs"})</th><th>Status</th></tr></thead>`;
   const body = data.rows.length
-    ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mcp-machine="${escapeHtmlLocal(String(row.workCenter))}"><td><button type="button" class="mp-link" data-mcp-machine="${escapeHtmlLocal(String(row.workCenter))}">${escapeHtmlLocal(String(row.workCenter))}</button></td><td>${escapeHtmlLocal(row.type || "")}</td><td>${escapeHtmlLocal(row.dia || "")}</td><td class="numeric-cell">${row.gauge == null ? "" : row.gauge}</td><td>${escapeHtmlLocal(row.brand || "")}</td><td>${escapeHtmlLocal(row.model || "")}</td><td>${escapeHtmlLocal(row.floor || "")}</td><td class="numeric-cell">${row.feeder == null ? "" : row.feeder}</td><td class="numeric-cell">${row.capacityKg == null ? "" : Number(row.capacityKg).toLocaleString()}</td><td>${escapeHtmlLocal(row.status || "Active")}</td></tr>`).join("")}</tbody>`
+    ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mcp-machine="${escapeHtmlLocal(String(row.workCenter))}"><td><button type="button" class="mp-link" data-mcp-machine="${escapeHtmlLocal(String(row.workCenter))}">${escapeHtmlLocal(String(row.workCenter))}</button></td><td>${escapeHtmlLocal(row.type || "")}</td><td>${escapeHtmlLocal(row.dia || "")}</td><td class="numeric-cell">${row.gauge == null ? "" : row.gauge}</td><td>${escapeHtmlLocal(row.brand || "")}</td><td>${escapeHtmlLocal(row.model || "")}</td><td>${escapeHtmlLocal(row.floor || "")}</td><td class="numeric-cell">${row.feeder == null ? "" : row.feeder}</td><td class="numeric-cell">${row.capacityKg == null ? "" : Number(row.capacityKg).toLocaleString()}</td><td>${mcpStatusCell(row.status)}</td></tr>`).join("")}</tbody>`
     : `<tbody><tr><td colspan="10">No machines match these filters. Try clearing a filter or switching tab.</td></tr></tbody>`;
   if (tableEl) tableEl.innerHTML = head + body;
   if (pagerEl) {
@@ -3458,6 +3528,19 @@ async function selectMachineProfileMachine(workCenter) {
   }
 }
 
+function mcpStatusCell(status) {
+  const s = status || "Active";
+  if (s === "Inactive") return `<span class="mcp-status-badge mcp-status-inactive">Inactive</span>`;
+  return escapeHtmlLocal(s);
+}
+
+function mcpFormatDateLong(isoDate) {
+  const m = String(isoDate || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return "";
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${m[3]} ${months[Number(m[2]) - 1]} ${m[1]}`;
+}
+
 function mcpField(label, value) {
   return `<div class="mp-detail-field"><small>${escapeHtmlLocal(label)}</small><strong>${escapeHtmlLocal(value == null || value === "" ? "—" : String(value))}</strong></div>`;
 }
@@ -3477,8 +3560,12 @@ function renderMachineProfileDetail() {
   }
   const m = detail.machine;
   const canEdit = !!state.machineProfile?.canEdit;
+  const inactiveBanner = m.status === "Inactive"
+    ? `<div class="mcp-inactive-banner">\u26A0 This machine is Inactive \u2014 production is fully stopped.${m.stopReason ? ` Reason: ${escapeHtmlLocal(m.stopReason)}.` : ""}${m.stoppedSince ? ` Stopped since ${mcpFormatDateLong(m.stoppedSince)}.` : ""}</div>`
+    : "";
   el.innerHTML = `
     <div class="mp-detail-head"><h3>${escapeHtmlLocal(String(m.workCenter))}</h3><span>${escapeHtmlLocal(m.type || "")} · ${escapeHtmlLocal(m.dia || "")} · ${escapeHtmlLocal(m.brand || "")}</span></div>
+    ${inactiveBanner}
     <div class="mp-detail-grid">
       ${mcpField("Company Name", m.company)}
       ${mcpField("Department", m.department)}
@@ -3497,11 +3584,14 @@ function renderMachineProfileDetail() {
       ${mcpField("Brand", m.brand)}
       ${mcpField("Origin", m.origin)}
       ${mcpField("Feeder", m.feeder)}
-      ${mcpField("Machine Capacity (Kg) — as listed in profile", m.capacityKg == null ? "" : Number(m.capacityKg).toLocaleString())}
+      ${mcpField(`Machine Capacity (${mcpCapacityUnit(m.department)}) — as listed in profile`, m.capacityKg == null ? "" : Number(m.capacityKg).toLocaleString())}
       ${mcpField("Asset", m.asset)}
       ${mcpField("Standard RPM", m.stdRpm)}
       ${mcpField("Running RPM", m.runRpm)}
       ${mcpField("Status", m.status || "Active")}
+      ${mcpField("M/C Status", m.statusRaw)}
+      ${m.status === "Inactive" ? mcpField("Stop reason", m.stopReason) : ""}
+      ${m.status === "Inactive" ? mcpField("Stopped since", mcpFormatDateLong(m.stoppedSince)) : ""}
     </div>
     <div class="mp-detail-field"><small>Remarks</small><strong>${escapeHtmlLocal(m.remarks || "—")}</strong></div>
     <div class="mcp-detail-actions">
@@ -3566,7 +3656,7 @@ function renderMachineProfileForm(el, form) {
       ${mcpFormInput("mcpF_brand", "Brand", m.brand)}
       ${mcpFormInput("mcpF_origin", "Origin", m.origin)}
       ${mcpFormInput("mcpF_feeder", "Feeder", m.feeder, 'inputmode="numeric"')}
-      ${mcpFormInput("mcpF_capacityKg", "Machine Capacity (Kg)", m.capacityKg, 'inputmode="decimal"')}
+      ${mcpFormInput("mcpF_capacityKg", `Machine Capacity (${mcpCapacityUnit(m.department)})`, m.capacityKg, 'inputmode="decimal"')}
       ${mcpFormInput("mcpF_asset", "Asset", m.asset)}
       ${mcpFormInput("mcpF_stdRpm", "Standard RPM", m.stdRpm, 'inputmode="numeric"')}
       ${mcpFormInput("mcpF_runRpm", "Running RPM", m.runRpm, 'inputmode="numeric"')}
@@ -3691,23 +3781,34 @@ function renderMachineProfileCalculation() {
   }
   const r = result.result;
   const fmtKg = (v) => (v == null ? "—" : `${Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 })} kg`);
+  // Listed capacity unit (1.0.45) follows the department: Flat Knitting
+  // counts pieces, Circular Knitting counts kg. The calculator form only
+  // allows one department per run, so entries cannot mix — but if they
+  // ever do (direct engine call), each row carries its own unit.
+  const calcDept = state.machineProfileCalc.inputs?.department;
+  const entryHasFlat = (r.entries || []).some((e) => e.machine?.department === "Flat Knitting");
+  const entryHasCircular = (r.entries || []).some((e) => e.machine?.department === "Knitting");
+  const mixedDepts = entryHasFlat && entryHasCircular;
+  const listedUnit = mixedDepts ? "Kg / Pcs" : (calcDept === "Flat Knitting" || (entryHasFlat && !entryHasCircular) ? "Pcs" : "Kg");
+  const fmtListed = (v) => (v == null ? "—" : `${Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${listedUnit === "Pcs" ? "pcs" : listedUnit === "Kg" ? "kg" : "kg / pcs"}`);
+  const listedCell = (e) => (e.listedKg == null ? "" : `${Number(e.listedKg).toLocaleString()}${mixedDepts ? ` ${e.machine?.department === "Flat Knitting" ? "pcs" : "kg"}` : ""}`);
   const fmtDays = (v) => (v == null ? "—" : `${Number(v).toFixed(2)} days`);
   const missingFabric = (r.fabricMissing || []).length ? `<p class="z-summary-note">Formula capacity is not shown — missing fabric inputs: ${r.fabricMissing.map((m) => escapeHtmlLocal(m)).join(", ")}. Enter them above to see kg/day from the Production formula.</p>` : "";
   const noMatch = r.matchingCount === 0
     ? `<p class="z-summary-note">No machines match Dia ${escapeHtmlLocal(String(state.machineProfileCalc.inputs?.requiredDia || ""))} in ${escapeHtmlLocal(state.machineProfileCalc.inputs?.department || "")}${state.machineProfileCalc.inputs?.type ? `, Type ${escapeHtmlLocal(state.machineProfileCalc.inputs.type)}` : ""}${state.machineProfileCalc.inputs?.brand ? `, Brand ${escapeHtmlLocal(state.machineProfileCalc.inputs.brand)}` : ""}${state.machineProfileCalc.inputs?.model ? `, Model ${escapeHtmlLocal(state.machineProfileCalc.inputs.model)}` : ""}${state.machineProfileCalc.inputs?.floor ? `, Floor ${escapeHtmlLocal(state.machineProfileCalc.inputs.floor)}` : ""}. Loosen a filter or check the Dia.</p>`
     : "";
   const selectedEntries = (r.entries || []).filter((e) => (r.selectedWorkCenters || []).includes(e.machine?.workCenter));
-  const selectedRows = selectedEntries.map((e) => `<tr><td>${escapeHtmlLocal(String(e.machine?.workCenter || ""))}</td><td>${escapeHtmlLocal(e.machine?.type || "")}</td><td class="numeric-cell">${fmtKg(e.formulaKgPerDay)}</td><td class="numeric-cell">${e.listedKg == null ? "" : Number(e.listedKg).toLocaleString()}</td></tr>`).join("");
+  const selectedRows = selectedEntries.map((e) => `<tr><td>${escapeHtmlLocal(String(e.machine?.workCenter || ""))}</td><td>${escapeHtmlLocal(e.machine?.type || "")}</td><td class="numeric-cell">${fmtKg(e.formulaKgPerDay)}</td><td class="numeric-cell">${listedCell(e)}</td></tr>`).join("");
   const machineRows = (r.entries || []).map((e) => {
     const m = e.machine || {};
     const excluded = !!state.machineProfileCalc.excluded[m.workCenter];
-    return `<tr class="${excluded ? "mcp-excluded-row" : ""}"><td><input type="checkbox" data-mcp-exclude="${escapeHtmlLocal(String(m.workCenter))}" ${excluded ? "" : "checked"} aria-label="Include ${escapeHtmlLocal(String(m.workCenter))}"></td><td><button type="button" class="mp-link" data-mcp-machine="${escapeHtmlLocal(String(m.workCenter))}">${escapeHtmlLocal(String(m.workCenter))}</button></td><td>${escapeHtmlLocal(m.type || "")}</td><td>${escapeHtmlLocal(m.brand || "")}</td><td class="numeric-cell">${e.listedKg == null ? "" : Number(e.listedKg).toLocaleString()}</td><td class="numeric-cell">${fmtKg(e.formulaKgPerDay)}</td><td>${escapeHtmlLocal(e.rpmUsed || "")}</td></tr>`;
+    return `<tr class="${excluded ? "mcp-excluded-row" : ""}"><td><input type="checkbox" data-mcp-exclude="${escapeHtmlLocal(String(m.workCenter))}" ${excluded ? "" : "checked"} aria-label="Include ${escapeHtmlLocal(String(m.workCenter))}"></td><td><button type="button" class="mp-link" data-mcp-machine="${escapeHtmlLocal(String(m.workCenter))}">${escapeHtmlLocal(String(m.workCenter))}</button></td><td>${escapeHtmlLocal(m.type || "")}</td><td>${escapeHtmlLocal(m.brand || "")}</td><td class="numeric-cell">${listedCell(e)}</td><td class="numeric-cell">${fmtKg(e.formulaKgPerDay)}</td><td>${escapeHtmlLocal(e.rpmUsed || "")}</td></tr>`;
   }).join("");
   el.innerHTML = `
     ${noMatch}
     <div class="z-summary-cards">
       <article><small>Matching machines</small><strong>${Number(r.matchingCount || 0).toLocaleString()}</strong><span>${Number(r.excludedCount || 0)} excluded by you</span></article>
-      <article><small>Available capacity (listed)</small><strong>${fmtKg(r.totalListedKg)}</strong><span>Sum of profile Capacity (Kg), basis not stated in file</span></article>
+      <article><small>Available capacity (listed)</small><strong>${fmtListed(r.totalListedKg)}</strong><span>Sum of profile Capacity (${listedUnit}), basis not stated in file</span></article>
       <article><small>Available capacity (formula)</small><strong>${fmtKg(r.totalFormulaKgPerDay)}</strong><span>kg/day from the Production formula${r.formulaAvailableCount != null && r.matchingCount ? ` · ${r.formulaAvailableCount} of ${r.matchingCount} machines` : ""}</span></article>
       <article><small>Required machines</small><strong>${r.requiredCount == null ? "—" : Number(r.requiredCount).toLocaleString()}</strong><span>Greedy by formula capacity, largest first</span></article>
       <article><small>Estimated days (all machines)</small><strong>${fmtDays(r.estimatedDaysAll)}</strong><span>Required KG ÷ total formula kg/day</span></article>
@@ -3715,8 +3816,8 @@ function renderMachineProfileCalculation() {
       <article><small>${r.shortageKg ? "Shortage" : "Extra capacity"}</small><strong>${fmtKg(r.shortageKg ? r.shortageKg : r.extraKgPerDay)}</strong><span>${r.shortageKg ? "Required KG exceeds total formula capacity" : "kg/day above the required production"}</span></article>
     </div>
     ${missingFabric}
-    ${selectedRows ? `<h4>Minimal set — ${(r.selectedWorkCenters || []).length} machine${(r.selectedWorkCenters || []).length === 1 ? "" : "s"} to cover ${Number(state.machineProfileCalc.inputs?.requiredKg || 0).toLocaleString()} kg</h4><div class="table-scroll sap-table-scroll"><table><thead><tr><th>Work Center</th><th>Type</th><th>Formula kg/day</th><th>Listed Kg</th></tr></thead><tbody>${selectedRows}</tbody></table></div>` : ""}
-    ${machineRows ? `<h4>Matching machines — uncheck to exclude a machine, then Calculate again</h4><div class="table-scroll sap-table-scroll"><table><thead><tr><th>Use</th><th>Work Center</th><th>Type</th><th>Brand</th><th>Listed Kg</th><th>Formula kg/day</th><th>RPM</th></tr></thead><tbody>${machineRows}</tbody></table></div>` : ""}
+    ${selectedRows ? `<h4>Minimal set — ${(r.selectedWorkCenters || []).length} machine${(r.selectedWorkCenters || []).length === 1 ? "" : "s"} to cover ${Number(state.machineProfileCalc.inputs?.requiredKg || 0).toLocaleString()} kg</h4><div class="table-scroll sap-table-scroll"><table><thead><tr><th>Work Center</th><th>Type</th><th>Formula kg/day</th><th>Listed ${listedUnit}</th></tr></thead><tbody>${selectedRows}</tbody></table></div>` : ""}
+    ${machineRows ? `<h4>Matching machines — uncheck to exclude a machine, then Calculate again</h4><div class="table-scroll sap-table-scroll"><table><thead><tr><th>Use</th><th>Work Center</th><th>Type</th><th>Brand</th><th>Listed ${listedUnit}</th><th>Formula kg/day</th><th>RPM</th></tr></thead><tbody>${machineRows}</tbody></table></div>` : ""}
     ${state.machineProfile?.canDownload ? `<div class="mcp-detail-actions"><button type="button" class="btn" id="mcpCalcExport">Export result to Excel</button><span class="z-summary-note" id="mcpCalcExportNote"></span></div>` : `<p class="z-summary-note">Export result to Excel is for Master User / Admin only.</p>`}`;
   el.querySelectorAll("[data-mcp-exclude]").forEach((box) => {
     box.addEventListener("change", () => {
@@ -7973,21 +8074,39 @@ $$(".mcp-tab")?.forEach((tab) => tab.addEventListener("click", () => {
   state.machineProfileList.tab = tab.dataset.mcpTab;
   state.machineProfileList.page = 1;
   $$(".mcp-tab").forEach((t) => t.classList.toggle("active", t === tab));
-  loadMachineProfileMachines();
+  // Switching tabs clears the dashboard scope (a floor belongs to one
+  // department — keeping a stale floor filter would show 0 machines) and
+  // the floor select, then re-fetches the global breakdown boxes.
+  state.machineProfileScope = null;
+  const floorSel = $("#mcpFilterFloor");
+  if (floorSel) floorSel.value = "";
+  refreshMachineProfileState();
 }));
-["#mcpFilterType", "#mcpFilterDia", "#mcpFilterBrand", "#mcpFilterModel", "#mcpFilterFloor", "#mcpFilterStatus"].forEach((sel) => {
+["#mcpFilterType", "#mcpFilterDia", "#mcpFilterBrand", "#mcpFilterModel", "#mcpFilterStatus"].forEach((sel) => {
   $(sel)?.addEventListener("change", () => {
     state.machineProfileList.page = 1;
     loadMachineProfileMachines();
   });
+});
+// The Floor dropdown is the dashboard scope too: picking a floor scopes
+// the breakdown boxes to it (same as clicking the Floor-wise row);
+// clearing it steps back to the department scope, or to all machines.
+$("#mcpFilterFloor")?.addEventListener("change", () => {
+  const value = $("#mcpFilterFloor")?.value || "";
+  state.machineProfileScope = value
+    ? { department: state.machineProfileList.tab, floor: value }
+    : (state.machineProfileScope?.department ? { department: state.machineProfileScope.department, floor: "" } : null);
+  state.machineProfileList.page = 1;
+  refreshMachineProfileState();
 });
 $("#mcpResetFilters")?.addEventListener("click", () => {
   state.machineProfileList.query = "";
   const search = $("#machineProfileSearch");
   if (search) search.value = "";
   ["#mcpFilterType", "#mcpFilterDia", "#mcpFilterBrand", "#mcpFilterModel", "#mcpFilterFloor", "#mcpFilterStatus"].forEach((sel) => { const el = $(sel); if (el) el.value = ""; });
+  state.machineProfileScope = null;
   state.machineProfileList.page = 1;
-  loadMachineProfileMachines();
+  refreshMachineProfileState();
 });
 $("#machineProfilePrevPage")?.addEventListener("click", () => {
   if (state.machineProfileList.page > 1) {
@@ -8003,12 +8122,26 @@ $("#machineProfileNextPage")?.addEventListener("click", () => {
   }
 });
 $("#machineProfile")?.addEventListener("click", (event) => {
+  // Floor-wise rows (1.0.45): the same scope mechanism as the cards.
+  const scopeEl = event.target.closest("[data-mcp-scope]");
+  if (scopeEl) {
+    try {
+      applyMachineProfileScope(JSON.parse(scopeEl.dataset.mcpScope || "{}"));
+    } catch {}
+    return;
+  }
   // Dashboard cards and group links: a clean filter each time — reset
   // the selects and search first, then apply the clicked filter.
   const filterEl = event.target.closest("[data-mcp-filter]");
   if (filterEl) {
     try {
       const filter = JSON.parse(filterEl.dataset.mcpFilter || "{}");
+      // Department cards set the dashboard scope (the Floor-wise row
+      // highlights with them); the Total card clears it.
+      if (filterEl.classList.contains("mcp-card") && (filter.department || Object.keys(filter).length === 0)) {
+        applyMachineProfileScope(filter.department ? { department: filter.department } : {});
+        return;
+      }
       state.machineProfileList.query = "";
       const search = $("#machineProfileSearch");
       if (search) search.value = "";
@@ -8025,7 +8158,10 @@ $("#machineProfile")?.addEventListener("click", (event) => {
       setSelect("#mcpFilterFloor", filter.floor);
       setSelect("#mcpFilterStatus", filter.status);
       state.machineProfileList.page = 1;
-      loadMachineProfileMachines();
+      // Any other dashboard click clears the scope (its selects were
+      // just reset above) and re-fetches the global breakdown boxes.
+      state.machineProfileScope = null;
+      refreshMachineProfileState();
     } catch {}
     return;
   }

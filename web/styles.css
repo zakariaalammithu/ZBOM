@@ -605,6 +605,14 @@ header .actions{display:flex;margin-left:auto}header .actions>:not(#headerProfil
 .module-access-list{display:grid;gap:6px;margin-top:4px}.module-access-list h4{margin:10px 0 2px;font-size:10px;color:var(--deep)}.module-access-list h4:first-child{margin-top:0}.module-access-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;background:#f8fafb;border:1px solid var(--line)}.module-access-row span{font-size:10px;color:#354a5f}.module-access-toggle{min-width:96px}.module-access-toggle.denied{background:#fff;color:#bb0000;border-color:#e0aaa5}.module-access-note{font-size:9px;color:#6a6d70;margin:8px 0 0}.module-access-audit{margin-top:16px}
 .user-activity-overview{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}.user-activity-overview-box{flex:1 1 140px;background:#f8fafb;border:1px solid var(--line);padding:10px 12px}.user-activity-overview-box b{display:block;font-size:13px;color:var(--deep)}.user-activity-overview-box span{font-size:9px;color:#6a6d70}.user-activity-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px}.user-activity-card{background:#f8fafb;border:1px solid var(--line);padding:12px}.user-activity-card h4{margin:0 0 8px;font-size:11px;color:var(--deep)}.user-activity-card h5{margin:10px 0 4px;font-size:10px;color:var(--deep)}.user-activity-kv{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-bottom:1px solid #eef1f2}.user-activity-kv span{font-size:10px;color:#6a6d70}.user-activity-kv b{font-size:10px;color:#354a5f;text-align:right}.user-activity-chips{display:flex;flex-wrap:wrap;gap:4px}.user-activity-chip{font-size:9px;padding:3px 8px;background:#fff;border:1px solid var(--line);color:#354a5f}.user-activity-chip.ok{background:#e8f5e9;border-color:#a5d6a7;color:#1b5e20}.user-activity-chip.bad{background:#fdecea;border-color:#e0aaa5;color:#8b0000}.user-activity-chip.muted{color:#9aa0a6}.user-activity-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px;margin-top:12px}.user-activity-card-box{background:#f8fafb;border:1px solid var(--line);padding:10px 12px}.user-activity-card-box b{display:block;font-size:11px;color:var(--deep);word-break:break-word}.user-activity-card-box span{font-size:9px;color:#6a6d70}.user-activity-history{margin-top:16px}.user-activity-filters{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}.user-activity-filters input,.user-activity-filters select{flex:1 1 140px;min-width:120px;padding:6px 8px;font-size:10px;border:1px solid var(--line);background:#fff}
 
+/* Sticky header (ported from desktop 1.0.19): the top bar stays pinned while page content
+   scrolls. position:sticky cannot work here because main has
+   overflow-x:hidden (which computes overflow-y to auto) while the WINDOW
+   scrolls, so the header is position:fixed instead. The sidebar is
+   already fixed (228px) and is untouched. */
+header{position:fixed;top:0;left:228px;right:0;z-index:60;margin:0}
+main{padding-top:76px}
+
 /* Sidebar Lucide icons (1.0.23): inline SVG inside the existing <i> slot.
    Main-module icons 18px in the 20px slot, submenu icons 13px; the active
    module's icon takes the deeper active blue as a subtle highlight. */
@@ -771,6 +779,19 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .mcp-form-field-wide{grid-column:1/-1}
 .mcp-detail-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px}
 .mcp-excluded-row{opacity:.55}
+.mcp-status-badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:700}
+.mcp-status-inactive{background:#fde8e8;color:#b42318}
+.mcp-inactive-banner{margin:10px 0;padding:10px 12px;border:1px solid #f5c2c2;border-left:4px solid #d92d20;border-radius:6px;background:#fef3f2;color:#7a271a;font-size:13px;font-weight:600}
+/* Machine Profile dashboard scope (1.0.45): bigger, semibold card labels
+   (the big numbers are unchanged) + selected states for the scope cards
+   and Floor-wise rows, and indented nested floor rows. */
+#machineProfileDashboard .mcp-card small{font-size:13px;font-weight:700;color:#223548}
+.mcp-card.selected{border-color:#0a6ed1;background:#eaf3fb;box-shadow:0 0 0 1px #0a6ed1}
+.mcp-group-link.selected{font-weight:700;color:#084a8a}
+.mcp-floor-cat{font-weight:700}
+.mcp-group li.mcp-floor-sub{padding-left:14px}
+.mcp-scope-note{margin:0 0 10px;font-size:12px;color:#223548}
+
 .mp-search-hint{color:#52616e;font-size:13px;padding:16px 8px}
 #manpowerFilterChip:empty{display:none}
 
