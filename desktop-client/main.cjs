@@ -21,6 +21,7 @@ const {
   tempPasswordForAccount,
   setTempPasswordForAccount,
 } = require("./access.js");
+const userUpdate = require("./user-update.js");
 
 const DEFAULT_SHARE = "\\\\squaregroup.com\\bigdata\\DATABANK\\SFLFU1\\Knitting\\sflfu-erplap-1\\ZBOM";
 const PREVIOUS_SHARE = "\\\\172.26.43.3\\ZKNG- Material code";
@@ -1198,6 +1199,7 @@ const SHARED_DATA_FILES = [
   "module-access-audit.json", "user-activity.json", "support-messages.json",
   "user-messages.json", "bom-check-history.json",
   "reviews.json", "account-recovery-requests.json", "account-validity-audit.json",
+  "user-update-log.json",
 ];
 function backupTimestamp(date = new Date()) {
   const p = (n) => String(n).padStart(2, "0");
@@ -1864,6 +1866,555 @@ async function appendUserActivity(config, entry) {
   const queued = userActivityWriteQueue.then(run, run);
   userActivityWriteQueue = queued.catch(() => {});
   return queued;
+}
+
+
+// ---------------------------------------------------------------------------
+// Remote Admin Batch 2 (1.0.54): sealed user-update watcher + apply +
+// reverse state export. Plan: remote-admin-plan.md §2, §5–§8.
+// The SEAL is the authority: a file exported from the Main Admin's web
+// panel and verified against the trusted Ed25519 public key is applied
+// by whichever office PC sees it first — any signed-in role, even a
+// Guest session (user confirmation of this one point is still pending;
+// see the Batch 2 report). A bad/missing seal, an unknown version or
+// an invalid op rejects the whole file untouched. When the office
+// network is unreachable the file waits in place and is retried — it
+// is NEVER applied to the local cache alone.
+// ---------------------------------------------------------------------------
+const USER_UPDATE_LOG_FILE = "user-update-log.json";
+const USER_UPDATE_LOG_MAX = 200;
+const userUpdateState = {
+  enabled: true,
+  folders: [], // [{ label, path, found }]
+  publicKeySource: "none", // "share" | "baked" | "none"
+  queue: Promise.resolve(),
+  watchers: [],
+  lastResult: null,
+  retryTimer: null,
+};
+
+function bakedUpdatePublicKeyPath() {
+  return path.join(__dirname, "update-public-key.pem");
+}
+async function readPublicKeyFile(file) {
+  try {
+    const pem = await fsp.readFile(file, "utf8");
+    // Validate it really is a public key before trusting it.
+    crypto.createPublicKey(pem);
+    return pem;
+  } catch {
+    return null;
+  }
+}
+// Trusted public key: share copy preferred (rotation = replace the
+// share copy), baked-in build copy as fallback, none = watcher idle
+// (fail closed, plan §6).
+async function resolveUpdatePublicKey(config) {
+  const shareKeyPath = sharePathUsable(config?.sharePath)
+    ? path.join(config.sharePath, "ZBOM-Admin", "update-public-key.pem")
+    : null;
+  if (shareKeyPath) {
+    const shareKey = await readPublicKeyFile(shareKeyPath);
+    if (shareKey) return { pem: shareKey, source: "share" };
+  }
+  const baked = await readPublicKeyFile(bakedUpdatePublicKeyPath());
+  if (baked) return { pem: baked, source: "baked" };
+  return { pem: null, source: "none" };
+}
+// One-time setup helper (plan §11): write the baked public key to the
+// share when it is missing there. Never overwrites an existing share
+// copy (that is how key rotation works).
+async function ensureShareUpdatePublicKey(config) {
+  try {
+    if (!sharePathUsable(config?.sharePath)) return false;
+    if (!(await isShareReachable(config))) return false;
+    const shareKeyPath = path.join(config.sharePath, "ZBOM-Admin", "update-public-key.pem");
+    if (fs.existsSync(shareKeyPath)) return false;
+    const baked = await readPublicKeyFile(bakedUpdatePublicKeyPath());
+    if (!baked) return false;
+    await fsp.mkdir(path.dirname(shareKeyPath), { recursive: true });
+    await fsp.writeFile(shareKeyPath, baked, { flag: "wx" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function loadUserUpdateLog(config) {
+  const raw = await loadSharedJson(config, USER_UPDATE_LOG_FILE, []);
+  return Array.isArray(raw) ? raw : [];
+}
+async function appendUserUpdateLog(config, entry) {
+  const list = await loadUserUpdateLog(config);
+  list.unshift(entry);
+  let trimmed = list.slice(0, USER_UPDATE_LOG_MAX);
+  // Re-read-merge like the other append-only logs (1.0.5) so an entry
+  // written by another computer is never overwritten.
+  try {
+    const data = await Promise.race([
+      fsp.readFile(sharedJsonFile(config, USER_UPDATE_LOG_FILE), "utf8"),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500)),
+    ]);
+    const fresh = JSON.parse(data);
+    if (Array.isArray(fresh)) {
+      const seen = new Set(trimmed.map((e) => e.fileId));
+      for (const e of fresh) if (e && e.fileId && !seen.has(e.fileId)) trimmed.push(e);
+      trimmed.sort((a, b) => String(b.appliedAt || "").localeCompare(String(a.appliedAt || "")));
+      trimmed = trimmed.slice(0, USER_UPDATE_LOG_MAX);
+    }
+  } catch {}
+  await saveSharedJson(config, USER_UPDATE_LOG_FILE, trimmed);
+  return trimmed;
+}
+
+function userUpdateLastResultFile() {
+  return userFile("user-update-last-result.json");
+}
+async function recordUserUpdateResult(result) {
+  userUpdateState.lastResult = result;
+  await writeJsonAtomic(userUpdateLastResultFile(), result).catch(() => {});
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("zbom:user-update-notice", result);
+  }
+  return result;
+}
+async function auditUserUpdate(config, action, detail) {
+  // On a non-Windows test machine the UNC share path is not a real
+  // folder; appendUserActivity would create a junk directory named
+  // after it. The share audit only makes sense on a usable share.
+  if (!sharePathUsable(config?.sharePath)) return;
+  await appendUserActivity(config, {
+    at: new Date().toISOString(),
+    by: "web-admin-panel",
+    byName: "Web Admin Panel",
+    action,
+    detail,
+  }).catch(() => {});
+}
+
+// Read one ZBOM-Admin JSON file straight from the share (forced, no
+// cache fallback). Returns { status:"ok", data } | { status:"missing" }
+// | { status:"unreadable" } — apply must never guess from the cache.
+async function readShareJsonFresh(config, name) {
+  const sharedPath = sharedJsonFile(config, name);
+  if (!sharedPath) return { status: "unreadable", data: null };
+  try {
+    await fsp.stat(sharedPath);
+  } catch {
+    return { status: "missing", data: null };
+  }
+  try {
+    const data = await Promise.race([
+      fsp.readFile(sharedPath, "utf8"),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500)),
+    ]);
+    return { status: "ok", data: JSON.parse(data) };
+  } catch {
+    return { status: "unreadable", data: null };
+  }
+}
+
+// The one apply pipeline (plan §7.3) — watcher and manual import both
+// run it. Returns a result object; never throws for file problems.
+// status: "applied" | "rejected" | "skipped" | "queued"
+async function applyUserUpdateFile(buffer, source) {
+  const config = await getConfig();
+  const pc = os.hostname();
+  const reject = async (message, fileId = "") => {
+    const result = { status: "rejected", ok: false, fileId, source, pc, at: new Date().toISOString(), message };
+    await auditUserUpdate(config, "user-update-rejected", `${message}${fileId ? ` File ${fileId}.` : ""} Source: ${source}, PC: ${pc}.`);
+    return recordUserUpdateResult(result);
+  };
+
+  if (!Buffer.isBuffer(buffer) || buffer.length > userUpdate.UPDATE_FILE_MAX_BYTES) {
+    return reject("This update file is too large and was not applied.");
+  }
+  let file;
+  try {
+    file = JSON.parse(buffer.toString("utf8"));
+  } catch {
+    return reject("This file could not be read as a ZBOM user update and was not applied.");
+  }
+  const shape = userUpdate.validateUpdateFileShape(file);
+  if (!shape.ok) return reject(shape.message, String(file?.fileId || ""));
+
+  const { pem, source: keySource } = await resolveUpdatePublicKey(config);
+  userUpdateState.publicKeySource = keySource;
+  if (!pem) {
+    return reject("No trusted update key is installed on this computer, so the file was not applied.", file.fileId);
+  }
+  if (!userUpdate.verifyUpdateFile(file, pem)) {
+    return reject("This file could not be verified — it was not applied. Only files exported from the admin panel are accepted.", file.fileId);
+  }
+
+  // Share must be reachable and freshly readable; otherwise queue.
+  if (!(await isShareReachable(config))) {
+    const result = {
+      status: "queued", ok: false, fileId: file.fileId, source, pc, at: new Date().toISOString(),
+      message: "A signed user update is waiting: the office network could not be reached, so it will be applied when the network returns.",
+    };
+    return recordUserUpdateResult(result);
+  }
+  await ensureShareUpdatePublicKey(config);
+
+  const log = await loadUserUpdateLog(config);
+  if (log.some((e) => e && e.fileId === file.fileId)) {
+    const result = {
+      status: "skipped", ok: true, fileId: file.fileId, source, pc, at: new Date().toISOString(),
+      message: `User update ${file.fileId} was already applied and was skipped.`,
+    };
+    await auditUserUpdate(config, "user-update-skipped", `${result.message} Source: ${source}, PC: ${pc}.`);
+    return recordUserUpdateResult(result);
+  }
+
+  const registryMeta = {};
+  const registry = await loadAccessRegistry(config, true, registryMeta);
+  const moduleAccessFresh = await readShareJsonFresh(config, "module-access.json");
+  const moduleGrantsFresh = await readShareJsonFresh(config, "module-grants.json");
+  const recoveryFresh = await readShareJsonFresh(config, RECOVERY_REQUESTS_FILE);
+  if (!registryMeta.fromShare
+    || moduleAccessFresh.status === "unreadable"
+    || moduleGrantsFresh.status === "unreadable"
+    || recoveryFresh.status === "unreadable") {
+    const result = {
+      status: "queued", ok: false, fileId: file.fileId, source, pc, at: new Date().toISOString(),
+      message: "A signed user update is waiting: the office account data could not be read just now, so it will be applied when the network returns.",
+    };
+    return recordUserUpdateResult(result);
+  }
+  const freshState = {
+    registry,
+    moduleAccess: normalizeModuleAccess(moduleAccessFresh.data),
+    moduleGrants: normalizeModuleGrants(moduleGrantsFresh.data),
+    recoveryRequests: Array.isArray(recoveryFresh.data) ? recoveryFresh.data : [],
+  };
+
+  let applied;
+  try {
+    applied = userUpdate.applyOps(freshState, file.ops, {
+      mainAdminIds: MAIN_ADMIN_USERS,
+      moduleAccessModuleIds: MODULE_ACCESS_MODULES.map((m) => m.id),
+      grantModuleIds: GRANT_MODULES.map((m) => m.id),
+      baseFingerprint: String(file.base?.registryFingerprint || ""),
+    });
+  } catch (error) {
+    return reject(`This update file was not applied: ${error.message}`, file.fileId);
+  }
+
+  // Pre-flight every guard before saving anything, so a guard refusal
+  // changes nothing on the share (plan §7.3 step 6, §7.5).
+  try {
+    if (applied.changed.registry) await guardRegistrySave(config, applied.state.registry, applied.removedIds);
+    if (applied.changed.moduleAccess) {
+      await guardSharedRulesSave(
+        config, "module-access.json",
+        (fresh) => [...Object.keys(normalizeModuleAccess(fresh).userDenies), ...Object.keys(normalizeModuleAccess(fresh).departmentDenies)],
+        [...Object.keys(applied.state.moduleAccess.userDenies), ...Object.keys(applied.state.moduleAccess.departmentDenies)],
+        applied.removedScopeKeys,
+      );
+    }
+    if (applied.changed.moduleGrants) {
+      await guardSharedRulesSave(
+        config, "module-grants.json",
+        (fresh) => Object.values(normalizeModuleGrants(fresh).grants).flat(),
+        Object.values(applied.state.moduleGrants.grants).flat(),
+        applied.removedGrantIds,
+      );
+    }
+  } catch (error) {
+    const result = {
+      status: "queued", ok: false, fileId: file.fileId, source, pc, at: new Date().toISOString(),
+      message: `${error.message} The signed update file stays queued and will be retried.`,
+    };
+    await auditUserUpdate(config, "user-update-queued", `${result.message} File ${file.fileId}. Source: ${source}, PC: ${pc}.`);
+    return recordUserUpdateResult(result);
+  }
+
+  try {
+    if (applied.changed.registry) {
+      await saveAccessRegistry(config, applied.state.registry, { removedIds: applied.removedIds });
+    }
+    if (applied.changed.moduleAccess) {
+      await saveModuleAccess(config, applied.state.moduleAccess, { removedScopeKeys: applied.removedScopeKeys });
+    }
+    if (applied.changed.moduleGrants) {
+      // normalizeModuleGrants drops empty lists on load; restore the
+      // full grant-module shape before saving, like the desktop does.
+      const store = normalizeModuleGrants(applied.state.moduleGrants);
+      store.grants = { ...emptyModuleGrants().grants, ...applied.state.moduleGrants.grants };
+      store.updatedBy = "web-admin-panel";
+      await saveModuleGrants(config, store, { removedIds: applied.removedGrantIds });
+    }
+    if (applied.changed.recovery) {
+      await saveRecoveryRequests(config, applied.state.recoveryRequests);
+    }
+  } catch (error) {
+    const result = {
+      status: "queued", ok: false, fileId: file.fileId, source, pc, at: new Date().toISOString(),
+      message: `${error.message} The signed update file stays queued and will be retried.`,
+    };
+    await auditUserUpdate(config, "user-update-queued", `${result.message} File ${file.fileId}. Source: ${source}, PC: ${pc}.`);
+    return recordUserUpdateResult(result);
+  }
+
+  const s = applied.summary;
+  const parts = [];
+  if (s.added) parts.push(`added ${s.added}`);
+  if (s.updated) parts.push(`updated ${s.updated}`);
+  if (s.removed) parts.push(`removed ${s.removed}`);
+  if (s.renewed) parts.push(`renewed ${s.renewed}`);
+  if (s.roleChanged) parts.push(`role changed ${s.roleChanged}`);
+  if (s.moduleAccessUpdated) parts.push("module access updated");
+  if (s.moduleGrantsUpdated) parts.push("module grants updated");
+  if (s.recoveryApproved) parts.push(`recovery approved ${s.recoveryApproved}`);
+  if (s.recoveryRejected) parts.push(`recovery rejected ${s.recoveryRejected}`);
+  let message = `User update applied: ${parts.length ? parts.join(", ") : "no changes"}. File ${file.fileId}.`;
+  if (s.baseMismatch && s.keptOfficeAccountIds.length) {
+    message += ` ${s.keptOfficeAccountIds.length} office account(s) created after the export were kept.`;
+  }
+  for (const skip of applied.skipped) message += ` Skipped: ${skip.reason}`;
+
+  const appliedByUser = currentActiveSession?.username || "guest";
+  await appendUserUpdateLog(config, {
+    fileId: file.fileId,
+    appliedAt: new Date().toISOString(),
+    appliedByPc: pc,
+    appliedByUser,
+    summary: { ...s, skipped: applied.skipped },
+    registryFingerprintAfter: userUpdate.registryFingerprint(applied.state.registry),
+  }).catch(() => {});
+  await auditUserUpdate(config, "user-update-applied", `${message} Source: ${source}, PC: ${pc}, signed-in user: ${appliedByUser}.`);
+  const result = {
+    status: "applied", ok: true, fileId: file.fileId, source, pc,
+    at: new Date().toISOString(), message, summary: s, skipped: applied.skipped,
+  };
+  return recordUserUpdateResult(result);
+}
+
+// Watched folders (plan §7.1). Downloads + share ZBOM-Updates always;
+// WhatsApp Desktop transfers resolved by globbing the Store package
+// folder (and the direct-download locations) at startup.
+async function resolveUserUpdateFolders(config) {
+  const folders = [];
+  const add = (label, folder, recursive) => {
+    if (folder && !folders.some((f) => f.path === folder)) {
+      folders.push({ label, path: folder, recursive: Boolean(recursive), found: fs.existsSync(folder) });
+    }
+  };
+  try { add("Downloads", app.getPath("downloads"), false); } catch {}
+  if (sharePathUsable(config?.sharePath)) {
+    add("Office ZBOM-Updates", path.join(config.sharePath, "ZBOM-Updates"), false);
+  }
+  const localAppData = process.env.LOCALAPPDATA || "";
+  const appData = process.env.APPDATA || "";
+  if (localAppData) {
+    const packagesDir = path.join(localAppData, "Packages");
+    try {
+      for (const entry of await fsp.readdir(packagesDir)) {
+        if (!/whatsappdesktop/i.test(entry)) continue;
+        add("WhatsApp Desktop transfers",
+          path.join(packagesDir, entry, "LocalState", "shared", "transfers"), true);
+        const sessionsDir = path.join(packagesDir, entry, "LocalState", "sessions");
+        try {
+          for (const session of await fsp.readdir(sessionsDir)) {
+            add("WhatsApp Desktop transfers",
+              path.join(sessionsDir, session, "transfers"), true);
+          }
+        } catch {}
+      }
+    } catch {}
+    add("WhatsApp Desktop", path.join(localAppData, "WhatsApp"), true);
+  }
+  if (appData) add("WhatsApp Desktop", path.join(appData, "WhatsApp"), true);
+  // Test hook: extra watched folder (fake Downloads in CDP tests).
+  if (process.env.ZBOM_USER_UPDATE_WATCH_DIR) {
+    add("Test watch folder", process.env.ZBOM_USER_UPDATE_WATCH_DIR, true);
+  }
+  return folders;
+}
+
+async function listUserUpdateFiles(folder, recursive, depth = 0) {
+  const out = [];
+  let entries;
+  try {
+    entries = await fsp.readdir(folder, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const full = path.join(folder, entry.name);
+    if (entry.isFile() && userUpdate.UPDATE_FILENAME_RE.test(entry.name)) out.push(full);
+    else if (recursive && entry.isDirectory() && depth < 4) {
+      out.push(...await listUserUpdateFiles(full, recursive, depth + 1));
+    }
+  }
+  return out;
+}
+
+// Stability check (plan §7.2): only process a file whose size is
+// unchanged across two checks ~2 s apart, so a download in progress
+// is never read half-written.
+async function waitForStableFile(file) {
+  let previous = -1;
+  for (let i = 0; i < 6; i += 1) {
+    let size;
+    try {
+      size = (await fsp.stat(file)).size;
+    } catch {
+      return false;
+    }
+    if (size === previous) return true;
+    previous = size;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  return false;
+}
+
+async function archiveAppliedUpdateFile(file, fileId) {
+  try {
+    const dir = path.join(app.getPath("userData"), "zbom-update-applied");
+    await fsp.mkdir(dir, { recursive: true });
+    const safeId = String(fileId || path.basename(file)).replace(/[^A-Za-z0-9._-]+/g, "_");
+    await fsp.rename(file, path.join(dir, `${safeId}.json`));
+  } catch {
+    // Cross-device rename (share -> local) can fail; copy + remove.
+    try {
+      const dir = path.join(app.getPath("userData"), "zbom-update-applied");
+      await fsp.mkdir(dir, { recursive: true });
+      const safeId = String(fileId || path.basename(file)).replace(/[^A-Za-z0-9._-]+/g, "_");
+      await fsp.copyFile(file, path.join(dir, `${safeId}.json`));
+      await fsp.unlink(file);
+    } catch {}
+  }
+}
+
+// Serial queue (plan §7.2): one file at a time, each apply runs to
+// completion before the next starts.
+function queueUserUpdateFile(file, label) {
+  const run = async () => {
+    if (!userUpdateState.enabled) return;
+    if (!(await waitForStableFile(file))) return;
+    let buffer;
+    try {
+      buffer = await fsp.readFile(file);
+    } catch {
+      return;
+    }
+    const result = await applyUserUpdateFile(buffer, `watcher:${label}`);
+    if (result.status === "applied" || result.status === "skipped") {
+      await archiveAppliedUpdateFile(file, result.fileId);
+    } else if (result.status === "queued") {
+      scheduleUserUpdateRetry();
+    }
+    // Rejected files stay where they are with the notice shown.
+  };
+  userUpdateState.queue = userUpdateState.queue.then(run, run);
+  return userUpdateState.queue;
+}
+
+async function scanUserUpdateFolders() {
+  if (!userUpdateState.enabled) return;
+  const config = await getConfig();
+  userUpdateState.folders = await resolveUserUpdateFolders(config);
+  for (const folder of userUpdateState.folders) {
+    if (!folder.found) continue;
+    for (const file of await listUserUpdateFiles(folder.path, folder.recursive)) {
+      queueUserUpdateFile(file, folder.label);
+    }
+  }
+}
+
+function scheduleUserUpdateRetry() {
+  if (userUpdateState.retryTimer) return;
+  userUpdateState.retryTimer = setTimeout(() => {
+    userUpdateState.retryTimer = null;
+    scanUserUpdateFolders().catch(() => {});
+  }, 60 * 1000);
+}
+
+async function startUserUpdateWatcher() {
+  try {
+    const config = await getConfig();
+    userUpdateState.enabled = config.userUpdateWatcherEnabled !== false;
+    const { source } = await resolveUpdatePublicKey(config);
+    userUpdateState.publicKeySource = source;
+    userUpdateState.lastResult = await readJson(userUpdateLastResultFile(), null);
+    await ensureShareUpdatePublicKey(config);
+    userUpdateState.folders = await resolveUserUpdateFolders(config);
+    for (const watcher of userUpdateState.watchers) { try { watcher.close(); } catch {} }
+    userUpdateState.watchers = [];
+    if (userUpdateState.enabled && source !== "none") {
+      for (const folder of userUpdateState.folders) {
+        if (!folder.found) continue;
+        try {
+          let debounce = null;
+          const watcher = fs.watch(folder.path, { recursive: folder.recursive }, (_event, filename) => {
+            if (filename && !userUpdate.UPDATE_FILENAME_RE.test(String(filename))) return;
+            clearTimeout(debounce);
+            debounce = setTimeout(() => scanUserUpdateFolders().catch(() => {}), 2000);
+          });
+          watcher.on("error", () => {});
+          userUpdateState.watchers.push(watcher);
+        } catch {}
+      }
+      // Launch-scan safety net (plan §7.2).
+      scanUserUpdateFolders().catch(() => {});
+    }
+  } catch (error) {
+    console.warn("User update watcher could not start:", error.message);
+  }
+}
+
+async function userUpdateWatcherStatus() {
+  const config = await getConfig();
+  const { source } = await resolveUpdatePublicKey(config);
+  userUpdateState.publicKeySource = source;
+  if (!userUpdateState.folders.length) {
+    userUpdateState.folders = await resolveUserUpdateFolders(config);
+  }
+  return {
+    ok: true,
+    enabled: userUpdateState.enabled,
+    publicKeySource: source,
+    folders: userUpdateState.folders.map((f) => ({ label: f.label, found: f.found })),
+    lastResult: userUpdateState.lastResult,
+  };
+}
+
+// Reverse export (plan §8): write the current office user state to
+// Downloads for the Main Admin to carry home. Public records only.
+async function exportUserStateFile(access) {
+  const config = await getConfig();
+  if (!(await isShareReachable(config))) {
+    return { ok: false, message: "The office network could not be reached. Connect to the office network and try again." };
+  }
+  const registryMeta = {};
+  const registry = await loadAccessRegistry(config, true, registryMeta);
+  if (!registryMeta.fromShare) {
+    return { ok: false, message: "The office account data could not be read just now. Please try again." };
+  }
+  const state = userUpdate.buildReverseState({
+    registry,
+    moduleAccess: normalizeModuleAccess((await readShareJsonFresh(config, "module-access.json")).data),
+    moduleGrants: normalizeModuleGrants((await readShareJsonFresh(config, "module-grants.json")).data),
+    recoveryRequests: await loadRecoveryRequests(config),
+    appliedLog: await loadUserUpdateLog(config),
+    exportedBy: access?.username || "",
+  });
+  const downloads = app.getPath("downloads");
+  await fsp.mkdir(downloads, { recursive: true });
+  const filename = userUpdate.stateFilename();
+  const target = path.join(downloads, filename);
+  await fsp.writeFile(target, JSON.stringify(state, null, 2), "utf8");
+  await auditUserUpdate(config, "user-state-exported",
+    `Office user state exported to ${filename} (${state.accounts.length} accounts) by ${access?.username || "unknown"} on PC ${os.hostname()}.`);
+  return {
+    ok: true,
+    filename,
+    path: target,
+    accountCount: state.accounts.length,
+    message: `User state exported: ${filename} (${state.accounts.length} accounts) in your Downloads folder. Send this file to the Main Admin to import into the web panel.`,
+  };
 }
 
 // User Usage Ranking (Admin panel): the panel was never fed any data —
@@ -7075,6 +7626,33 @@ function summarizeUserActivity(events) {
       audit: await loadModuleAccessAudit(config),
     };
   });
+  ipcMain.handle("erp:get-user-update-status", async () => userUpdateWatcherStatus());
+  ipcMain.handle("erp:set-user-update-watcher", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can change the update file watcher." };
+    const enabled = payload?.enabled !== false;
+    await saveConfig({ userUpdateWatcherEnabled: enabled });
+    userUpdateState.enabled = enabled;
+    await startUserUpdateWatcher();
+    return { ...(await userUpdateWatcherStatus()), message: enabled ? "Auto-apply signed user updates is ON." : "Auto-apply signed user updates is OFF." };
+  });
+  ipcMain.handle("erp:import-user-update-file", async (event) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can import a user update file." };
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: "Import user update file",
+      properties: ["openFile"],
+      filters: [{ name: "ZBOM user update", extensions: ["json"] }],
+    });
+    if (picked.canceled || !picked.filePaths.length) return { ok: false, canceled: true, message: "Import cancelled." };
+    const buffer = await fsp.readFile(picked.filePaths[0]);
+    return applyUserUpdateFile(buffer, "manual-import");
+  });
+  ipcMain.handle("erp:export-user-state", async (event) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can export the office user state." };
+    return exportUserStateFile(access);
+  });
   ipcMain.handle("erp:update", (_event, force) => updateFromShare(Boolean(force)));
   ipcMain.handle("erp:save-settings", async (_event, settings) => saveConfig(settings));
   ipcMain.handle("erp:choose-folder", async () => {
@@ -10067,6 +10645,7 @@ function summarizeUserActivity(events) {
   });
 
   createWindow();
+  startUserUpdateWatcher().catch(() => {});
 });
 
 app.on("window-all-closed", () => {

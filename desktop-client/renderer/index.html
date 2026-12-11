@@ -877,6 +877,17 @@
           <p class="module-access-note">The Main Admin publishes approved versions to the office network (ZBOM-Updates). Update Now first downloads the latest data, then checks for a new version and installs it if one is available.</p>
           <div class="settings-actions"><button class="primary" id="updateNow">Update Now</button></div>
         </div>
+        <div class="panel settings">
+          <div class="panel-title"><div><h3>User Update File Watcher</h3><p>Signed user updates exported from the web admin panel are applied automatically when the file arrives in Downloads, WhatsApp, or the office ZBOM-Updates folder. Only files with a valid Main Admin seal are accepted.</p></div></div>
+          <p class="module-access-note" id="userUpdateWatcherStatus">Checking…</p>
+          <p class="module-access-note" id="userUpdateLastResult"></p>
+          <label class="check main-admin-only"><input type="checkbox" id="userUpdateWatcherToggle" checked><span>Auto-apply signed user updates</span></label>
+          <div class="settings-actions">
+            <button class="secondary main-admin-only" id="importUserUpdateFile">Import user update file…</button>
+            <button class="secondary main-admin-only" id="exportUserState">Export current user state…</button>
+          </div>
+          <small class="security-note">Export current user state writes the office account list (no passwords) to Downloads, for the Main Admin to import into the web panel.</small>
+        </div>
         <div class="panel software-admin main-admin-only">
           <div class="panel-title"><div><h3>Software Auto Update</h3><p>Main Admin publishes an approved installer; every ZBOM client detects it automatically.</p></div><span id="currentAppVersion">Current version</span></div>
           <div class="software-publish">

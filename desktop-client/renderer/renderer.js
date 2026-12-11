@@ -1570,6 +1570,59 @@ async function moderateReview(reviewId, action) {
 // After a file downloads, the user gets a success message with an "Open File"
 // button on the same page; a failed download shows an error and the
 // Download button stays available for a retry.
+// ---- Remote Admin Batch 2: sealed user-update watcher (Settings) ----
+async function refreshUserUpdateWatcher() {
+  if (!window.erp || typeof window.erp.getUserUpdateStatus !== "function") return;
+  try {
+    const status = await window.erp.getUserUpdateStatus();
+    if (!status || !status.ok) return;
+    const el = $("#userUpdateWatcherStatus");
+    if (el) {
+      const folders = (status.folders || []).map((f) => `${f.label}: ${f.found ? "found" : "not found"}`).join(" · ");
+      const key = status.publicKeySource === "share" ? "trusted key on office network"
+        : status.publicKeySource === "baked" ? "trusted key built into ZBOM" : "NO trusted key — watcher idle";
+      el.textContent = `Watcher ${status.enabled ? "ON" : "OFF"} · ${key} · ${folders}`;
+    }
+    const toggle = $("#userUpdateWatcherToggle");
+    if (toggle) toggle.checked = status.enabled !== false;
+    const last = $("#userUpdateLastResult");
+    if (last) {
+      last.textContent = status.lastResult
+        ? `Last update file: ${status.lastResult.message}`
+        : "No user update file has been processed on this computer yet.";
+    }
+  } catch {}
+}
+function wireUserUpdateWatcher() {
+  if (!window.erp || typeof window.erp.onUserUpdateNotice !== "function") return;
+  if (wireUserUpdateWatcher.done) return;
+  wireUserUpdateWatcher.done = true;
+  window.erp.onUserUpdateNotice((result) => {
+    if (!result || !result.message) return;
+    showNotice(result.message, result.status === "applied" ? "success" : "warning");
+    refreshUserUpdateWatcher();
+    if (result.status === "applied") refreshAccess().catch(() => {});
+  });
+  $("#userUpdateWatcherToggle")?.addEventListener("change", async (event) => {
+    const result = await window.erp.setUserUpdateWatcher({ enabled: event.target.checked });
+    showNotice(result?.message || "Watcher setting saved.", result?.ok ? "success" : "warning");
+    refreshUserUpdateWatcher();
+  });
+  $("#importUserUpdateFile")?.addEventListener("click", async () => {
+    const result = await window.erp.importUserUpdateFile();
+    if (result && !result.canceled) {
+      showNotice(result.message || "Import finished.", result.ok ? "success" : "warning");
+      refreshUserUpdateWatcher();
+      if (result.status === "applied") refreshAccess().catch(() => {});
+    }
+  });
+  $("#exportUserState")?.addEventListener("click", async () => {
+    const result = await window.erp.exportUserState();
+    showNotice(result?.message || "Export finished.", result?.ok ? "success" : "warning");
+  });
+  refreshUserUpdateWatcher();
+}
+
 function wireDownloadListeners() {
   if (!window.erp || typeof window.erp.onDownloadComplete !== "function") return;
   if (wireDownloadListeners.done) return;
@@ -8838,6 +8891,7 @@ async function initialize() {
   checkSoftwareUpdate(true).catch(() => {});
   // Free-trial status for this computer (guests only) + download events.
   wireDownloadListeners();
+  wireUserUpdateWatcher();
   refreshTrialStatus(true).catch(() => {});
   // Account validity for the signed-in user (expired accounts see the
   // recovery notice) + office-network check at startup.
