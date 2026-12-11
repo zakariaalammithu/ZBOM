@@ -30,6 +30,8 @@ contextBridge.exposeInMainWorld("erp", {
   getBlockedUsers: () => ipcRenderer.invoke("erp:get-blocked-users"),
   blockUser: (payload) => ipcRenderer.invoke("erp:block-user", payload),
   unblockUser: (payload) => ipcRenderer.invoke("erp:unblock-user", payload),
+  userMessageAction: (payload) => ipcRenderer.invoke("erp:user-message-action", payload),
+  getStarredMessages: () => ipcRenderer.invoke("erp:get-starred-messages"),
   submitReview: (payload) => ipcRenderer.invoke("erp:submit-review", payload),
   getReviews: () => ipcRenderer.invoke("erp:get-reviews"),
   moderateReview: (payload) => ipcRenderer.invoke("erp:moderate-review", payload),

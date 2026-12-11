@@ -32,6 +32,13 @@ const state = {
   userMessagesGroupPanelMode: "",
   userMessagesThread: [],
   userMessagesPendingFiles: [],
+  userMessagesPinned: [],
+  userMessagesThreadStamp: "",
+  userMessagesReplyTo: null,
+  userMessagesEditing: null,
+  userMessagesMentions: [],
+  userMessagesOptionsFor: "",
+  userMessagesForwardFor: "",
   userMessageAttachmentUrls: {},
   // Message notification sound (1.0.18): on by default, persisted in
   // localStorage so a mute survives an app restart.
@@ -929,6 +936,8 @@ async function loadUserMessagesView() {
     state.userMessagesGroups = [];
     state.userMessagesTotalUnread = 0;
     state.userMessagesPendingFiles = [];
+    state.userMessagesPinned = [];
+    clearUserMessageReplyEdit();
     state.userMessagesBlocked = [];
     state.userMessagesBlockedError = "";
     state.userMessageAttachmentUrls = {};
@@ -1127,6 +1136,7 @@ function openUserMessagesBlockedPanel() {
   const chat = panel?.closest(".user-messages-chat");
   if (!panel || !chat) return;
   $("#userMessagesGroupPanel")?.classList.add("hidden");
+  $("#userMessagesOptionsPanel")?.classList.add("hidden");
   state.userMessagesGroupPanelMode = "";
   chat.classList.add("message-group-panel-open");
   panel.classList.remove("hidden");
@@ -1206,6 +1216,383 @@ function toggleUserMessagesMenu(show) {
   if (willShow) renderUserMessageSoundButtons();
 }
 
+// ---- Message options (1.0.70, Batch C2) ----
+// WhatsApp-style per-message options: reply/quote, emoji
+// reactions, forward, star (personal), pin (in-conversation),
+// edit own, delete for everyone / for me, copy, message info,
+// group @mentions. The server / desktop main process enforces
+// every rule; this UI only offers what the viewer may do.
+// Quoted and edited text goes through the same escape-first
+// formatting renderer, so it can never inject markup.
+const USER_MESSAGE_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+function userMessagesContextWith() {
+  return state.userMessagesSelectedGroupId || state.userMessagesSelectedId || "";
+}
+function userMessageById(messageId) {
+  return (state.userMessagesThread || []).find((m) => m.id === messageId) || null;
+}
+function highlightMessageMentions(html, message) {
+  // Mention names are escaped before matching, and the formatted
+  // HTML is already escaped, so wrapping a name in a span here
+  // cannot inject markup.
+  const members = state.userMessagesSelectedGroup?.members || [];
+  let out = html;
+  const names = members
+    .filter((m) => (message.mentions || []).includes(
+      String(m.employeeId || "").toLowerCase()))
+    .map((m) => m.fullName || "")
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  for (const name of names) {
+    const escaped = escapeHtml(name);
+    const pattern = new RegExp(
+      `@${escaped.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`, "g");
+    out = out.replace(pattern, `<span class="message-mention">@${escaped}</span>`);
+  }
+  return out;
+}
+function userMessageQuoteHtml(m) {
+  if (!m.replyTo) return "";
+  const q = m.replyTo;
+  const label = q.hiddenBlocked
+    ? "🚫 Message from a blocked user is hidden."
+    : q.deleted ? "🚫 This message was deleted"
+      : (stripMessageFormatting(q.text || "")
+        || (q.hasAttachments ? "📎 Attachment" : "Message"));
+  const author = q.authorName
+    ? `<b>${escapeHtml(userMessagesFirstName(q.authorName))}</b>` : "";
+  return `<div class="message-quote" data-message-quote="${escapeHtml(q.id || "")}">${author}<span>${escapeHtml(label)}</span></div>`;
+}
+function userMessageReactionsHtml(m) {
+  const reactions = m.reactions || [];
+  if (!reactions.length) return "";
+  const me = userMessagesMyId();
+  const byEmoji = new Map();
+  for (const r of reactions) {
+    if (!byEmoji.has(r.emoji)) byEmoji.set(r.emoji, []);
+    byEmoji.get(r.emoji).push(r.employeeId);
+  }
+  const chips = [...byEmoji.entries()].map(([emoji, ids]) =>
+    `<button type="button" class="message-reaction-chip${ids.includes(me) ? " mine" : ""}" data-message-react-chip="${escapeHtml(m.id)}" data-message-react-emoji="${escapeHtml(emoji)}" title="${ids.length} reaction${ids.length === 1 ? "" : "s"}">${escapeHtml(emoji)}${ids.length > 1 ? ` ${ids.length}` : ""}</button>`).join("");
+  return `<div class="message-reactions">${chips}</div>`;
+}
+// One bubble, shared by direct and group threads.
+function userMessageBubbleHtml(m, opts) {
+  const mine = opts.mine;
+  const deleted = Boolean(m.deletedForEveryone);
+  const sender = opts.senderHtml || "";
+  let inner = sender;
+  if (m.forwarded && !deleted) {
+    inner += `<div class="message-forwarded">↪ Forwarded</div>`;
+  }
+  inner += userMessageQuoteHtml(m);
+  if (deleted) {
+    inner += `<div class="message-bubble-body message-deleted">🚫 ${mine ? "You deleted this message" : "This message was deleted"}</div>`;
+  } else if (m.text) {
+    inner += `<div class="message-bubble-body">${highlightMessageMentions(formatMessageText(m.text), m)}</div>`;
+  }
+  if (!deleted) inner += userMessageAttachmentsHtml(m, opts.contextKey);
+  const flags = `${m.pinned ? '<span class="message-flag" title="Pinned">📌</span>' : ""}${m.starred ? '<span class="message-flag" title="Starred">⭐</span>' : ""}${m.editedAt && !deleted ? '<span class="message-edited">Edited</span>' : ""}`;
+  inner += `<span class="message-bubble-meta">${flags}${escapeHtml(userMessageTime(m.at))}${opts.ticks || ""}</span>`;
+  inner += userMessageReactionsHtml(m);
+  const menuBtn = m.hiddenBlocked ? ""
+    : `<button type="button" class="message-options-btn" data-message-options="${escapeHtml(m.id)}" title="Message options" aria-label="Message options">⌄</button>`;
+  return `<div class="message-row ${mine ? "mine" : "theirs"}" data-message-row="${escapeHtml(m.id)}"><div class="message-bubble ${mine ? "mine" : "theirs"}${deleted ? " deleted" : ""}">${menuBtn}${inner}</div></div>`;
+}
+function renderUserMessagesPinnedBanner() {
+  const banner = $("#userMessagesPinnedBanner");
+  if (!banner) return;
+  const pinned = state.userMessagesPinned || [];
+  if (!pinned.length || (!state.userMessagesSelectedId && !state.userMessagesSelectedGroupId)) {
+    banner.classList.add("hidden");
+    banner.innerHTML = "";
+    return;
+  }
+  const latest = pinned[pinned.length - 1];
+  const label = latest.hiddenBlocked
+    ? "🚫 Message from a blocked user is hidden."
+    : stripMessageFormatting(latest.text || "")
+      || ((latest.attachments || []).length ? "📎 Attachment" : "Pinned message");
+  banner.innerHTML = `<span class="message-pinned-icon">📌</span><span class="message-pinned-main"><b>Pinned message${pinned.length > 1 ? ` (${pinned.length})` : ""}</b><small>${escapeHtml(label)}</small></span><button type="button" class="message-head-btn" data-message-pinned-jump="${escapeHtml(latest.id)}">View</button>`;
+  banner.classList.remove("hidden");
+}
+function closeUserMessageOptionsMenu() {
+  $("#userMessagesOptionsMenu")?.classList.add("hidden");
+  state.userMessagesOptionsFor = "";
+}
+function openUserMessageOptionsMenu(messageId, anchorEl) {
+  const m = userMessageById(messageId);
+  const menu = $("#userMessagesOptionsMenu");
+  if (!m || !menu) return;
+  const me = userMessagesMyId();
+  const mine = m.from === me;
+  const deleted = Boolean(m.deletedForEveryone);
+  state.userMessagesOptionsFor = messageId;
+  state.userMessagesOptionsOpenedAt = Date.now();
+  const items = [];
+  if (!deleted) {
+    items.push(`<span class="message-options-reactions">${USER_MESSAGE_REACTIONS.map((e) =>
+      `<button type="button" data-message-action="react" data-message-emoji="${e}" title="React ${e}">${e}</button>`).join("")}</span>`);
+    items.push(`<button type="button" data-message-action="reply">↩ Reply</button>`);
+    items.push(`<button type="button" data-message-action="forward">↪ Forward</button>`);
+    items.push(`<button type="button" data-message-action="star">${m.starred ? "☆ Unstar" : "⭐ Star"}</button>`);
+    items.push(`<button type="button" data-message-action="pin">${m.pinned ? "📌 Unpin" : "📌 Pin"}</button>`);
+    if (m.text) items.push(`<button type="button" data-message-action="copy">⧉ Copy</button>`);
+    if (mine && m.text) items.push(`<button type="button" data-message-action="edit">✎ Edit</button>`);
+  }
+  items.push(`<button type="button" data-message-action="info">ⓘ Message info</button>`);
+  if (mine && !deleted) {
+    items.push(`<button type="button" class="danger" data-message-action="delete-everyone">🗑 Delete for everyone</button>`);
+  }
+  items.push(`<button type="button" class="danger" data-message-action="delete-me">🗑 Delete for me</button>`);
+  menu.innerHTML = items.join("");
+  menu.classList.remove("hidden");
+  const rect = anchorEl?.getBoundingClientRect();
+  const width = 230;
+  let left = rect ? rect.left - width + 24 : 40;
+  let top = rect ? rect.bottom + 4 : 120;
+  left = Math.max(8, Math.min(left, window.innerWidth - width - 8));
+  top = Math.max(8, Math.min(top, window.innerHeight - 340));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+async function reloadUserMessagesThread() {
+  if (state.userMessagesSelectedGroupId) await loadUserMessagesGroup();
+  else if (state.userMessagesSelectedId) await loadUserMessagesConversation();
+  await refreshUserMessagesBadge(true);
+}
+async function runUserMessageAction(payload, successMessage) {
+  try {
+    const result = await window.erp.userMessageAction(payload);
+    if (!result || !result.ok) {
+      showNotice(result?.message || "That could not be done.", "warning");
+      return null;
+    }
+    if (successMessage) showNotice(successMessage, "success");
+    else if (payload.action === "forward" && result.message) {
+      showNotice(result.message, "success");
+    }
+    await reloadUserMessagesThread();
+    return result;
+  } catch (error) {
+    showNotice(`That could not be done: ${error.message}`, "warning");
+    return null;
+  }
+}
+function renderUserMessagesComposerPreview() {
+  const bar = $("#userMessagesComposerPreview");
+  if (!bar) return;
+  const reply = state.userMessagesReplyTo;
+  const editing = state.userMessagesEditing;
+  if (!reply && !editing) {
+    bar.classList.add("hidden");
+    bar.innerHTML = "";
+    return;
+  }
+  const label = editing
+    ? `<b>Editing message</b><small>${escapeHtml(stripMessageFormatting(editing.text || ""))}</small>`
+    : `<b>Replying to ${escapeHtml(userMessagesFirstName(reply.authorName || reply.from || ""))}</b><small>${escapeHtml(stripMessageFormatting(reply.text || "") || "📎 Attachment")}</small>`;
+  bar.innerHTML = `<span class="message-composer-preview-main">${label}</span><button type="button" id="userMessagesComposerPreviewClose" aria-label="Cancel">×</button>`;
+  bar.classList.remove("hidden");
+}
+function clearUserMessageReplyEdit() {
+  state.userMessagesReplyTo = null;
+  state.userMessagesEditing = null;
+  state.userMessagesMentions = [];
+  renderUserMessagesComposerPreview();
+  hideUserMessageMentionPanel();
+}
+function startUserMessageReply(m) {
+  state.userMessagesEditing = null;
+  state.userMessagesReplyTo = m;
+  renderUserMessagesComposerPreview();
+  $("#userMessagesInput")?.focus();
+}
+function startUserMessageEdit(m) {
+  state.userMessagesReplyTo = null;
+  state.userMessagesEditing = m;
+  const input = $("#userMessagesInput");
+  if (input) { input.value = m.text || ""; userMessagesAutoGrow(); input.focus(); }
+  renderUserMessagesComposerPreview();
+}
+async function copyUserMessageText(m) {
+  const text = stripMessageFormatting(m.text || "");
+  try {
+    await navigator.clipboard.writeText(text);
+    showNotice("Message copied.", "success");
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    document.body.appendChild(area);
+    area.select();
+    try { document.execCommand("copy"); showNotice("Message copied.", "success"); }
+    catch { showNotice("Copy is not available here.", "warning"); }
+    area.remove();
+  }
+}
+// Generic options panel (forward picker / message info / starred).
+function openUserMessagesOptionsPanel(title, bodyHtml) {
+  const panel = $("#userMessagesOptionsPanel");
+  const chat = panel?.closest(".user-messages-chat");
+  if (!panel || !chat) return;
+  $("#userMessagesGroupPanel")?.classList.add("hidden");
+  $("#userMessagesBlockedPanel")?.classList.add("hidden");
+  state.userMessagesGroupPanelMode = "";
+  $("#userMessagesOptionsPanelTitle").textContent = title;
+  $("#userMessagesOptionsPanelBody").innerHTML = bodyHtml;
+  chat.classList.add("message-group-panel-open");
+  panel.classList.remove("hidden");
+}
+function closeUserMessagesOptionsPanel() {
+  const panel = $("#userMessagesOptionsPanel");
+  const chat = panel?.closest(".user-messages-chat");
+  if (!panel || !chat) return;
+  chat.classList.remove("message-group-panel-open");
+  panel.classList.add("hidden");
+  renderUserMessagesThread();
+}
+function openUserMessageForwardPanel(m) {
+  state.userMessagesForwardFor = m.id;
+  const users = (state.userMessagesUsers || []).map((u) =>
+    `<div class="message-group-member-row" data-message-forward-to="${escapeHtml(u.employeeId)}"><span class="message-avatar">${escapeHtml(messageInitials(u.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(u.fullName || u.employeeId)}</b><small>${escapeHtml([u.designation, u.department].filter(Boolean).join(" · "))}</small></span></div>`).join("");
+  const groups = (state.userMessagesGroups || []).map((g) =>
+    `<div class="message-group-member-row" data-message-forward-group="${escapeHtml(g.id)}"><span class="message-group-icon">👥</span><span class="message-group-member-main"><b>${escapeHtml(g.name || "Group")}</b><small>${g.memberCount || (g.members || []).length} members</small></span></div>`).join("");
+  openUserMessagesOptionsPanel("Forward message",
+    `<p class="user-messages-blocked-note">Choose where to forward this message.</p>${groups}${users || '<p class="module-access-note">No users available.</p>'}`);
+}
+async function openUserMessageInfo(m) {
+  try {
+    const result = await window.erp.userMessageAction({
+      action: "info", with: userMessagesContextWith(), messageId: m.id,
+    });
+    if (!result || !result.ok) {
+      showNotice(result?.message || "Message info is not available.", "warning");
+      return;
+    }
+    const info = result.info || {};
+    const when = (iso) => iso
+      ? `${userMessageDayLabel(iso)} ${userMessageTime(iso)}` : "";
+    const readRows = (info.readBy || []).map((r) =>
+      `<div class="message-info-row"><b>${escapeHtml(r.fullName || r.employeeId)}</b><small>${r.readAt ? `Read ${escapeHtml(when(r.readAt))}` : "Read"}</small></div>`).join("");
+    const notReadRows = (info.notReadBy || []).map((r) =>
+      `<div class="message-info-row"><b>${escapeHtml(r.fullName || r.employeeId)}</b><small>Not read yet</small></div>`).join("");
+    openUserMessagesOptionsPanel("Message info",
+      `<div class="message-info-row"><b>From</b><small>${escapeHtml(info.authorName || "")}</small></div>`
+      + `<div class="message-info-row"><b>Sent</b><small>${escapeHtml(when(info.sentAt))}</small></div>`
+      + (info.editedAt ? `<div class="message-info-row"><b>Edited</b><small>${escapeHtml(when(info.editedAt))}</small></div>` : "")
+      + `<h4 class="message-info-head">Read by</h4>${readRows || '<p class="module-access-note">Nobody has read this message yet.</p>'}`
+      + (notReadRows ? `<h4 class="message-info-head">Not read yet</h4>${notReadRows}` : ""));
+  } catch (error) {
+    showNotice(`Message info is not available: ${error.message}`, "warning");
+  }
+}
+async function openUserMessagesStarredPanel() {
+  openUserMessagesOptionsPanel("Starred messages",
+    '<p class="module-access-note">Loading…</p>');
+  try {
+    const result = await window.erp.getStarredMessages();
+    if (!result || !result.ok) {
+      $("#userMessagesOptionsPanelBody").innerHTML =
+        `<p class="module-access-note">${escapeHtml(result?.message || "Starred messages are not available right now.")}</p>`;
+      return;
+    }
+    const rows = result.starred || [];
+    if (!rows.length) {
+      $("#userMessagesOptionsPanelBody").innerHTML =
+        '<p class="module-access-note">No starred messages yet. Star a message from its ⌄ menu and it will appear here.</p>';
+      return;
+    }
+    $("#userMessagesOptionsPanelBody").innerHTML = rows.map((item) => {
+      const m = item.message || {};
+      const where = item.conversationKind === "group"
+        ? `👥 ${item.groupName || "Group"}` : (item.peerName || item.peerId || "");
+      const openAttr = item.conversationKind === "group"
+        ? `data-message-starred-group="${escapeHtml(item.groupId)}"`
+        : `data-message-starred-peer="${escapeHtml(item.peerId)}"`;
+      return `<div class="message-group-member-row" ${openAttr}><span class="message-group-member-main"><b>${escapeHtml(where)}</b><small>${escapeHtml(stripMessageFormatting(m.text || "") || "📎 Attachment")} · ${escapeHtml(userMessageDayLabel(m.at))} ${escapeHtml(userMessageTime(m.at))}</small></span><span>⭐</span></div>`;
+    }).join("");
+  } catch (error) {
+    $("#userMessagesOptionsPanelBody").innerHTML =
+      `<p class="module-access-note">${escapeHtml(error.message)}</p>`;
+  }
+}
+// Group @mention autocomplete: typing @ in a group lists members.
+function hideUserMessageMentionPanel() {
+  $("#userMessagesMentionPanel")?.classList.add("hidden");
+}
+function updateUserMessageMentionPanel() {
+  const panel = $("#userMessagesMentionPanel");
+  const input = $("#userMessagesInput");
+  if (!panel || !input) return;
+  const group = state.userMessagesSelectedGroup;
+  if (!state.userMessagesSelectedGroupId || !group) { hideUserMessageMentionPanel(); return; }
+  const before = input.value.slice(0, input.selectionStart ?? input.value.length);
+  const match = before.match(/(^|\s)@([A-Za-z][A-Za-z ]{0,30})?$/);
+  if (!match) { hideUserMessageMentionPanel(); return; }
+  const query = (match[2] || "").trim().toLowerCase();
+  const me = userMessagesMyId();
+  const members = (group.members || [])
+    .filter((m) => String(m.employeeId || "").toLowerCase() !== me)
+    .filter((m) => !query || String(m.fullName || "").toLowerCase().includes(query))
+    .slice(0, 8);
+  if (!members.length) { hideUserMessageMentionPanel(); return; }
+  panel.innerHTML = members.map((m) =>
+    `<button type="button" class="message-mention-option" data-message-mention="${escapeHtml(m.employeeId)}" data-message-mention-name="${escapeHtml(m.fullName || m.employeeId)}"><span class="message-avatar">${escapeHtml(messageInitials(m.fullName || "?"))}</span><b>${escapeHtml(m.fullName || m.employeeId)}</b></button>`).join("");
+  panel.classList.remove("hidden");
+}
+function insertUserMessageMention(employeeId, fullName) {
+  const input = $("#userMessagesInput");
+  if (!input) return;
+  const caret = input.selectionStart ?? input.value.length;
+  const before = input.value.slice(0, caret);
+  const replaced = before.replace(/(^|\s)@([A-Za-z][A-Za-z ]{0,30})?$/,
+    (whole, lead) => `${lead}@${fullName} `);
+  input.value = replaced + input.value.slice(caret);
+  state.userMessagesMentions = [...new Set(
+    [...(state.userMessagesMentions || []), String(employeeId).toLowerCase()])];
+  hideUserMessageMentionPanel();
+  input.focus();
+  const pos = replaced.length;
+  input.setSelectionRange(pos, pos);
+  userMessagesAutoGrow();
+}
+async function handleUserMessageOption(action, m, btn) {
+  const withValue = userMessagesContextWith();
+  closeUserMessageOptionsMenu();
+  if (!m) return;
+  if (action === "reply") startUserMessageReply(m);
+  else if (action === "edit") startUserMessageEdit(m);
+  else if (action === "copy") copyUserMessageText(m);
+  else if (action === "forward") openUserMessageForwardPanel(m);
+  else if (action === "info") openUserMessageInfo(m);
+  else if (action === "react") {
+    const emoji = btn?.dataset.messageEmoji || btn?.dataset.messageReactEmoji || "";
+    const mine = (m.reactions || []).some(
+      (r) => r.employeeId === userMessagesMyId() && r.emoji === emoji);
+    await runUserMessageAction({
+      action: "react", with: withValue, messageId: m.id,
+      emoji: mine ? "" : emoji,
+    });
+  } else if (action === "star") {
+    await runUserMessageAction({
+      action: "star", with: withValue, messageId: m.id, starred: !m.starred,
+    }, m.starred ? "Removed from starred messages." : "Message starred.");
+  } else if (action === "pin") {
+    await runUserMessageAction({
+      action: "pin", with: withValue, messageId: m.id, pinned: !m.pinned,
+    }, m.pinned ? "Message unpinned." : "Message pinned.");
+  } else if (action === "delete-me") {
+    await runUserMessageAction(
+      { action: "delete", with: withValue, messageId: m.id, scope: "me" },
+      "Message deleted for you.");
+  } else if (action === "delete-everyone") {
+    await runUserMessageAction(
+      { action: "delete", with: withValue, messageId: m.id, scope: "everyone" },
+      "Message deleted for everyone.");
+  }
+}
+
+
 function renderUserMessagesList() {
   const list = $("#userMessagesList");
   const countEl = $("#userMessagesCount");
@@ -1241,7 +1628,8 @@ function renderUserMessagesList() {
     else if (g.lastMessageFromName) preview = `${userMessagesFirstName(g.lastMessageFromName)}: ${preview}`;
     items.push({
       kind: "group", id: g.id, name: g.name || "Group",
-      unread: g.unread || 0, lastMessageAt: g.lastMessageAt || "",
+      unread: g.unread || 0, mentionUnread: g.mentionUnread || 0,
+      lastMessageAt: g.lastMessageAt || "",
       preview, when: g.lastMessageAt ? messageTimeShort(g.lastMessageAt) : "",
       meta: `${g.memberCount || (g.members || []).length} member${(g.memberCount || (g.members || []).length) === 1 ? "" : "s"}`,
     });
@@ -1259,7 +1647,7 @@ function renderUserMessagesList() {
         + `<span class="message-group-icon">👥</span>`
         + `<div class="user-messages-user-row-main"><div class="user-messages-user-row-top"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.when)}</small></div>`
         + `<small class="preview${item.unread ? " unread" : ""}">${escapeHtml(item.preview)}</small>`
-        + `<small>${escapeHtml(item.meta)}${item.unread ? ` <span class="message-unread-count">${item.unread}</span>` : ""}</small></div></div>`;
+        + `<small>${escapeHtml(item.meta)}${item.mentionUnread ? ' <span class="message-mention-badge" title="You were mentioned">@</span>' : ""}${item.unread ? ` <span class="message-unread-count">${item.unread}</span>` : ""}</small></div></div>`;
     }
     const selected = item.id === state.userMessagesSelectedId;
     return `<div class="user-messages-user-row ${selected ? "selected" : ""}" data-user-messages-open="${escapeHtml(item.id)}">`
@@ -1272,6 +1660,7 @@ function renderUserMessagesList() {
 function clearUserMessagesComposer() {
   const input = $("#userMessagesInput");
   if (input) { input.value = ""; userMessagesAutoGrow(); }
+  clearUserMessageReplyEdit();
   state.userMessagesPendingFiles = [];
   renderUserMessagesFileChips();
   toggleUserMessagesEmojiPanel(false);
@@ -1283,7 +1672,9 @@ async function selectUserMessagesPeer(employeeId) {
   state.userMessagesSelectedPeer = peer;
   state.userMessagesSelectedGroupId = "";
   state.userMessagesSelectedGroup = null;
+  state.userMessagesPinned = [];
   closeUserMessagesGroupPanel();
+  closeUserMessagesOptionsPanel();
   clearUserMessagesComposer();
   renderUserMessagesList();
   await loadUserMessagesConversation();
@@ -1296,7 +1687,9 @@ async function selectUserMessagesGroup(groupId) {
   state.userMessagesSelectedGroup = group;
   state.userMessagesSelectedId = "";
   state.userMessagesSelectedPeer = null;
+  state.userMessagesPinned = [];
   closeUserMessagesGroupPanel();
+  closeUserMessagesOptionsPanel();
   clearUserMessagesComposer();
   renderUserMessagesList();
   await loadUserMessagesGroup();
@@ -1310,6 +1703,8 @@ async function loadUserMessagesGroup() {
     if (!result || !result.ok) { showNotice(result?.message || "The group could not be opened.", "warning"); return; }
     state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
     state.userMessagesThread = (result.group?.messages || []).slice();
+    state.userMessagesPinned = (result.group?.pinned || []).slice();
+    if (result.group?.threadStamp) state.userMessagesThreadStamp = result.group.threadStamp;
     renderUserMessagesThread();
     // Opening the group cleared its unread count — refresh the list.
     await refreshUserMessagesBadge(true);
@@ -1325,6 +1720,8 @@ async function loadUserMessagesConversation() {
     if (!result || !result.ok) { showNotice(result?.message || "The conversation could not be opened.", "warning"); return; }
     state.userMessagesSelectedPeer = result.peer || state.userMessagesSelectedPeer;
     state.userMessagesThread = (result.conversation?.messages || []).slice();
+    state.userMessagesPinned = (result.conversation?.pinned || []).slice();
+    if (result.conversation?.threadStamp) state.userMessagesThreadStamp = result.conversation.threadStamp;
     renderUserMessagesThread();
     // Opening the conversation cleared its unread count — refresh the list.
     await refreshUserMessagesBadge(true);
@@ -1468,6 +1865,7 @@ function userMessageSenderColor(employeeId) {
 }
 function renderUserMessagesThread() {
   if (state.userMessagesSelectedGroupId) { renderUserMessagesGroupThread(); return; }
+  renderUserMessagesPinnedBanner();
   const head = $("#userMessagesPeerName");
   const meta = $("#userMessagesPeerMeta");
   const avatar = $("#userMessagesPeerAvatar");
@@ -1509,14 +1907,15 @@ function renderUserMessagesThread() {
     const mine = m.from === me;
     const read = mine && (m.readBy || []).includes(peerId);
     const ticks = mine ? `<span class="message-ticks${read ? " read" : ""}">${read ? "✓✓" : "✓"}</span>` : "";
-    const body = m.text ? `<div class="message-bubble-body">${formatMessageText(m.text)}</div>` : "";
-    html += `<div class="message-row ${mine ? "mine" : "theirs"}"><div class="message-bubble ${mine ? "mine" : "theirs"}">${body}${userMessageAttachmentsHtml(m, peerId)}<span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}${ticks}</span></div></div>`;
+    html += userMessageBubbleHtml(m, { mine, ticks, contextKey: peerId });
   }
   thread.innerHTML = html;
+  renderUserMessagesPinnedBanner();
   loadUserMessageAttachmentImages(thread);
   thread.scrollTop = thread.scrollHeight;
 }
 function renderUserMessagesGroupThread() {
+  renderUserMessagesPinnedBanner();
   const head = $("#userMessagesPeerName");
   const meta = $("#userMessagesPeerMeta");
   const avatar = $("#userMessagesPeerAvatar");
@@ -1582,10 +1981,10 @@ function renderUserMessagesGroupThread() {
       html += `<div class="message-row theirs"><div class="message-bubble theirs hidden-blocked">${sender}<div class="message-bubble-body">🚫 Message from a blocked user is hidden.</div><span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}</span></div></div>`;
       continue;
     }
-    const body = m.text ? `<div class="message-bubble-body">${formatMessageText(m.text)}</div>` : "";
-    html += `<div class="message-row ${mine ? "mine" : "theirs"}"><div class="message-bubble ${mine ? "mine" : "theirs"}">${sender}${body}${userMessageAttachmentsHtml(m, group.id)}<span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}${ticks}</span></div></div>`;
+    html += userMessageBubbleHtml(m, { mine, ticks, senderHtml: sender, contextKey: group.id });
   }
   thread.innerHTML = html;
+  renderUserMessagesPinnedBanner();
   loadUserMessageAttachmentImages(thread);
   thread.scrollTop = thread.scrollHeight;
 }
@@ -1626,18 +2025,33 @@ async function refreshUserMessagesBadge(refreshList = false) {
     // A new reply in the open chat appears without re-opening it.
     if (state.view === "userMessages" && state.userMessagesSelectedGroupId) {
       const group = userMessagesGroupFor(state.userMessagesSelectedGroupId);
-      if (group && (group.messageCount || 0) !== (state.userMessagesThread || []).length) {
+      if (group && ((group.messageCount || 0) !== (state.userMessagesThread || []).length
+        || (group.threadStamp && group.threadStamp !== state.userMessagesThreadStamp))) {
         await loadUserMessagesGroup();
       }
     } else if (state.view === "userMessages" && state.userMessagesSelectedId) {
       const conv = userMessagesConversationFor(state.userMessagesSelectedId);
-      if (conv && (conv.messageCount || 0) !== (state.userMessagesThread || []).length) {
+      if (conv && ((conv.messageCount || 0) !== (state.userMessagesThread || []).length
+        || (conv.threadStamp && conv.threadStamp !== state.userMessagesThreadStamp))) {
         await loadUserMessagesConversation();
       }
     }
   } catch {}
 }
 async function sendUserMessage() {
+  if (state.userMessagesEditing) {
+    const input = $("#userMessagesInput");
+    const text = (input?.value || "").trim();
+    if (!text) { showNotice("Write a message first.", "warning"); return; }
+    const editing = state.userMessagesEditing;
+    const result = await runUserMessageAction({
+      action: "edit", with: userMessagesContextWith(),
+      messageId: editing.id, text,
+      mentions: state.userMessagesMentions || [],
+    }, "Message edited.");
+    if (result) clearUserMessagesComposer();
+    return;
+  }
   if (state.userMessagesSelectedGroupId) { await sendUserGroupMessage(); return; }
   const input = $("#userMessagesInput");
   const peerId = state.userMessagesSelectedId;
@@ -1648,9 +2062,13 @@ async function sendUserMessage() {
   const btn = $("#userMessagesSendBtn");
   if (btn) btn.disabled = true;
   try {
-    const result = await window.erp.sendUserMessage({ to: peerId, text, attachments });
+    const result = await window.erp.sendUserMessage({
+      to: peerId, text, attachments,
+      replyToId: state.userMessagesReplyTo?.id || "",
+    });
     if (!result || !result.ok) { showNotice(result?.message || "The message could not be sent.", "warning"); return; }
     if (input) { input.value = ""; userMessagesAutoGrow(); }
+    clearUserMessageReplyEdit();
     state.userMessagesPendingFiles = [];
     renderUserMessagesFileChips();
     toggleUserMessagesEmojiPanel(false);
@@ -1674,14 +2092,21 @@ async function sendUserGroupMessage() {
   const btn = $("#userMessagesSendBtn");
   if (btn) btn.disabled = true;
   try {
-    const result = await window.erp.sendUserGroupMessage({ groupId, text, attachments });
+    const result = await window.erp.sendUserGroupMessage({
+      groupId, text, attachments,
+      replyToId: state.userMessagesReplyTo?.id || "",
+      mentions: state.userMessagesMentions || [],
+    });
     if (!result || !result.ok) { showNotice(result?.message || "The message could not be sent.", "warning"); return; }
     if (input) { input.value = ""; userMessagesAutoGrow(); }
+    clearUserMessageReplyEdit();
     state.userMessagesPendingFiles = [];
     renderUserMessagesFileChips();
     toggleUserMessagesEmojiPanel(false);
     state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
     state.userMessagesThread = (result.group?.messages || []).slice();
+    state.userMessagesPinned = (result.group?.pinned || []).slice();
+    if (result.group?.threadStamp) state.userMessagesThreadStamp = result.group.threadStamp;
     renderUserMessagesThread();
     await refreshUserMessagesBadge(true);
   } catch (error) {
@@ -1697,6 +2122,7 @@ function openUserMessagesGroupPanel(mode) {
   const chat = panel?.closest(".user-messages-chat");
   if (!panel || !chat) return;
   $("#userMessagesBlockedPanel")?.classList.add("hidden");
+  $("#userMessagesOptionsPanel")?.classList.add("hidden");
   state.userMessagesGroupPanelMode = mode;
   $("#userMessagesGroupPanelTitle").textContent = mode === "manage" ? "Manage Group" : "New Group";
   chat.classList.add("message-group-panel-open");
@@ -1788,6 +2214,8 @@ async function submitUserMessagesGroupAdd() {
     if (!result || !result.ok) { showNotice(result?.message || "Members could not be added.", "warning"); return; }
     state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
     state.userMessagesThread = (result.group?.messages || []).slice();
+    state.userMessagesPinned = (result.group?.pinned || []).slice();
+    if (result.group?.threadStamp) state.userMessagesThreadStamp = result.group.threadStamp;
     closeUserMessagesGroupPanel();
     renderUserMessagesThread();
     await refreshUserMessagesBadge(true);
@@ -1804,6 +2232,8 @@ async function removeUserMessagesGroupMember(memberId) {
     if (!result || !result.ok) { showNotice(result?.message || "That member could not be removed.", "warning"); return; }
     state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
     state.userMessagesThread = (result.group?.messages || []).slice();
+    state.userMessagesPinned = (result.group?.pinned || []).slice();
+    if (result.group?.threadStamp) state.userMessagesThreadStamp = result.group.threadStamp;
     renderUserMessagesGroupPanel();
     renderUserMessagesThread();
     await refreshUserMessagesBadge(true);
@@ -10420,7 +10850,10 @@ $("#userMessagesSendBtn")?.addEventListener("click", sendUserMessage);
 $("#userMessagesInput")?.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendUserMessage(); }
 });
-$("#userMessagesInput")?.addEventListener("input", userMessagesAutoGrow);
+$("#userMessagesInput")?.addEventListener("input", () => {
+  userMessagesAutoGrow();
+  updateUserMessageMentionPanel();
+});
 $("#userMessagesInput")?.addEventListener("paste", userMessagesOnPaste);
 $("#userMessagesEmojiBtn")?.addEventListener("click", (event) => { event.stopPropagation(); toggleUserMessagesEmojiPanel(); });
 $("#userMessagesEmojiPanel")?.addEventListener("click", (event) => {
@@ -10436,8 +10869,112 @@ $("#userMessagesFileChips")?.addEventListener("click", (event) => {
   renderUserMessagesFileChips();
 });
 $("#userMessagesThread")?.addEventListener("click", (event) => {
+  const optionsBtn = event.target.closest("[data-message-options]");
+  if (optionsBtn) {
+    event.stopPropagation();
+    openUserMessageOptionsMenu(optionsBtn.dataset.messageOptions, optionsBtn);
+    return;
+  }
+  const chip = event.target.closest("[data-message-react-chip]");
+  if (chip) {
+    const m = userMessageById(chip.dataset.messageReactChip);
+    if (m) handleUserMessageOption("react", m, chip);
+    return;
+  }
+  const quote = event.target.closest("[data-message-quote]");
+  if (quote) {
+    const row = document.querySelector(
+      `[data-message-row="${CSS.escape(quote.dataset.messageQuote)}"]`);
+    row?.scrollIntoView({ behavior: "smooth", block: "center" });
+    row?.classList.add("message-row-flash");
+    setTimeout(() => row?.classList.remove("message-row-flash"), 1200);
+    return;
+  }
   const openBtn = event.target.closest("[data-message-open-file]");
   if (openBtn) openUserMessageAttachment(openBtn.dataset.messageOpenFile);
+});
+// Long-press / right-click a bubble opens the same options menu.
+let userMessageLongPressTimer = null;
+$("#userMessagesThread")?.addEventListener("pointerdown", (event) => {
+  const row = event.target.closest("[data-message-row]");
+  if (!row || event.target.closest("button")) return;
+  userMessageLongPressTimer = setTimeout(() => {
+    openUserMessageOptionsMenu(row.dataset.messageRow, row);
+  }, 550);
+});
+["pointerup", "pointercancel", "pointermove"].forEach((name) =>
+  $("#userMessagesThread")?.addEventListener(name, () => {
+    if (userMessageLongPressTimer) clearTimeout(userMessageLongPressTimer);
+    userMessageLongPressTimer = null;
+  }));
+$("#userMessagesThread")?.addEventListener("contextmenu", (event) => {
+  const row = event.target.closest("[data-message-row]");
+  if (!row) return;
+  event.preventDefault();
+  openUserMessageOptionsMenu(row.dataset.messageRow, row);
+});
+$("#userMessagesOptionsMenu")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-message-action]");
+  if (!btn) return;
+  const m = userMessageById(state.userMessagesOptionsFor);
+  // Reaction buttons carry the emoji in data-message-emoji; the
+  // chip handler shape expects dataset.messageEmoji — same thing.
+  handleUserMessageOption(btn.dataset.messageAction, m, btn);
+});
+document.addEventListener("click", (event) => {
+  const menu = $("#userMessagesOptionsMenu");
+  if (menu && !menu.classList.contains("hidden")
+    && Date.now() - (state.userMessagesOptionsOpenedAt || 0) > 450
+    && !event.target.closest("#userMessagesOptionsMenu")
+    && !event.target.closest("[data-message-options]")) {
+    closeUserMessageOptionsMenu();
+  }
+  if (event.target.closest("#userMessagesComposerPreviewClose")) {
+    clearUserMessageReplyEdit();
+    const input = $("#userMessagesInput");
+    if (input) { input.value = ""; userMessagesAutoGrow(); }
+  }
+  const pinnedJump = event.target.closest("[data-message-pinned-jump]");
+  if (pinnedJump) {
+    const row = document.querySelector(
+      `[data-message-row="${CSS.escape(pinnedJump.dataset.messagePinnedJump)}"]`);
+    if (row) {
+      row.scrollIntoView({ behavior: "smooth", block: "center" });
+      row.classList.add("message-row-flash");
+      setTimeout(() => row.classList.remove("message-row-flash"), 1200);
+    } else {
+      showNotice("The pinned message is in older history.", "info");
+    }
+  }
+});
+$("#userMessagesMentionPanel")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-message-mention]");
+  if (btn) insertUserMessageMention(
+    btn.dataset.messageMention, btn.dataset.messageMentionName || "");
+});
+$("#userMessagesOptionsPanelClose")?.addEventListener("click", closeUserMessagesOptionsPanel);
+$("#userMessagesOptionsPanelBody")?.addEventListener("click", async (event) => {
+  const forwardTo = event.target.closest("[data-message-forward-to]");
+  const forwardGroup = event.target.closest("[data-message-forward-group]");
+  if (forwardTo || forwardGroup) {
+    const messageId = state.userMessagesForwardFor;
+    closeUserMessagesOptionsPanel();
+    await runUserMessageAction({
+      action: "forward", with: userMessagesContextWith(), messageId,
+      to: forwardTo?.dataset.messageForwardTo || "",
+      toGroupId: forwardGroup?.dataset.messageForwardGroup || "",
+    });
+    return;
+  }
+  const starredPeer = event.target.closest("[data-message-starred-peer]");
+  const starredGroup = event.target.closest("[data-message-starred-group]");
+  if (starredPeer) {
+    closeUserMessagesOptionsPanel();
+    selectUserMessagesPeer(starredPeer.dataset.messageStarredPeer);
+  } else if (starredGroup) {
+    closeUserMessagesOptionsPanel();
+    selectUserMessagesGroup(starredGroup.dataset.messageStarredGroup);
+  }
 });
 document.addEventListener("click", (event) => {
   const panel = $("#userMessagesEmojiPanel");
@@ -10452,6 +10989,7 @@ $("#userMessagesNewGroupBtn")?.addEventListener("click", () => openUserMessagesG
 $("#userMessagesMenuBtn")?.addEventListener("click", (event) => { event.stopPropagation(); toggleUserMessagesMenu(); });
 $("#userMessagesMenuNewGroup")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesGroupPanel("create"); });
 $("#userMessagesMenuBlocked")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesBlockedPanel(); });
+$("#userMessagesMenuStarred")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesStarredPanel(); });
 $("#userMessagesMenuSound")?.addEventListener("click", () => { toggleUserMessageSound(); });
 document.addEventListener("click", (event) => {
   const menu = $("#userMessagesMenu");

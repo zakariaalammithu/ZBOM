@@ -1016,3 +1016,49 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .message-blocked-banner{background:#fdecea;border:1px solid #f3c2bd;color:#7a1f16;padding:10px 12px;margin:10px;font-size:12px;display:flex;gap:10px;align-items:center;justify-content:space-between}
 .message-bubble.hidden-blocked{opacity:.75;font-style:italic}
 .user-messages-blocked-note{font-size:11px;color:#6a6d70;margin:0 0 8px}
+
+/* Messages Batch C2 (1.0.70): message options, reactions, reply
+   quote, pin banner, starred/info/forward panels, mentions */
+.message-bubble{position:relative}
+.message-options-btn{position:absolute;top:1px;right:2px;border:0;background:transparent;color:#667781;font-size:13px;line-height:1;cursor:pointer;padding:2px 4px;opacity:0;transition:opacity .12s}
+.message-row:hover .message-options-btn,.message-options-btn:focus{opacity:1}
+.message-forwarded{font-size:9px;font-style:italic;color:#667781;margin-bottom:2px}
+.message-quote{border-left:3px solid #00a884;background:rgba(0,0,0,.06);border-radius:4px;padding:4px 7px;margin-bottom:4px;cursor:pointer;display:grid;gap:1px;max-width:100%}
+.message-quote b{font-size:9px;color:#008069}
+.message-quote span{font-size:10px;color:#3b4a54;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.message-deleted{font-style:italic;color:#667781}
+.message-bubble.deleted{opacity:.85}
+.message-edited{font-style:italic}
+.message-flag{font-size:8px}
+.message-reactions{display:flex;gap:3px;margin-top:3px;flex-wrap:wrap}
+.message-reaction-chip{border:1px solid var(--line);background:#fff;border-radius:10px;padding:1px 6px;font-size:11px;cursor:pointer;line-height:1.5}
+.message-reaction-chip.mine{background:#d9fdd3;border-color:#00a884}
+.message-options-menu{position:fixed;z-index:1200;background:#fff;border:1px solid var(--line);box-shadow:0 8px 24px rgba(0,0,0,.2);display:flex;flex-direction:column;min-width:210px;padding:4px;border-radius:8px}
+.message-options-menu.hidden{display:none}
+.message-options-menu>button{background:none;border:0;text-align:left;padding:8px 12px;font-size:12px;cursor:pointer;color:var(--deep);border-radius:4px}
+.message-options-menu>button:hover{background:#eef4fb}
+.message-options-menu>button.danger{color:#b3261e}
+.message-options-reactions{display:flex;gap:2px;padding:4px 6px;border-bottom:1px solid var(--line);margin-bottom:2px}
+.message-options-reactions button{border:0;background:transparent;font-size:19px;cursor:pointer;padding:3px;border-radius:50%;line-height:1.2}
+.message-options-reactions button:hover{background:#eef4fb;transform:scale(1.15)}
+.user-messages-pinned-banner{display:flex;align-items:center;gap:9px;background:#fff;border-bottom:1px solid var(--line);padding:7px 12px;font-size:11px}
+.user-messages-pinned-banner.hidden{display:none}
+.message-pinned-main{flex:1;min-width:0;display:grid}
+.message-pinned-main b{font-size:10px;color:#008069}
+.message-pinned-main small{font-size:10px;color:#3b4a54;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.user-messages-composer-preview{display:flex;align-items:center;gap:9px;background:#f0f2f5;border-left:3px solid #00a884;border-radius:4px;padding:6px 10px;font-size:11px}
+.user-messages-composer-preview.hidden{display:none}
+.message-composer-preview-main{flex:1;min-width:0;display:grid}
+.message-composer-preview-main b{font-size:10px;color:#008069}
+.message-composer-preview-main small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#3b4a54}
+.user-messages-composer-preview button{border:0;background:none;font-size:16px;cursor:pointer;color:#52616e}
+.user-messages-mention-panel{position:absolute;left:10px;bottom:calc(100% - 6px);z-index:30;width:280px;max-height:240px;overflow-y:auto;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 24px rgba(34,53,72,.25);padding:6px;display:grid;gap:2px}
+.user-messages-mention-panel.hidden{display:none}
+.message-mention-option{display:flex;align-items:center;gap:9px;border:0;background:transparent;padding:6px 8px;cursor:pointer;border-radius:8px;text-align:left;font-size:12px;color:var(--deep)}
+.message-mention-option:hover{background:#eef4fb}
+.message-mention{color:#027eb5;font-weight:700;background:rgba(2,126,181,.1);border-radius:3px;padding:0 2px}
+.message-mention-badge{display:inline-block;min-width:18px;height:18px;padding:0 4px;border-radius:9px;background:#027eb5;color:#fff;font-size:10px;font-weight:700;text-align:center;line-height:18px;margin-left:5px}
+.message-info-row{display:flex;justify-content:space-between;gap:12px;padding:7px 4px;border-bottom:1px solid #eef1f2;font-size:12px}
+.message-info-row small{color:#6a6d70}
+.message-info-head{margin:12px 0 4px;font-size:11px;color:#354a5f}
+.message-row-flash .message-bubble{outline:2px solid #00a884}

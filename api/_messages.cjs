@@ -68,6 +68,26 @@
 //   - Table: supabase/zbom-messages-block.sql (message_blocks).
 //     Before that SQL runs, messaging works as before and only the
 //     block actions answer an honest 503.
+//
+// Batch C2 (1.0.70) — WhatsApp-style message options: reply/quote,
+// emoji reactions, forward, star (personal), pin (in-conversation,
+// participants see it), edit own message, delete for everyone
+// (own only) / delete for me (own view only), copy (client-side),
+// message info (sent/edited/read times where data exists), and
+// group @mentions with highlight + mention unread badge. All new
+// fields are optional, so old conversations/messages keep working.
+// Enforcement is server-side on every action: only the author
+// edits or deletes for everyone, a reply must reference a message
+// in the same conversation, reactions/forward respect the company
+// and block rules (forward target same company or Main Admin, a
+// blocked pair cannot forward to each other), and a blocked
+// person's group message stays masked (quote/reactions included).
+// Tables/columns: supabase/zbom-messages-options.sql. Before that
+// SQL runs, plain messaging works exactly as before and only the
+// option actions (and sends carrying a reply/forward/mention)
+// answer an honest 503 — nothing is silently dropped or faked.
+// Voice messages, location, polls and disappearing messages are
+// NOT in this batch (see the C2 report for the reasons).
 "use strict";
 
 const crypto = require("node:crypto");
@@ -87,7 +107,18 @@ const ROUTES = new Set([
   "groups", "group", "group-create", "group-send", "group-leave",
   "group-add", "group-remove", "attachment",
   "blocks", "block", "unblock",
+  // Batch C2 message options (1.0.70).
+  "react", "star", "pin", "edit", "delete", "forward", "info",
+  "starred",
 ]);
+
+// Reaction picker allowlist (WhatsApp-style quick reactions). The
+// server accepts only these, so a reaction can never smuggle markup.
+const REACTION_EMOJIS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+const PIN_MAX_PER_CONVERSATION = 3;
+const OPTIONS_NOT_READY_MESSAGE =
+  "Message options are not available yet — the Main Admin needs to run supabase/zbom-messages-options.sql in Supabase first.";
+const MESSAGE_NOT_FOUND_MESSAGE = "That message was not found.";
 
 // Generic cannot-send answer for a blocked direct message (either
 // direction). Deliberately identical so the sender cannot tell
@@ -260,6 +291,7 @@ function attachmentLabel(attachment) {
 
 function previewText(message, attachments) {
   if (!message) return "";
+  if (message.deleted_for_everyone) return "🚫 This message was deleted";
   if (message.body) return stripMessageFormatting(message.body);
   const atts = attachments || [];
   if (!atts.length) return "";
@@ -339,8 +371,69 @@ function createMessageHandlers(deps = {}) {
   }
 
   // Desktop message shape: { id, from, authorName, text, at, readBy,
-  // attachments: [{id,name,size,mime}], type?: "system" }.
-  async function shapeMessages(rows) {
+  // attachments: [{id,name,size,mime}], type?: "system" } plus the
+  // Batch C2 optional fields: replyTo {id,from,authorName,text,
+  // deleted} | null, editedAt, deletedForEveryone, forwarded,
+  // pinned, mentions [employeeId], reactions [{employeeId,emoji}],
+  // starred (for the viewer), readAt {employeeId: iso}. Old rows
+  // (pre-C2 columns absent) shape with empty defaults. A message
+  // deleted for everyone is masked here — body and attachments
+  // never leave the server again. `blockedIds` (groups) masks a
+  // blocked author's body, attachments, quote and reactions for
+  // the blocker only.
+  function deletedForList(row) {
+    const raw = row && row.deleted_for;
+    if (Array.isArray(raw)) return raw.map(normalizeId).filter(Boolean);
+    if (typeof raw === "string" && raw) {
+      try { return (JSON.parse(raw) || []).map(normalizeId).filter(Boolean); }
+      catch { return []; }
+    }
+    return [];
+  }
+  function mentionsList(row) {
+    const raw = row && row.mentions;
+    if (Array.isArray(raw)) return raw.map(normalizeId).filter(Boolean);
+    if (typeof raw === "string" && raw) {
+      try { return (JSON.parse(raw) || []).map(normalizeId).filter(Boolean); }
+      catch { return []; }
+    }
+    return [];
+  }
+  function isOptionsMissing(error) {
+    return companyModule.isMissingSchemaError(error)
+      || /msg_reactions|msg_stars|reply_to_id|edited_at|deleted_for|pinned|forwarded|mentions/i
+        .test(String((error && error.message) || ""));
+  }
+  // Reactions/stars live in their own tables (C2 SQL). Before that
+  // SQL runs the tables are missing: reads degrade to empty so
+  // threads keep working, and the action endpoints answer 503.
+  async function loadReactionsAndStars(ids, me) {
+    const reactions = new Map();
+    const starred = new Set();
+    if (!ids.length) return { reactions, starred };
+    for (let i = 0; i < ids.length; i += 200) {
+      const chunk = ids.slice(i, i + 200);
+      try {
+        const rows = await db.select("msg_reactions",
+          { in: { column: "message_id", values: chunk } });
+        for (const r of rows || []) {
+          if (!reactions.has(r.message_id)) reactions.set(r.message_id, []);
+          reactions.get(r.message_id).push({
+            employeeId: normalizeId(r.employee_id), emoji: String(r.emoji || ""),
+          });
+        }
+      } catch (error) { if (!isOptionsMissing(error)) throw error; }
+      if (me) {
+        try {
+          const rows = await db.select("msg_stars",
+            { eq: { employee_id: me }, in: { column: "message_id", values: chunk } });
+          for (const r of rows || []) starred.add(r.message_id);
+        } catch (error) { if (!isOptionsMissing(error)) throw error; }
+      }
+    }
+    return { reactions, starred };
+  }
+  async function shapeMessages(rows, me, blockedIds) {
     if (!rows.length) return [];
     const ids = rows.map((r) => r.id);
     const reads = [];
@@ -354,9 +447,12 @@ function createMessageHandlers(deps = {}) {
       }));
     }
     const readBy = new Map();
+    const readAt = new Map();
     for (const r of reads) {
-      if (!readBy.has(r.message_id)) readBy.set(r.message_id, []);
-      readBy.get(r.message_id).push(normalizeId(r.employee_id));
+      if (!readBy.has(r.message_id)) { readBy.set(r.message_id, []); readAt.set(r.message_id, {}); }
+      const reader = normalizeId(r.employee_id);
+      readBy.get(r.message_id).push(reader);
+      if (r.read_at) readAt.get(r.message_id)[reader] = r.read_at;
     }
     const attBy = new Map();
     for (const a of atts) {
@@ -365,55 +461,101 @@ function createMessageHandlers(deps = {}) {
         id: a.id, name: a.name || "", size: Number(a.size_bytes) || 0, mime: a.mime || "",
       });
     }
-    return rows.map((r) => ({
-      id: r.id,
-      ...(r.kind === "system" ? { type: "system" } : {}),
-      from: normalizeId(r.sender_id) || r.sender_id,
-      authorName: r.author_name || "",
-      text: r.body || "",
-      at: r.created_at,
-      readBy: readBy.get(r.id) || [],
-      attachments: attBy.get(r.id) || [],
-    }));
+    const { reactions, starred } = await loadReactionsAndStars(ids, me);
+    // Reply quotes: resolve originals, including ones outside this
+    // page. Only same-conversation originals resolve (the send path
+    // enforces it; this is the read-side guard).
+    const byIdRow = new Map(rows.map((r) => [r.id, r]));
+    const missingReplyIds = [...new Set(rows.map((r) => r.reply_to_id).filter(Boolean))]
+      .filter((id) => !byIdRow.has(id));
+    for (let i = 0; i < missingReplyIds.length; i += 200) {
+      const chunk = missingReplyIds.slice(i, i + 200);
+      const found = await db.select("msg_messages",
+        { in: { column: "id", values: chunk } });
+      for (const r of found || []) byIdRow.set(r.id, r);
+    }
+    return rows.map((r) => {
+      const from = normalizeId(r.sender_id) || r.sender_id;
+      const deleted = Boolean(r.deleted_for_everyone);
+      const hidden = Boolean(blockedIds && blockedIds.size
+        && r.kind !== "system" && from !== me && blockedIds.has(from));
+      let replyTo = null;
+      if (r.reply_to_id && !hidden) {
+        const orig = byIdRow.get(r.reply_to_id);
+        if (orig && orig.conversation_id === r.conversation_id) {
+          const origFrom = normalizeId(orig.sender_id) || orig.sender_id;
+          const origHidden = Boolean(blockedIds && blockedIds.size
+            && origFrom !== me && blockedIds.has(origFrom));
+          const origDeleted = Boolean(orig.deleted_for_everyone);
+          replyTo = {
+            id: orig.id,
+            from: origFrom,
+            authorName: origHidden ? "" : (orig.author_name || ""),
+            text: (origDeleted || origHidden) ? ""
+              : stripMessageFormatting(orig.body || "").slice(0, 300),
+            deleted: origDeleted,
+            hiddenBlocked: origHidden,
+            hasAttachments: false,
+          };
+        }
+      }
+      return {
+        id: r.id,
+        ...(r.kind === "system" ? { type: "system" } : {}),
+        from,
+        authorName: hidden ? "" : (r.author_name || ""),
+        text: (deleted || hidden) ? "" : (r.body || ""),
+        at: r.created_at,
+        readBy: readBy.get(r.id) || [],
+        readAt: readAt.get(r.id) || {},
+        attachments: (deleted || hidden) ? [] : (attBy.get(r.id) || []),
+        replyTo,
+        editedAt: r.edited_at || "",
+        deletedForEveryone: deleted,
+        forwarded: Boolean(r.forwarded),
+        pinned: Boolean(r.pinned),
+        mentions: hidden ? [] : mentionsList(r),
+        reactions: hidden ? [] : (reactions.get(r.id) || []),
+        starred: starred.has(r.id),
+        ...(hidden ? { hiddenBlocked: true } : {}),
+      };
+    });
   }
 
   // Latest page of a thread, oldest-first inside the page (desktop
   // keeps the last 500; `before` pages further back by timestamp).
+  // Messages the viewer deleted for themselves never appear in
+  // their thread again (everyone else still sees them).
   async function threadMessages(conversationId, body, blockedIds, me) {
     const limit = Math.min(
       Math.max(Number(body && body.limit) || THREAD_PAGE_MAX, 1), THREAD_PAGE_MAX);
     const rows = await db.select("msg_messages", {
       eq: { conversation_id: conversationId },
       order: { column: "created_at", ascending: false },
-      limit: limit + 1,
+      limit: Math.max(limit + 1, 1000),
     });
-    const hasMore = rows.length > limit;
-    const page = rows.slice(0, limit).reverse();
-    const messages = await shapeMessages(page);
-    // Group mute (1.0.69): a blocked person's group messages are
-    // hidden for the blocker only — body and attachments are
-    // masked here, server-side, so they never reach the blocker.
-    // Direct threads keep their history (new sends are refused
-    // instead), so callers pass blockedIds only for groups.
-    if (blockedIds && blockedIds.size) {
-      for (const m of messages) {
-        if (m.type !== "system" && m.from !== me && blockedIds.has(m.from)) {
-          m.text = "";
-          m.attachments = [];
-          m.hiddenBlocked = true;
-        }
-      }
-    }
-    return { messages, hasMore };
+    const visible = (rows || []).filter(
+      (r) => !me || !deletedForList(r).includes(me));
+    const hasMore = visible.length > limit;
+    const page = visible.slice(0, limit).reverse();
+    const messages = await shapeMessages(page, me, blockedIds);
+    // Pinned banner data: every pinned message in the conversation
+    // (not only this page), shaped for this viewer so a blocked
+    // author's pinned message stays masked for the blocker.
+    const pinnedRows = (rows || []).filter((r) => r.pinned
+      && !r.deleted_for_everyone
+      && (!me || !deletedForList(r).includes(me)));
+    const pinned = await shapeMessages(pinnedRows, me, blockedIds);
+    return { messages, hasMore, pinned };
   }
 
   async function markThreadRead(conversationId, me) {
     const rows = await db.select("msg_messages", {
-      columns: "id,sender_id,kind",
       eq: { conversation_id: conversationId },
     });
     const others = (rows || []).filter(
-      (r) => r.kind !== "system" && normalizeId(r.sender_id) !== me);
+      (r) => r.kind !== "system" && normalizeId(r.sender_id) !== me
+        && !deletedForList(r).includes(me));
     if (!others.length) return 0;
     const mine = await db.select("msg_reads", { eq: { employee_id: me } });
     const readIds = new Set((mine || []).map((r) => r.message_id));
@@ -431,32 +573,46 @@ function createMessageHandlers(deps = {}) {
     return unread.length;
   }
 
-  async function unreadCount(conversationId, me, myReadIds, blockedIds) {
+  // Unread + mention-unread in one scan. Deleted-for-me and
+  // deleted-for-everyone messages never count as unread.
+  async function countsFor(conversationId, me, myReadIds, blockedIds) {
     const rows = await db.select("msg_messages", {
-      columns: "id,sender_id,kind",
       eq: { conversation_id: conversationId },
     });
-    return (rows || []).filter((r) => r.kind !== "system"
-      && normalizeId(r.sender_id) !== me && !myReadIds.has(r.id)
-      && !(blockedIds && blockedIds.has(normalizeId(r.sender_id)))).length;
+    let unread = 0;
+    let mentionUnread = 0;
+    for (const r of rows || []) {
+      if (r.kind === "system" || normalizeId(r.sender_id) === me) continue;
+      if (myReadIds.has(r.id) || r.deleted_for_everyone) continue;
+      if (deletedForList(r).includes(me)) continue;
+      if (blockedIds && blockedIds.has(normalizeId(r.sender_id))) continue;
+      unread += 1;
+      if (mentionsList(r).includes(me)) mentionUnread += 1;
+    }
+    return { unread, mentionUnread };
+  }
+  async function unreadCount(conversationId, me, myReadIds, blockedIds) {
+    return (await countsFor(conversationId, me, myReadIds, blockedIds)).unread;
   }
 
-  async function lastMessage(conversationId) {
+  // Last message visible to `me` (delete-for-me skips it in the
+  // preview) + the visible message count.
+  async function lastMessage(conversationId, me) {
     const rows = await db.select("msg_messages", {
       eq: { conversation_id: conversationId },
       order: { column: "created_at", ascending: false },
-      limit: 1,
+      limit: 1000,
     });
-    const last = rows[0] || null;
+    const visible = (rows || []).filter(
+      (r) => !me || !deletedForList(r).includes(me));
+    const last = visible[0] || null;
     if (!last) return { row: null, attachments: [], count: 0 };
-    const atts = await db.select("msg_attachments", {
-      columns: "id,message_id,name,mime,size_bytes",
-      eq: { message_id: last.id },
-    });
-    const all = await db.select("msg_messages", {
-      columns: "id", eq: { conversation_id: conversationId },
-    });
-    return { row: last, attachments: atts || [], count: (all || []).length };
+    const atts = last.deleted_for_everyone ? []
+      : await db.select("msg_attachments", {
+        columns: "id,message_id,name,mime,size_bytes",
+        eq: { message_id: last.id },
+      });
+    return { row: last, attachments: atts || [], count: visible.length };
   }
 
   async function findDirect(session, peerId) {
@@ -507,13 +663,18 @@ function createMessageHandlers(deps = {}) {
     return conv;
   }
 
-  async function insertMessage(conversationId, session, text, attachments, kind = "user") {
+  // opts (Batch C2): { replyToId, forwarded, mentions }. Option
+  // columns are only written when set, so a plain send keeps
+  // working before the C2 SQL runs; a send carrying an option
+  // before the SQL answers the honest 503 (optionsNotReady flag),
+  // never a silently dropped reply/forward/mention.
+  async function insertMessage(conversationId, session, text, attachments, kind = "user", opts = {}) {
     const at = nowFn().toISOString();
     const convRows = await companyModule.selectRows(db, "msg_conversations", {
       eq: { id: conversationId }, limit: 1,
     });
     const companyId = (convRows[0] && convRows[0].company_id) || null;
-    const row = await companyModule.insertRow(db, "msg_messages", {
+    const messageRow = {
       id: newId("umsg"),
       conversation_id: conversationId,
       sender_id: kind === "system" ? "system" : session.employeeId,
@@ -522,7 +683,22 @@ function createMessageHandlers(deps = {}) {
       body: text,
       created_at: at,
       company_id: companyId,
-    });
+    };
+    if (opts.replyToId) messageRow.reply_to_id = opts.replyToId;
+    if (opts.forwarded) messageRow.forwarded = true;
+    if (opts.mentions && opts.mentions.length) messageRow.mentions = opts.mentions;
+    let row;
+    try {
+      row = await companyModule.insertRow(db, "msg_messages", messageRow);
+    } catch (error) {
+      if (isOptionsMissing(error)
+        && (opts.replyToId || opts.forwarded || (opts.mentions || []).length)) {
+        const notReady = new Error(OPTIONS_NOT_READY_MESSAGE);
+        notReady.optionsNotReady = true;
+        throw notReady;
+      }
+      throw error;
+    }
     for (const file of attachments || []) {
       await companyModule.insertRow(db, "msg_attachments", {
         id: newId("att"),
@@ -553,7 +729,7 @@ function createMessageHandlers(deps = {}) {
   async function groupSummary(conv, byId, me, myReadIds, blockedIds) {
     const memberIds = await membersOf(conv.id);
     const members = memberIds.map((id) => byId.get(id) || peerFallback(id));
-    const last = await lastMessage(conv.id);
+    const last = await lastMessage(conv.id, me);
     const lastFrom = last.row ? normalizeId(last.row.sender_id) : "";
     const lastHidden = Boolean(last.row && last.row.kind !== "system"
       && lastFrom && lastFrom !== me && blockedIds && blockedIds.has(lastFrom));
@@ -564,7 +740,8 @@ function createMessageHandlers(deps = {}) {
       memberCount: members.length,
       createdBy: normalizeId(conv.created_by),
       createdAt: conv.created_at,
-      unread: await unreadCount(conv.id, me, myReadIds, blockedIds),
+      ...(await countsFor(conv.id, me, myReadIds, blockedIds)),
+      threadStamp: await conversationStamp(conv.id),
       messageCount: last.count,
       lastMessage: lastHidden ? "🚫 Blocked message hidden"
         : previewText(last.row, last.attachments),
@@ -573,6 +750,40 @@ function createMessageHandlers(deps = {}) {
       lastMessageAt: last.row ? last.row.created_at : "",
       lastMessageHasAttachments: last.attachments.length > 0,
     };
+  }
+
+  // Thread stamp: changes when a message is added, edited,
+  // deleted, pinned or reacted to, so list polling can refresh
+  // an open thread even when the message count is unchanged.
+  async function conversationStamp(conversationId) {
+    const rows = await db.select("msg_messages", {
+      eq: { conversation_id: conversationId },
+    });
+    let hash = 0;
+    const mix = (value) => {
+      const str = String(value || "");
+      for (let i = 0; i < str.length; i++) {
+        hash = ((hash * 31) + str.charCodeAt(i)) >>> 0;
+      }
+    };
+    for (const r of rows || []) {
+      mix(r.id); mix(r.created_at); mix(r.edited_at);
+      mix(r.deleted_for_everyone ? "1" : "0");
+      mix(r.pinned ? "1" : "0");
+      mix(deletedForList(r).length);
+      mix(r.body ? r.body.length : 0);
+    }
+    try {
+      const ids = (rows || []).map((r) => r.id);
+      for (let i = 0; i < ids.length; i += 200) {
+        const reactions = await db.select("msg_reactions",
+          { in: { column: "message_id", values: ids.slice(i, i + 200) } });
+        for (const r of reactions || []) {
+          mix(r.message_id); mix(r.employee_id); mix(r.emoji); mix(r.created_at);
+        }
+      }
+    } catch (error) { if (!isOptionsMissing(error)) throw error; }
+    return String(hash);
   }
 
   async function myReadIdSet(me) {
@@ -715,6 +926,122 @@ function createMessageHandlers(deps = {}) {
     return companyModule.scopeForProfile(db, rows[0]);
   }
 
+  // ---- Message options (1.0.70, Batch C2) ----
+  // Resolve @mentions for a group message: explicit ids from the
+  // client (autocomplete) validated against membership, unioned
+  // with @Full Name / unique @FirstName matches parsed from the
+  // text, so typing a mention by hand works too. The sender is
+  // never mentioned by their own message.
+  function resolveMentions(text, members, explicitIds, me) {
+    const memberIds = new Set(members.map((m) => m.employeeId));
+    const out = new Set();
+    for (const id of explicitIds || []) {
+      const clean = normalizeId(id);
+      if (memberIds.has(clean) && clean !== me) out.add(clean);
+    }
+    const haystack = ` ${String(text || "").toLowerCase()} `;
+    const firstNameCount = new Map();
+    for (const m of members) {
+      const first = String(m.fullName || "").trim().split(/\s+/)[0].toLowerCase();
+      if (first) firstNameCount.set(first, (firstNameCount.get(first) || 0) + 1);
+    }
+    for (const m of members) {
+      if (m.employeeId === me) continue;
+      const full = String(m.fullName || "").trim().toLowerCase();
+      const first = full.split(/\s+/)[0];
+      if (full && haystack.includes(`@${full}`)) out.add(m.employeeId);
+      else if (first && firstNameCount.get(first) === 1
+        && new RegExp(`@${first.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`)
+          .test(haystack)) out.add(m.employeeId);
+    }
+    return [...out];
+  }
+  // A reply must reference a live user message in the SAME
+  // conversation, visible to the replier (not deleted for
+  // everyone, not deleted for me, not a blocked author's hidden
+  // group message). Anything else is one generic refusal.
+  async function validateReplyTarget(conversationId, replyToId, me, blockedIds) {
+    const id = String(replyToId || "").trim();
+    if (!id) return null;
+    const rows = await db.select("msg_messages", { eq: { id }, limit: 1 });
+    const row = rows[0] || null;
+    if (!row || row.conversation_id !== conversationId || row.kind === "system"
+      || row.deleted_for_everyone || deletedForList(row).includes(me)
+      || (blockedIds && blockedIds.has(normalizeId(row.sender_id))
+        && normalizeId(row.sender_id) !== me)) {
+      return { error: "That message could not be replied to." };
+    }
+    return { id: row.id };
+  }
+  // Conversation container for a message action: `with` is a peer
+  // Employee ID (direct) or a group id, exactly like attachments.
+  // Non-participants and other companies get null (the caller
+  // answers the same 404 as a nonexistent message).
+  async function actionContainer(session, withValue) {
+    const me = session.employeeId;
+    const value = normalizeId(withValue);
+    if (!value) return null;
+    if (value.startsWith("ugrp-")) {
+      const found = await memberGroup(session, value);
+      if (!found) return null;
+      return {
+        conv: found.conv, memberIds: found.memberIds, isGroup: true,
+        blockedIds: await myBlockedIds(session),
+      };
+    }
+    const conv = await findDirect(session, value);
+    if (!conv) return null;
+    const memberIds = await membersOf(conv.id);
+    if (!memberIds.includes(me)) return null;
+    return { conv, memberIds, isGroup: false, peerId: value, blockedIds: new Set() };
+  }
+  async function locateActionMessage(container, messageId, me) {
+    const id = String(messageId || "").trim();
+    if (!id || !container) return null;
+    const rows = await db.select("msg_messages", { eq: { id }, limit: 1 });
+    const row = rows[0] || null;
+    if (!row || row.conversation_id !== container.conv.id) return null;
+    if (deletedForList(row).includes(me)) return null;
+    return row;
+  }
+  function messageHiddenFor(container, row, me) {
+    return Boolean(container.isGroup && row.kind !== "system"
+      && normalizeId(row.sender_id) !== me
+      && container.blockedIds.has(normalizeId(row.sender_id)));
+  }
+  // Reaction/forward block gate between me and another author:
+  // either direction of block refuses with the generic cannot-send
+  // answer (Main Admin pairs never refuse, as in C1).
+  async function pairBlocked(session, otherId) {
+    const me = session.employeeId;
+    if (session.isMainAdmin || otherId === MAIN_ADMIN_ID || otherId === me) return false;
+    const companyId = session.scope && !session.scope.isFree
+      ? session.scope.companyId : null;
+    if (await blockExists(otherId, me, companyId)) return true;
+    if (await blockExists(me, otherId, companyId)) return true;
+    return false;
+  }
+  function optionsNotReady() {
+    return { status: 503, payload: { ok: false, message: OPTIONS_NOT_READY_MESSAGE } };
+  }
+  // Update a message row with C2 columns; pre-SQL this is the
+  // honest 503 instead of a generic failure.
+  async function updateMessageRow(id, patch) {
+    try {
+      await db.update("msg_messages", { id }, patch);
+      return null;
+    } catch (error) {
+      if (isOptionsMissing(error)) return optionsNotReady();
+      throw error;
+    }
+  }
+  async function shapedOne(container, row, me) {
+    const shaped = await shapeMessages([row], me,
+      container.isGroup ? container.blockedIds : null);
+    return shaped[0] || null;
+  }
+
+
   const handlers = {
     async directory(session) {
       const { users } = await directoryMap(session);
@@ -733,7 +1060,7 @@ function createMessageHandlers(deps = {}) {
         const memberIds = await membersOf(conv.id);
         if (!memberIds.includes(me)) continue;
         const peerId = memberIds.find((p) => p !== me) || "";
-        const last = await lastMessage(conv.id);
+        const last = await lastMessage(conv.id, me);
         let peer = byId.get(peerId);
         if (!peer && session.isMainAdmin) {
           // Another company's user (or a free account) who wrote to
@@ -744,7 +1071,8 @@ function createMessageHandlers(deps = {}) {
           key: pairKey(me, peerId),
           peer: peer || peerFallback(peerId),
           blocked: blockedIds.has(peerId),
-          unread: await unreadCount(conv.id, me, myReadIds, blockedIds),
+          ...(await countsFor(conv.id, me, myReadIds, blockedIds)),
+          threadStamp: await conversationStamp(conv.id),
           messageCount: last.count,
           lastMessage: previewText(last.row, last.attachments),
           lastMessageFrom: last.row ? normalizeId(last.row.sender_id) : "",
@@ -779,8 +1107,8 @@ function createMessageHandlers(deps = {}) {
       }
       // Opening the conversation marks the peer's messages read (desktop).
       await markThreadRead(conv.id, me);
-      const { messages, hasMore } = await threadMessages(conv.id, body);
-      return { status: 200, payload: { ok: true, peer, blockedByMe, conversation: { key: pairKey(me, peerId), participants: [me, peerId].sort(), messages }, hasMore } };
+      const { messages, hasMore, pinned } = await threadMessages(conv.id, body, null, me);
+      return { status: 200, payload: { ok: true, peer, blockedByMe, conversation: { key: pairKey(me, peerId), participants: [me, peerId].sort(), messages, pinned, threadStamp: await conversationStamp(conv.id) }, hasMore } };
     },
 
     async send(session, body) {
@@ -808,9 +1136,20 @@ function createMessageHandlers(deps = {}) {
         return { status: 403, payload: { ok: false, message: BLOCKED_SEND_MESSAGE } };
       }
       const conv = await ensureDirect(session, to);
-      await insertMessage(conv.id, session, text, attachments);
-      const { messages, hasMore } = await threadMessages(conv.id, body);
-      return { status: 200, payload: { ok: true, conversation: { key: pairKey(me, to), participants: [me, to].sort(), messages }, hasMore, message: "Message sent." } };
+      let replyToId = "";
+      if (body && body.replyToId) {
+        const reply = await validateReplyTarget(conv.id, body.replyToId, me, null);
+        if (reply.error) return { status: 400, payload: { ok: false, message: reply.error } };
+        replyToId = reply.id;
+      }
+      try {
+        await insertMessage(conv.id, session, text, attachments, "user", { replyToId });
+      } catch (error) {
+        if (error.optionsNotReady) return optionsNotReady();
+        throw error;
+      }
+      const { messages, hasMore, pinned } = await threadMessages(conv.id, body, null, me);
+      return { status: 200, payload: { ok: true, conversation: { key: pairKey(me, to), participants: [me, to].sort(), messages, pinned }, hasMore, message: "Message sent." } };
     },
 
     async "mark-read"(session, body) {
@@ -847,9 +1186,9 @@ function createMessageHandlers(deps = {}) {
       const blockedIds = await myBlockedIds(session);
       const summary = await groupSummary(found.conv, byId, session.employeeId,
         await myReadIdSet(session.employeeId), blockedIds);
-      const { messages, hasMore } = await threadMessages(
+      const { messages, hasMore, pinned } = await threadMessages(
         found.conv.id, body, blockedIds, session.employeeId);
-      return { status: 200, payload: { ok: true, group: { ...summary, messages }, hasMore } };
+      return { status: 200, payload: { ok: true, group: { ...summary, messages, pinned }, hasMore } };
     },
 
     async "group-create"(session, body) {
@@ -889,8 +1228,8 @@ function createMessageHandlers(deps = {}) {
         `${session.fullName || me} created the group`, [], "system");
       const blockedIds = await myBlockedIds(session);
       const summary = await groupSummary(conv, byId, me, await myReadIdSet(me), blockedIds);
-      const { messages } = await threadMessages(conv.id, body, blockedIds, me);
-      return { status: 200, payload: { ok: true, group: { ...summary, messages } } };
+      const { messages, pinned } = await threadMessages(conv.id, body, blockedIds, me);
+      return { status: 200, payload: { ok: true, group: { ...summary, messages, pinned } } };
     },
 
     async "group-send"(session, body) {
@@ -905,14 +1244,31 @@ function createMessageHandlers(deps = {}) {
       }
       const found = await memberGroup(session, body.groupId);
       if (!found) return { status: 404, payload: { ok: false, message: "That group was not found." } };
-      await insertMessage(found.conv.id, session, text, attachments);
       const { byId } = await directoryMap(session);
       const blockedIds = await myBlockedIds(session);
+      let replyToId = "";
+      if (body && body.replyToId) {
+        const reply = await validateReplyTarget(
+          found.conv.id, body.replyToId, session.employeeId, blockedIds);
+        if (reply.error) return { status: 400, payload: { ok: false, message: reply.error } };
+        replyToId = reply.id;
+      }
+      const members = found.memberIds.map(
+        (id) => byId.get(id) || peerFallback(id));
+      const mentions = resolveMentions(
+        text, members, (body && body.mentions) || [], session.employeeId);
+      try {
+        await insertMessage(found.conv.id, session, text, attachments, "user",
+          { replyToId, mentions });
+      } catch (error) {
+        if (error.optionsNotReady) return optionsNotReady();
+        throw error;
+      }
       const summary = await groupSummary(found.conv, byId, session.employeeId,
         await myReadIdSet(session.employeeId), blockedIds);
-      const { messages, hasMore } = await threadMessages(
+      const { messages, hasMore, pinned } = await threadMessages(
         found.conv.id, body, blockedIds, session.employeeId);
-      return { status: 200, payload: { ok: true, group: { ...summary, messages }, hasMore, message: "Message sent." } };
+      return { status: 200, payload: { ok: true, group: { ...summary, messages, pinned }, hasMore, message: "Message sent." } };
     },
 
     async "group-leave"(session, body) {
@@ -973,8 +1329,8 @@ function createMessageHandlers(deps = {}) {
         `${session.fullName || me} added ${names}`, [], "system");
       const blockedIds = await myBlockedIds(session);
       const summary = await groupSummary(found.conv, byId, me, await myReadIdSet(me), blockedIds);
-      const { messages } = await threadMessages(found.conv.id, body, blockedIds, me);
-      return { status: 200, payload: { ok: true, group: { ...summary, messages } } };
+      const { messages, pinned } = await threadMessages(found.conv.id, body, blockedIds, me);
+      return { status: 200, payload: { ok: true, group: { ...summary, messages, pinned } } };
     },
 
     async "group-remove"(session, body) {
@@ -997,8 +1353,8 @@ function createMessageHandlers(deps = {}) {
         `${session.fullName || me} removed ${targetName}`, [], "system");
       const blockedIds = await myBlockedIds(session);
       const summary = await groupSummary(found.conv, byId, me, await myReadIdSet(me), blockedIds);
-      const { messages } = await threadMessages(found.conv.id, body, blockedIds, me);
-      return { status: 200, payload: { ok: true, group: { ...summary, messages } } };
+      const { messages, pinned } = await threadMessages(found.conv.id, body, blockedIds, me);
+      return { status: 200, payload: { ok: true, group: { ...summary, messages, pinned } } };
     },
 
     // Blocked users list. A normal user sees only their own
@@ -1148,6 +1504,320 @@ function createMessageHandlers(deps = {}) {
       return { status: 200, payload: { ok: true, message: "Block removed. Direct messages are open again." } };
     },
 
+    // ---- Message options (1.0.70, Batch C2) ----
+    // Every action takes { with, messageId, ... } where `with` is
+    // the peer Employee ID or group id (attachment rule). A
+    // message the caller cannot see answers the same 404 as a
+    // nonexistent one. Only the author edits / deletes for
+    // everyone; delete-for-me touches only the caller's view;
+    // reactions and forward respect company + block rules.
+    async react(session, body) {
+      const me = session.employeeId;
+      const emoji = String((body && body.emoji) || "");
+      if (emoji && !REACTION_EMOJIS.includes(emoji)) {
+        return { status: 400, payload: { ok: false, message: "Choose a reaction." } };
+      }
+      const container = await actionContainer(session, body && body.with);
+      const row = await locateActionMessage(container, body && body.messageId, me);
+      if (!row || row.kind === "system" || row.deleted_for_everyone
+        || messageHiddenFor(container, row, me)) {
+        return { status: 404, payload: { ok: false, message: MESSAGE_NOT_FOUND_MESSAGE } };
+      }
+      const author = normalizeId(row.sender_id);
+      if (await pairBlocked(session, author)) {
+        return { status: 403, payload: { ok: false, message: BLOCKED_SEND_MESSAGE } };
+      }
+      try {
+        await db.remove("msg_reactions", { message_id: row.id, employee_id: me });
+        if (emoji) {
+          await companyModule.insertRow(db, "msg_reactions", {
+            message_id: row.id, employee_id: me, emoji,
+            created_at: nowFn().toISOString(),
+            company_id: container.conv.company_id || null,
+          });
+        }
+      } catch (error) {
+        if (isOptionsMissing(error)) return optionsNotReady();
+        throw error;
+      }
+      return { status: 200, payload: { ok: true, message: await shapedOne(container, row, me) } };
+    },
+
+    async star(session, body) {
+      const me = session.employeeId;
+      const container = await actionContainer(session, body && body.with);
+      const row = await locateActionMessage(container, body && body.messageId, me);
+      if (!row || row.kind === "system" || row.deleted_for_everyone
+        || messageHiddenFor(container, row, me)) {
+        return { status: 404, payload: { ok: false, message: MESSAGE_NOT_FOUND_MESSAGE } };
+      }
+      const want = !body || body.starred !== false;
+      try {
+        await db.remove("msg_stars", { message_id: row.id, employee_id: me });
+        if (want) {
+          await companyModule.insertRow(db, "msg_stars", {
+            message_id: row.id, employee_id: me,
+            created_at: nowFn().toISOString(),
+            company_id: container.conv.company_id || null,
+          });
+        }
+      } catch (error) {
+        if (isOptionsMissing(error)) return optionsNotReady();
+        throw error;
+      }
+      return { status: 200, payload: { ok: true, starred: want, message: await shapedOne(container, row, me) } };
+    },
+
+    // Pin is in-conversation: every participant sees the pinned
+    // banner. Any participant may pin/unpin (WhatsApp), up to 3.
+    async pin(session, body) {
+      const me = session.employeeId;
+      const container = await actionContainer(session, body && body.with);
+      const row = await locateActionMessage(container, body && body.messageId, me);
+      if (!row || row.kind === "system" || row.deleted_for_everyone
+        || messageHiddenFor(container, row, me)) {
+        return { status: 404, payload: { ok: false, message: MESSAGE_NOT_FOUND_MESSAGE } };
+      }
+      const want = !body || body.pinned !== false;
+      if (want && !row.pinned) {
+        const rows = await db.select("msg_messages",
+          { eq: { conversation_id: container.conv.id } });
+        const pinnedCount = (rows || []).filter(
+          (r) => r.pinned && !r.deleted_for_everyone).length;
+        if (pinnedCount >= PIN_MAX_PER_CONVERSATION) {
+          return { status: 400, payload: { ok: false, message: `You can pin up to ${PIN_MAX_PER_CONVERSATION} messages in a chat. Unpin one first.` } };
+        }
+      }
+      const failed = await updateMessageRow(row.id, want
+        ? { pinned: true, pinned_by: me, pinned_at: nowFn().toISOString() }
+        : { pinned: false, pinned_by: null, pinned_at: null });
+      if (failed) return failed;
+      row.pinned = want;
+      return { status: 200, payload: { ok: true, pinned: want, message: await shapedOne(container, row, me) } };
+    },
+
+    async edit(session, body) {
+      const me = session.employeeId;
+      const text = String((body && body.text) || "").trim();
+      if (!text) return { status: 400, payload: { ok: false, message: "Write a message first." } };
+      if (text.length > MESSAGE_MAX_CHARS) {
+        return { status: 400, payload: { ok: false, message: "Please keep the message under 2000 characters." } };
+      }
+      const container = await actionContainer(session, body && body.with);
+      const row = await locateActionMessage(container, body && body.messageId, me);
+      if (!row || row.kind === "system" || row.deleted_for_everyone) {
+        return { status: 404, payload: { ok: false, message: MESSAGE_NOT_FOUND_MESSAGE } };
+      }
+      if (normalizeId(row.sender_id) !== me) {
+        return { status: 403, payload: { ok: false, message: "You can only edit your own messages." } };
+      }
+      const patch = { body: text, edited_at: nowFn().toISOString() };
+      if (container.isGroup) {
+        const { byId } = await directoryMap(session);
+        const members = container.memberIds.map(
+          (id) => byId.get(id) || peerFallback(id));
+        patch.mentions = resolveMentions(text, members, (body && body.mentions) || [], me);
+      }
+      const failed = await updateMessageRow(row.id, patch);
+      if (failed) return failed;
+      Object.assign(row, patch);
+      return { status: 200, payload: { ok: true, message: await shapedOne(container, row, me) } };
+    },
+
+    async delete(session, body) {
+      const me = session.employeeId;
+      const scope = String((body && body.scope) || "me");
+      if (!["me", "everyone"].includes(scope)) {
+        return { status: 400, payload: { ok: false, message: "Choose how to delete this message." } };
+      }
+      const container = await actionContainer(session, body && body.with);
+      const row = await locateActionMessage(container, body && body.messageId, me);
+      if (!row || row.kind === "system") {
+        return { status: 404, payload: { ok: false, message: MESSAGE_NOT_FOUND_MESSAGE } };
+      }
+      if (scope === "everyone") {
+        if (normalizeId(row.sender_id) !== me) {
+          return { status: 403, payload: { ok: false, message: "You can only delete your own messages for everyone." } };
+        }
+        if (row.deleted_for_everyone) {
+          return { status: 200, payload: { ok: true, message: await shapedOne(container, row, me) } };
+        }
+        // Body is cleared and attachments/reactions/stars removed,
+        // so the content is gone server-side, not only masked.
+        const failed = await updateMessageRow(row.id, {
+          body: "", deleted_for_everyone: true,
+          pinned: false, pinned_by: null, pinned_at: null, mentions: [],
+        });
+        if (failed) return failed;
+        try {
+          await db.remove("msg_attachments", { message_id: row.id });
+          await db.remove("msg_reactions", { message_id: row.id });
+          await db.remove("msg_stars", { message_id: row.id });
+        } catch (error) { if (!isOptionsMissing(error)) throw error; }
+        row.body = "";
+        row.deleted_for_everyone = true;
+        row.pinned = false;
+        return { status: 200, payload: { ok: true, message: await shapedOne(container, row, me) } };
+      }
+      // Delete for me: only my view changes, whoever wrote it.
+      const deletedFor = [...new Set([...deletedForList(row), me])];
+      const failed = await updateMessageRow(row.id, { deleted_for: deletedFor });
+      if (failed) return failed;
+      try {
+        await db.remove("msg_stars", { message_id: row.id, employee_id: me });
+        await db.remove("msg_reactions", { message_id: row.id, employee_id: me });
+      } catch (error) { if (!isOptionsMissing(error)) throw error; }
+      return { status: 200, payload: { ok: true, deletedForMe: true } };
+    },
+
+    // Forward copies text + attachments into the target chat with
+    // a Forwarded label. The target follows the normal send rules:
+    // same company or Main Admin, blocked pairs refused with the
+    // generic answer, groups member-only.
+    async forward(session, body) {
+      const me = session.employeeId;
+      const container = await actionContainer(session, body && body.with);
+      const row = await locateActionMessage(container, body && body.messageId, me);
+      if (!row || row.kind === "system" || row.deleted_for_everyone
+        || messageHiddenFor(container, row, me)) {
+        return { status: 404, payload: { ok: false, message: MESSAGE_NOT_FOUND_MESSAGE } };
+      }
+      const attRows = await db.select("msg_attachments",
+        { eq: { message_id: row.id } });
+      const attachments = (attRows || []).map((a) => ({
+        name: a.name || "File", mime: a.mime || "",
+        size: Number(a.size_bytes) || 0, data: a.data_base64 || "",
+      }));
+      if (!row.body && !attachments.length) {
+        return { status: 400, payload: { ok: false, message: "That message has nothing to forward." } };
+      }
+      const toGroupId = normalizeId(body && body.toGroupId);
+      const to = normalizeId(body && body.to);
+      let targetConv = null;
+      let targetLabel = "";
+      if (toGroupId) {
+        const found = await memberGroup(session, toGroupId);
+        if (!found) return { status: 404, payload: { ok: false, message: "That group was not found." } };
+        targetConv = found.conv;
+        targetLabel = found.conv.name || "the group";
+      } else if (to) {
+        if (to === me) return { status: 400, payload: { ok: false, message: "You cannot message yourself." } };
+        const { byId } = await directoryMap(session);
+        let peer = byId.get(to);
+        if (!peer) peer = await resolveOutOfDirectoryPeer(session, to);
+        if (!peer) return { status: 404, payload: { ok: false, message: "That user was not found." } };
+        if (peer.role === "free_user" && !session.isMainAdmin) {
+          return { status: 404, payload: { ok: false, message: "That user was not found." } };
+        }
+        if (await directSendBlocked(session, to)) {
+          return { status: 403, payload: { ok: false, message: BLOCKED_SEND_MESSAGE } };
+        }
+        targetConv = await ensureDirect(session, to);
+        targetLabel = peer.fullName || to;
+      } else {
+        return { status: 400, payload: { ok: false, message: "Choose where to forward this message." } };
+      }
+      try {
+        await insertMessage(targetConv.id, session, row.body || "",
+          attachments, "user", { forwarded: true });
+      } catch (error) {
+        if (error.optionsNotReady) return optionsNotReady();
+        throw error;
+      }
+      return { status: 200, payload: { ok: true, message: `Forwarded to ${targetLabel}.` } };
+    },
+
+    // Message info: sent time, edited time, and who read it when
+    // (read times exist online; a reader without a stored time is
+    // shown without one — never invented). No delivered receipts
+    // exist in this system, so none are claimed.
+    async info(session, body) {
+      const me = session.employeeId;
+      const container = await actionContainer(session, body && body.with);
+      const row = await locateActionMessage(container, body && body.messageId, me);
+      if (!row || row.kind === "system"
+        || messageHiddenFor(container, row, me)) {
+        return { status: 404, payload: { ok: false, message: MESSAGE_NOT_FOUND_MESSAGE } };
+      }
+      const { byId } = await directoryMap(session);
+      const shaped = await shapedOne(container, row, me);
+      const nameOf = (id) => (byId.get(id) || {}).fullName
+        || (id === normalizeId(row.sender_id) ? (row.author_name || id) : id);
+      const readBy = (shaped.readBy || [])
+        .filter((id) => id !== normalizeId(row.sender_id))
+        .map((id) => ({
+          employeeId: id, fullName: nameOf(id),
+          readAt: (shaped.readAt || {})[id] || "",
+        }));
+      const notReadBy = container.memberIds
+        .filter((id) => id !== normalizeId(row.sender_id)
+          && !(shaped.readBy || []).includes(id))
+        .map((id) => ({ employeeId: id, fullName: nameOf(id) }));
+      return {
+        status: 200,
+        payload: {
+          ok: true,
+          info: {
+            message: shaped,
+            sentAt: row.created_at || "",
+            editedAt: row.edited_at || "",
+            authorName: row.author_name || nameOf(normalizeId(row.sender_id)),
+            readBy, notReadBy,
+          },
+        },
+      };
+    },
+
+    // Starred messages (personal): only the caller's stars, only
+    // in conversations they still belong to, deleted/hidden
+    // content excluded.
+    async starred(session) {
+      const me = session.employeeId;
+      let starRows;
+      try {
+        starRows = await db.select("msg_stars", { eq: { employee_id: me } });
+      } catch (error) {
+        if (isOptionsMissing(error)) return optionsNotReady();
+        throw error;
+      }
+      const ids = [...new Set((starRows || []).map((r) => r.message_id).filter(Boolean))];
+      if (!ids.length) return { status: 200, payload: { ok: true, starred: [] } };
+      const rows = [];
+      for (let i = 0; i < ids.length; i += 200) {
+        rows.push(...await db.select("msg_messages",
+          { in: { column: "id", values: ids.slice(i, i + 200) } }));
+      }
+      const { byId } = await directoryMap(session);
+      const blockedIds = await myBlockedIds(session);
+      const out = [];
+      for (const row of rows) {
+        if (row.kind === "system" || row.deleted_for_everyone
+          || deletedForList(row).includes(me)) continue;
+        const convRows = await companyModule.selectRows(db, "msg_conversations",
+          { eq: { id: row.conversation_id }, limit: 1 });
+        const conv = convRows[0] || null;
+        if (!conv || !convMatchesSession(conv, session)) continue;
+        const memberIds = await membersOf(conv.id);
+        if (!memberIds.includes(me)) continue;
+        const isGroup = conv.kind === "group";
+        if (isGroup && normalizeId(row.sender_id) !== me
+          && blockedIds.has(normalizeId(row.sender_id))) continue;
+        const peerId = isGroup ? "" : (memberIds.find((m) => m !== me) || "");
+        const shaped = await shapeMessages([row], me, isGroup ? blockedIds : null);
+        out.push({
+          message: shaped[0],
+          conversationKind: conv.kind,
+          groupId: isGroup ? conv.id : "",
+          groupName: isGroup ? (conv.name || "") : "",
+          peerId,
+          peerName: peerId ? ((byId.get(peerId) || {}).fullName || peerId) : "",
+        });
+      }
+      out.sort((a, b) => String(b.message.at || "").localeCompare(String(a.message.at || "")));
+      return { status: 200, payload: { ok: true, starred: out.slice(0, 200) } };
+    },
+
+
     // Desktop getUserMessageAttachment shape: { ok, name, mime, size,
     // dataUrl }. `with` is a peer employeeId (1:1) or a group id —
     // exactly the desktop container rule. Only a participant of that
@@ -1173,6 +1843,10 @@ function createMessageHandlers(deps = {}) {
       const rows = await db.select("msg_attachments", { eq: { id: attachmentId }, limit: 1 });
       const att = rows[0] || null;
       if (!att || att.conversation_id !== conv.id) return unavailable;
+      const ownerRows = await db.select("msg_messages", { eq: { id: att.message_id }, limit: 1 });
+      const owner = ownerRows[0] || null;
+      if (!owner || owner.deleted_for_everyone
+        || deletedForList(owner).includes(me)) return unavailable;
       if (conv.kind === "group") {
         const msgRows = await db.select("msg_messages", {
           columns: "id,sender_id", eq: { id: att.message_id }, limit: 1,
@@ -1256,6 +1930,9 @@ module.exports = {
   ROUTES,
   BLOCKED_SEND_MESSAGE,
   BLOCKS_NOT_READY_MESSAGE,
+  REACTION_EMOJIS,
+  PIN_MAX_PER_CONVERSATION,
+  OPTIONS_NOT_READY_MESSAGE,
   MESSAGE_COLOR_NAMES,
   stripMessageFormatting,
   ATTACHMENT_MAX_FILES,

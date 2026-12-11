@@ -5875,6 +5875,16 @@ async function ensureSapAssistantSeed() {
     getBlockedUsers: function () { return messageApi("blocks", {}); },
     blockUser: function (payload) { return messageApi("block", payload); },
     unblockUser: function (payload) { return messageApi("unblock", payload); },
+    // ---- Message options (1.0.70, Batch C2): one desktop-shaped
+    // action call mapped to the per-action online routes ----
+    userMessageAction: function (payload) {
+      var routes = { react: "react", star: "star", pin: "pin",
+        edit: "edit", delete: "delete", forward: "forward", info: "info" };
+      var route = routes[payload && payload.action];
+      if (!route) return Promise.resolve({ ok: false, message: "That message option is not available." });
+      return messageApi(route, payload);
+    },
+    getStarredMessages: function () { return messageApi("starred", {}); },
 
     // ---- auth: regular-user + Main Admin sign-in (1.0.60) ----
     // renderer.js calls adminLogin({ username, password, remember }) and

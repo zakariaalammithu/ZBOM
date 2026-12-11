@@ -7250,7 +7250,51 @@ app.whenReady().then(async () => {
         if (!m || !m.id) continue;
         const prev = byId.get(m.id);
         if (prev) {
-          prev.readBy = [...new Set([...(prev.readBy || []), ...(m.readBy || [])])];
+          // Batch C2 merge: mutable fields (text/edited/deleted/
+          // pinned) come from the copy with the newer updatedAt,
+          // so an edit or delete on another computer is never
+          // resurrected by a stale store. Per-user sets union:
+          // readBy, deletedFor, starredBy; readAt keeps the
+          // earliest time per reader; reactions merge per user,
+          // newest wins (an empty-emoji tombstone removes it).
+          const newer = String(m.updatedAt || m.at || "")
+            >= String(prev.updatedAt || prev.at || "") ? m : prev;
+          const older = newer === m ? prev : m;
+          const merged = { ...older, ...newer };
+          merged.readBy = [...new Set([...(prev.readBy || []), ...(m.readBy || [])])];
+          merged.deletedFor = [...new Set(
+            [...(prev.deletedFor || []), ...(m.deletedFor || [])])];
+          // Stars merge per user with tombstones (starState), so
+          // an unstar on one computer is not resurrected by a
+          // stale store; legacy starredBy-only copies union.
+          const starState = {};
+          for (const src of [prev, m]) {
+            for (const [uid, st] of Object.entries(src.starState || {})) {
+              if (!starState[uid] || String(st.at || "") >= String(starState[uid].at || "")) {
+                starState[uid] = { ...st };
+              }
+            }
+          }
+          merged.starState = starState;
+          merged.starredBy = Object.keys(starState).length
+            ? Object.entries(starState).filter(([, st]) => st.starred).map(([uid]) => uid)
+            : [...new Set([...(prev.starredBy || []), ...(m.starredBy || [])])];
+          merged.readAt = { ...(older.readAt || {}) };
+          for (const [reader, at] of Object.entries(newer.readAt || {})) {
+            if (!merged.readAt[reader] || String(at) < String(merged.readAt[reader])) {
+              merged.readAt[reader] = at;
+            }
+          }
+          const reactionBy = new Map();
+          for (const r of [...(prev.reactions || []), ...(m.reactions || [])]) {
+            if (!r || !r.employeeId) continue;
+            const existing = reactionBy.get(r.employeeId);
+            if (!existing || String(r.at || "") >= String(existing.at || "")) {
+              reactionBy.set(r.employeeId, { ...r });
+            }
+          }
+          merged.reactions = [...reactionBy.values()];
+          byId.set(m.id, merged);
         } else {
           byId.set(m.id, { ...m, readBy: [...(m.readBy || [])] });
         }
@@ -7306,11 +7350,149 @@ app.whenReady().then(async () => {
   }
   function userMessagePreviewText(m) {
     if (!m) return "";
+    if (m.deletedForEveryone) return "🚫 This message was deleted";
     if (m.text) return stripUserMessageFormatting(m.text);
     const atts = m.attachments || [];
     if (!atts.length) return "";
     if (atts.length === 1) return userMessageAttachmentLabel(atts[0]);
     return `📎 ${atts.length} files`;
+  }
+  // ---- Message options (1.0.70, Batch C2, desktop LAN) ----
+  // Same shapes and rules as online Messages (api/_messages.cjs).
+  // Optional fields on each stored message: replyToId, editedAt,
+  // deletedForEveryone, deletedFor [], forwarded, pinned/
+  // pinnedBy/pinnedAt, mentions [], reactions [{employeeId,
+  // emoji, at}] (empty emoji = removed tombstone), starredBy []
+  // (personal), readAt {employeeId: iso}, updatedAt (merge clock).
+  // Old messages without these fields keep working unchanged.
+  const USER_MESSAGE_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+  const USER_MESSAGE_PIN_MAX = 3;
+  function userMessageVisibleFor(m, me) {
+    return !(m.deletedFor || []).includes(me);
+  }
+  function userMessageLastVisible(messages, me) {
+    const list = (messages || []).filter((m) => userMessageVisibleFor(m, me));
+    return list.length ? list[list.length - 1] : null;
+  }
+  // Shape stored messages for one viewer: delete-for-me filtered
+  // out, delete-for-everyone and blocked-group authors masked
+  // (body, attachments, quote, reactions never leave main.cjs),
+  // reply quote resolved, starred resolved for the viewer.
+  function shapeUserMessagesForViewer(messages, me, blockedIds) {
+    const byId = new Map((messages || []).map((m) => [m.id, m]));
+    const out = [];
+    for (const m of messages || []) {
+      if (!userMessageVisibleFor(m, me)) continue;
+      const deleted = Boolean(m.deletedForEveryone);
+      const hidden = Boolean(blockedIds && blockedIds.size
+        && m.type !== "system" && m.from !== me && blockedIds.has(m.from));
+      let replyTo = null;
+      if (m.replyToId && !hidden) {
+        const orig = byId.get(m.replyToId);
+        if (orig) {
+          const origHidden = Boolean(blockedIds && blockedIds.size
+            && orig.from !== me && blockedIds.has(orig.from));
+          const origDeleted = Boolean(orig.deletedForEveryone);
+          replyTo = {
+            id: orig.id, from: orig.from,
+            authorName: origHidden ? "" : (orig.authorName || ""),
+            text: (origDeleted || origHidden) ? ""
+              : stripUserMessageFormatting(orig.text || "").slice(0, 300),
+            deleted: origDeleted, hiddenBlocked: origHidden,
+            hasAttachments: Boolean((orig.attachments || []).length),
+          };
+        }
+      }
+      out.push({
+        ...m,
+        authorName: hidden ? "" : (m.authorName || ""),
+        text: (deleted || hidden) ? "" : (m.text || ""),
+        attachments: (deleted || hidden) ? [] : (m.attachments || []),
+        replyTo,
+        editedAt: m.editedAt || "",
+        deletedForEveryone: deleted,
+        forwarded: Boolean(m.forwarded),
+        pinned: Boolean(m.pinned),
+        mentions: hidden ? [] : (m.mentions || []),
+        reactions: hidden ? [] : (m.reactions || [])
+          .filter((r) => r && r.emoji)
+          .map((r) => ({ employeeId: r.employeeId, emoji: r.emoji })),
+        starred: (m.starredBy || []).includes(me),
+        readAt: m.readAt || {},
+        ...(hidden ? { hiddenBlocked: true } : {}),
+      });
+    }
+    return out;
+  }
+  function userMessagePinnedForViewer(messages, me, blockedIds) {
+    return shapeUserMessagesForViewer(
+      (messages || []).filter((m) => m.pinned && !m.deletedForEveryone),
+      me, blockedIds);
+  }
+  // @mentions: explicit ids validated against membership, unioned
+  // with @Full Name / unique @FirstName parsed from the text.
+  function resolveUserMessageMentions(text, members, explicitIds, me) {
+    const memberIds = new Set(members.map((m) => m.employeeId));
+    const out = new Set();
+    for (const id of explicitIds || []) {
+      const clean = String(id || "").trim().toLowerCase();
+      if (memberIds.has(clean) && clean !== me) out.add(clean);
+    }
+    const haystack = ` ${String(text || "").toLowerCase()} `;
+    const firstNameCount = new Map();
+    for (const m of members) {
+      const first = String(m.fullName || "").trim().split(/\s+/)[0].toLowerCase();
+      if (first) firstNameCount.set(first, (firstNameCount.get(first) || 0) + 1);
+    }
+    for (const m of members) {
+      if (m.employeeId === me) continue;
+      const full = String(m.fullName || "").trim().toLowerCase();
+      const first = full.split(/\s+/)[0];
+      if (full && haystack.includes(`@${full}`)) out.add(m.employeeId);
+      else if (first && firstNameCount.get(first) === 1
+        && new RegExp(`@${first.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`)
+          .test(haystack)) out.add(m.employeeId);
+    }
+    return [...out];
+  }
+  // A reply must reference a live message in the same container,
+  // visible to the replier. Returns the id or an error message.
+  function validateUserMessageReply(container, replyToId, me, blockedIds) {
+    const id = String(replyToId || "").trim();
+    if (!id) return { id: "" };
+    const orig = (container.messages || []).find((m) => m.id === id);
+    if (!orig || orig.type === "system" || orig.deletedForEveryone
+      || !userMessageVisibleFor(orig, me)
+      || (blockedIds && blockedIds.has(orig.from) && orig.from !== me)) {
+      return { error: "That message could not be replied to." };
+    }
+    return { id: orig.id };
+  }
+  // Thread stamp: changes on add/edit/delete/pin/react/star so
+  // badge polling refreshes an open thread even when the message
+  // count is unchanged (mirrors online conversationStamp).
+  function userMessageThreadStamp(messages) {
+    let hash = 0;
+    const mix = (value) => {
+      const str = String(value || "");
+      for (let i = 0; i < str.length; i++) {
+        hash = ((hash * 31) + str.charCodeAt(i)) >>> 0;
+      }
+    };
+    for (const m of messages || []) {
+      mix(m.id); mix(m.at); mix(m.updatedAt); mix(m.editedAt);
+      mix(m.deletedForEveryone ? "1" : "0");
+      mix(m.pinned ? "1" : "0");
+      mix((m.deletedFor || []).length);
+      mix((m.reactions || []).filter((r) => r.emoji).length);
+      mix((m.starredBy || []).length);
+      mix((m.readBy || []).length);
+    }
+    return String(hash);
+  }
+  function touchUserMessage(m) {
+    m.updatedAt = new Date().toISOString();
+    return m.updatedAt;
   }
   function userMessageAttachmentPaths(config, conversationKey, storedName) {
     const safeConv = String(conversationKey || "").replace(/[^A-Za-z0-9-]+/g, "_");
@@ -7388,7 +7570,9 @@ app.whenReady().then(async () => {
     return users;
   }
   function userMessageUnreadFor(conversation, me, blockedIds) {
-    return (conversation?.messages || []).filter((m) => m.from !== me
+    return (conversation?.messages || []).filter((m) => m.type !== "system"
+      && m.from !== me && !m.deletedForEveryone
+      && userMessageVisibleFor(m, me)
       && !(m.readBy || []).includes(me)
       && !(blockedIds && blockedIds.has(m.from))).length;
   }
@@ -7410,6 +7594,14 @@ app.whenReady().then(async () => {
   }
   function userGroupUnreadFor(group, me, blockedIds) {
     return (group?.messages || []).filter((m) => m.type !== "system" && m.from !== me
+      && !m.deletedForEveryone && userMessageVisibleFor(m, me)
+      && !(m.readBy || []).includes(me)
+      && !(blockedIds && blockedIds.has(m.from))).length;
+  }
+  function userGroupMentionUnreadFor(group, me, blockedIds) {
+    return (group?.messages || []).filter((m) => m.type !== "system" && m.from !== me
+      && !m.deletedForEveryone && userMessageVisibleFor(m, me)
+      && (m.mentions || []).includes(me)
       && !(m.readBy || []).includes(me)
       && !(blockedIds && blockedIds.has(m.from))).length;
   }
@@ -7422,14 +7614,16 @@ app.whenReady().then(async () => {
   }
   function userGroupSummary(group, directory, me, blockedIds) {
     const members = (group.members || []).map((id) => directory.get(id) || { employeeId: id, fullName: id, department: "", designation: "", role: "standard_user" });
-    const last = (group.messages || []).length ? group.messages[group.messages.length - 1] : null;
+    const last = userMessageLastVisible(group.messages, me);
     const lastHidden = Boolean(last && last.type !== "system" && last.from !== me
       && blockedIds && blockedIds.has(last.from));
     return {
       id: group.id, name: group.name, members, memberCount: members.length,
       createdBy: group.createdBy, createdAt: group.createdAt,
       unread: userGroupUnreadFor(group, me, blockedIds),
-      messageCount: (group.messages || []).length,
+      mentionUnread: userGroupMentionUnreadFor(group, me, blockedIds),
+      threadStamp: userMessageThreadStamp(group.messages),
+      messageCount: (group.messages || []).filter((m) => userMessageVisibleFor(m, me)).length,
       lastMessage: lastHidden ? "🚫 Blocked message hidden" : userMessagePreviewText(last),
       lastMessageFrom: last ? last.from : "",
       lastMessageFromName: lastHidden ? "" : (last ? (last.authorName || "") : ""),
@@ -7440,12 +7634,11 @@ app.whenReady().then(async () => {
   function userGroupDetail(group, directory, me, blockedIds) {
     // Group mute: a blocked person's messages are masked for the
     // blocker only (body + attachments never leave main.cjs).
-    const messages = (group.messages || []).map((m) => (
-      blockedIds && blockedIds.size && m.type !== "system" && m.from !== me
-        && blockedIds.has(m.from)
-        ? { ...m, text: "", attachments: [], hiddenBlocked: true }
-        : m));
-    return { ...userGroupSummary(group, directory, me, blockedIds), messages };
+    // C2 shaping also filters delete-for-me and masks
+    // delete-for-everyone, quotes and reactions.
+    const messages = shapeUserMessagesForViewer(group.messages, me, blockedIds);
+    const pinned = userMessagePinnedForViewer(group.messages, me, blockedIds);
+    return { ...userGroupSummary(group, directory, me, blockedIds), messages, pinned };
   }
   ipcMain.handle("erp:list-chat-users", async (event) => {
     const access = await accessForEvent(event);
@@ -7473,11 +7666,13 @@ app.whenReady().then(async () => {
       if (!parts.includes(me)) continue;
       const peerId = parts.find((p) => p !== me) || "";
       const peer = directory.get(peerId) || { employeeId: peerId, fullName: peerId, department: "", designation: "", role: "standard_user" };
-      const last = (conv.messages || []).length ? conv.messages[conv.messages.length - 1] : null;
+      const last = userMessageLastVisible(conv.messages, me);
       conversations.push({
         key, peer, blocked: blockedIds.has(peerId),
         unread: userMessageUnreadFor(conv, me, blockedIds),
-        messageCount: (conv.messages || []).length,
+        mentionUnread: 0,
+        threadStamp: userMessageThreadStamp(conv.messages),
+        messageCount: (conv.messages || []).filter((m) => userMessageVisibleFor(m, me)).length,
         lastMessage: userMessagePreviewText(last),
         lastMessageFrom: last ? last.from : "",
         lastMessageAt: last ? last.at : "",
@@ -7507,14 +7702,17 @@ app.whenReady().then(async () => {
     }
     // Opening the conversation marks the peer's messages as read for me.
     let changed = false;
+    const readNow = new Date().toISOString();
     for (const m of conversation.messages) {
-      if (m.from !== me && !(m.readBy || []).includes(me)) {
+      if (m.from !== me && userMessageVisibleFor(m, me)
+        && !(m.readBy || []).includes(me)) {
         m.readBy = [...(m.readBy || []), me];
+        m.readAt = { ...(m.readAt || {}), [me]: readNow };
         changed = true;
       }
     }
     if (changed) await saveUserMessagesMerged(config, store);
-    return { ok: true, peer, blockedByMe: userMessageBlockActive(store, me, peerId), conversation: { key, participants: conversation.participants, messages: conversation.messages } };
+    return { ok: true, peer, blockedByMe: userMessageBlockActive(store, me, peerId), conversation: { key, participants: conversation.participants, messages: shapeUserMessagesForViewer(conversation.messages, me, null), pinned: userMessagePinnedForViewer(conversation.messages, me, null), threadStamp: userMessageThreadStamp(conversation.messages) } };
   });
   ipcMain.handle("erp:send-user-message", async (event, payload) => {
     const access = await accessForEvent(event);
@@ -7549,6 +7747,8 @@ app.whenReady().then(async () => {
       conversation = { participants: [me, to].sort(), messages: [] };
       store.conversations[key] = conversation;
     }
+    const reply = validateUserMessageReply(conversation, payload?.replyToId, me, null);
+    if (reply.error) return { ok: false, message: reply.error };
     const attachments = [];
     for (const file of attachmentsIn) {
       try {
@@ -7557,20 +7757,23 @@ app.whenReady().then(async () => {
         return { ok: false, message: error.message || String(error) };
       }
     }
+    const sentAt = new Date().toISOString();
     conversation.messages.push({
       id: `umsg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
       from: me,
       authorName: access.fullName || access.username || "",
       text,
-      at: new Date().toISOString(),
+      at: sentAt,
       readBy: [me],
+      readAt: { [me]: sentAt },
       attachments,
+      ...(reply.id ? { replyToId: reply.id } : {}),
     });
     if (conversation.messages.length > USER_MESSAGES_MAX) {
       conversation.messages = conversation.messages.slice(-USER_MESSAGES_MAX);
     }
     await saveUserMessagesMerged(config, store);
-    return { ok: true, conversation: { key, participants: conversation.participants, messages: conversation.messages }, message: "Message sent." };
+    return { ok: true, conversation: { key, participants: conversation.participants, messages: shapeUserMessagesForViewer(conversation.messages, me, null), pinned: userMessagePinnedForViewer(conversation.messages, me, null), threadStamp: userMessageThreadStamp(conversation.messages) }, message: "Message sent." };
   });
   ipcMain.handle("erp:mark-user-conversation-read", async (event, payload) => {
     const access = await accessForEvent(event);
@@ -7584,9 +7787,12 @@ app.whenReady().then(async () => {
     const conversation = store.conversations[userMessageKey(me, peerId)];
     if (!conversation) return { ok: true, unread: 0 };
     let changed = false;
+    const readNow = new Date().toISOString();
     for (const m of conversation.messages) {
-      if (m.from !== me && !(m.readBy || []).includes(me)) {
+      if (m.from !== me && userMessageVisibleFor(m, me)
+        && !(m.readBy || []).includes(me)) {
         m.readBy = [...(m.readBy || []), me];
+        m.readAt = { ...(m.readAt || {}), [me]: readNow };
         changed = true;
       }
     }
@@ -7654,10 +7860,13 @@ app.whenReady().then(async () => {
     if (!group || !userGroupIsMember(group, me)) return { ok: false, message: "That group was not found." };
     // Opening the group marks the others' messages as read for me.
     let changed = false;
+    const readNow = new Date().toISOString();
     for (const m of group.messages) {
       if (m.type === "system") continue;
-      if (m.from !== me && !(m.readBy || []).includes(me)) {
+      if (m.from !== me && userMessageVisibleFor(m, me)
+        && !(m.readBy || []).includes(me)) {
         m.readBy = [...(m.readBy || []), me];
+        m.readAt = { ...(m.readAt || {}), [me]: readNow };
         changed = true;
       }
     }
@@ -7689,6 +7898,12 @@ app.whenReady().then(async () => {
     const store = await loadUserMessages(config);
     const group = store.groups?.[groupId];
     if (!group || !userGroupIsMember(group, me)) return { ok: false, message: "That group was not found." };
+    const blockedIds = userMessageBlockedIds(store, me);
+    const reply = validateUserMessageReply(group, payload?.replyToId, me, blockedIds);
+    if (reply.error) return { ok: false, message: reply.error };
+    const members = (group.members || []).map(
+      (id) => directory.get(id) || { employeeId: id, fullName: id });
+    const mentions = resolveUserMessageMentions(text, members, payload?.mentions || [], me);
     const attachments = [];
     for (const file of attachmentsIn) {
       try {
@@ -7697,14 +7912,18 @@ app.whenReady().then(async () => {
         return { ok: false, message: error.message || String(error) };
       }
     }
+    const sentAt = new Date().toISOString();
     group.messages.push({
       id: `umsg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
       from: me,
       authorName: access.fullName || access.username || "",
       text,
-      at: new Date().toISOString(),
+      at: sentAt,
       readBy: [me],
+      readAt: { [me]: sentAt },
       attachments,
+      ...(reply.id ? { replyToId: reply.id } : {}),
+      ...(mentions.length ? { mentions } : {}),
     });
     if (group.messages.length > USER_MESSAGES_MAX) {
       group.messages = group.messages.slice(-USER_MESSAGES_MAX);
@@ -7824,6 +8043,12 @@ app.whenReady().then(async () => {
       .flatMap((m) => m.attachments || [])
       .find((a) => a.id === String(payload?.attachmentId || ""));
     if (!attachment) return { ok: false, message: "This attachment is not available." };
+    const ownerMessage = (container.messages || []).find((m) =>
+      (m.attachments || []).some((a) => a.id === attachment.id));
+    if (!ownerMessage || ownerMessage.deletedForEveryone
+      || !userMessageVisibleFor(ownerMessage, me)) {
+      return { ok: false, message: "This attachment is not available." };
+    }
     if (key.startsWith("ugrp-")) {
       const owner = (container.messages || []).find((m) =>
         (m.attachments || []).some((a) => a.id === attachment.id));
@@ -7855,6 +8080,12 @@ app.whenReady().then(async () => {
       .flatMap((m) => m.attachments || [])
       .find((a) => a.id === String(payload?.attachmentId || ""));
     if (!attachment) return { ok: false, message: "This attachment is not available." };
+    const ownerMessage = (container.messages || []).find((m) =>
+      (m.attachments || []).some((a) => a.id === attachment.id));
+    if (!ownerMessage || ownerMessage.deletedForEveryone
+      || !userMessageVisibleFor(ownerMessage, me)) {
+      return { ok: false, message: "This attachment is not available." };
+    }
     if (key.startsWith("ugrp-")) {
       const owner = (container.messages || []).find((m) =>
         (m.attachments || []).some((a) => a.id === attachment.id));
@@ -7956,6 +8187,304 @@ app.whenReady().then(async () => {
     await saveUserMessagesMerged(config, store);
     return { ok: true, message: "Block removed. Direct messages are open again." };
   });
+  // Message options (1.0.70, Batch C2) — same rules/shapes as
+  // online Messages. One IPC: { action, with, messageId, ... }
+  // where action is react/star/pin/edit/delete/forward/info and
+  // `with` is the peer Employee ID or group id. Only the author
+  // edits or deletes for everyone; delete-for-me touches only
+  // the caller's view; reactions/forward respect block rules
+  // (desktop LAN is single-company, so company scoping is the
+  // directory itself); pin is in-conversation, star is personal.
+  ipcMain.handle("erp:user-message-action", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const action = String(payload?.action || "");
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
+    const store = await loadUserMessages(config);
+    const blockedIds = userMessageBlockedIds(store, me);
+    const found = userMessageAttachmentContainer(store, me, payload?.with);
+    if (!found) return { ok: false, message: "That message was not found." };
+    const { key, container } = found;
+    const isGroup = key.startsWith("ugrp-");
+    const message = (container.messages || []).find(
+      (m) => m.id === String(payload?.messageId || ""));
+    if (!message || !userMessageVisibleFor(message, me)) {
+      return { ok: false, message: "That message was not found." };
+    }
+    const hidden = Boolean(isGroup && message.type !== "system"
+      && message.from !== me && blockedIds.has(message.from));
+    const pairBlocked = (otherId) => {
+      if (access.role === "main_admin" || MAIN_ADMIN_USERS.has(me)) return false;
+      if (userMessageIsMainAdminId(otherId, directory) || otherId === me) return false;
+      return userMessageBlockActive(store, otherId, me)
+        || userMessageBlockActive(store, me, otherId);
+    };
+    const shaped = () => shapeUserMessagesForViewer(
+      [message], me, isGroup ? blockedIds : null)[0];
+    const save = async () => {
+      if (isGroup) container.updatedAt = new Date().toISOString();
+      await saveUserMessagesMerged(config, store);
+    };
+    if (action === "info") {
+      if (message.type === "system" || hidden) {
+        return { ok: false, message: "That message was not found." };
+      }
+      const memberIds = isGroup ? (container.members || [])
+        : (container.participants || []);
+      const nameOf = (id) => directory.get(id)?.fullName
+        || (id === message.from ? (message.authorName || id) : id);
+      const readBy = (message.readBy || [])
+        .filter((id) => id !== message.from)
+        .map((id) => ({
+          employeeId: id, fullName: nameOf(id),
+          readAt: (message.readAt || {})[id] || "",
+        }));
+      const notReadBy = memberIds
+        .filter((id) => id !== message.from && !(message.readBy || []).includes(id))
+        .map((id) => ({ employeeId: id, fullName: nameOf(id) }));
+      return {
+        ok: true,
+        info: {
+          message: shaped(), sentAt: message.at || "",
+          editedAt: message.editedAt || "",
+          authorName: message.authorName || nameOf(message.from),
+          readBy, notReadBy,
+        },
+      };
+    }
+    if (message.type === "system") {
+      return { ok: false, message: "That message was not found." };
+    }
+    if (action === "react") {
+      const emoji = String(payload?.emoji || "");
+      if (emoji && !USER_MESSAGE_REACTIONS.includes(emoji)) {
+        return { ok: false, message: "Choose a reaction." };
+      }
+      if (message.deletedForEveryone || hidden) {
+        return { ok: false, message: "That message was not found." };
+      }
+      if (pairBlocked(message.from)) {
+        return { ok: false, message: USER_MESSAGE_BLOCKED_SEND };
+      }
+      const now = new Date().toISOString();
+      message.reactions = [
+        ...(message.reactions || []).filter((r) => r.employeeId !== me),
+        { employeeId: me, emoji, at: now },
+      ];
+      touchUserMessage(message);
+      await save();
+      return { ok: true, message: shaped() };
+    }
+    if (action === "star") {
+      if (message.deletedForEveryone || hidden) {
+        return { ok: false, message: "That message was not found." };
+      }
+      const want = payload?.starred !== false;
+      message.starredBy = want
+        ? [...new Set([...(message.starredBy || []), me])]
+        : (message.starredBy || []).filter((id) => id !== me);
+      message.starState = { ...(message.starState || {}),
+        [me]: { starred: want, at: new Date().toISOString() } };
+      touchUserMessage(message);
+      await save();
+      return { ok: true, starred: want, message: shaped() };
+    }
+    if (action === "pin") {
+      if (message.deletedForEveryone || hidden) {
+        return { ok: false, message: "That message was not found." };
+      }
+      const want = payload?.pinned !== false;
+      if (want && !message.pinned) {
+        const pinnedCount = (container.messages || []).filter(
+          (m) => m.pinned && !m.deletedForEveryone).length;
+        if (pinnedCount >= USER_MESSAGE_PIN_MAX) {
+          return { ok: false, message: `You can pin up to ${USER_MESSAGE_PIN_MAX} messages in a chat. Unpin one first.` };
+        }
+      }
+      message.pinned = want;
+      message.pinnedBy = want ? me : "";
+      message.pinnedAt = want ? new Date().toISOString() : "";
+      touchUserMessage(message);
+      await save();
+      return { ok: true, pinned: want, message: shaped() };
+    }
+    if (action === "edit") {
+      const text = String(payload?.text || "").trim();
+      if (!text) return { ok: false, message: "Write a message first." };
+      if (text.length > USER_MESSAGE_MAX_CHARS) {
+        return { ok: false, message: "Please keep the message under 2000 characters." };
+      }
+      if (message.deletedForEveryone) {
+        return { ok: false, message: "That message was not found." };
+      }
+      if (message.from !== me) {
+        return { ok: false, message: "You can only edit your own messages." };
+      }
+      message.text = text;
+      message.editedAt = new Date().toISOString();
+      if (isGroup) {
+        const members = (container.members || []).map(
+          (id) => directory.get(id) || { employeeId: id, fullName: id });
+        message.mentions = resolveUserMessageMentions(
+          text, members, payload?.mentions || [], me);
+      }
+      touchUserMessage(message);
+      await save();
+      return { ok: true, message: shaped() };
+    }
+    if (action === "delete") {
+      const scope = String(payload?.scope || "me");
+      if (!["me", "everyone"].includes(scope)) {
+        return { ok: false, message: "Choose how to delete this message." };
+      }
+      if (scope === "everyone") {
+        if (message.from !== me) {
+          return { ok: false, message: "You can only delete your own messages for everyone." };
+        }
+        if (!message.deletedForEveryone) {
+          // Content is cleared in the store, not only masked.
+          message.text = "";
+          message.attachments = [];
+          message.reactions = [];
+          message.starredBy = [];
+          message.starState = {};
+          message.mentions = [];
+          message.pinned = false;
+          message.deletedForEveryone = true;
+          touchUserMessage(message);
+          await save();
+        }
+        return { ok: true, message: shaped() };
+      }
+      message.deletedFor = [...new Set([...(message.deletedFor || []), me])];
+      message.starredBy = (message.starredBy || []).filter((id) => id !== me);
+      message.starState = { ...(message.starState || {}),
+        [me]: { starred: false, at: new Date().toISOString() } };
+      const now = new Date().toISOString();
+      message.reactions = [
+        ...(message.reactions || []).filter((r) => r.employeeId !== me),
+        { employeeId: me, emoji: "", at: now },
+      ];
+      touchUserMessage(message);
+      await save();
+      return { ok: true, deletedForMe: true };
+    }
+    if (action === "forward") {
+      if (message.deletedForEveryone || hidden) {
+        return { ok: false, message: "That message was not found." };
+      }
+      if (!message.text && !(message.attachments || []).length) {
+        return { ok: false, message: "That message has nothing to forward." };
+      }
+      const toGroupId = String(payload?.toGroupId || "").trim().toLowerCase();
+      const to = String(payload?.to || "").trim().toLowerCase();
+      let target = null;
+      let targetKey = "";
+      let targetLabel = "";
+      if (toGroupId) {
+        target = store.groups?.[toGroupId];
+        if (!target || !userGroupIsMember(target, me)) {
+          return { ok: false, message: "That group was not found." };
+        }
+        targetKey = toGroupId;
+        targetLabel = target.name || "the group";
+      } else if (to) {
+        if (to === me) return { ok: false, message: "You cannot message yourself." };
+        const peer = directory.get(to);
+        if (!peer) return { ok: false, message: "That user was not found." };
+        if (userMessageDirectSendBlocked(store, me, to, directory, access)) {
+          return { ok: false, message: USER_MESSAGE_BLOCKED_SEND };
+        }
+        targetKey = userMessageKey(me, to);
+        target = store.conversations[targetKey];
+        if (!target) {
+          target = { participants: [me, to].sort(), messages: [] };
+          store.conversations[targetKey] = target;
+        }
+        targetLabel = peer.fullName || to;
+      } else {
+        return { ok: false, message: "Choose where to forward this message." };
+      }
+      // Attachments are copied into the target conversation's
+      // folder (files are stored per conversation on the share).
+      const attachments = [];
+      for (const att of message.attachments || []) {
+        const file = await readUserMessageAttachmentFile(config, key, att);
+        if (!file) return { ok: false, message: "The attachment file could not be found." };
+        attachments.push(await saveUserMessageAttachment(config, targetKey, {
+          name: att.name, mime: att.mime || "",
+          data: file.data.toString("base64"),
+        }));
+      }
+      const sentAt = new Date().toISOString();
+      target.messages.push({
+        id: `umsg-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+        from: me,
+        authorName: access.fullName || access.username || "",
+        text: message.text || "",
+        at: sentAt,
+        readBy: [me],
+        readAt: { [me]: sentAt },
+        attachments,
+        forwarded: true,
+      });
+      if (target.messages.length > USER_MESSAGES_MAX) {
+        target.messages = target.messages.slice(-USER_MESSAGES_MAX);
+      }
+      if (toGroupId) target.updatedAt = sentAt;
+      await saveUserMessagesMerged(config, store);
+      return { ok: true, message: `Forwarded to ${targetLabel}.` };
+    }
+    return { ok: false, message: "That message option is not available." };
+  });
+  // Starred messages (personal, Batch C2): only the caller's
+  // stars, only in conversations they still belong to.
+  ipcMain.handle("erp:get-starred-messages", async (event) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
+    const store = await loadUserMessages(config);
+    const blockedIds = userMessageBlockedIds(store, me);
+    const out = [];
+    for (const [key, conv] of Object.entries(store.conversations || {})) {
+      const parts = Array.isArray(conv.participants) ? conv.participants : key.split("|");
+      if (!parts.includes(me)) continue;
+      const peerId = parts.find((part) => part !== me) || "";
+      for (const m of conv.messages || []) {
+        if (!(m.starredBy || []).includes(me) || m.deletedForEveryone
+          || !userMessageVisibleFor(m, me) || m.type === "system") continue;
+        out.push({
+          message: shapeUserMessagesForViewer([m], me, null)[0],
+          conversationKind: "direct", groupId: "", groupName: "",
+          peerId, peerName: directory.get(peerId)?.fullName || peerId,
+        });
+      }
+    }
+    for (const group of Object.values(store.groups || {})) {
+      if (!userGroupIsMember(group, me)) continue;
+      for (const m of group.messages || []) {
+        if (!(m.starredBy || []).includes(me) || m.deletedForEveryone
+          || !userMessageVisibleFor(m, me) || m.type === "system") continue;
+        if (m.from !== me && blockedIds.has(m.from)) continue;
+        out.push({
+          message: shapeUserMessagesForViewer([m], me, blockedIds)[0],
+          conversationKind: "group", groupId: group.id,
+          groupName: group.name || "", peerId: "", peerName: "",
+        });
+      }
+    }
+    out.sort((a, b) => String(b.message.at || "").localeCompare(String(a.message.at || "")));
+    return { ok: true, starred: out.slice(0, 200) };
+  });
+
   // Genuine User Reviews: submit/update, list, and Admin moderation.
   ipcMain.handle("erp:submit-review", async (event, payload) => {
     const access = await accessForEvent(event);
