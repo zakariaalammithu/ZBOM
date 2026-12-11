@@ -157,7 +157,7 @@ function applyOps(inputState, ops, opts = {}) {
   const baseMismatch = Boolean(opts.baseFingerprint) && opts.baseFingerprint !== freshFingerprint;
 
   const summary = {
-    added: 0, updated: 0, removed: 0, renewed: 0, roleChanged: 0, passwordResets: 0,
+    added: 0, updated: 0, removed: 0, renewed: 0, roleChanged: 0, passwordResets: 0, passwordsSet: 0,
     moduleAccessUpdated: false, moduleGrantsUpdated: false,
     recoveryApproved: 0, recoveryRejected: 0,
     baseMismatch, keptOfficeAccountIds: [],
@@ -315,6 +315,28 @@ function applyOps(inputState, ops, opts = {}) {
         account.updatedAt = nowIso;
         account.updatedBy = "web-admin-panel";
         summary.passwordResets += 1;
+        changed.registry = true;
+        break;
+      }
+      case "set-password": {
+        // Batch 5: the user set a new password during online sign-in;
+        // the server queues the PBKDF2 credential so the same password
+        // works at the office after this file is applied. Hash only,
+        // never plaintext; the temp credential is cleared.
+        const id = requireTargetId(op);
+        if (!validTempCredential(op.passwordCredential)) {
+          fail(`set-password for ${id} has an invalid password credential.`);
+        }
+        const account = findAccount(id);
+        if (!account) { skipped.push({ type: op.type, employeeId: id, reason: "Account not found in the office registry." }); break; }
+        account.passwordCredential = {
+          salt: String(op.passwordCredential.salt),
+          hash: String(op.passwordCredential.hash),
+        };
+        delete account.tempPasswordCredential;
+        account.updatedAt = nowIso;
+        account.updatedBy = id;
+        summary.passwordsSet += 1;
         changed.registry = true;
         break;
       }

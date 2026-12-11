@@ -2165,6 +2165,7 @@ async function applyUserUpdateFile(buffer, source) {
   if (s.renewed) parts.push(`renewed ${s.renewed}`);
   if (s.roleChanged) parts.push(`role changed ${s.roleChanged}`);
   if (s.passwordResets) parts.push(`password reset ${s.passwordResets}`);
+  if (s.passwordsSet) parts.push(`password updated ${s.passwordsSet}`);
   if (s.moduleAccessUpdated) parts.push("module access updated");
   if (s.moduleGrantsUpdated) parts.push("module grants updated");
   if (s.recoveryApproved) parts.push(`recovery approved ${s.recoveryApproved}`);
@@ -2644,7 +2645,162 @@ async function verifyAdminPassword(usernameInput, password) {
     tempPasswordUsed,
     tempError,
     noSavedAccount: !hasSavedCredential && registryMeta.fromShare === false,
+    shareReachable: registryMeta.fromShare === true,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Desktop online sign-in (Batch 5). When the office share cannot be
+// read and local sign-in fails, try the server (wifi/internet) before
+// giving up: POST /api/desktop-login on the ZBOM website. On success
+// the account is cached in the local access-cache (never written to
+// the share from here), so later offline sign-in works on this
+// computer. Office PCs have no internet, but they also reach the
+// share, so the online attempt never runs there — the LAN path is
+// untouched. The attempt is time-bounded so a dead connection cannot
+// hang the sign-in dialog.
+// ---------------------------------------------------------------------------
+const ONLINE_API_DEFAULT = "https://zbom.b2bgdc.com";
+const ONLINE_LOGIN_TIMEOUT_MS = 4000;
+
+function onlineApiBase(config) {
+  const fromEnv = String(process.env.ZBOM_ONLINE_API_URL || "").trim();
+  const fromConfig = String(config?.onlineApiUrl || "").trim();
+  return (fromEnv || fromConfig || ONLINE_API_DEFAULT).replace(/\/+$/, "");
+}
+
+async function onlineApiPost(config, route, body, token) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ONLINE_LOGIN_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${onlineApiBase(config)}${route}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body || {}),
+      signal: controller.signal,
+    });
+    const data = await res.json().catch(() => null);
+    return { reachable: true, status: res.status, data };
+  } catch {
+    return { reachable: false, status: 0, data: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Cache an online-verified account locally. The entered password is
+// hashed locally (never stored in plain text) so offline sign-in keeps
+// working; a temporary password is never cached as the account
+// password — the user must set a new one first (change flow below).
+async function cacheOnlineAccount(profile, password, mustChangePassword) {
+  const config = await getConfig();
+  const registry = await loadAccessRegistry(config, true);
+  const employeeId = String(profile?.employeeId || "").trim().toLowerCase();
+  if (profile?.role === "main_admin" || MAIN_ADMIN_USERS.has(employeeId)) {
+    if (!mustChangePassword) registry.mainAdminPasswordCredential = hashPassword(password);
+  } else if (employeeId) {
+    registry.subAdmins ||= [];
+    const index = registry.subAdmins.findIndex(
+      (item) => String(item.employeeId || "").trim().toLowerCase() === employeeId
+        || String(item.windowsUsername || "").trim().toLowerCase() === employeeId,
+    );
+    const existing = index >= 0 ? registry.subAdmins[index] : null;
+    const account = {
+      ...(existing || {}),
+      windowsUsername: employeeId,
+      fullName: String(profile.fullName || existing?.fullName || employeeId),
+      employeeId,
+      mobile: String(profile.mobile || existing?.mobile || ""),
+      telephone: String(profile.telephone || existing?.telephone || ""),
+      designation: String(profile.designation || existing?.designation || ""),
+      department: String(profile.department || existing?.department || ""),
+      company: String(profile.company || existing?.company || ""),
+      role: normalizeRole(profile.role || existing?.role || "standard_user"),
+      active: profile.active !== false,
+      validUntil: String(profile.validUntil || existing?.validUntil || ""),
+      requestStatus: String(profile.requestStatus || existing?.requestStatus || "none"),
+      subAdminRequested: profile.subAdminRequested === true,
+      requestedDepartment: String(profile.requestedDepartment || existing?.requestedDepartment || ""),
+      createdAt: String(profile.createdAt || existing?.createdAt || new Date().toISOString()),
+      updatedAt: new Date().toISOString(),
+      updatedBy: "online-sign-in",
+      filePermissions: Array.isArray(existing?.filePermissions) ? existing.filePermissions : undefined,
+    };
+    if (!mustChangePassword) {
+      account.passwordCredential = hashPassword(password);
+      delete account.tempPasswordCredential;
+    }
+    if (index >= 0) registry.subAdmins[index] = account;
+    else registry.subAdmins.push(account);
+  }
+  registry.version = Date.now();
+  await writeJsonAtomic(userFile("access-cache.json"), registry);
+  cachedAccessRegistry = registry;
+  cachedAccessRegistryTime = Date.now();
+  return registry;
+}
+
+// Returns { attempted, reachable, ok, access, tempPasswordUsed,
+// onlineToken, message } — message is the server's failure text when
+// the server answered and refused (generic, or temp used/expired).
+async function tryOnlineSignIn(username, password) {
+  const config = await getConfig();
+  const result = await onlineApiPost(config, "/api/desktop-login", {
+    employeeId: username,
+    password: String(password || ""),
+  });
+  if (!result.reachable) return { attempted: true, reachable: false, ok: false };
+  const data = result.data || {};
+  if (!data.ok || !data.profile || !data.token) {
+    return {
+      attempted: true,
+      reachable: true,
+      ok: false,
+      status: result.status,
+      message: String(data.message || ""),
+    };
+  }
+  const mustChangePassword = data.mustChangePassword === true;
+  await cacheOnlineAccount(data.profile, password, mustChangePassword);
+  const access = await getCurrentAccess(data.profile.employeeId || username);
+  return {
+    attempted: true,
+    reachable: true,
+    ok: true,
+    access,
+    tempPasswordUsed: mustChangePassword,
+    onlineToken: data.token,
+  };
+}
+
+
+// Update only the LOCAL cached credential after an online password
+// change, so offline sign-in on this computer uses the new password.
+// The share is never written from here.
+async function updateLocalCachedPassword(username, newPassword) {
+  const config = await getConfig();
+  const registry = await loadAccessRegistry(config, true);
+  const key = String(username || "").trim().toLowerCase();
+  if (MAIN_ADMIN_USERS.has(key)) {
+    registry.mainAdminPasswordCredential = hashPassword(newPassword);
+  } else {
+    const account = (registry.subAdmins || []).find(
+      (item) => String(item.employeeId || "").trim().toLowerCase() === key
+        || String(item.windowsUsername || "").trim().toLowerCase() === key,
+    );
+    if (!account) return false;
+    account.passwordCredential = hashPassword(newPassword);
+    delete account.tempPasswordCredential;
+    account.updatedAt = new Date().toISOString();
+  }
+  registry.version = Date.now();
+  await writeJsonAtomic(userFile("access-cache.json"), registry);
+  cachedAccessRegistry = registry;
+  cachedAccessRegistryTime = Date.now();
+  return true;
 }
 
 function adminAuthorized(event, access) {
@@ -8824,16 +8980,50 @@ function summarizeUserActivity(events) {
   });
   ipcMain.handle("erp:admin-login", async (event, payload) => {
     const username = String(payload?.username || "").trim().toLowerCase();
-    const result = await verifyAdminPassword(username, payload?.password);
+    let result = await verifyAdminPassword(username, payload?.password);
     if (!result.accountExists || !result.active) return { ok: false, message: "This account is not active." };
+    let onlineToken = "";
+    if (!result.valid && !result.shareReachable) {
+      // Batch 5: the office share cannot be read (home / any computer
+      // with wifi) and local sign-in failed — try online sign-in
+      // before giving up. When the share IS reachable this never
+      // runs, so office PCs (no internet) keep the exact LAN path.
+      const online = await tryOnlineSignIn(username, payload?.password).catch(() => null);
+      if (online?.ok) {
+        result = {
+          ...result,
+          valid: true,
+          access: online.access,
+          tempPasswordUsed: online.tempPasswordUsed === true,
+          tempError: "",
+        };
+        onlineToken = online.onlineToken || "";
+      } else if (online) {
+        result = { ...result, onlineAttempted: true, onlineReachable: online.reachable === true, onlineMessage: online.message || "" };
+      }
+    }
     if (!result.valid) {
       // Fresh install away from the office: no saved account on this
       // computer and the office network cannot be reached, so the
-      // password was never actually checked — say so instead of
-      // blaming the password (1.0.51).
-      const message = result.tempError || (result.noSavedAccount
-        ? "The office network could not be reached, and this computer has no saved account yet. Sign in once at the office — after that, sign-in works from home too."
-        : "Incorrect username or password.");
+      // password was never actually checked locally — say so instead
+      // of blaming the password (1.0.51), updated for the online
+      // attempt (Batch 5): the server refusing stays generic, and an
+      // unreachable server points at the internet connection.
+      let message = result.tempError || "Incorrect username or password.";
+      if (!result.tempError && result.noSavedAccount) {
+        if (result.onlineAttempted && result.onlineReachable) {
+          message = result.onlineMessage && result.onlineMessage !== "Incorrect username or password."
+            ? result.onlineMessage
+            : "Online sign-in did not accept this Employee ID and password. If this account was created in the office, the Main Admin must first reset its password from the admin panel; then sign in with the temporary password.";
+        } else if (result.onlineAttempted) {
+          message = "The office network could not be reached, this computer has no saved account yet, and online sign-in could not be reached either. Check the internet connection and try again — or sign in once at the office.";
+        } else {
+          message = "The office network could not be reached, and this computer has no saved account yet. Sign in once at the office — after that, sign-in works from home too.";
+        }
+      } else if (!result.tempError && result.onlineMessage
+        && result.onlineMessage !== "Incorrect username or password.") {
+        message = result.onlineMessage;
+      }
       return { ok: false, message };
     }
     currentActiveSession = { username: result.access.username, lastActivityAt: Date.now() };
@@ -8843,6 +9033,7 @@ function summarizeUserActivity(events) {
     // the temporary password is already used up, so it cannot serve as
     // the "current password" for the change.
     currentActiveSession.mustChangePassword = result.tempPasswordUsed === true;
+    if (onlineToken) currentActiveSession.onlineToken = onlineToken;
 
     // Remember Me: save the encrypted token only when the user asked for
     // it; signing in without it forgets any saved login on this computer.
@@ -8936,6 +9127,35 @@ function summarizeUserActivity(events) {
       return { ok: false, message: "New password must contain at least 6 characters." };
     }
     const session = sessionForEvent(event, false);
+    if (session?.onlineToken) {
+      // Batch 5: this session signed in online, so the new password
+      // must be saved on the server first (later online sign-ins use
+      // it; a set-password op is queued for the office share). Only
+      // then is the local cache updated for offline sign-in. If the
+      // server cannot be reached, nothing changes anywhere.
+      const config = await getConfig();
+      const online = await onlineApiPost(config, "/api/desktop-change-password", {
+        currentPassword: String(payload?.currentPassword || ""),
+        newPassword: String(payload.newPassword),
+      }, session.onlineToken);
+      if (!online.reachable) {
+        return { ok: false, message: "The new password could not be saved online — check the internet connection and try again. Nothing was changed." };
+      }
+      if (!online.data?.ok) {
+        return { ok: false, message: String(online.data?.message || "The new password could not be saved online. Please try again.") };
+      }
+      await updateLocalCachedPassword(username, payload.newPassword).catch(() => {});
+      // If the office share is reachable again, save there too so the
+      // office sign-in updates immediately instead of waiting for the
+      // sealed update file.
+      if (await isShareReachable(config)) {
+        await setAdminPassword(username, payload.newPassword).catch(() => {});
+      }
+      session.mustChangePassword = false;
+      delete session.onlineToken;
+      await clearSavedSignin(username).catch(() => {});
+      return { ok: true, message: "Password updated. Use the new password for online and office sign-in." };
+    }
     if (!session?.mustChangePassword) {
       const verification = await verifyAdminPassword(username, payload?.currentPassword);
       if (!verification.valid) return { ok: false, message: "Current password is incorrect." };

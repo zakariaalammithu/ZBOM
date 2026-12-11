@@ -49,6 +49,17 @@ function readBody(req) {
 }
 
 module.exports = async (req, res) => {
+  // Batch 5: desktop online sign-in routes through THIS function via
+  // vercel.json rewrites (/api/desktop-login and
+  // /api/desktop-change-password -> /api/login?__route=...). Never add
+  // a new api/ route file (Vercel Hobby 12-function limit).
+  let routeName = "";
+  try {
+    routeName = new URL(req.url || "/", "http://localhost").searchParams.get("__route") || "";
+  } catch (error) { routeName = ""; }
+  if (routeName === "desktop-login" || routeName === "desktop-change-password") {
+    return admin.dispatchDesktopLogin(req, res, routeName);
+  }
   if (req.method !== "POST") {
     res.writeHead(405, { Allow: "POST" });
     res.end("Method Not Allowed");

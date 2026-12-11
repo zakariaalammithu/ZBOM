@@ -117,6 +117,55 @@ function issueToken(username, secret) {
   return payloadPart + "." + base64urlEncode(signature);
 }
 
+// Desktop online sign-in tokens (Batch 5): same HMAC scheme, but the
+// role is desktop_user so a desktop token can never act as the Main
+// Admin panel token (verifyToken above rejects it), and a panel token
+// can never act as a desktop token. mustChangePassword is set only for
+// a temporary-password sign-in; it lets the change-password endpoint
+// skip the current-password check (the temp password is already used).
+function issueDesktopToken(employeeId, secret, opts = {}) {
+  if (!secret) return null;
+  const payload = {
+    u: String(employeeId || "").trim().toLowerCase(),
+    role: "desktop_user",
+    mustChangePassword: opts.mustChangePassword === true,
+    exp: Date.now() + SESSION_TTL_MS,
+  };
+  const payloadPart = base64urlEncode(JSON.stringify(payload));
+  const signature = crypto.createHmac("sha256", secret).update(payloadPart).digest();
+  return payloadPart + "." + base64urlEncode(signature);
+}
+
+function verifyDesktopToken(token, secret) {
+  if (!token || typeof token !== "string" || !secret) return null;
+  const parts = token.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  let expected;
+  try {
+    expected = crypto.createHmac("sha256", secret).update(parts[0]).digest();
+  } catch (error) {
+    return null;
+  }
+  let given;
+  try {
+    given = Buffer.from(parts[1], "base64url");
+  } catch (error) {
+    return null;
+  }
+  if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+    return null;
+  }
+  let payload;
+  try {
+    payload = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+  } catch (error) {
+    return null;
+  }
+  if (!payload || payload.role !== "desktop_user" || typeof payload.u !== "string" || !payload.u) return null;
+  if (typeof payload.exp !== "number" || payload.exp <= Date.now()) return null;
+  return payload;
+}
+
 function verifyToken(token, secret) {
   if (!token || typeof token !== "string" || !secret) return null;
   const parts = token.split(".");
@@ -156,4 +205,6 @@ module.exports = {
   verifyPassword,
   issueToken,
   verifyToken,
+  issueDesktopToken,
+  verifyDesktopToken,
 };

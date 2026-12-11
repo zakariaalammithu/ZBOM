@@ -1446,6 +1446,287 @@ function route(name) {
 
 
 // ---------------------------------------------------------------------------
+// Desktop online sign-in (Batch 5, plan §12). POST /api/desktop-login
+// and POST /api/desktop-change-password route through the EXISTING
+// api/login.js function (vercel.json rewrites) — never a new api/ file
+// (Vercel Hobby 12-function limit).
+//
+// Who can sign in: panel-created accounts (temp credential first, then
+// their own password) and existing office accounts after a one-time
+// panel temp-password reset (which writes profiles.temp_credential).
+// Existing office accounts with no server credential cannot sign in
+// online — hashes are deliberately never synced via the file bridge.
+// The Main Admin signs in with the env-var admin credential (the admin
+// panel password) using a Main Admin ID or the admin email; the
+// desktop share password is never checked server-side.
+//
+// Unknown ID, inactive account, no server credential, and wrong
+// password are indistinguishable (same 401 body, and a dummy PBKDF2
+// run keeps the timing similar). A used/expired temp password is only
+// named when the entered password actually matches that temp hash.
+// No hash ever leaves the server. Expired validity still signs in
+// (file work is gated on the desktop, mirroring office behaviour).
+// ---------------------------------------------------------------------------
+const DESKTOP_LOGIN_FAIL = { ok: false, message: "Incorrect username or password." };
+
+function normalizeTempCredential(temp) {
+  if (!temp || typeof temp !== "object" || !temp.salt || !temp.hash) return null;
+  return {
+    salt: temp.salt,
+    hash: temp.hash,
+    expiresAt: typeof temp.expiresAt === "string" ? temp.expiresAt : "",
+    createdAt: typeof temp.createdAt === "string" ? temp.createdAt : "",
+    createdBy: typeof temp.createdBy === "string" ? temp.createdBy : "",
+    used: temp.used === true,
+    usedAt: typeof temp.usedAt === "string" ? temp.usedAt : "",
+  };
+}
+
+function createDesktopLoginHandlers(deps = {}) {
+  const db = deps.db;
+  const nowFn = deps.now || (() => new Date());
+  const ipLimiter = deps.ipLimiter || createLoginLimiter({ maxFailures: 10, windowMs: 15 * 60 * 1000 });
+  const accountLimiter = deps.accountLimiter || createLoginLimiter({ maxFailures: 10, windowMs: 15 * 60 * 1000 });
+
+  async function logActivity(actor, action, targetEmployeeId, detail) {
+    try {
+      await db.insert("user_activity", {
+        actor, action, target_employee_id: targetEmployeeId || null,
+        detail: detail || {}, at: nowFn().toISOString(),
+      });
+    } catch (error) {
+      console.log("ZBOM desktop-login activity log failed: " + error.message);
+    }
+  }
+
+  function validityView(profile) {
+    const validUntil = (profile && profile.valid_until) || "";
+    const expiresMs = Date.parse(String(validUntil || ""));
+    const expired = Number.isFinite(expiresMs) && nowFn().getTime() >= expiresMs;
+    return { validUntil: validUntil || "", expired };
+  }
+
+  const desktopLogin = async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" });
+      res.end("Method Not Allowed");
+      return;
+    }
+    const ip = clientIp(req);
+    const body = await readJsonBody(req, 8192);
+    if (!body) {
+      ipLimiter.recordFailure(ip);
+      sendJson(res, 401, DESKTOP_LOGIN_FAIL);
+      return;
+    }
+    const employeeId = normalizeId(body.employeeId || body.username);
+    const password = String(body.password || "");
+    if (ipLimiter.isBlocked(ip) || (employeeId && accountLimiter.isBlocked(employeeId))) {
+      sendJson(res, 429, { ok: false, message: "Too many sign-in attempts. Please wait 15 minutes and try again." });
+      return;
+    }
+    const fail = (payload = DESKTOP_LOGIN_FAIL) => {
+      ipLimiter.recordFailure(ip);
+      if (employeeId) accountLimiter.recordFailure(employeeId);
+      sendJson(res, 401, payload);
+    };
+    if (!employeeId || !password) { fail(); return; }
+
+    const config = auth.loadAdminConfig();
+    if (!config.secret) { fail(); return; }
+
+    // Main Admin: env-var admin credential, entered with a Main Admin
+    // ID or the admin email. The desktop share password is not known
+    // to the server and is never checked here.
+    if (isMainAdminId(employeeId) || employeeId === config.username) {
+      if (!config.credential || !auth.verifyPassword(password, config.credential)) { fail(); return; }
+      const token = auth.issueDesktopToken("31001625", config.secret);
+      if (!token) { fail(); return; }
+      ipLimiter.recordSuccess(ip);
+      accountLimiter.recordSuccess(employeeId);
+      sendJson(res, 200, {
+        ok: true,
+        token,
+        mustChangePassword: false,
+        profile: {
+          employeeId: "31001625",
+          fullName: "Zakaria Alam Mithu",
+          mobile: "", telephone: "", designation: "CTM",
+          department: "", company: "",
+          role: "main_admin", active: true, validUntil: "",
+          requestStatus: "none", subAdminRequested: false,
+          requestedDepartment: "", passwordSet: true,
+        },
+        validity: { validUntil: "", expired: false },
+      });
+      return;
+    }
+
+    let profile = null;
+    try {
+      const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
+      profile = rows[0] || null;
+    } catch (error) {
+      console.log("ZBOM desktop-login lookup failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again." });
+      return;
+    }
+    if (!profile || profile.active === false
+      || (!profile.password_credential && !profile.temp_credential)) {
+      // Dummy hash so unknown / no-credential IDs cost the same PBKDF2
+      // work as a wrong password.
+      hashPassword(password, "00000000000000000000000000000000");
+      fail();
+      return;
+    }
+
+    let mustChangePassword = false;
+    if (profile.password_credential && auth.verifyPassword(password, profile.password_credential)) {
+      mustChangePassword = false;
+    } else {
+      const temp = normalizeTempCredential(profile.temp_credential);
+      if (!temp || !auth.verifyPassword(password, temp)) { fail(); return; }
+      if (temp.used) {
+        fail({ ok: false, message: "This temporary password has already been used. Please ask the Main Admin for a new one." });
+        return;
+      }
+      if (temp.expiresAt && Date.parse(temp.expiresAt) <= nowFn().getTime()) {
+        fail({ ok: false, message: "This temporary password has expired. Please ask the Main Admin for a new one." });
+        return;
+      }
+      // Use-once: mark it used on the server before issuing the token.
+      const usedTemp = { ...temp, used: true, usedAt: nowFn().toISOString() };
+      try {
+        await db.update("profiles", { employee_id: employeeId }, {
+          temp_credential: usedTemp,
+          updated_at: nowFn().toISOString(),
+          updated_by: employeeId,
+        });
+      } catch (error) {
+        console.log("ZBOM desktop-login temp mark-used failed: " + error.message);
+        sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again." });
+        return;
+      }
+      mustChangePassword = true;
+    }
+
+    const token = auth.issueDesktopToken(employeeId, config.secret, { mustChangePassword });
+    if (!token) { fail(); return; }
+    ipLimiter.recordSuccess(ip);
+    accountLimiter.recordSuccess(employeeId);
+    await logActivity(employeeId, "desktop-online-login", employeeId, { mustChangePassword });
+    sendJson(res, 200, {
+      ok: true,
+      token,
+      mustChangePassword,
+      profile: publicProfile(profile),
+      validity: validityView(profile),
+    });
+  };
+
+  const desktopChangePassword = async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" });
+      res.end("Method Not Allowed");
+      return;
+    }
+    const header = String((req.headers && req.headers.authorization) || "");
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    const config = auth.loadAdminConfig();
+    const payload = token && config.secret ? auth.verifyDesktopToken(token, config.secret) : null;
+    if (!payload) {
+      sendJson(res, 401, { ok: false, message: "Sign in before changing your password." });
+      return;
+    }
+    const body = await readJsonBody(req, 8192);
+    const newPassword = String((body && body.newPassword) || "");
+    if (newPassword.length < 6) {
+      sendJson(res, 400, { ok: false, message: "New password must contain at least 6 characters." });
+      return;
+    }
+    const employeeId = normalizeId(payload.u);
+    if (isMainAdminId(employeeId)) {
+      sendJson(res, 400, {
+        ok: false,
+        message: "The Main Admin online password is the admin panel password and cannot be changed in the app.",
+      });
+      return;
+    }
+    let profile = null;
+    try {
+      const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
+      profile = rows[0] || null;
+    } catch (error) {
+      console.log("ZBOM desktop-change-password lookup failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again." });
+      return;
+    }
+    if (!profile || profile.active === false) {
+      sendJson(res, 401, { ok: false, message: "Sign in before changing your password." });
+      return;
+    }
+    if (!payload.mustChangePassword) {
+      const currentPassword = String((body && body.currentPassword) || "");
+      if (!profile.password_credential || !auth.verifyPassword(currentPassword, profile.password_credential)) {
+        sendJson(res, 401, { ok: false, message: "Current password is incorrect." });
+        return;
+      }
+    }
+    const credential = hashPassword(newPassword);
+    const nowIso = nowFn().toISOString();
+    try {
+      await db.update("profiles", { employee_id: employeeId }, {
+        password_credential: credential,
+        password_set: true,
+        temp_credential: null,
+        updated_at: nowIso,
+        updated_by: employeeId,
+      });
+      // Queue the same credential for the office share so the new
+      // password also works at the office once the next sealed update
+      // file is applied there (set-password op, Batch 5).
+      await db.insert("pending_ops", {
+        op: { type: "set-password", employeeId, passwordCredential: credential },
+        created_at: nowIso,
+        created_by: employeeId,
+        exported_file_id: null,
+      });
+    } catch (error) {
+      console.log("ZBOM desktop-change-password save failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "The new password could not be saved online. Please try again." });
+      return;
+    }
+    await logActivity(employeeId, "desktop-online-password-changed", employeeId, {});
+    sendJson(res, 200, { ok: true, message: "Password updated. Use the new password for online and office sign-in." });
+  };
+
+  return { desktopLogin, desktopChangePassword };
+}
+
+// Production entry via api/login.js rewrites. A missing database
+// config looks like a generic sign-in failure for login (no leak),
+// and a plain 503 for the already-authenticated change endpoint.
+let cachedDesktopHandlers = null;
+async function dispatchDesktopLogin(req, res, routeName) {
+  try {
+    if (!cachedDesktopHandlers) {
+      cachedDesktopHandlers = createDesktopLoginHandlers({ db: createSupabaseDb() });
+    }
+  } catch (error) {
+    if (routeName === "desktop-change-password") {
+      sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again." });
+    } else {
+      sendJson(res, 401, DESKTOP_LOGIN_FAIL);
+    }
+    return;
+  }
+  if (routeName === "desktop-change-password") {
+    return cachedDesktopHandlers.desktopChangePassword(req, res);
+  }
+  return cachedDesktopHandlers.desktopLogin(req, res);
+}
+
+// ---------------------------------------------------------------------------
 // Single-function dispatcher (1.0.53). Every /api/admin/* URL the panel
 // calls maps to a handler above; api/admin/[...route].js is the only
 // admin serverless function. Unknown paths 404; known paths keep the
@@ -1573,6 +1854,8 @@ module.exports = {
   diffReverseState,
   registryFingerprintFromState,
   createAdminHandlers,
+  createDesktopLoginHandlers,
+  dispatchDesktopLogin,
   createAdminDispatcher,
   dispatchAdmin,
   route,
