@@ -67,8 +67,30 @@ const MODULE_ACCESS_MODULES = [
   { id: "machineProfile", label: "Machine Profile", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
   { id: "ydStripeCalculator", label: "YD Stripe Calculator", section: "Circular Knitting" },
-  { id: "fleeceCalculation", label: "Yarn Calculation", section: "Circular Knitting" },
+  { id: "fleeceCalculation", label: "Fabric Yarn Calculation", section: "Circular Knitting" },
 ];
+
+// Access Management Batch A2 (1.0.66): a desktop guest gets ONLY the
+// public calculators — header Calculator (renderer popup), Production
+// Calculation, YD Stripe Calculator and Fabric Yarn Calculation
+// (internal key fleeceCalculation, kept stable so stored permissions
+// and saved calculator data keep working) — plus sign-in and the
+// visible Reviews list. Every other module is private company data:
+// hidden in the renderer AND blocked at the IPC boundary below, so
+// signing out can never widen access.
+const PUBLIC_GUEST_MODULE_IDS = new Set([
+  "productionCalculation", "ydStripeCalculator", "fleeceCalculation",
+]);
+// Salary grant ids from before 1.0.66. Salary is Main-Admin-only now;
+// these legacy ids are ignored wherever they still appear (stored
+// grants, sealed update files, reverse state files) — they never
+// reveal salary to anyone again.
+const LEGACY_SALARY_GRANT_IDS = new Set([
+  "manpowerSalary", "manpowerSalaryOwn", "manpowerSalaryFloorUnit1",
+  "manpowerSalaryFloorUnit2", "manpowerSalaryFloorUnit3",
+  "manpowerSalaryFloorFlat", "manpowerSalaryDeptKnitting",
+  "manpowerSalaryDeptFlat",
+]);
 
 let mainWindow;
 let previewWatcher;
@@ -1656,6 +1678,17 @@ function effectiveModuleAccess(rules, username, departments, isMainAdmin, grants
   return map;
 }
 async function effectiveModuleAccessForAccess(access) {
+  // Guest (1.0.66): only the public calculators are enabled; every
+  // private module reports false so nav, changeView and the snapshot
+  // sanitizer all agree. A temporary-password session is the same
+  // until the password is changed.
+  if (access.role === "guest" || access.mustChangePassword) {
+    const map = {};
+    for (const mod of MODULE_ACCESS_MODULES) {
+      map[mod.id] = PUBLIC_GUEST_MODULE_IDS.has(mod.id);
+    }
+    return map;
+  }
   const config = await getConfig();
   const rules = await loadModuleAccess(config);
   const grants = await loadModuleGrants(config);
@@ -1664,6 +1697,13 @@ async function effectiveModuleAccessForAccess(access) {
 }
 async function moduleAccessDenied(event, moduleId) {
   const access = await accessForEvent(event);
+  if (access.mustChangePassword) {
+    return { ok: false, code: "must-change-password", message: "Please set a new password first — a temporary-password sign-in can only change the password." };
+  }
+  if (access.role === "guest" && !PUBLIC_GUEST_MODULE_IDS.has(moduleId)) {
+    const label = (MODULE_ACCESS_MODULES.find((m) => m.id === moduleId) || {}).label || moduleId;
+    return { ok: false, code: "sign-in-required", message: `Sign in to access ${label}.` };
+  }
   if (access.role === "main_admin") return null;
   const config = await getConfig();
   const rules = await loadModuleAccess(config);
@@ -1687,25 +1727,10 @@ async function moduleAccessDenied(event, moduleId) {
 const GRANT_MODULES = [
   { id: "materials", label: "Fabric Material Code" },
   { id: "diaWiseSummary", label: "Dia Wise Summary" },
-  // Manpower Salary (1.0.29): NOT a module — a field-level grant. Salary
-  // is hidden for everyone by default; the Main Admin grants one user at
-  // a time the right to SEE salaries in the Manpower module (the module
-  // itself stays open to all, like SAP Assistant). It reuses the same
-  // module-grants store + admin panel. Main Admin always sees salaries.
-  { id: "manpowerSalary", label: "Manpower Salary" },
-  // Manpower Salary levels (1.0.30): "Own only" shows a user ONLY their
-  // own salary (in their own person detail); the Floor / Department
-  // grants show the salaries of the people in that floor / department
-  // (a Floor Incharge sees their floor, a Department head their
-  // department). Each is one toggle per user in the same grants panel.
-  // The full "Manpower Salary" grant above still means ALL salaries.
-  { id: "manpowerSalaryOwn", label: "Manpower Salary — Own only" },
-  { id: "manpowerSalaryFloorUnit1", label: "Manpower Salary — Floor Unit-1" },
-  { id: "manpowerSalaryFloorUnit2", label: "Manpower Salary — Floor Unit-2" },
-  { id: "manpowerSalaryFloorUnit3", label: "Manpower Salary — Floor Unit-3" },
-  { id: "manpowerSalaryFloorFlat", label: "Manpower Salary — Floor Flat Knitting" },
-  { id: "manpowerSalaryDeptKnitting", label: "Manpower Salary — Department Knitting" },
-  { id: "manpowerSalaryDeptFlat", label: "Manpower Salary — Department Flat Knitting" },
+  // Manpower Salary grants were REMOVED in 1.0.66: salary is visible
+  // to the Main Admin only. Legacy manpowerSalary* ids still stored
+  // in module-grants.json are dropped by normalizeModuleGrants and
+  // never reveal salary (see LEGACY_SALARY_GRANT_IDS).
 ];
 const GRANT_MODULE_IDS = new Set(GRANT_MODULES.map((m) => m.id));
 
@@ -1713,7 +1738,7 @@ function moduleGrantsFile(sharePath) {
   return path.join(sharePath, "ZBOM-Admin", "module-grants.json");
 }
 function emptyModuleGrants() {
-  return { version: 1, updatedAt: "", updatedBy: "", grants: { materials: [], diaWiseSummary: [], manpowerSalary: [], manpowerSalaryOwn: [], manpowerSalaryFloorUnit1: [], manpowerSalaryFloorUnit2: [], manpowerSalaryFloorUnit3: [], manpowerSalaryFloorFlat: [], manpowerSalaryDeptKnitting: [], manpowerSalaryDeptFlat: [] } };
+  return { version: 1, updatedAt: "", updatedBy: "", grants: { materials: [], diaWiseSummary: [] } };
 }
 function normalizeModuleGrants(raw) {
   const store = emptyModuleGrants();
@@ -1792,6 +1817,9 @@ function isModuleGrantedFor(store, employeeId, moduleId) {
 }
 async function moduleGrantDenied(event, moduleId) {
   const access = await accessForEvent(event);
+  if (access.mustChangePassword) {
+    return { ok: false, code: "must-change-password", message: "Please set a new password first — a temporary-password sign-in can only change the password." };
+  }
   if (access.role === "main_admin") return null;
   const config = await getConfig();
   const store = await loadModuleGrants(config);
@@ -3027,7 +3055,14 @@ function adminAuthorized(event, access) {
 
 async function accessForEvent(event) {
   const session = sessionForEvent(event);
-  if (session) return getCurrentAccess(session.username);
+  if (session) {
+    const access = await getCurrentAccess(session.username);
+    // Temporary-password sign-in (1.0.66): the session may only change
+    // the password until it does — every private IPC is blocked at
+    // the central gate and in the module/grant checks.
+    access.mustChangePassword = session.mustChangePassword === true;
+    return access;
+  }
   const guest = await getCurrentAccess("__zbom_guest__");
   return {
     ...guest,
@@ -3037,10 +3072,56 @@ async function accessForEvent(event) {
     employeeId: "",
     designation: "",
     departments: [],
+    allDepartments: [],
     permissions: ["view"],
+    // Guest = public calculators only (1.0.66).
+    filePermissions: [...PUBLIC_GUEST_MODULE_IDS],
     passwordSet: false,
     subAdmins: [],
+    mustChangePassword: false,
   };
+}
+
+// Snapshot sanitizer (1.0.66): the full offline snapshot must never
+// leave the main process for a caller who may not see it. Guest and
+// temporary-password sessions get an empty snapshot; signed-in users
+// lose every module that is grant-locked or deny-disabled for them
+// (this also closes the old erp:update full-snapshot gap).
+function emptySnapshot() {
+  return {
+    version: "0", updatedAt: null, materials: [], summary: [],
+    diaWiseSummary: [], diaWiseTotals: {}, zSummary: [],
+    zSummaryMeta: null, finishType: [], sources: {},
+  };
+}
+function sanitizeSnapshotForAccess(snapshot, access, moduleAccess) {
+  if (!snapshot || access.role === "guest" || access.mustChangePassword) {
+    return emptySnapshot();
+  }
+  const clean = { ...snapshot, sources: { ...(snapshot.sources || {}) } };
+  if (moduleAccess.materials === false) { clean.materials = []; delete clean.sources.materials; }
+  if (moduleAccess.summary === false) { clean.summary = []; delete clean.sources.summary; }
+  if (moduleAccess.finishType === false) { clean.finishType = []; delete clean.sources.finishType; }
+  if (moduleAccess.diaWiseSummary === false) {
+    clean.diaWiseSummary = [];
+    clean.diaWiseTotals = {};
+    clean.zSummary = [];
+    clean.zSummaryMeta = null;
+    delete clean.sources.zSummary;
+  }
+  return clean;
+}
+// Config for the renderer: the share path and other private locations
+// are Main-Admin territory; a guest/temp session gets no paths at all.
+function publicConfigForAccess(config, access) {
+  if (access.role === "guest" || access.mustChangePassword) {
+    return { autoUpdate: config.autoUpdate !== false };
+  }
+  if (access.role !== "main_admin") {
+    const { sharePath, profileImageFile, profileImageFiles, ...rest } = config;
+    return rest;
+  }
+  return config;
 }
 
 async function saveSubAdmin(record, access) {
@@ -6353,59 +6434,25 @@ async function saveMachineProfileData(data, sourceFilename) {
   await writeJsonAtomic(sessionFile, next);
   return { published, session: next };
 }
-// Salary visibility (1.0.30): hidden for everyone by default, in three
-// levels. The Main Admin always sees all salaries; anyone else needs an
-// explicit per-user grant (managed in the same admin grants panel as the
-// module grants, one user at a time). Guests have no Employee ID, so they
-// are never granted. Levels:
-//   "all"    — "manpowerSalary": every salary.
-//   "own"    — "manpowerSalaryOwn": ONLY the user's own salary, in their
-//              own person detail (matched by Employee ID).
-//   "scoped" — one "manpowerSalaryFloor*" / "manpowerSalaryDept*" grant
-//              per floor / department: the salaries of the people in that
-//              floor / department only (a Floor Incharge sees their floor,
-//              a Department head their department). Several scoped grants
-//              combine (union).
-// Every manpower IPC strips salary per row through
-// stripManpowerSalaryScoped() before responding — the value never reaches
-// the renderer for a row the caller may not see. The web never carries
-// salary at all.
-const MANPOWER_SALARY_SCOPES = [
-  { grantId: "manpowerSalaryFloorUnit1", kind: "floor", value: "Unit-1" },
-  { grantId: "manpowerSalaryFloorUnit2", kind: "floor", value: "Unit-2" },
-  { grantId: "manpowerSalaryFloorUnit3", kind: "floor", value: "Unit-3" },
-  { grantId: "manpowerSalaryFloorFlat", kind: "floor", value: "Flat Knitting" },
-  { grantId: "manpowerSalaryDeptKnitting", kind: "department", value: "Knitting" },
-  { grantId: "manpowerSalaryDeptFlat", kind: "department", value: "Flat Knitting" },
-];
+// Salary visibility (1.0.66): ONLY the Main Admin sees salary —
+// desktop and web. The per-user salary grants (all / own / floor /
+// department) were removed; legacy manpowerSalary* grant ids are
+// ignored and reveal nothing. Every manpower IPC strips salary per
+// row through stripManpowerSalaryScoped() before responding, and the
+// generated download carries a Salary column only for the Main
+// Admin. The office LAN master keeps the salary data itself (for the
+// Main Admin); nothing here deletes it. The web never carries salary.
 async function manpowerSalaryScope(event) {
   const access = await accessForEvent(event);
   const employeeId = String(access.employeeId || access.username || "").trim().toLowerCase();
-  if (access.role === "main_admin") return { level: "all", employeeId };
-  const config = await getConfig();
-  const store = await loadModuleGrants(config);
-  if (isModuleGrantedFor(store, employeeId, "manpowerSalary")) return { level: "all", employeeId };
-  const floors = [];
-  const departments = [];
-  for (const scope of MANPOWER_SALARY_SCOPES) {
-    if (isModuleGrantedFor(store, employeeId, scope.grantId)) {
-      if (scope.kind === "floor") floors.push(scope.value);
-      else departments.push(scope.value);
-    }
+  if (access.role === "main_admin" && !access.mustChangePassword) {
+    return { level: "all", employeeId };
   }
-  if (floors.length || departments.length) return { level: "scoped", employeeId, floors, departments };
-  if (isModuleGrantedFor(store, employeeId, "manpowerSalaryOwn")) return { level: "own", employeeId };
   return { level: "none", employeeId };
 }
 function manpowerSalaryVisibleFor(scope, row) {
-  if (!scope || scope.level === "none") return false;
-  if (scope.level === "all") return true;
-  if (scope.level === "own") {
-    return String(row?.id || "").trim().toLowerCase() === String(scope.employeeId || "").trim().toLowerCase();
-  }
-  // Scoped: the row's floor OR department must be one of the granted ones.
-  return (scope.floors || []).includes((row?.floor || "").trim())
-    || (scope.departments || []).includes((row?.department || "").trim());
+  // 1.0.66: "all" is the Main Admin only; everyone else is "none".
+  return Boolean(scope) && scope.level === "all";
 }
 // Per-row strip: returns copies with salary fields kept ONLY on rows the
 // caller may see AND that actually have a salary value. A row with no
@@ -6544,6 +6591,9 @@ const MASTER_CONTROL_ROLES = new Set(["power_user", "master_user", "department_h
 
 async function requireMasterControl(event) {
   const access = await accessForEvent(event);
+  if (access.mustChangePassword) {
+    return { ok: false, code: "must-change-password", message: "Please set a new password first — a temporary-password sign-in can only change the password." };
+  }
   if (!MASTER_CONTROL_ROLES.has(access.role) && !(access.permissions || []).includes("upload")) {
     return { ok: false, message: "Upload permission is required to manage master files." };
   }
@@ -6625,6 +6675,9 @@ async function requireSecuredProcessor(event) {
   const session = sessionForEvent(event);
   if (!session) {
     return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
+  }
+  if (session.mustChangePassword) {
+    return { ok: false, code: "must-change-password", message: "Please set a new password first — a temporary-password sign-in can only change the password." };
   }
   const access = await getCurrentAccess(session.username);
   const allowedRoles = new Set(["master_user", "admin", "main_admin"]);
@@ -6729,9 +6782,10 @@ function createWindow() {
   // A number is added when the same name already exists, so an earlier
   // download is never overwritten.
   mainWindow.webContents.session.on("will-download", (_event, item) => {
-    // Trial backstop: an expired guest cannot download anything. The
-    // renderer checks first and shows the trial popup; this stops a
-    // download that slips past the UI check.
+    // Trial backstop (1.0.66): guest calculators are free for the
+    // 7-day trial only. After expiry a guest cannot use the
+    // calculators or download their files — sign-in/register only.
+    // Private downloads are blocked at the IPC boundary regardless.
     if (!isSignedInNow() && getTrialStatus().expired) {
       _event.preventDefault();
       mainWindow.webContents.send("zbom:download-blocked-trial", { filename: item.getFilename() || "download" });
@@ -6821,6 +6875,36 @@ app.whenReady().then(async () => {
   fsp.unlink(userFile("saved-accounts.json")).catch(() => {});
   authenticatedAdminSessions.clear();
   accountActivitySessions.clear();
+  // Central IPC gate (1.0.66, Batch A2). Guest = public calculators
+  // only: every private channel is refused here even if a renderer
+  // path (or a signed-out denied/expired user) asks for it — the
+  // visible nav lockdown is never the only half. A temporary-password
+  // session may only change its password (plus the same public /
+  // sign-in channels a guest may use). Signed-in sessions pass to the
+  // per-handler role/grant/deny checks as before.
+  const GUEST_ALLOWED_CHANNELS = new Set([
+    "erp:get-state", "erp:get-access", "erp:get-trial-status",
+    "erp:get-my-validity", "erp:get-network-status", "erp:admin-login",
+    "erp:register-account", "erp:try-remembered-login",
+    "erp:has-remembered-login", "erp:forget-remembered-login",
+    "erp:get-saved-signin", "erp:logout", "erp:get-reviews",
+    "erp:check-software-update", "erp:reload-app", "erp:record-usage",
+    "erp:open-path", "erp:account-heartbeat",
+  ]);
+  const TEMP_ALLOWED_CHANNELS = new Set([
+    ...GUEST_ALLOWED_CHANNELS, "erp:change-own-password",
+  ]);
+  const rawIpcHandle = ipcMain.handle.bind(ipcMain);
+  ipcMain.handle = (channel, handler) => rawIpcHandle(channel, async (event, ...args) => {
+    const session = sessionForEvent(event, false);
+    if (!session && !GUEST_ALLOWED_CHANNELS.has(channel)) {
+      return { ok: false, code: "sign-in-required", message: "Sign in to access this module. Guests can use the public calculators only." };
+    }
+    if (session?.mustChangePassword && !TEMP_ALLOWED_CHANNELS.has(channel)) {
+      return { ok: false, code: "must-change-password", message: "Please set a new password first — a temporary-password sign-in can only change the password." };
+    }
+    return handler(event, ...args);
+  });
   ipcMain.handle("erp:get-state", async (event) => {
     const access = await accessForEvent(event);
     const config = await getConfig();
@@ -6832,28 +6916,25 @@ app.whenReady().then(async () => {
       Promise.resolve().then(() => loadCodeRequirementPreview()),
     ]);
     const moduleAccess = await effectiveModuleAccessForAccess(access);
-    // IPC-level enforcement for the restricted modules: their data never
-    // leaves the main process without a grant, even though the local
-    // offline cache still holds it (like the access cache).
+    // IPC-level enforcement (1.0.66): private data never leaves the
+    // main process for a guest / temporary-password session, and a
+    // signed-in user loses every grant-locked or deny-disabled
+    // module — even though the local offline cache still holds it.
     const lockedModules = GRANT_MODULES.filter((m) => moduleAccess[m.id] === false).map((m) => m.id);
-    if (moduleAccess.materials === false) snapshot.materials = [];
-    if (moduleAccess.diaWiseSummary === false) {
-      snapshot.diaWiseSummary = [];
-      snapshot.diaWiseTotals = {};
-      snapshot.zSummary = [];
-      snapshot.zSummaryMeta = null;
-    }
+    const guestLike = access.role === "guest" || access.mustChangePassword;
     return {
-      config,
-      snapshot,
+      config: publicConfigForAccess(config, access),
+      snapshot: sanitizeSnapshotForAccess(snapshot, access, moduleAccess),
       appVersion: app.getVersion(),
       access,
-      departments: access.allDepartments,
-      departmentStatuses,
-      departmentFiles,
+      departments: guestLike ? [] : access.allDepartments,
+      departmentStatuses: guestLike ? {} : departmentStatuses,
+      departmentFiles: guestLike ? [] : departmentFiles,
       authenticated: adminAuthorized(event, access),
-      profileImageDataUrl: profileImage,
-      codeRequirementPreview,
+      profileImageDataUrl: guestLike ? "" : profileImage,
+      codeRequirementPreview: guestLike || moduleAccess.codeRequirement === false
+        ? { rows: [], file: "", sheetName: "" }
+        : codeRequirementPreview,
       moduleAccess,
       lockedModules,
     };
@@ -6863,18 +6944,22 @@ app.whenReady().then(async () => {
     const config = await getConfig();
     const moduleAccess = await effectiveModuleAccessForAccess(access);
     const lockedModules = GRANT_MODULES.filter((m) => moduleAccess[m.id] === false).map((m) => m.id);
+    const guestLike = access.role === "guest" || access.mustChangePassword;
     return {
       access,
-      departments: access.allDepartments,
-      departmentStatuses: await loadDepartmentStatuses(config, access.allDepartments),
-      departmentFiles: await loadDepartmentFiles(config, access.departments),
+      departments: guestLike ? [] : access.allDepartments,
+      departmentStatuses: guestLike ? {} : await loadDepartmentStatuses(config, access.allDepartments),
+      departmentFiles: guestLike ? [] : await loadDepartmentFiles(config, access.departments),
       authenticated: adminAuthorized(event, access),
-      profileImageDataUrl: await profileImageDataUrl(access.username),
+      profileImageDataUrl: guestLike ? "" : await profileImageDataUrl(access.username),
       moduleAccess,
       lockedModules,
       // User Usage Ranking (1.0.5): built from the activity log, so the
       // Admin panel shows recorded usage instead of always "0 USERS".
-      usageAnalytics: await buildUsageAnalytics(config).catch(() => []),
+      // Private metadata — Main Admin only since 1.0.66.
+      usageAnalytics: access.role === "main_admin" && !access.mustChangePassword
+        ? await buildUsageAnalytics(config).catch(() => [])
+        : [],
     };
   });
   // 7-Day Free Trial: status for this computer, and Main-Admin controls.
@@ -7721,9 +7806,18 @@ app.whenReady().then(async () => {
     const userId = String(access.employeeId || "").toLowerCase();
     const visible = store.reviews.filter((r) => !r.hidden && !r.removed);
     const own = userId ? store.reviews.find((r) => String(r.userId || "").toLowerCase() === userId && !r.removed) || null : null;
+    // Public list (1.0.66, same shape as web): name/stars/comment/
+    // dates only — no employee id, no moderation history. Only the
+    // Main Admin `all` list carries those. Submit stays signed-in.
+    const publicReviews = visible.map((r) => ({
+      id: r.id, userName: r.userName || "", stars: r.stars,
+      comment: r.comment || "", createdAt: r.createdAt || "",
+      updatedAt: r.updatedAt || r.createdAt || "",
+      hidden: false, removed: false,
+    }));
     return {
       ok: true,
-      reviews: visible,
+      reviews: publicReviews,
       all: isMainAdmin ? store.reviews : undefined,
       own,
       summary: reviewSummary(store.reviews),
@@ -8032,9 +8126,30 @@ function summarizeUserActivity(events) {
     if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can export the office user state." };
     return exportUserStateFile(access);
   });
-  ipcMain.handle("erp:update", (_event, force) => updateFromShare(Boolean(force)));
-  ipcMain.handle("erp:save-settings", async (_event, settings) => saveConfig(settings));
-  ipcMain.handle("erp:choose-folder", async () => {
+  ipcMain.handle("erp:update", async (event, force) => {
+    // Signed-in only (central gate); the returned snapshot is
+    // sanitized for the caller (1.0.66 — was a full-snapshot gap).
+    const result = await updateFromShare(Boolean(force));
+    if (result && result.snapshot) {
+      const access = await accessForEvent(event);
+      const moduleAccess = await effectiveModuleAccessForAccess(access);
+      result.snapshot = sanitizeSnapshotForAccess(result.snapshot, access, moduleAccess);
+    }
+    return result;
+  });
+  ipcMain.handle("erp:save-settings", async (event, settings) => {
+    // Guests never reach here (central gate). The share path itself
+    // is Main-Admin-only (1.0.66): a signed-in non-admin may save
+    // their own preferences but cannot move the office data folder.
+    const access = await accessForEvent(event);
+    const next = { ...(settings || {}) };
+    if (access.role !== "main_admin") delete next.sharePath;
+    const saved = await saveConfig(next);
+    return publicConfigForAccess(saved, access);
+  });
+  ipcMain.handle("erp:choose-folder", async (event) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin") return null;
     const result = await dialog.showOpenDialog(mainWindow, { properties: ["openDirectory"] });
     return result.canceled ? null : result.filePaths[0];
   });
@@ -8055,6 +8170,9 @@ function summarizeUserActivity(events) {
     if (GRANT_MODULE_IDS.has(tableType)) {
       const grantDenied = await moduleGrantDenied(event, tableType);
       if (grantDenied) return grantDenied;
+    } else if (MODULE_ACCESS_MODULES.some((m) => m.id === tableType)) {
+      const moduleDenied = await moduleAccessDenied(event, tableType);
+      if (moduleDenied) return moduleDenied;
     }
     if (tableType === "materials" && rows.length > 50000) {
       return {
@@ -8104,7 +8222,21 @@ function summarizeUserActivity(events) {
     }
     return { ok: true, path: filePath };
   });
-  ipcMain.handle("erp:open-path", (_event, target) => shell.openPath(target));
+  ipcMain.handle("erp:open-path", async (event, target) => {
+    // Only ZBOM download / app-data locations may be opened (1.0.66 —
+    // was an arbitrary-path open). A guest may open their own public
+    // calculator download from the Downloads folder.
+    const access = await accessForEvent(event);
+    const resolved = path.resolve(String(target || ""));
+    const roots = [app.getPath("downloads")];
+    if (access.role !== "guest") roots.push(app.getPath("userData"));
+    const allowed = roots.some((root) => {
+      const rel = path.relative(path.resolve(root), resolved);
+      return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+    });
+    if (!allowed) return "This location cannot be opened from ZBOM.";
+    return shell.openPath(resolved);
+  });
   ipcMain.handle("erp:record-usage", async (event, payload) => {
     try {
       const access = await accessForEvent(event);
@@ -8407,13 +8539,11 @@ function summarizeUserActivity(events) {
     return { ok: true, path: destination, message: `SAP Assistant master downloaded: ${path.basename(destination)}` };
   });
 
-  // Manpower (1.0.29): org tree + time-wise (shift / joining year) +
-  // searchable people. VIEW is open to every role (a daily lookup for
-  // the whole team); only the Module Access deny rules can hide it.
-  // UPLOAD merges into the shared master and is Master User / Admin
-  // only. SALARY is hidden for everyone by default: it is stripped
-  // from EVERY response unless the caller holds the "manpowerSalary"
-  // per-user grant (Main Admin always holds it).
+  // Manpower (1.0.29): searchable people for signed-in users (guests
+  // get only the public calculators since 1.0.66); Module Access deny
+  // rules can still hide it. UPLOAD merges into the shared master and
+  // is Master User / Admin only. SALARY is Main-Admin-only (1.0.66):
+  // stripped from EVERY response for everyone else, downloads too.
   ipcMain.handle("erp:get-manpower-state", async (event, payload) => {
     const moduleDenied = await moduleAccessDenied(event, "manpower");
     if (moduleDenied) return moduleDenied;
@@ -8438,7 +8568,7 @@ function summarizeUserActivity(events) {
       // Salary years present in the data (["2026"], later ["2026","2027"]).
       // Year labels only — no values; the renderer uses the latest year
       // for the Salary column header.
-      salaryYears: manpowerSalaryYears(data.rows),
+      salaryYears: salaryAllowed ? manpowerSalaryYears(data.rows) : [],
       masterFile: session.masterFile || (rows.length ? MANPOWER_MASTER_FILE : null),
       masterUpdatedAt: session.masterUpdatedAt || null,
       sourceFile: session.sourceFile || null,
@@ -8475,7 +8605,7 @@ function summarizeUserActivity(events) {
       pageSize,
       pages,
       salaryAllowed,
-      salaryYears: manpowerSalaryYears(data.rows),
+      salaryYears: salaryAllowed ? manpowerSalaryYears(data.rows) : [],
       rows: stripManpowerSalaryScoped(pageRows, scope),
     };
   });
@@ -8503,7 +8633,7 @@ function summarizeUserActivity(events) {
     return {
       ok: true,
       salaryAllowed,
-      salaryYears: manpowerSalaryYears(data.rows),
+      salaryYears: salaryAllowed ? manpowerSalaryYears(data.rows) : [],
       person: strip(person),
       team: team.map(strip),
       supervisor: supervisor ? strip(supervisor) : null,
@@ -8572,10 +8702,8 @@ function summarizeUserActivity(events) {
     const seedPath = path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE);
     if (!fs.existsSync(source) && !fs.existsSync(seedPath)) return { ok: false, message: "No Manpower master file is available yet. Upload a file first." };
     // The export is GENERATED from the loaded data, never a copy of the
-    // stored master: salaries are stripped per row by the caller's grant
-    // (own / floor / department / all / none), so a Floor Incharge's
-    // download contains only their floor's salaries and a non-granted
-    // user's download contains no salary column at all.
+    // stored master: salary is Main-Admin-only (1.0.66), so an Admin /
+    // Master download contains no salary column at all.
     const scope = await manpowerSalaryScope(event);
     const data = await loadManpowerData();
     if (!data.rows.length) return { ok: false, message: "No Manpower data is available yet." };
@@ -9424,19 +9552,51 @@ function summarizeUserActivity(events) {
     if (!adminAuthorized(event, access)) return { ok: false, message: "Main Admin login is required." };
     return reviewSubAdminRequest(payload.username, Boolean(payload.approved), access);
   });
-  ipcMain.handle("erp:clear-master-section", async (event, section) => {
+  // Master-section upload/clear (1.0.66): role AND module right.
+  // Fabric Material Code / Dia Wise Summary additionally need their
+  // grant (Main Admin always) — a Power User can no longer overwrite
+  // or clear them grant-free. The processor masters (ZKNG / LSMW /
+  // ROUTING) need the secured-processor role, like their own upload
+  // paths. Dia delete is this clear path: Main Admin or Dia grant.
+  async function masterSectionGate(event, section) {
     const permission = await requireMasterControl(event);
     if (!permission.ok) return permission;
-    return clearMasterSection(section);
+    const moduleId = String(section || "").trim();
+    if (moduleId === "materials" || moduleId === "diaWiseSummary") {
+      const grantDenied = await moduleGrantDenied(event, moduleId);
+      if (grantDenied) return grantDenied;
+    } else if (["zkngMaterialUpload", "lsmwBomUpload", "routingUploadFormat"].includes(moduleId)) {
+      const secured = await requireSecuredProcessor(event);
+      if (!secured.ok) return secured;
+    } else if (MODULE_ACCESS_MODULES.some((m) => m.id === moduleId)) {
+      const moduleDenied = await moduleAccessDenied(event, moduleId);
+      if (moduleDenied) return moduleDenied;
+    }
+    return { ok: true, access: permission.access };
+  }
+  ipcMain.handle("erp:clear-master-section", async (event, section) => {
+    const gate = await masterSectionGate(event, section);
+    if (!gate.ok) return gate;
+    const result = await clearMasterSection(section);
+    if (result && result.snapshot) {
+      const moduleAccess = await effectiveModuleAccessForAccess(gate.access);
+      result.snapshot = sanitizeSnapshotForAccess(result.snapshot, gate.access, moduleAccess);
+    }
+    return result;
   });
   ipcMain.handle("erp:upload-master-section", async (event, section) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const permission = await requireMasterControl(event);
-    if (!permission.ok) return permission;
-    return uploadMasterSection(section);
+    const gate = await masterSectionGate(event, section);
+    if (!gate.ok) return gate;
+    const result = await uploadMasterSection(section);
+    if (result && result.snapshot) {
+      const moduleAccess = await effectiveModuleAccessForAccess(gate.access);
+      result.snapshot = sanitizeSnapshotForAccess(result.snapshot, gate.access, moduleAccess);
+    }
+    return result;
   });
   // Z Summary upload (1.0.25): the Dia Wise Summary module's own upload
   // for the Z Summary file (sheet "Mastar File", Boking MRP/TBC). The
@@ -9452,6 +9612,10 @@ function summarizeUserActivity(events) {
     if (validityBlocked) return validityBlocked;
     const moduleDenied = await moduleAccessDenied(event, "diaWiseSummary");
     if (moduleDenied) return moduleDenied;
+    // Dia Wise Summary is grant-only (1.0.66): upload needs the Dia
+    // grant (or Main Admin) on top of the master-control role.
+    const grantDenied = await moduleGrantDenied(event, "diaWiseSummary");
+    if (grantDenied) return grantDenied;
     const permission = await requireMasterControl(event);
     if (!permission.ok) return permission;
     const result = await dialog.showOpenDialog(mainWindow, {
@@ -9488,10 +9652,12 @@ function summarizeUserActivity(events) {
     snapshot.updatedAt = new Date().toISOString();
     await writeJsonAtomic(userFile("snapshot.json"), snapshot);
     cachedSnapshot = null;
+    const uploadAccess = await accessForEvent(event);
+    const uploadModuleAccess = await effectiveModuleAccessForAccess(uploadAccess);
     return {
       ok: true,
       message: `Z Summary uploaded: ${path.basename(source)} (${parsed.rows.length.toLocaleString()} rows).`,
-      snapshot,
+      snapshot: sanitizeSnapshotForAccess(snapshot, uploadAccess, uploadModuleAccess),
     };
   });
   ipcMain.handle("erp:upload-department-file", async (event, payload) => {
@@ -9519,7 +9685,8 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const access = await accessForEvent(event);
+    const moduleDenied = await moduleAccessDenied(event, "codeRequirement");
+    if (moduleDenied) return moduleDenied;
     return downloadBundledResource(resourceId);
   });
   ipcMain.handle("erp:get-zkng-state", async (event) => {

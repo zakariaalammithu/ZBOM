@@ -132,7 +132,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "machineProfile", label: "Machine Profile", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
   { id: "ydStripeCalculator", label: "YD Stripe Calculator", section: "Circular Knitting" },
-  { id: "fleeceCalculation", label: "Yarn Calculation", section: "Circular Knitting" },
+  { id: "fleeceCalculation", label: "Fabric Yarn Calculation", section: "Circular Knitting" },
 ];
 
 const SUMMARY_CATEGORIES = [
@@ -154,6 +154,42 @@ state.columnWidths.summary ||= {};
 state.columnWidths.finishType ||= {};
 const previewMode = new URLSearchParams(window.location.search).get("preview") === "1";
 if (previewMode) $("#previewBadge")?.classList.remove("hidden");
+
+// Access Management Batch A2 (1.0.66): a desktop guest gets ONLY the
+// public calculators — header Calculator (popup, #calculatorBtn),
+// Production Calculation, YD Stripe Calculator and Fabric Yarn
+// Calculation (fleeceCalculation; the 7 ready fabrics — 2 Thread,
+// Design, 3 Thread, 3 Thread Fleece, Fleece, 4 Thread, Interlock —
+// cover the circular-knitting fabrics, hence the name) — plus
+// sign-in and the visible Reviews list. Every other view is private
+// company data: hidden from guest navigation AND blocked in
+// changeView, so signing out can never widen access. The main
+// process enforces the same rule at the IPC boundary; this UI gate
+// is the visible half, never the only half.
+const PUBLIC_GUEST_VIEWS = new Set([
+  "productionCalculation", "ydStripeCalculator", "fleeceCalculation",
+]);
+function isGuestPublicOnly() {
+  return !state.authenticated;
+}
+function applyGuestNavLockdown() {
+  const guest = !state.authenticated;
+  if (!guest) return;
+  $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
+    if (!PUBLIC_GUEST_VIEWS.has(button.dataset.view)) {
+      button.classList.add("hidden");
+    }
+  });
+  $$(".nav-group").forEach((el) => el.classList.add("hidden"));
+  $("#departmentNav")?.classList.add("hidden");
+  // The three public calculators live inside the Circular Knitting
+  // group: keep the group open, hide its private toggle/children.
+  $("#summarySubmodules")?.classList.remove("hidden");
+  $("#materialSubmodules")?.classList.add("hidden");
+  $("#administrationSubmodules")?.classList.add("hidden");
+  $("#headerProfileSupportBtn")?.classList.add("hidden");
+  $("#sideStatus")?.classList.add("hidden");
+}
 
 function showNotice(message, type = "info", action) {
   const element = $("#notice");
@@ -179,19 +215,30 @@ function showNotice(message, type = "info", action) {
 }
 
 // ---- 7-Day Free Trial (guests only) ----
-// A computer with no ZBOM account gets 7 days of free use from its first
-// launch. Signed-in users are never trial-gated. After the trial expires,
-// a guest cannot do any file operation until they create a free account
-// and sign in.
+// Guest calculators are FREE for 7 days from first launch on this
+// computer (1.0.66). Every day during the trial a friendly prompt
+// invites the guest to sign in / register FREE with minimal info,
+// showing the remaining free days; it can be dismissed for that
+// day. After 7 days the calculators require login — no login, no
+// use (only sign-in/register and the visible Reviews remain).
+// Signed-in users are never trial-gated.
+function guestTrialExpired() {
+  return !state.authenticated && Boolean(state.trial?.expired);
+}
 async function refreshTrialStatus(showExpiredPopup = false) {
   try {
     const trial = await window.erp.getTrialStatus();
     if (!trial) return null;
     state.trial = trial;
     renderTrialStatus();
-    if (showExpiredPopup && !state.authenticated && trial.expired && !state.trialPopupShown) {
-      state.trialPopupShown = true;
-      showTrialExpiredPopup();
+    applyTrialLock();
+    if (!state.authenticated && trial.expired) {
+      if (showExpiredPopup && !state.trialPopupShown) {
+        state.trialPopupShown = true;
+        showTrialExpiredPopup();
+      }
+    } else if (!state.authenticated) {
+      maybeShowTrialDailyPrompt();
     }
     return trial;
   } catch {
@@ -200,10 +247,53 @@ async function refreshTrialStatus(showExpiredPopup = false) {
 }
 
 function trialAllowsFileOps() {
-  // Signed-in users are never gated; guests are allowed while the trial runs.
   if (state.authenticated) return true;
   if (!state.trial) return true; // trial status not loaded yet — do not block
   return !state.trial.expired;
+}
+
+// Post-expiry calculator lock: hide the calculator nav + header
+// Calculator and the calculator views themselves. Sign-in/register
+// and the visible Reviews stay available. Signing in unlocks.
+function applyTrialLock() {
+  const locked = guestTrialExpired();
+  if (locked) {
+    $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
+      if (PUBLIC_GUEST_VIEWS.has(button.dataset.view)) button.classList.add("hidden");
+    });
+    $("#calculatorBtn")?.classList.add("hidden");
+    PUBLIC_GUEST_VIEWS.forEach((view) => document.getElementById(view)?.classList.add("hidden"));
+    closeCalculator();
+  } else {
+    $("#calculatorBtn")?.classList.remove("hidden");
+    PUBLIC_GUEST_VIEWS.forEach((view) => document.getElementById(view)?.classList.remove("hidden"));
+  }
+}
+
+// Daily free-registration prompt (dismissible for that day).
+const TRIAL_PROMPT_DATE_KEY = "zbom-trial-prompt-date";
+function trialPromptToday() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function maybeShowTrialDailyPrompt() {
+  if (state.authenticated || !state.trial || state.trial.expired) return;
+  let shownDate = "";
+  try { shownDate = localStorage.getItem(TRIAL_PROMPT_DATE_KEY) || ""; } catch {}
+  if (shownDate === trialPromptToday()) return;
+  const days = state.trial.daysLeft;
+  const title = $("#trialDailyTitle");
+  const text = $("#trialDailyText");
+  if (title) title.textContent = days <= 1
+    ? "Last free day!"
+    : `${days} free days left`;
+  if (text) text.textContent = `Enjoy the ZBOM calculators free — ${days} day${days === 1 ? "" : "s"} remaining. `
+    + "Sign in or register FREE with minimal info to keep using ZBOM after the free days end.";
+  $("#trialDailyOverlay")?.classList.remove("hidden");
+}
+function dismissTrialDailyPrompt() {
+  try { localStorage.setItem(TRIAL_PROMPT_DATE_KEY, trialPromptToday()); } catch {}
+  $("#trialDailyOverlay")?.classList.add("hidden");
 }
 
 function renderTrialStatus() {
@@ -216,7 +306,7 @@ function renderTrialStatus() {
   }
   el.classList.remove("hidden");
   if (state.trial.expired) {
-    el.textContent = "Free Trial expired — create a free account to continue";
+    el.textContent = "Free Trial expired — sign in to continue using the calculators";
   } else if (state.trial.daysLeft <= 1) {
     el.textContent = "Free Trial — last day";
   } else {
@@ -651,6 +741,7 @@ function calcInput(key) {
   calcSetDisplay(calc.expr);
 }
 function toggleCalculator() {
+  if (guestTrialExpired()) { showTrialExpiredPopup(); return; }
   const panel = $("#calculatorPanel");
   if (!panel) return;
   const willOpen = panel.classList.contains("hidden");
@@ -3244,7 +3335,7 @@ const PROD_FABRIC_INFO = {
   "3 Thread Fleece": { factor: 1, note: "Single-bed three-thread fleece — face + filament binder + back; their productions add up. Turn the Lycra button on for Lycra Fleece." },
 };
 // Multi-yarn fabrics (2026-11-17): the extra yarns of a machine, as in the
-// Yarn Calculation (same labels, counts and stitch lengths). The machine
+// Fabric Yarn Calculation (same labels, counts and stitch lengths). The machine
 // row itself is the FIRST yarn (its Yarn Count + Stitch Length cells);
 // each yarn listed here gets a companion row below the machine row, with
 // its own Yarn Count + Stitch Length inputs, and its production ADDS to
@@ -3790,7 +3881,7 @@ function prodFmt(value, decimals = 2) {
   return Number.isFinite(value) ? value.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals }) : "—";
 }
 // Yarn %: one yarn's share of its machine's (or all machines') total
-// production, like the Yarn Calculation summary — 3 decimals.
+// production, like the Fabric Yarn Calculation summary — 3 decimals.
 function prodYarnPct(part, total) {
   if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0) return "—";
   return prodFmt((part / total) * 100, 3);
@@ -4547,7 +4638,7 @@ async function prodHandleUpload(file) {
   }
 }
 
-// ---- Yarn Calculation (Circular Knitting) ----
+// ---- Fabric Yarn Calculation (Circular Knitting) ----
 // Formulae from the user's Yarn_Consumption_Fleece.xlsx (sheet "Sheet1").
 // Four fleece blocks from that file, plus the three fleece types from
 // FLEECE_YARN___CALCULATION.xlsx (Fleece, Two Thread Fleece, Three Thread
@@ -4576,7 +4667,7 @@ async function prodHandleUpload(file) {
 //   So weight factor w_i = Course_i x tex_i x SL_i, and:
 //     Yarn %_i = w_i / sum(w) x 100
 //     Kgs_i    = Yarn %_i x Total Kgs / 100
-//   This is the SAME physics the Yarn Calculation already uses:
+//   This is the SAME physics the Fabric Yarn Calculation already uses:
 //   fleeceYarnRatio = SL x Feeder / Count for Ne yarns (ratio ~ SL x Feeder
 //   x tex / 590.5) and Denier x Feeder x SL / 5315 for denier yarns
 //   (5315 / 9 = 590.56 ~ 590.5). Here "Course / MM" plays the role of
@@ -4613,7 +4704,7 @@ async function prodHandleUpload(file) {
 //   Calculation, where yarn rows have a kind ("Ne" / "Denier" / "Lycra")
 //   and the Lycra / Filament buttons add a denier row (Lycra 40D, SL
 //   0.75; Filament 75D, SL 2.75 — the 3 Thread Fleece binder). Difference:
-//   Yarn Calculation's buttons TOGGLE a single row; YD Stripe's ADD a row
+//   Fabric Yarn Calculation's buttons TOGGLE a single row; YD Stripe's ADD a row
 //   on every click, because a stripe can hold two Lycra stripes. The
 //   Duplicate = same tex + same Type + same Color.
 const YD_TEX_PER_NE = 590.5;
@@ -4659,7 +4750,7 @@ function ydParseCount(text) {
   return { ok: false, error: "Invalid Yarn Count — use Ne/ply (e.g. 30/1), Ne (e.g. 30) or denier (e.g. 40D)." };
 }
 
-// Row types (1.0.36) — mirrors the Yarn Calculation, where each yarn row
+// Row types (1.0.36) — mirrors the Fabric Yarn Calculation, where each yarn row
 // has a kind ("Ne" / "Denier" / "Lycra") and the Lycra / Filament buttons
 // add a denier row. A stripe row is a normal "yarn" (Count as Ne/ply),
 // a "lycra" row (Count as denier, button default 40D — the project's
@@ -4667,7 +4758,7 @@ function ydParseCount(text) {
 // the user must type it; blank denier = incomplete row). tex for denier
 // rows is denier / 9, exactly as for normal yarns, so Lycra / Filament
 // rows take part in Yarn % and Kgs like any other row.
-// Difference from Yarn Calculation: there the Lycra / Filament buttons
+// Difference from Fabric Yarn Calculation: there the Lycra / Filament buttons
 // TOGGLE a single row (remove it if present); here they ADD a row on every
 // click, because a stripe can hold two Lycra stripes (e.g. two colours) —
 // and the duplicate test needs two identical 40D Lycra rows to exist.
@@ -4960,7 +5051,7 @@ function ydAddRow() {
   const last = document.querySelector(`#ydStripeBody tr[data-yarn="${state.rows.length - 1}"] input[data-field="count"]`);
   if (last) last.focus();
 }
-// Add a Lycra / Filament row (1.0.36) — mirrors the Yarn Calculation's
+// Add a Lycra / Filament row (1.0.36) — mirrors the Fabric Yarn Calculation's
 // Lycra / Filament buttons (same secondary style, same placement next to
 // + Add Yarn). Lycra starts at 40D, the project's Lycra convention;
 // Filament has NO default denier — the user must type it (blank denier
@@ -5985,7 +6076,7 @@ function fleeceCopyPct() {
   }
 }
 
-// ---- Yarn Calculation report (A4 print + PDF download) ----
+// ---- Fabric Yarn Calculation report (A4 print + PDF download) ----
 // One data builder feeds both outputs: the A4 print layout (window.print,
 // the browser's print dialog offers Save as PDF) and the real PDF file
 // built with the vendored jsPDF + autotable.
@@ -6031,9 +6122,9 @@ function fleeceReportHTML() {
   const rowsHtml = rep.yarns.map((y) => `<tr><td>${fleeceEsc(y.kind)}</td><td>${fleeceEsc(y.yarn ?? "")}</td><td>${fleeceEsc(y.countLabel)}</td><td>${fleeceFmt(y.cotton, 2)}</td><td>${fleeceFmt(y.poly, 2)}</td><td>${fleeceFmt(y.others, 2)}</td><td>${fleeceFmt(y.feeder, 0)}</td><td>${fleeceFmt(y.sl, 2)}</td><td>${fleeceFmt(y.ratio, 5)}</td><td>${fleecePct(y.share)}</td><td>${fleeceFmt(y.cCotton, 2)}</td><td>${fleeceFmt(y.cPoly, 2)}</td><td>${fleeceFmt(y.cOthers, 2)}</td><td>${fleeceFmt(y.qty, 2)}</td></tr>`).join("");
   const summaryHtml = rep.yarns.map((y, i) => `<tr><td>${i + 1}</td><td>${fleeceEsc(y.countLabel)}</td><td>${fleecePct3(y.share)}</td><td>${fleeceFmt(y.qty, 2)}</td></tr>`).join("");
   const qtyLine = rep.fabricQty !== "" && rep.fabricQty !== null && rep.fabricQty !== undefined ? ` &nbsp;·&nbsp; Fabric Qty: ${fleeceEsc(String(rep.fabricQty))}` : "";
-  return `<div class="fleece-report-head"><div class="fleece-report-title">ZBOM — Yarn Calculation Report</div><div class="fleece-report-meta"><strong>${fleeceEsc(rep.fabric)}</strong>${rep.subtitle ? ` — ${fleeceEsc(rep.subtitle)}` : ""}</div><div class="fleece-report-meta">Date: ${rep.date}${qtyLine}</div></div>`
+  return `<div class="fleece-report-head"><div class="fleece-report-title">ZBOM — Fabric Yarn Calculation Report</div><div class="fleece-report-meta"><strong>${fleeceEsc(rep.fabric)}</strong>${rep.subtitle ? ` — ${fleeceEsc(rep.subtitle)}` : ""}</div><div class="fleece-report-meta">Date: ${rep.date}${qtyLine}</div></div>`
     + `<table class="fleece-report-table"><thead><tr><th>Count Type</th><th>Yarn</th><th>Yarn Count</th><th>Cotton %</th><th>Poly %</th><th>Others %</th><th>Feeder</th><th>Stitch Length</th><th>Ratio</th><th>Consuming %</th><th>Cotton</th><th>Poly</th><th>Others</th><th>Yarn Qty</th></tr></thead><tbody>${rowsHtml}</tbody><tfoot><tr><td colspan="8">Total</td><td>${fleeceFmt(t.ratio, 5)}</td><td>${Number.isFinite(t.share) ? "100" : "—"}</td><td>${fleeceFmt(t.cotton, 2)}</td><td>${fleeceFmt(t.poly, 2)}</td><td>${fleeceFmt(t.others, 2)}</td><td>${fleeceFmt(t.qty, 2)}</td></tr></tfoot></table>`
-    + `<div class="fleece-report-sub">Yarn Calculation</div><table class="fleece-report-summary"><thead><tr><th>SL no</th><th>Yarn count</th><th>Yarn %</th><th>Yarn Qty</th></tr></thead><tbody>${summaryHtml}</tbody><tfoot><tr><td></td><td>Total</td><td>${Number.isFinite(t.share) ? "100.000" : "—"}</td><td>${fleeceFmt(t.qty, 2)}</td></tr></tfoot></table>`
+    + `<div class="fleece-report-sub">Fabric Yarn Calculation</div><table class="fleece-report-summary"><thead><tr><th>SL no</th><th>Yarn count</th><th>Yarn %</th><th>Yarn Qty</th></tr></thead><tbody>${summaryHtml}</tbody><tfoot><tr><td></td><td>Total</td><td>${Number.isFinite(t.share) ? "100.000" : "—"}</td><td>${fleeceFmt(t.qty, 2)}</td></tr></tfoot></table>`
     + `<div class="fleece-report-foot">Generated by ZBOM · ${rep.date}</div>`;
 }
 function fleecePrintReport() {
@@ -6042,7 +6133,7 @@ function fleecePrintReport() {
   host.innerHTML = fleeceReportHTML();
   window.print();
 }
-// ---- Yarn Calculation: Download Excel + Upload Excel ----
+// ---- Fabric Yarn Calculation: Download Excel + Upload Excel ----
 // The downloaded file has VALUES ONLY (no formulas). Edit the input
 // columns (Yarn, Yarn Count, Cotton/Poly/Others %, Feeder, Stitch Length)
 // and upload it again — the yarns replace the current fabric's yarns and
@@ -6119,17 +6210,17 @@ function fleeceDownloadExcel() {
     ...rows,
     totalRow,
     [],
-    ["Yarn Calculation"],
+    ["Fabric Yarn Calculation"],
     ["SL no", "Yarn count", "Yarn %", "Yarn Qty"],
     ...summaryRows,
     summaryTotal,
   ];
   const ws = window.XLSX.utils.aoa_to_sheet(sheet);
   ws["!cols"] = header.map(() => ({ wch: 16 }));
-  window.XLSX.utils.book_append_sheet(wb, ws, "Yarn Calculation");
+  window.XLSX.utils.book_append_sheet(wb, ws, "Fabric Yarn Calculation");
   const readme = window.XLSX.utils.aoa_to_sheet([
     ["How to use this file"],
-    ["Values only — no formulas. Edit the input columns, then upload with Upload Excel in Yarn Calculation."],
+    ["Values only — no formulas. Edit the input columns, then upload with Upload Excel in Fabric Yarn Calculation."],
     ["Do not change the header names."],
     ["Uploading replaces the current fabric's yarns (up to 8 yarns)."],
   ]);
@@ -6137,11 +6228,12 @@ function fleeceDownloadExcel() {
   window.XLSX.utils.book_append_sheet(wb, readme, "Read Me");
   const buf = window.XLSX.write(wb, { bookType: "xlsx", type: "array" });
   const safe = fabric.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "Fabric";
-  fleeceDownloadBlob(new Blob([buf], { type: fleeceXlsxMime() }), `ZBOM-Yarn-Calculation-${safe}-${date}.xlsx`);
+  fleeceDownloadBlob(new Blob([buf], { type: fleeceXlsxMime() }), `ZBOM-Fabric-Yarn-Calculation-${safe}-${date}.xlsx`);
   if (note) { note.textContent = "Excel downloaded."; setTimeout(() => { note.textContent = ""; }, 3000); }
 }
 function fleeceParseUpload(workbook) {
-  const sheetName = workbook.SheetNames.includes("Yarn Calculation") ? "Yarn Calculation" : workbook.SheetNames[0];
+  const sheetName = workbook.SheetNames.includes("Fabric Yarn Calculation") ? "Fabric Yarn Calculation"
+    : workbook.SheetNames.includes("Yarn Calculation") ? "Yarn Calculation" : workbook.SheetNames[0];
   const ws = sheetName ? workbook.Sheets[sheetName] : null;
   if (!ws) return { yarns: [], problems: [{ row: 0, message: "No sheet found." }], fabricQty: null, fabric: "" };
   const grid = window.XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
@@ -7257,6 +7349,19 @@ function setMaterialMenuExpanded(expanded) {
 
 function changeView(view, opts = {}) {
   if (!view) return;
+  // Guest lockdown (1.0.66): private views redirect to a public
+  // calculator instead of rendering company data. This also covers
+  // a denied/expired user who signs out — guest is narrower, never
+  // wider, than any signed-in account.
+  if (isGuestPublicOnly() && !PUBLIC_GUEST_VIEWS.has(view)) {
+    view = "productionCalculation";
+  }
+  if (guestTrialExpired() && PUBLIC_GUEST_VIEWS.has(view)) {
+    // No login, no calculator use after the 7 free days (1.0.66).
+    applyTrialLock();
+    showTrialExpiredPopup();
+    return;
+  }
   try {
     if (RESTRICTED_MODULES.has(view) && !canAccessRestrictedModule()) {
       showAccessRestricted();
@@ -7282,7 +7387,7 @@ function changeView(view, opts = {}) {
       dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File",
       routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", finishType: "Finish Type Short Name",
       zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check",
-      summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace",
+      summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", fleeceCalculation: "Fabric Yarn Calculation", department: state.department || "Department Workspace",
       administration: "Administration", settings: "Settings", userMessages: "Messages",
     }[previousView] || previousView;
     if (previousView && window.erp && typeof window.erp.recordUsage === "function") {
@@ -7320,7 +7425,7 @@ function changeView(view, opts = {}) {
         manpower: "Manpower", machineProfile: "Machine Profile",
         productionCalculation: "Production Calculation",
         ydStripeCalculator: "YD Stripe Calculator",
-        fleeceCalculation: "Fleece Fabric Calculation",
+        fleeceCalculation: "Fabric Yarn Calculation",
         department: state.department || "Department Workspace",
         administration: "Administration",
         settings: "Settings",
@@ -8124,6 +8229,23 @@ function renderAccess() {
   if (isFullAdmin) renderAdminDashboard();
   renderProfileImage();
   renderOverviewStatus();
+  // Guest lockdown last, so no earlier un-hide can reopen a private
+  // module for a guest (1.0.66). If the current view is private and
+  // the session is guest, move to a public calculator.
+  if (state.authenticated) {
+    applyTrialLock();
+    hideTrialExpiredPopup();
+    $("#trialDailyOverlay")?.classList.add("hidden");
+    $("#headerProfileSupportBtn")?.classList.remove("hidden");
+    $$(".nav-group").forEach((el) => el.classList.remove("hidden"));
+    $("#departmentNav")?.classList.remove("hidden");
+  } else {
+    applyGuestNavLockdown();
+    applyTrialLock();
+    if (!PUBLIC_GUEST_VIEWS.has(state.view) && !guestTrialExpired()) {
+      changeView("productionCalculation", { silent: true });
+    }
+  }
 }
 
 // --- Module Access Control (Admin panel) ---
@@ -8274,17 +8396,8 @@ function renderModuleAccessAudit() {
 const GRANT_MODULES = [
   { id: "materials", label: "Fabric Material Code" },
   { id: "diaWiseSummary", label: "Dia Wise Summary" },
-  // Manpower Salary (1.0.29): a FIELD grant, not a module grant — it
-  // lets one user SEE salaries inside the (open) Manpower module.
-  { id: "manpowerSalary", label: "Manpower Salary" },
-  // Manpower Salary levels (1.0.30): own only, or one floor / department.
-  { id: "manpowerSalaryOwn", label: "Manpower Salary — Own only" },
-  { id: "manpowerSalaryFloorUnit1", label: "Manpower Salary — Floor Unit-1" },
-  { id: "manpowerSalaryFloorUnit2", label: "Manpower Salary — Floor Unit-2" },
-  { id: "manpowerSalaryFloorUnit3", label: "Manpower Salary — Floor Unit-3" },
-  { id: "manpowerSalaryFloorFlat", label: "Manpower Salary — Floor Flat Knitting" },
-  { id: "manpowerSalaryDeptKnitting", label: "Manpower Salary — Department Knitting" },
-  { id: "manpowerSalaryDeptFlat", label: "Manpower Salary — Department Flat Knitting" },
+  // Manpower Salary grants were removed in 1.0.66: salary is visible
+  // to the Main Admin only, so there is no salary toggle to offer.
 ];
 let moduleGrantsPanelLoaded = false;
 async function loadModuleGrantsPanel(force = false) {
@@ -8782,6 +8895,13 @@ async function updateEverything() {
 }
 
 async function exportCurrent(format) {
+  // Dia Wise Summary is grant-only (1.0.66): no grant, no download
+  // of stored or locally uploaded Dia data. Main Admin always may.
+  if (state.view === "diaWiseSummary" && state.access.role !== "main_admin"
+    && (!state.authenticated || (state.moduleAccess || {}).diaWiseSummary !== true)) {
+    showAccessDenied();
+    return;
+  }
   if (!state.authenticated) {
     showNotice("Create an account or sign in before downloading files.", "warning");
     openAdminLogin();
@@ -8855,7 +8975,7 @@ async function initialize() {
   renderState();
   renderCodeRequirementPreview();
   // After an "Update Now" reload, return to the view the user was on.
-  let initialView = "materials";
+  let initialView = "productionCalculation";
   try {
     const savedView = sessionStorage.getItem("zbom-update-view");
     if (savedView && document.getElementById(savedView)) { initialView = savedView; sessionStorage.removeItem("zbom-update-view"); }
@@ -8886,14 +9006,18 @@ async function initialize() {
     renderAccess();
     renderState();
     renderCodeRequirementPreview();
-    // If the startup view turned out to be locked for this user, land on
-    // the Overview instead (the silent startup call left it there).
-    if (initialView === "materials" && state.lockedModules.includes("materials")) changeView("dashboard");
+    // Signed-in users land on Fabric Material Code when they hold the
+    // grant, otherwise the Overview; guests stay on the public
+    // calculator (1.0.66).
+    if (state.authenticated && !state.lockedModules.includes("materials")) changeView("materials");
+    else if (state.authenticated) changeView("dashboard");
   }).catch(() => {});
 
   // Non-blocking background data sync
   setConnection(false, "Checking shared folder…");
-  updateData(false, true).catch(() => {});
+  // Guests get no private data sync (1.0.66); the interval below
+  // starts syncing once a user signs in.
+  if (state.authenticated) updateData(false, true).catch(() => {});
   checkSoftwareUpdate(true).catch(() => {});
   // Free-trial status for this computer (guests only) + download events.
   wireDownloadListeners();
@@ -8923,7 +9047,7 @@ async function initialize() {
   }).catch(() => {});
 
   window.setInterval(() => {
-    if ($("#autoUpdate")?.checked) {
+    if ($("#autoUpdate")?.checked && state.authenticated) {
       updateData(false, true).catch(() => {});
       checkSoftwareUpdate(true).catch(() => {});
     }
@@ -9104,9 +9228,9 @@ async function submitRegistration() {
 }
 
 async function downloadResource(resourceId) {
-  // The Code Requirement template is free for everyone, like the upload
-  // modules — guests may download it without signing in.
-  if (!state.authenticated && resourceId !== "codeRequirement") {
+  // Code Requirement is company data (1.0.66): sign-in required,
+  // guests get only the public calculators.
+  if (!state.authenticated) {
     showNotice("Create an account or sign in before downloading this file.", "warning");
     openAdminLogin();
     return;
@@ -9442,7 +9566,7 @@ $("#prodUploadBtn")?.addEventListener("click", () => $("#prodUploadInput")?.clic
 $("#prodUploadInput")?.addEventListener("change", (event) => { const file = event.target.files && event.target.files[0]; event.target.value = ""; if (file) prodHandleUpload(file); });
 $("#prodDownloadExcelBtn")?.addEventListener("click", prodExportExcel);
 $("#prodUploadedDownloadBtn")?.addEventListener("click", prodExportExcel);
-// Yarn Calculation listeners (inputs are the yellow cells, as in the sheet)
+// Fabric Yarn Calculation listeners (inputs are the yellow cells, as in the sheet)
 $("#fleeceTypeSelect")?.addEventListener("change", (event) => {
   fleeceCalc.type = event.target.value;
   saveFleeceCalc();
@@ -9969,6 +10093,10 @@ $("#cancelRegistration")?.addEventListener("click", closeRegistration);
 $("#submitRegistration")?.addEventListener("click", submitRegistration);
 $("#trialClose")?.addEventListener("click", hideTrialExpiredPopup);
 $("#trialCreateAccount")?.addEventListener("click", () => { hideTrialExpiredPopup(); openRegistration(); });
+$("#trialSignIn")?.addEventListener("click", () => { hideTrialExpiredPopup(); openAdminLogin(); });
+$("#trialDailyContinue")?.addEventListener("click", dismissTrialDailyPrompt);
+$("#trialDailySignIn")?.addEventListener("click", () => { dismissTrialDailyPrompt(); openAdminLogin(); });
+$("#trialDailyCreateAccount")?.addEventListener("click", () => { dismissTrialDailyPrompt(); openRegistration(); });
 $("#trialResetBtn")?.addEventListener("click", async () => {
   const btn = $("#trialResetBtn");
   btn.disabled = true;
@@ -10267,15 +10395,51 @@ async function performLogoutAndSwitchUser() {
     designation: "",
     departments: [],
     permissions: ["view"],
-    filePermissions: ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation", "department"],
+    filePermissions: ["productionCalculation", "ydStripeCalculator", "fleeceCalculation"],
   };
+  // Sign-out must not leave company data on screen or in memory
+  // (1.0.66 sign-out bypass fix): drop every private snapshot,
+  // module state, message and department file before rendering the
+  // guest view. Visible Reviews are public and reload on demand.
+  state.snapshot = { materials: [], summary: [], diaWiseSummary: [], diaWiseTotals: {}, zSummary: [], zSummaryMeta: null, finishType: [], sources: {}, updatedAt: null };
+  state.codeRequirementPreview = { rows: [], file: "", sheetName: "" };
+  state.departmentFiles = [];
+  state.departmentStatuses = {};
+  state.departments = [];
+  state.sapAssistant = null;
+  state.sapAssistantSheet = { id: null, query: "", page: 1, data: null };
+  state.manpower = null;
+  state.manpowerPerson = null;
+  state.manpowerPeople = { query: "", page: 1, data: null };
+  state.machineProfile = null;
+  state.machineProfileDetail = null;
+  state.routing = {};
+  state.zkng = {};
+  state.lsmwBom = {};
+  state.bomCheck = {};
+  state.characteristics = {};
+  state.userMessagesUsers = [];
+  state.userMessagesConversations = [];
+  state.userMessagesGroups = [];
+  state.userMessagesThread = [];
+  state.userMessagesTotalUnread = 0;
+  state.userMessagesSelectedPeer = null;
+  state.userMessagesSelectedGroup = null;
+  state.reviewsData = null;
+  state.filteredMaterials = [];
+  state.filteredSummary = [];
+  state.filteredDiaWiseSummary = [];
+  state.filteredFinishType = [];
+  state.moduleAccess = {};
+  state.lockedModules = [];
+  state.usageAnalytics = [];
   state.profileImageDataUrl = "";
   state.logoutCompletedAt = Date.now();
   state.validity = null;
   state.validityPopupShown = false;
   hideValidityExpiredPopup();
   renderAccess();
-  changeView("dashboard");
+  changeView("productionCalculation");
   $("#adminLoginOverlay")?.classList.add("hidden");
   showNotice("Signed out successfully. You are now using Guest mode.", "success");
   // Refresh the trial status for the guest who is now using the app, so
@@ -11105,7 +11269,7 @@ $$(".export").forEach((button) => button.addEventListener("click", () => exportC
 initialize().catch((error) => showNotice(`Software could not start: ${error.message}`, "warning"));
 window.setInterval(async () => {
   const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
-  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
+  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", bomCheck: "BOM Check", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", fleeceCalculation: "Fabric Yarn Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
   window.erp.recordUsage({ module: currentLabel, seconds, count: false, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
   state.viewStartedAt = Date.now();
   const result = await window.erp.accountHeartbeat();

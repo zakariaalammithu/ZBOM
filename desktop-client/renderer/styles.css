@@ -569,7 +569,7 @@ header .actions{display:flex;margin-left:auto}header .actions>:not(#calculatorBt
 .fleece-readonly-count{display:inline-block;min-width:60px;padding:6px 8px;background:#f2f2f2;color:#6a6d70;font-weight:600}
 .fleece-lycra-count{font-size:9px;color:var(--muted);margin-top:2px;white-space:nowrap}
 
-/* Yarn Calculation report — print only (A4 landscape). */
+/* Fabric Yarn Calculation report — print only (A4 landscape). */
 .fleece-print-report{display:none}
 .fleece-report-head{margin-bottom:10px}
 .fleece-report-title{font-size:18px;font-weight:700;color:#0a6ed1}

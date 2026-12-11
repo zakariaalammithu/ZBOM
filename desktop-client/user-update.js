@@ -120,10 +120,21 @@ function normalizeRuleMap(map) {
 
 // Normalize a grants map {moduleId: [employeeId…]}: module keys exact
 // (camelCase), employee ids lowercased, deduped + sorted, empties dropped.
+// Legacy salary grant ids (pre-1.0.66): salary is Main-Admin-only
+// now, so these are dropped wherever they appear — a sealed file
+// exported by an older panel still applies, it just cannot grant
+// salary visibility to anyone.
+const LEGACY_SALARY_GRANT_IDS = new Set([
+  "manpowerSalary", "manpowerSalaryOwn", "manpowerSalaryFloorUnit1",
+  "manpowerSalaryFloorUnit2", "manpowerSalaryFloorUnit3",
+  "manpowerSalaryFloorFlat", "manpowerSalaryDeptKnitting",
+  "manpowerSalaryDeptFlat",
+]);
 function normalizeGrantsMap(map) {
   const clean = {};
   if (!isPlainObject(map)) return clean;
   for (const [moduleId, list] of Object.entries(map)) {
+    if (LEGACY_SALARY_GRANT_IDS.has(moduleId)) continue;
     if (!Array.isArray(list)) continue;
     const ids = [...new Set(list.map(normId).filter(Boolean))].sort();
     if (ids.length) clean[moduleId] = ids;

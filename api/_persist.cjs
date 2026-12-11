@@ -97,7 +97,8 @@ async function resolveSession(db, req, deps) {
       validity: { expired: false, isMainAdmin: true },
     };
   }
-  if (!auth.verifyWebToken(token, config.secret)) {
+  const webPayload = auth.verifyWebToken(token, config.secret);
+  if (!webPayload || webPayload.mustChangePassword) {
     return { kind: "guest", employeeId: "", access: null };
   }
   const session = await deps.resolveWebSession(db, req);
@@ -442,10 +443,11 @@ async function dispatchPersist(req, res, route, deps = {}) {
   const header = String((req.headers && req.headers.authorization) || "");
   const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
   const config = auth.loadAdminConfig();
+  const webPayload = token && config.secret ? auth.verifyWebToken(token, config.secret) : null;
   const tokenValid = Boolean(token && config.secret && (
     (auth.verifyToken(token, config.secret)
       && auth.verifyToken(token, config.secret).toLowerCase() === config.username)
-    || auth.verifyWebToken(token, config.secret)));
+    || (webPayload && !webPayload.mustChangePassword)));
   if (!tokenValid) {
     sendJson(res, 401, { ok: false, code: "sign-in-required", message: "Sign in before using department files or BOM Check history." });
     return;

@@ -125,7 +125,10 @@ async function resolveParitySession(db, req) {
     return { kind: "main_admin", employeeId: MAIN_ADMIN_ID, fullName: "Zakaria Alam Mithu" };
   }
   const payload = auth.verifyWebToken(token, config.secret);
-  if (!payload) return { kind: "guest", employeeId: "", fullName: "" };
+  // Temporary-password token: password change only (1.0.66) — here it
+  // is a guest, so the public review list still works and submit /
+  // activity recording are refused.
+  if (!payload || payload.mustChangePassword) return { kind: "guest", employeeId: "", fullName: "" };
   const employeeId = normalizeId(payload.u);
   if (!db) {
     const error = new Error("Supabase is not configured.");
@@ -154,7 +157,8 @@ function hasValidSessionToken(req) {
   if (!token || !config.secret) return false;
   const username = auth.verifyToken(token, config.secret);
   if (username && username.toLowerCase() === config.username) return true;
-  return Boolean(auth.verifyWebToken(token, config.secret));
+  const payload = auth.verifyWebToken(token, config.secret);
+  return Boolean(payload && !payload.mustChangePassword);
 }
 
 function isMainAdminToken(req) {

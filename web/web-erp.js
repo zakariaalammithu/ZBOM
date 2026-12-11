@@ -114,10 +114,10 @@
   var REGISTER_MESSAGE =
     "Online account creation is not available on the website. Accounts are created by the Main Admin (Admin Panel) or in the office desktop app — ask the Main Admin for your account and temporary password, then sign in here with your Employee ID.";
   var PHASE2_FEATURE =
-    "এই কাজটি ওয়েবসাইটে করা যায় না — ডেস্কটপ অ্যাপে করুন।";
-  var DESKTOP_ONLY = "এই কাজটি শুধু ডেস্কটপ অ্যাপে হয়, অনলাইনে উপলব্ধ নয়।";
+    "This cannot be done on the website — please use the desktop app.";
+  var DESKTOP_ONLY = "This is available in the desktop app only, not online.";
   var PASSWORD_CHANGE_MESSAGE =
-    "অনলাইন অ্যাডমিন পাসওয়ার্ড অ্যাপ থেকে বদলানো যায় না — Vercel-এ ZBOM_ADMIN_PASSWORD_HASH বদলে আবার ডেপ্লয় করতে হবে।";
+    "The online admin password cannot be changed from the app — update ZBOM_ADMIN_PASSWORD_HASH in Vercel and redeploy.";
   var TOKEN_KEY = "zbom-online-token";
   var PROFILE_IMAGES_KEY = "zbom-profile-images-v1";
   // Last signed-in identity seen by getState/getAccessState/login, so
@@ -5880,7 +5880,7 @@ async function ensureSapAssistantSeed() {
           password: (payload && payload.password) || "",
         });
       } catch (error) {
-        return { ok: false, message: "অনলাইনে সাইন ইন করা যায়নি — পরে আবার চেষ্টা করুন।" };
+        return { ok: false, message: "Online sign-in failed — please try again later." };
       }
       if (result.ok && result.token) {
         var remember = Boolean(payload && (payload.rememberMe || payload.remember));
@@ -5919,6 +5919,15 @@ async function ensureSapAssistantSeed() {
           }),
         });
         var data = await res.json().catch(function () { return null; });
+        // 1.0.66: a temporary-password session is scoped to password
+        // change only; the server returns a fresh full token here.
+        if (data && data.ok && data.token) {
+          var remembered = false;
+          try { remembered = Boolean(localStorage.getItem("zbom-online-token")); } catch (e) {}
+          setToken(data.token, remembered, currentUsername || "");
+          invalidateAdminState();
+          resetMasterSessions();
+        }
         return data && typeof data === "object"
           ? data
           : { ok: false, message: "Password could not be changed: " + res.status };

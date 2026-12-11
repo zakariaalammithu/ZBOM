@@ -125,8 +125,9 @@ const previewMode = new URLSearchParams(window.location.search).get("preview") =
 
 // Access Management Batch A1 (1.0.65): a guest gets ONLY the public
 // calculators — header Calculator (popup, #calculatorBtn),
-// Production Calculation, YD Stripe Calculator and Yarn Calculation
-// (fleeceCalculation; rename is a later batch) — plus sign-in and
+// Production Calculation, YD Stripe Calculator and Fabric Yarn Calculation
+// (fleeceCalculation, renamed Fabric Yarn Calculation in 1.0.66)
+// — plus sign-in and
 // the visible Reviews list. Every other view is private company
 // data and is hidden from guest navigation AND blocked in
 // changeView, so signing out can never widen access. The server
@@ -1785,7 +1786,7 @@ const PROD_FABRIC_INFO = {
   "3 Thread Fleece": { factor: 1, note: "Single-bed three-thread fleece — face + filament binder + back; their productions add up. Turn the Lycra button on for Lycra Fleece." },
 };
 // Multi-yarn fabrics (2026-11-17): the extra yarns of a machine, as in the
-// Yarn Calculation (same labels, counts and stitch lengths). The machine
+// Fabric Yarn Calculation (same labels, counts and stitch lengths). The machine
 // row itself is the FIRST yarn (its Yarn Count + Stitch Length cells);
 // each yarn listed here gets a companion row below the machine row, with
 // its own Yarn Count + Stitch Length inputs, and its production ADDS to
@@ -2331,7 +2332,7 @@ function prodFmt(value, decimals = 2) {
   return Number.isFinite(value) ? value.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals }) : "—";
 }
 // Yarn %: one yarn's share of its machine's (or all machines') total
-// production, like the Yarn Calculation summary — 3 decimals.
+// production, like the Fabric Yarn Calculation summary — 3 decimals.
 function prodYarnPct(part, total) {
   if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0) return "—";
   return prodFmt((part / total) * 100, 3);
@@ -3097,7 +3098,7 @@ async function prodHandleUpload(file) {
   }
 }
 
-// ---- Yarn Calculation (Circular Knitting) ----
+// ---- Fabric Yarn Calculation (Circular Knitting) ----
 // Formulae from the user's Yarn_Consumption_Fleece.xlsx (sheet "Sheet1").
 // Four fleece blocks from that file, plus the three fleece types from
 // FLEECE_YARN___CALCULATION.xlsx (Fleece, Two Thread Fleece, Three Thread
@@ -3126,7 +3127,7 @@ async function prodHandleUpload(file) {
 //   So weight factor w_i = Course_i x tex_i x SL_i, and:
 //     Yarn %_i = w_i / sum(w) x 100
 //     Kgs_i    = Yarn %_i x Total Kgs / 100
-//   This is the SAME physics the Yarn Calculation already uses:
+//   This is the SAME physics the Fabric Yarn Calculation already uses:
 //   fleeceYarnRatio = SL x Feeder / Count for Ne yarns (ratio ~ SL x Feeder
 //   x tex / 590.5) and Denier x Feeder x SL / 5315 for denier yarns
 //   (5315 / 9 = 590.56 ~ 590.5). Here "Course / MM" plays the role of
@@ -3163,7 +3164,7 @@ async function prodHandleUpload(file) {
 //   Calculation, where yarn rows have a kind ("Ne" / "Denier" / "Lycra")
 //   and the Lycra / Filament buttons add a denier row (Lycra 40D, SL
 //   0.75; Filament 75D, SL 2.75 — the 3 Thread Fleece binder). Difference:
-//   Yarn Calculation's buttons TOGGLE a single row; YD Stripe's ADD a row
+//   Fabric Yarn Calculation's buttons TOGGLE a single row; YD Stripe's ADD a row
 //   on every click, because a stripe can hold two Lycra stripes. The
 //   Duplicate = same tex + same Type + same Color.
 const YD_TEX_PER_NE = 590.5;
@@ -3209,7 +3210,7 @@ function ydParseCount(text) {
   return { ok: false, error: "Invalid Yarn Count — use Ne/ply (e.g. 30/1), Ne (e.g. 30) or denier (e.g. 40D)." };
 }
 
-// Row types (1.0.36) — mirrors the Yarn Calculation, where each yarn row
+// Row types (1.0.36) — mirrors the Fabric Yarn Calculation, where each yarn row
 // has a kind ("Ne" / "Denier" / "Lycra") and the Lycra / Filament buttons
 // add a denier row. A stripe row is a normal "yarn" (Count as Ne/ply),
 // a "lycra" row (Count as denier, button default 40D — the project's
@@ -3217,7 +3218,7 @@ function ydParseCount(text) {
 // the user must type it; blank denier = incomplete row). tex for denier
 // rows is denier / 9, exactly as for normal yarns, so Lycra / Filament
 // rows take part in Yarn % and Kgs like any other row.
-// Difference from Yarn Calculation: there the Lycra / Filament buttons
+// Difference from Fabric Yarn Calculation: there the Lycra / Filament buttons
 // TOGGLE a single row (remove it if present); here they ADD a row on every
 // click, because a stripe can hold two Lycra stripes (e.g. two colours) —
 // and the duplicate test needs two identical 40D Lycra rows to exist.
@@ -3408,7 +3409,7 @@ function ydExportRows(result, totalKgs) {
 
 // ---- YD Stripe Calculator (1.0.34) ----
 // Web is session-only: nothing is persisted (desktop keeps the entries in
-// localStorage like the Yarn Calculation).
+// localStorage like the Fabric Yarn Calculation).
 let ydStripeState = null;
 function ydLoadState() {
   if (!ydStripeState) ydStripeState = ydEmptyState();
@@ -3491,7 +3492,7 @@ function ydAddRow() {
   const last = document.querySelector(`#ydStripeBody tr[data-yarn="${state.rows.length - 1}"] input[data-field="count"]`);
   if (last) last.focus();
 }
-// Add a Lycra / Filament row (1.0.36) — mirrors the Yarn Calculation's
+// Add a Lycra / Filament row (1.0.36) — mirrors the Fabric Yarn Calculation's
 // Lycra / Filament buttons (same secondary style, same placement next to
 // + Add Yarn). Lycra starts at 40D, the project's Lycra convention;
 // Filament has NO default denier — the user must type it (blank denier
@@ -4515,7 +4516,7 @@ function fleeceCopyPct() {
   }
 }
 
-// ---- Yarn Calculation report (A4 print + PDF download) ----
+// ---- Fabric Yarn Calculation report (A4 print + PDF download) ----
 // One data builder feeds both outputs: the A4 print layout (window.print,
 // the browser's print dialog offers Save as PDF) and the real PDF file
 // built with the vendored jsPDF + autotable.
@@ -4561,9 +4562,9 @@ function fleeceReportHTML() {
   const rowsHtml = rep.yarns.map((y) => `<tr><td>${fleeceEsc(y.kind)}</td><td>${fleeceEsc(y.yarn ?? "")}</td><td>${fleeceEsc(y.countLabel)}</td><td>${fleeceFmt(y.cotton, 2)}</td><td>${fleeceFmt(y.poly, 2)}</td><td>${fleeceFmt(y.others, 2)}</td><td>${fleeceFmt(y.feeder, 0)}</td><td>${fleeceFmt(y.sl, 2)}</td><td>${fleeceFmt(y.ratio, 5)}</td><td>${fleecePct(y.share)}</td><td>${fleeceFmt(y.cCotton, 2)}</td><td>${fleeceFmt(y.cPoly, 2)}</td><td>${fleeceFmt(y.cOthers, 2)}</td><td>${fleeceFmt(y.qty, 2)}</td></tr>`).join("");
   const summaryHtml = rep.yarns.map((y, i) => `<tr><td>${i + 1}</td><td>${fleeceEsc(y.countLabel)}</td><td>${fleecePct3(y.share)}</td><td>${fleeceFmt(y.qty, 2)}</td></tr>`).join("");
   const qtyLine = rep.fabricQty !== "" && rep.fabricQty !== null && rep.fabricQty !== undefined ? ` &nbsp;·&nbsp; Fabric Qty: ${fleeceEsc(String(rep.fabricQty))}` : "";
-  return `<div class="fleece-report-head"><div class="fleece-report-title">ZBOM — Yarn Calculation Report</div><div class="fleece-report-meta"><strong>${fleeceEsc(rep.fabric)}</strong>${rep.subtitle ? ` — ${fleeceEsc(rep.subtitle)}` : ""}</div><div class="fleece-report-meta">Date: ${rep.date}${qtyLine}</div></div>`
+  return `<div class="fleece-report-head"><div class="fleece-report-title">ZBOM — Fabric Yarn Calculation Report</div><div class="fleece-report-meta"><strong>${fleeceEsc(rep.fabric)}</strong>${rep.subtitle ? ` — ${fleeceEsc(rep.subtitle)}` : ""}</div><div class="fleece-report-meta">Date: ${rep.date}${qtyLine}</div></div>`
     + `<table class="fleece-report-table"><thead><tr><th>Count Type</th><th>Yarn</th><th>Yarn Count</th><th>Cotton %</th><th>Poly %</th><th>Others %</th><th>Feeder</th><th>Stitch Length</th><th>Ratio</th><th>Consuming %</th><th>Cotton</th><th>Poly</th><th>Others</th><th>Yarn Qty</th></tr></thead><tbody>${rowsHtml}</tbody><tfoot><tr><td colspan="8">Total</td><td>${fleeceFmt(t.ratio, 5)}</td><td>${Number.isFinite(t.share) ? "100" : "—"}</td><td>${fleeceFmt(t.cotton, 2)}</td><td>${fleeceFmt(t.poly, 2)}</td><td>${fleeceFmt(t.others, 2)}</td><td>${fleeceFmt(t.qty, 2)}</td></tr></tfoot></table>`
-    + `<div class="fleece-report-sub">Yarn Calculation</div><table class="fleece-report-summary"><thead><tr><th>SL no</th><th>Yarn count</th><th>Yarn %</th><th>Yarn Qty</th></tr></thead><tbody>${summaryHtml}</tbody><tfoot><tr><td></td><td>Total</td><td>${Number.isFinite(t.share) ? "100.000" : "—"}</td><td>${fleeceFmt(t.qty, 2)}</td></tr></tfoot></table>`
+    + `<div class="fleece-report-sub">Fabric Yarn Calculation</div><table class="fleece-report-summary"><thead><tr><th>SL no</th><th>Yarn count</th><th>Yarn %</th><th>Yarn Qty</th></tr></thead><tbody>${summaryHtml}</tbody><tfoot><tr><td></td><td>Total</td><td>${Number.isFinite(t.share) ? "100.000" : "—"}</td><td>${fleeceFmt(t.qty, 2)}</td></tr></tfoot></table>`
     + `<div class="fleece-report-foot">Generated by ZBOM · ${rep.date}</div>`;
 }
 function fleecePrintReport() {
@@ -4572,7 +4573,7 @@ function fleecePrintReport() {
   host.innerHTML = fleeceReportHTML();
   window.print();
 }
-// ---- Yarn Calculation: Download Excel + Upload Excel ----
+// ---- Fabric Yarn Calculation: Download Excel + Upload Excel ----
 // The downloaded file has VALUES ONLY (no formulas). Edit the input
 // columns (Yarn, Yarn Count, Cotton/Poly/Others %, Feeder, Stitch Length)
 // and upload it again — the yarns replace the current fabric's yarns and
@@ -4648,17 +4649,17 @@ function fleeceDownloadExcel() {
     ...rows,
     totalRow,
     [],
-    ["Yarn Calculation"],
+    ["Fabric Yarn Calculation"],
     ["SL no", "Yarn count", "Yarn %", "Yarn Qty"],
     ...summaryRows,
     summaryTotal,
   ];
   const ws = window.XLSX.utils.aoa_to_sheet(sheet);
   ws["!cols"] = header.map(() => ({ wch: 16 }));
-  window.XLSX.utils.book_append_sheet(wb, ws, "Yarn Calculation");
+  window.XLSX.utils.book_append_sheet(wb, ws, "Fabric Yarn Calculation");
   const readme = window.XLSX.utils.aoa_to_sheet([
     ["How to use this file"],
-    ["Values only — no formulas. Edit the input columns, then upload with Upload Excel in Yarn Calculation."],
+    ["Values only — no formulas. Edit the input columns, then upload with Upload Excel in Fabric Yarn Calculation."],
     ["Do not change the header names."],
     ["Uploading replaces the current fabric's yarns (up to 8 yarns)."],
   ]);
@@ -4666,11 +4667,12 @@ function fleeceDownloadExcel() {
   window.XLSX.utils.book_append_sheet(wb, readme, "Read Me");
   const buf = window.XLSX.write(wb, { bookType: "xlsx", type: "array" });
   const safe = fabric.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "Fabric";
-  fleeceDownloadBlob(new Blob([buf], { type: fleeceXlsxMime() }), `ZBOM-Yarn-Calculation-${safe}-${date}.xlsx`);
+  fleeceDownloadBlob(new Blob([buf], { type: fleeceXlsxMime() }), `ZBOM-Fabric-Yarn-Calculation-${safe}-${date}.xlsx`);
   if (note) { note.textContent = "Excel downloaded."; setTimeout(() => { note.textContent = ""; }, 3000); }
 }
 function fleeceParseUpload(workbook) {
-  const sheetName = workbook.SheetNames.includes("Yarn Calculation") ? "Yarn Calculation" : workbook.SheetNames[0];
+  const sheetName = workbook.SheetNames.includes("Fabric Yarn Calculation") ? "Fabric Yarn Calculation"
+    : workbook.SheetNames.includes("Yarn Calculation") ? "Yarn Calculation" : workbook.SheetNames[0];
   const ws = sheetName ? workbook.Sheets[sheetName] : null;
   if (!ws) return { yarns: [], problems: [{ row: 0, message: "No sheet found." }], fabricQty: null, fabric: "" };
   const grid = window.XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
@@ -5950,7 +5952,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "machineProfile", label: "Machine Profile", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
   { id: "ydStripeCalculator", label: "YD Stripe Calculator", section: "Circular Knitting" },
-  { id: "fleeceCalculation", label: "Yarn Calculation", section: "Circular Knitting" },
+  { id: "fleeceCalculation", label: "Fabric Yarn Calculation", section: "Circular Knitting" },
 ];
 
 // Grant-restricted module (Fabric Material Code / Dia Wise Summary
@@ -7123,7 +7125,7 @@ function changeView(view) {
     const previousLabel = {
       dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File",
       routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", finishType: "Finish Type Short Name",
-      summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace",
+      summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fabric Yarn Calculation", department: state.department || "Department Workspace",
       administration: "Administration", settings: "Settings", userMessages: "Messages",
     }[previousView] || previousView;
     if (previousView && window.erp && typeof window.erp.recordUsage === "function") {
@@ -7161,7 +7163,7 @@ function changeView(view) {
         manpower: "Manpower", machineProfile: "Machine Profile",
         productionCalculation: "Production Calculation",
         ydStripeCalculator: "YD Stripe Calculator",
-        fleeceCalculation: "Fleece Fabric Calculation",
+        fleeceCalculation: "Fabric Yarn Calculation",
         department: state.department || "Department Workspace",
         administration: "Administration",
         settings: "Settings",
@@ -7828,14 +7830,8 @@ function ensureMasterFileControls() {
 const GRANT_MODULES = [
   { id: "materials", label: "Fabric Material Code" },
   { id: "diaWiseSummary", label: "Dia Wise Summary" },
-  { id: "manpowerSalary", label: "Manpower Salary" },
-  { id: "manpowerSalaryOwn", label: "Manpower Salary — Own only" },
-  { id: "manpowerSalaryFloorUnit1", label: "Manpower Salary — Floor Unit-1" },
-  { id: "manpowerSalaryFloorUnit2", label: "Manpower Salary — Floor Unit-2" },
-  { id: "manpowerSalaryFloorUnit3", label: "Manpower Salary — Floor Unit-3" },
-  { id: "manpowerSalaryFloorFlat", label: "Manpower Salary — Floor Flat Knitting" },
-  { id: "manpowerSalaryDeptKnitting", label: "Manpower Salary — Department Knitting" },
-  { id: "manpowerSalaryDeptFlat", label: "Manpower Salary — Department Flat Knitting" },
+  // Manpower Salary grants were removed in 1.0.66: salary is visible
+  // to the Main Admin only (desktop), never online — no toggle here.
 ];
 let adminPanelData = null;
 let adminPanelLoading = false;
@@ -9197,7 +9193,7 @@ $("#prodInputClose")?.addEventListener("click", () => { $("#prodInputPanel")?.cl
 $("#prodUploadBtn")?.addEventListener("click", () => $("#prodUploadInput")?.click());
 $("#prodUploadInput")?.addEventListener("change", (event) => { const file = event.target.files && event.target.files[0]; event.target.value = ""; if (file) prodHandleUpload(file); });
 $("#prodDownloadExcelBtn")?.addEventListener("click", prodExportExcel);
-// Yarn Calculation listeners (inputs are the yellow cells, as in the sheet)
+// Fabric Yarn Calculation listeners (inputs are the yellow cells, as in the sheet)
 $("#fleeceTypeSelect")?.addEventListener("change", (event) => {
   fleeceCalc.type = event.target.value;
   saveFleeceCalc();
@@ -10618,7 +10614,7 @@ $$(".export").forEach((button) => button.addEventListener("click", () => exportC
 initialize().catch((error) => showNotice(`Software could not start: ${error.message}`, "warning"));
 window.setInterval(async () => {
   const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
-  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
+  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fabric Yarn Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
   window.erp.recordUsage({ module: currentLabel, seconds, count: false, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
   state.viewStartedAt = Date.now();
   const result = await window.erp.accountHeartbeat();

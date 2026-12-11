@@ -172,6 +172,20 @@ module.exports = async (req, res) => {
     );
     return;
   }
+  // 1.0.66: only the Main Admin email itself receives a Main Admin
+  // token. Another allowlisted Google email must never silently
+  // become Main Admin — there is no Google-to-employee mapping, so
+  // it is refused here instead of being upgraded.
+  const adminEmail = String(process.env.ZBOM_ADMIN_USERNAME || "").trim().toLowerCase();
+  if (!adminEmail || email !== adminEmail) {
+    sendHtml(
+      res,
+      403,
+      "This Google account cannot sign in to ZBOM",
+      "Only the Main Admin email can sign in with Google. Please sign in with your Employee ID and password.",
+    );
+    return;
+  }
   const token = auth.issueToken(email, secret);
   if (!token) {
     sendHtml(

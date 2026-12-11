@@ -47,12 +47,25 @@ const MODULE_ACCESS_MODULE_IDS = [
   "machineProfile", "productionCalculation", "ydStripeCalculator",
   "fleeceCalculation",
 ];
-const GRANT_MODULE_IDS = [
-  "materials", "diaWiseSummary", "manpowerSalary", "manpowerSalaryOwn",
-  "manpowerSalaryFloorUnit1", "manpowerSalaryFloorUnit2",
-  "manpowerSalaryFloorUnit3", "manpowerSalaryFloorFlat",
-  "manpowerSalaryDeptKnitting", "manpowerSalaryDeptFlat",
-];
+// Salary grants were removed in 1.0.66: salary is Main-Admin-only
+// (desktop) and never online. Legacy manpowerSalary* ids are
+// accepted-and-dropped wherever they still appear (stored grants,
+// reverse state files, panel saves) — they reveal nothing.
+const GRANT_MODULE_IDS = ["materials", "diaWiseSummary"];
+const LEGACY_SALARY_GRANT_IDS = new Set([
+  "manpowerSalary", "manpowerSalaryOwn", "manpowerSalaryFloorUnit1",
+  "manpowerSalaryFloorUnit2", "manpowerSalaryFloorUnit3",
+  "manpowerSalaryFloorFlat", "manpowerSalaryDeptKnitting",
+  "manpowerSalaryDeptFlat",
+]);
+function stripLegacySalaryGrants(grants) {
+  const clean = {};
+  for (const [moduleId, ids] of Object.entries(grants || {})) {
+    if (LEGACY_SALARY_GRANT_IDS.has(moduleId)) continue;
+    if (GRANT_MODULE_IDS.includes(moduleId)) clean[moduleId] = ids;
+  }
+  return clean;
+}
 // Desktop role set (main.cjs ROLES minus guest/main_admin), widened
 // 1.0.60 (parity Batch A) from standard/power only. Sub-admin is not a
 // role: approval flips standard_user -> power_user + department.
@@ -569,7 +582,7 @@ function validateReverseState(raw) {
   if (!grantsRaw) return bad("The state file has no module grants.");
   const grants = {};
   for (const [moduleId, ids] of Object.entries(grantsRaw)) {
-    if (!GRANT_MODULE_IDS.includes(moduleId)) return bad(`Module grants contains unknown module: ${moduleId}`);
+    if (!GRANT_MODULE_IDS.includes(moduleId) && !LEGACY_SALARY_GRANT_IDS.has(moduleId)) return bad(`Module grants contains unknown module: ${moduleId}`);
     if (!Array.isArray(ids)) return bad("Module grants has an invalid entry.");
     const cleanIds = [...new Set(ids.map(normalizeId).filter(Boolean))].sort();
     if (cleanIds.length) grants[moduleId] = cleanIds;
@@ -614,6 +627,9 @@ function validateReverseState(raw) {
   if (registryFingerprintFromState(state) !== state.registryFingerprint) {
     return bad("The state file does not match its fingerprint — it may be edited or incomplete. Nothing was imported.");
   }
+  // Fingerprint verified over the file as exported; only now drop
+  // legacy salary grants so they can never be stored or re-exported.
+  state.moduleGrants = { grants: stripLegacySalaryGrants(state.moduleGrants.grants) };
   return { ok: true, state };
 }
 
@@ -1063,7 +1079,7 @@ function createAdminHandlers(deps = {}) {
     const row = await getSingleRow("module_grants", { grants: {} });
     sendJson(res, 200, {
       ok: true,
-      grants: row.grants || {},
+      grants: stripLegacySalaryGrants(row.grants || {}),
       updatedAt: row.updated_at || null,
       updatedBy: row.updated_by || null,
     });
@@ -1078,6 +1094,7 @@ function createAdminHandlers(deps = {}) {
     }
     const clean = {};
     for (const [moduleId, ids] of Object.entries(body.grants)) {
+      if (LEGACY_SALARY_GRANT_IDS.has(moduleId)) continue;
       if (!GRANT_MODULE_IDS.includes(moduleId)) {
         sendJson(res, 400, { ok: false, message: `Grants contains unknown module: ${moduleId}` });
         return;
@@ -1832,7 +1849,10 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
   const { rules, grants } = await loadAccessRules(db);
   const moduleAccess = effectiveModuleAccess(rules, grants, employeeId, profile.department, false);
   return {
-    kind: "web_user",
+    // Temporary-password token (1.0.66): scoped to password change
+    // only. Data gates refuse this kind; /api/state treats it as
+    // guest; only web-change-password accepts the token itself.
+    kind: payload.mustChangePassword === true ? "must_change_password" : "web_user",
     employeeId,
     profile,
     mustChangePassword: payload.mustChangePassword === true,
@@ -1861,6 +1881,15 @@ function moduleDataGate(session, moduleId, label) {
       payload: {
         ok: false, code: "sign-in-required",
         message: "Sign in to access " + (label || moduleId) + ".",
+      },
+    };
+  }
+  if (session.kind === "must_change_password" || session.mustChangePassword) {
+    return {
+      status: 403,
+      payload: {
+        ok: false, code: "must-change-password",
+        message: "Please set a new password first — a temporary-password sign-in can only change the password.",
       },
     };
   }
@@ -2280,7 +2309,11 @@ function createWebLoginHandlers(deps = {}) {
       return;
     }
     await logActivity(employeeId, "web-online-password-changed", employeeId, {});
-    sendJson(res, 200, { ok: true, message: "Password updated. Use the new password for online and office sign-in." });
+    // Fresh token without the must-change scope, so the session that
+    // just changed its password can use the app without signing in
+    // again (the old temporary-scoped token stays scoped).
+    const freshToken = auth.issueWebToken(employeeId, config.secret, { mustChangePassword: false });
+    sendJson(res, 200, { ok: true, token: freshToken, mustChangePassword: false, message: "Password updated. Use the new password for online and office sign-in." });
   };
 
   // Recovery request creation (desktop erp:request-account-recovery
@@ -2297,7 +2330,7 @@ function createWebLoginHandlers(deps = {}) {
     const token = header.startsWith("Bearer ") ? header.slice(7) : "";
     const config = auth.loadAdminConfig();
     const payload = token && config.secret ? auth.verifyWebToken(token, config.secret) : null;
-    if (!payload) {
+    if (!payload || payload.mustChangePassword) {
       sendJson(res, 401, { ok: false, message: "Sign in before requesting account recovery." });
       return;
     }

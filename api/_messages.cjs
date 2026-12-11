@@ -113,7 +113,8 @@ async function resolveMessageSession(db, req) {
     return { employeeId: MAIN_ADMIN_ID, fullName: "Zakaria Alam Mithu", isMainAdmin: true };
   }
   const payload = auth.verifyWebToken(token, config.secret);
-  if (!payload) return null;
+  // Temporary-password token: password change only (1.0.66).
+  if (!payload || payload.mustChangePassword) return null;
   const employeeId = normalizeId(payload.u);
   const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
   const profile = rows[0] || null;
