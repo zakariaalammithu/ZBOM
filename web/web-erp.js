@@ -1,11 +1,11 @@
-// web-erp.js — ZBOM Phase 1 online bridge.
+// web-erp.js — ZBOM online bridge (website window.erp).
 //
 // Loaded in web/index.html BEFORE renderer.js. It defines window.erp in a
 // plain browser, with the same method names as desktop-client/preload.cjs
 // (which uses Electron ipcRenderer), but backed by fetch() to /api/*
 // where a real online implementation exists, and by safe no-ops elsewhere.
 //
-// What is REAL in Phase 1:
+// What is REAL online:
 //   - getState / getAccessState / update — guest state from /api/state,
 //     plus the first 50 rows of the real Fabric Material master from
 //     /api/materials (full server-side search is wired by web-online.js).
@@ -40,10 +40,25 @@
 //     Phase 1 the export buttons open the sign-in dialog. exportRows
 //     itself is implemented and working when called.
 //   - saveSettings — echoes the settings back (no server settings store yet).
-//   - recordUsage / accountHeartbeat — { ok: true } (desktop stubs too).
+//   - Reviews (1.0.63, parity Batch C) — REAL: getReviews /
+//     submitReview / moderateReview POST to /api/reviews/<route>
+//     (api/_parity.cjs through the api/state.js dispatcher), desktop
+//     rules exactly: 4 or 5 stars only, one active review per user,
+//     visible list public, Main Admin hide/unhide/remove.
+//   - User Activity (1.0.63) — recordUsage POSTs to
+//     /api/activity/record (signed-in only; module opens throttled
+//     server-side like desktop) and getUserActivity POSTs to
+//     /api/activity/user-activity (Main Admin only, desktop shape).
+//     Sign-in is recorded server-side by /api/web-login; logout is
+//     recorded here before the token is dropped. accountHeartbeat
+//     stays { ok: true } (desktop stub too).
+//   - Change Photo (1.0.63) — chooseProfileImage opens a browser
+//     file picker (png/jpg/jpeg/webp, 5 MB cap like desktop),
+//     downscales large images for storage, and persists the data
+//     URL in localStorage per user. The photo is per-browser online,
+//     exactly like the desktop photo is per-machine local.
 //
-// What is HONESTLY NOT built (full Phase 2 needs a database — see
-// ONLINE_PLAN.md):
+// What is HONESTLY NOT built online (see ONLINE_PLAN.md):
 //   - registerAccount — honestly not available online: accounts are
 //     admin-created (panel) or created in the office desktop app
 //     (office LAN registry). Open self-registration on the public
@@ -71,9 +86,12 @@
 //     a master is still an admin job for later (Phase 2). The upload
 //     buttons answer with a Phase 2 message.
 //   - Department files, sub-admin and role management — { ok: false } with a Phase 2 message.
-//   - Desktop-only actions (chooseFolder, openPath, chooseProfileImage,
-//     reloadApp, software update, saved accounts on this computer) — safe
-//     no-ops, they cannot exist in a browser.
+//   - Desktop-only actions (chooseFolder, openPath, reloadApp,
+//     installer publish/install, saved accounts on this computer) —
+//     safe no-ops / honest messages, they cannot exist in a browser.
+//     checkSoftwareUpdate reports the deployed website version from
+//     /api/state (appVersion); Update Now reloads the newest
+//     deployed version — there is no installer on the website.
 //
 // This file must never be copied into desktop-client/: the desktop app
 // keeps using preload.cjs + Electron IPC.
@@ -88,6 +106,36 @@
   var PASSWORD_CHANGE_MESSAGE =
     "অনলাইন অ্যাডমিন পাসওয়ার্ড অ্যাপ থেকে বদলানো যায় না — Vercel-এ ZBOM_ADMIN_PASSWORD_HASH বদলে আবার ডেপ্লয় করতে হবে।";
   var TOKEN_KEY = "zbom-online-token";
+  var PROFILE_IMAGES_KEY = "zbom-profile-images-v1";
+  // Last signed-in identity seen by getState/getAccessState/login, so
+  // chooseProfileImage knows whose photo slot to write (desktop keys
+  // the photo by username the same way).
+  var currentUsername = "";
+  function loadProfileImages() {
+    try {
+      var raw = window.localStorage && window.localStorage.getItem(PROFILE_IMAGES_KEY);
+      var parsed = raw ? JSON.parse(raw) : {};
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (error) { return {}; }
+  }
+  function profileImageFor(username) {
+    if (!username) return "";
+    var value = loadProfileImages()[String(username).toLowerCase()];
+    return typeof value === "string" && value.startsWith("data:image/") ? value : "";
+  }
+  function saveProfileImage(username, dataUrl) {
+    try {
+      var all = loadProfileImages();
+      all[String(username).toLowerCase()] = dataUrl;
+      window.localStorage.setItem(PROFILE_IMAGES_KEY, JSON.stringify(all));
+      return true;
+    } catch (error) { return false; }
+  }
+  function noteIdentity(access, authenticated) {
+    currentUsername = authenticated && access
+      ? String(access.username || access.employeeId || "").toLowerCase() : "";
+    return currentUsername;
+  }
 
   function notAvailable(message) {
     return { ok: false, message: message || PHASE2_FEATURE };
@@ -308,7 +356,7 @@
       departmentFiles: [],
       usageAnalytics: [],
       authenticated: authenticated,
-      profileImageDataUrl: "",
+      profileImageDataUrl: profileImageFor(noteIdentity(meta.access, authenticated)),
       codeRequirementPreview: codeRequirementPreview,
     };
   }
@@ -326,7 +374,7 @@
       departmentFiles: [],
       usageAnalytics: [],
       authenticated: authenticated,
-      profileImageDataUrl: "",
+      profileImageDataUrl: profileImageFor(noteIdentity(meta.access, authenticated)),
     };
   }
 
@@ -4566,6 +4614,106 @@ async function ensureSapAssistantSeed() {
     }
   }
 
+  // ---- Reviews + User Activity (1.0.63): desktop window.erp shapes
+  // backed by POST /api/reviews/<route> and /api/activity/<route>
+  // (api/_parity.cjs through the api/state.js dispatcher).
+  async function parityApi(kind, route, payload) {
+    try {
+      var res = await fetch("/api/" + kind + "/" + route, {
+        method: "POST",
+        headers: Object.assign(
+          { "Content-Type": "application/json", Accept: "application/json" }, authHeaders()),
+        body: JSON.stringify(payload || {}),
+      });
+      var data = await res.json().catch(function () { return null; });
+      if (data && typeof data === "object") return data;
+      return { ok: false, message: "This is not available right now. Please try again later." };
+    } catch (error) {
+      return { ok: false, message: "This is not available right now. Please try again later." };
+    }
+  }
+  // Desktop erp:record-usage: fire-and-forget, signed-in only. The
+  // server applies the desktop rules (explicit action whitelist,
+  // download label, module-open once-a-minute throttle).
+  async function recordUsage(payload) {
+    if (!getToken()) return { ok: true, recorded: false };
+    var result = await parityApi("activity", "record", payload || {});
+    return result && typeof result === "object" ? result : { ok: true };
+  }
+  // Desktop erp:choose-profile-image: browser file picker, png/jpg/
+  // jpeg/webp, 5 MB cap (desktop messages). Large images are
+  // downscaled to avatar size before localStorage so the 5 MB cap
+  // stays honest in a browser (localStorage holds ~5 MB total).
+  function chooseProfileImage() {
+    if (!currentUsername) {
+      return Promise.resolve({ ok: false, message: "Sign in before changing your profile photo." });
+    }
+    return new Promise(function (resolve) {
+      var input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp";
+      input.style.display = "none";
+      document.body.appendChild(input);
+      var settled = false;
+      function done(result) {
+        if (settled) return;
+        settled = true;
+        input.remove();
+        resolve(result);
+      }
+      input.addEventListener("change", function () {
+        var file = input.files && input.files[0];
+        if (!file) { done({ ok: false, canceled: true }); return; }
+        if (!/\.(png|jpe?g|webp)$/i.test(file.name || "")
+          && !/^image\/(png|jpeg|webp)$/.test(file.type || "")) {
+          done({ ok: false, message: "Please choose a PNG, JPG or WebP image." });
+          return;
+        }
+        if (file.size > 5 * 1024 * 1024) {
+          done({ ok: false, message: "Profile photo must be 5 MB or smaller." });
+          return;
+        }
+        var reader = new FileReader();
+        reader.onerror = function () {
+          done({ ok: false, message: "The photo could not be read. Please try another image." });
+        };
+        reader.onload = function () {
+          var dataUrl = String(reader.result || "");
+          function finish(finalUrl) {
+            if (!saveProfileImage(currentUsername, finalUrl)) {
+              done({ ok: false, message: "The photo could not be saved in this browser (storage is full). Please try a smaller image." });
+              return;
+            }
+            done({ ok: true, imageDataUrl: finalUrl, message: "Your profile photo was updated." });
+          }
+          if (dataUrl.length <= 1800000) { finish(dataUrl); return; }
+          var img = new Image();
+          img.onerror = function () { finish(dataUrl); };
+          img.onload = function () {
+            try {
+              var scale = Math.min(1, 512 / Math.max(img.width, img.height));
+              var canvas = document.createElement("canvas");
+              canvas.width = Math.max(1, Math.round(img.width * scale));
+              canvas.height = Math.max(1, Math.round(img.height * scale));
+              canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+              finish(canvas.toDataURL("image/jpeg", 0.85));
+            } catch (error) { finish(dataUrl); }
+          };
+          img.src = dataUrl;
+        };
+        reader.readAsDataURL(file);
+      });
+      // Cancel: focus returns to the window with no file chosen.
+      window.addEventListener("focus", function onFocus() {
+        window.removeEventListener("focus", onFocus);
+        window.setTimeout(function () {
+          if (!input.files || !input.files.length) done({ ok: false, canceled: true });
+        }, 400);
+      });
+      input.click();
+    });
+  }
+
   window.erp = {
     // ---- real in Phase 1 (API-backed) ----
     getState: getState,
@@ -4599,9 +4747,17 @@ async function ensureSapAssistantSeed() {
     calculateMachineProfileRequirement,
     downloadMachineProfileRequirement,
 
-    // ---- harmless counters (desktop handlers are stubs too) ----
-    recordUsage: async function () { return { ok: true }; },
+    // ---- User Activity (1.0.63): desktop record-usage + admin view ----
+    recordUsage: recordUsage,
+    getUserActivity: function (employeeId) {
+      return parityApi("activity", "user-activity", { employeeId: employeeId || "" });
+    },
     accountHeartbeat: async function () { return { ok: true }; },
+
+    // ---- Reviews (1.0.63): same names/shapes as desktop preload ----
+    getReviews: function () { return parityApi("reviews", "list", {}); },
+    submitReview: function (payload) { return parityApi("reviews", "submit", payload); },
+    moderateReview: function (payload) { return parityApi("reviews", "moderate", payload); },
 
     // ---- Messages (1.0.61): same names/shapes as desktop preload ----
     listChatUsers: function () { return messageApi("directory", {}); },
@@ -4637,13 +4793,20 @@ async function ensureSapAssistantSeed() {
       }
       if (result.ok && result.token) {
         setToken(result.token);
+        noteIdentity(result.access, true);
         resetMasterSessions();
       }
       return result;
     },
     registerAccount: async function () { return { ok: false, message: REGISTER_MESSAGE }; },
     logout: async function () {
+      // User Activity (1.0.63): record the logout before the token
+      // is dropped (desktop logs logout the same way).
+      try {
+        await recordUsage({ action: "logout", module: "ZBOM Website", seconds: 0, detail: "Signed out from the website." });
+      } catch (error) { /* logout must never block on logging */ }
       clearToken();
+      currentUsername = "";
       resetMasterSessions();
       return { ok: true, message: "Signed out (Guest view)." };
     },
@@ -4751,15 +4914,31 @@ async function ensureSapAssistantSeed() {
     // ---- desktop-only: safe no-ops in a browser ----
     chooseFolder: async function () { return null; },
     openPath: async function () { return undefined; },
-    chooseProfileImage: async function () { return null; },
+    chooseProfileImage: chooseProfileImage,
     reloadApp: async function () { return notAvailable(DESKTOP_ONLY); },
+    // Website version honesty (1.0.63): report the DEPLOYED version
+    // from /api/state appVersion. There is no installer to publish
+    // or install on the website — Update Now reloads the newest
+    // deployed version (renderer updateEverything).
     checkSoftwareUpdate: async function () {
-      return {
-        ok: true, available: false,
-        message: "Online-এ সফ্টওয়্যার আপডেট নেই — নতুন ভার্সন এলে ডেস্কটপ ইনস্টলার দিয়ে আপডেট করুন।",
-      };
+      try {
+        var meta = await apiJson("/api/state");
+        var version = meta.appVersion || "";
+        return {
+          ok: true, available: false, version: version,
+          message: version
+            ? "You are using the latest deployed website version (ZBOM " + version + ")."
+            : "You are using the deployed website version.",
+        };
+      } catch (error) {
+        return { ok: false, available: false, message: "The website version could not be checked right now." };
+      }
     },
-    installSoftwareUpdate: async function () { return notAvailable(DESKTOP_ONLY); },
-    publishSoftwareUpdate: async function () { return notAvailable(DESKTOP_ONLY); },
+    installSoftwareUpdate: async function () {
+      return { ok: false, message: "There is no installer on the website — press Update Now to reload the newest deployed version." };
+    },
+    publishSoftwareUpdate: async function () {
+      return { ok: false, message: "Installer publishing is a desktop-app action. The website updates automatically when a new version is deployed." };
+    },
   };
 })();

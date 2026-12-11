@@ -7,6 +7,8 @@ const state = {
   departmentStatuses: {},
   departmentFiles: [],
   usageAnalytics: [],
+  userActivity: null,
+  userActivitySelected: "",
   viewStartedAt: Date.now(),
   authenticated: false,
   // Module Access Control + grants + validity (1.0.60, parity Batch A):
@@ -36,6 +38,8 @@ const state = {
     try { return localStorage.getItem("zbom-message-sound") !== "0"; } catch { return true; }
   })(),
   messageSoundLastUnreadTotal: null,
+  reviewsData: null,
+  reviewsSelectedStars: 0,
   profileImageDataUrl: "",
   profileImagesByUser: {},
   codeRequirementPreview: { rows: [], file: "", sheetName: "" },
@@ -210,6 +214,10 @@ async function requestAccountRecovery() {
   } finally {
     if (btn) btn.disabled = false;
   }
+}
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
 function formatDate(value) {
@@ -1030,7 +1038,7 @@ function renderSapAssistantState() {
   renderSapAssistantSheetList();
 }
 
-// The web renderer has no global escapeHtml (each table defines its own).
+// Local alias kept for the tables below (global escapeHtml: 1.0.63).
 const escapeHtmlLocal = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 function renderSapAssistantSheetList() {
@@ -5577,7 +5585,7 @@ function renderState() {
   $("#summaryCount").textContent = (snapshot.summary || []).length.toLocaleString();
   state.summaryOptionsReady = false;
   $("#lastUpdate").textContent = formatDate(snapshot.updatedAt);
-  $("#dataStatus").textContent = snapshot.updatedAt ? "Available offline" : "Update required";
+  $("#dataStatus").textContent = snapshot.updatedAt ? "Available online" : "Update required";
   $("#sideUpdated").textContent = snapshot.updatedAt ? `Updated ${formatDate(snapshot.updatedAt)}` : "No local update";
   $("#materialSource").textContent = snapshot.sources?.materials
     ? `${snapshot.sources.materials.filename} · ${formatDate(snapshot.sources.materials.modifiedAt)}`
@@ -5669,11 +5677,186 @@ function renderOverviewStatus() {
 }
 
 function setConnection(online, message) {
-  $("#connection").textContent = online ? "● LAN available" : "● Offline";
+  $("#connection").textContent = online ? "● Online" : "● Connection problem";
   $("#connection").className = `connection ${online ? "online" : "offline"}`;
   $("#sideStatus").className = `side-status ${online ? "" : "offline"}`;
-  $("#sideStatus b").textContent = online ? "LAN available" : "Offline data mode";
+  $("#sideStatus b").textContent = online ? "Online" : "Connection problem";
   if (message) $("#sideUpdated").textContent = message;
+}
+
+// ---------------------------------------------------------------------------
+// Professional Calculator (header button): a floating ERP-style panel.
+// It never changes the current module or page. Keyboard works while it is
+// open. Evaluation is a small tokenizer with correct precedence — no eval().
+// ---------------------------------------------------------------------------
+const calc = { expr: "", fresh: true, error: false };
+function calcSetDisplay(value) {
+  const el = $("#calculatorDisplay");
+  if (el) el.textContent = value;
+}
+function calcFormatResult(value) {
+  if (!Number.isFinite(value)) return "Error";
+  const rounded = Math.round(value * 1e10) / 1e10;
+  let text = String(rounded);
+  if (text.length > 15) text = Number(rounded).toPrecision(12).replace(/\.?0+$/, "");
+  return text;
+}
+function calcEvaluate(expr) {
+  // Tokens: numbers (with at most one ".") and + - × ÷ operators. % is a
+  // postfix operator: the number before it is divided by 100.
+  const tokens = [];
+  let current = "";
+  const flush = () => {
+    if (current !== "" && current !== "-") tokens.push(parseFloat(current));
+    current = "";
+  };
+  for (let i = 0; i < expr.length; i += 1) {
+    const ch = expr[i];
+    if (/[0-9.]/.test(ch)) {
+      current += ch;
+    } else if (ch === "%") {
+      flush();
+      if (tokens.length && typeof tokens[tokens.length - 1] === "number") tokens[tokens.length - 1] /= 100;
+      else return NaN;
+    } else if ("+-×÷".includes(ch)) {
+      // A leading minus (or a minus after an operator) starts a negative number.
+      if (ch === "-" && current === "" && (tokens.length === 0 || typeof tokens[tokens.length - 1] === "string")) {
+        current = "-";
+      } else {
+        flush();
+        tokens.push(ch);
+      }
+    } else {
+      return NaN;
+    }
+  }
+  flush();
+  if (!tokens.length) return NaN;
+  if (typeof tokens[tokens.length - 1] === "string") return NaN;
+  // First pass: × and ÷.
+  const first = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === "×" || token === "÷") {
+      const left = first.pop();
+      const right = tokens[i + 1];
+      if (typeof left !== "number" || typeof right !== "number") return NaN;
+      if (token === "÷" && right === 0) return NaN;
+      first.push(token === "×" ? left * right : left / right);
+      i += 1;
+    } else {
+      first.push(token);
+    }
+  }
+  // Second pass: + and -.
+  let result = first[0];
+  for (let i = 1; i < first.length; i += 2) {
+    const op = first[i];
+    const right = first[i + 1];
+    if (typeof right !== "number") return NaN;
+    if (op === "+") result += right;
+    else if (op === "-") result -= right;
+    else return NaN;
+  }
+  return result;
+}
+function calcCurrentNumber() {
+  const parts = calc.expr.split(/[+×÷-]/);
+  return parts[parts.length - 1] || "";
+}
+function calcInput(key) {
+  const panel = $("#calculatorPanel");
+  if (!panel) return;
+  if (calc.error && key !== "C" && key !== "⌫") {
+    calc.expr = "";
+    calc.error = false;
+  }
+  if (key === "C") {
+    calc.expr = "";
+    calc.fresh = true;
+    calc.error = false;
+    calcSetDisplay("0");
+    return;
+  }
+  if (key === "⌫") {
+    calc.expr = calc.expr.slice(0, -1);
+    calc.fresh = false;
+    calcSetDisplay(calc.expr === "" ? "0" : calc.expr);
+    return;
+  }
+  if (key === "=") {
+    if (calc.expr === "") return;
+    const value = calcEvaluate(calc.expr);
+    if (Number.isNaN(value)) {
+      calc.error = true;
+      calcSetDisplay("Error");
+      calc.expr = "";
+    } else {
+      const text = calcFormatResult(value);
+      calc.expr = text;
+      calc.fresh = true;
+      calcSetDisplay(text);
+    }
+    return;
+  }
+  if (key === "%") {
+    if (calc.expr === "" || /[+×÷-]$/.test(calc.expr)) return;
+    calc.expr += "%";
+    calc.fresh = false;
+    calcSetDisplay(calc.expr);
+    return;
+  }
+  if ("+-×÷".includes(key)) {
+    if (calc.expr === "") {
+      if (key === "-") { calc.expr = "-"; calcSetDisplay("-"); }
+      return;
+    }
+    if (/[+×÷-]$/.test(calc.expr)) {
+      calc.expr = calc.expr.slice(0, -1) + key;
+    } else {
+      calc.expr += key;
+    }
+    calc.fresh = false;
+    calcSetDisplay(calc.expr);
+    return;
+  }
+  // Digits and decimal point.
+  if (key === ".") {
+    if (calcCurrentNumber().includes(".")) return;
+    if (calc.fresh) {
+      calc.expr = "0.";
+      calc.fresh = false;
+    } else if (calc.expr === "" || /[+×÷-]$/.test(calc.expr)) {
+      calc.expr += "0.";
+    } else {
+      calc.expr += ".";
+    }
+    calcSetDisplay(calc.expr);
+    return;
+  }
+  if (calc.fresh) {
+    calc.expr = key;
+    calc.fresh = false;
+  } else {
+    calc.expr += key;
+  }
+  calcSetDisplay(calc.expr);
+}
+function toggleCalculator() {
+  const panel = $("#calculatorPanel");
+  if (!panel) return;
+  const willOpen = panel.classList.contains("hidden");
+  panel.classList.toggle("hidden", !willOpen);
+  if (willOpen) {
+    if (calc.expr === "" && !calc.error) calcSetDisplay("0");
+    $("#calculatorBtn")?.classList.add("active");
+  } else {
+    $("#calculatorBtn")?.classList.remove("active");
+  }
+}
+function closeCalculator() {
+  $("#calculatorPanel")?.classList.add("hidden");
+  $("#calculatorBtn")?.classList.remove("active");
 }
 
 // The four upload modules used to be restricted to Master User / Admin.
@@ -5743,9 +5926,8 @@ function setMaterialMenuExpanded(expanded) {
 
 // =====================================================================
 // Online Messages (1.0.61, parity Batch B) — ported from
-// desktop-client/renderer/renderer.js. The web renderer has no global
-// escapeHtml (each table defines its own), so alias escapeHtmlLocal.
-const escapeHtml = escapeHtmlLocal;
+// desktop-client/renderer/renderer.js. (Global escapeHtml added
+// 1.0.63 for Reviews, desktop verbatim.)
 
 // Shared message helpers (used by user-to-user Messages): byte sizes,
 // initials avatars, short times, and picking attachment files.
@@ -6681,6 +6863,48 @@ $("#userMessagesGroupPanelBody")?.addEventListener("click", (event) => {
   const removeBtn = event.target.closest("[data-user-message-group-remove]");
   if (removeBtn) removeUserMessagesGroupMember(removeBtn.dataset.userMessageGroupRemove);
 });
+$("#calculatorBtn")?.addEventListener("click", toggleCalculator);
+$("#calculatorCloseBtn")?.addEventListener("click", closeCalculator);
+$("#calculatorKeys")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-calc-key]");
+  if (btn) calcInput(btn.dataset.calcKey);
+});
+document.addEventListener("keydown", (event) => {
+  if ($("#calculatorPanel")?.classList.contains("hidden")) return;
+  const tag = event.target?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  const key = event.key;
+  if (/^[0-9]$/.test(key) || key === ".") { calcInput(key); event.preventDefault(); }
+  else if (key === "+" || key === "-") { calcInput(key); event.preventDefault(); }
+  else if (key === "*") { calcInput("×"); event.preventDefault(); }
+  else if (key === "/") { calcInput("÷"); event.preventDefault(); }
+  else if (key === "%") { calcInput("%"); event.preventDefault(); }
+  else if (key === "Enter" || key === "=") { calcInput("="); event.preventDefault(); }
+  else if (key === "Backspace") { calcInput("⌫"); event.preventDefault(); }
+  else if (key === "Escape") { closeCalculator(); }
+  else if (key.toLowerCase() === "c") { calcInput("C"); }
+});
+// User reviews: floating button, star choice, submit, Admin moderation.
+$("#reviewFab")?.addEventListener("click", toggleReviewPanel);
+$("#reviewCloseBtn")?.addEventListener("click", toggleReviewPanel);
+$("#reviewForm")?.addEventListener("click", (event) => {
+  const starBtn = event.target.closest("[data-review-stars]");
+  if (starBtn) {
+    state.reviewsSelectedStars = Number(starBtn.dataset.reviewStars);
+    $$(".review-star-btn").forEach((b) => b.classList.toggle("selected", Number(b.dataset.reviewStars) === state.reviewsSelectedStars));
+    return;
+  }
+  if (event.target.closest("#reviewSubmitBtn")) submitReview();
+  else if (event.target.closest("#reviewSignInBtn")) { toggleReviewPanel(); openAdminLogin(); }
+});
+$("#reviewList")?.addEventListener("click", (event) => {
+  const hideBtn = event.target.closest("[data-review-hide]");
+  const unhideBtn = event.target.closest("[data-review-unhide]");
+  const removeBtn = event.target.closest("[data-review-remove]");
+  if (hideBtn) moderateReview(hideBtn.dataset.reviewHide, "hide");
+  else if (unhideBtn) moderateReview(unhideBtn.dataset.reviewUnhide, "unhide");
+  else if (removeBtn) moderateReview(removeBtn.dataset.reviewRemove, "remove");
+});
 $("#userMessagesList")?.addEventListener("click", (event) => {
   const groupRow = event.target.closest("[data-user-messages-open-group]");
   if (groupRow) { selectUserMessagesGroup(groupRow.dataset.userMessagesOpenGroup); return; }
@@ -6694,6 +6918,15 @@ $("#userMessagesList")?.addEventListener("click", (event) => {
 $("#headerProfileSoundBtn")?.addEventListener("click", (e) => {
   e.stopPropagation();
   toggleUserMessageSound();
+});
+$("#changeProfilePhotoButton")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleHeaderProfileDropdown(false);
+  if (!state.authenticated) {
+    openAdminLogin();
+  } else {
+    selectProfilePhoto();
+  }
 });
 $("#userMessagesSoundBtn")?.addEventListener("click", () => toggleUserMessageSound());
 $("#headerProfileSupportBtn")?.addEventListener("click", async (e) => {
@@ -6714,6 +6947,93 @@ $("#headerProfileSupportBtn")?.addEventListener("click", async (e) => {
   changeView("userMessages");
   await selectUserMessagesPeer(admin.employeeId);
 });
+
+// ---- Genuine User Reviews (4 or 5 stars only) ----
+function toggleReviewPanel() {
+  const panel = $("#reviewPanel");
+  if (!panel) return;
+  const opening = panel.classList.contains("hidden");
+  panel.classList.toggle("hidden", !opening);
+  if (opening) loadReviewsPanel();
+}
+
+async function loadReviewsPanel() {
+  try {
+    const result = await window.erp.getReviews();
+    if (!result || !result.ok) {
+      showNotice(result?.message || "Reviews are not available right now.", "warning");
+      return;
+    }
+    state.reviewsData = result;
+    renderReviewsPanel();
+  } catch {}
+}
+
+function renderReviewsPanel() {
+  const data = state.reviewsData || { reviews: [], own: null, summary: { four: 0, five: 0, total: 0, average: 0 }, signedIn: false };
+  const summaryEl = $("#reviewSummary");
+  if (summaryEl) {
+    const s = data.summary || { four: 0, five: 0, total: 0, average: 0 };
+    summaryEl.innerHTML = `<b>${s.total} review${s.total === 1 ? "" : "s"}</b> · ⭐⭐⭐⭐ ${s.four} · ⭐⭐⭐⭐⭐ ${s.five}${s.total ? ` · average ${s.average}` : ""}`;
+  }
+  const list = $("#reviewList");
+  const isAdmin = state.access.role === "main_admin";
+  if (list) {
+    const rows = isAdmin && data.all ? data.all : data.reviews;
+    list.innerHTML = (rows || []).length ? (rows || []).map((r) => {
+      const stars = "⭐".repeat(r.stars || 5);
+      const controls = isAdmin
+        ? `<div class="review-controls"><button class="secondary" data-review-hide="${r.id}" ${r.hidden ? "disabled" : ""}>Hide</button><button class="secondary" data-review-unhide="${r.id}" ${!r.hidden || r.removed ? "disabled" : ""}>Unhide</button><button class="secondary" data-review-remove="${r.id}" ${r.removed ? "disabled" : ""}>Remove</button></div>`
+        : "";
+      const flags = `${r.hidden ? " · hidden" : ""}${r.removed ? " · removed" : ""}`;
+      return `<article class="review-item"><div class="review-stars">${stars}</div><p>${escapeHtml(r.comment || "")}</p><small>${escapeHtml(r.userName || "")} · ${formatDate(r.createdAt)}${r.updatedAt && r.updatedAt !== r.createdAt ? ` · updated ${formatDate(r.updatedAt)}` : ""}${flags}</small>${controls}</article>`;
+    }).join("") : `<p class="module-access-note">No reviews yet — be the first to share your experience.</p>`;
+  }
+  const form = $("#reviewForm");
+  if (form) {
+    if (!data.signedIn) {
+      form.innerHTML = `<p class="module-access-note">Please sign in to leave a review.</p><button class="primary" id="reviewSignInBtn">Sign In</button>`;
+    } else {
+      const own = data.own;
+      const stars = state.reviewsSelectedStars || own?.stars || 0;
+      form.innerHTML = `<p><b>${own ? "Your review (update it below)" : "Leave a review"}</b></p>`
+        + `<div class="review-stars-select"><button type="button" class="review-star-btn ${stars === 4 ? "selected" : ""}" data-review-stars="4">⭐⭐⭐⭐<small>4 stars</small></button><button type="button" class="review-star-btn ${stars === 5 ? "selected" : ""}" data-review-stars="5">⭐⭐⭐⭐⭐<small>5 stars</small></button></div>`
+        + `<textarea id="reviewComment" placeholder="Write about your experience with ZBOM…" rows="3">${own ? escapeHtml(own.comment || "") : ""}</textarea>`
+        + `<button class="primary" id="reviewSubmitBtn">${own ? "Update Review" : "Submit Review"}</button>`;
+    }
+  }
+}
+
+async function submitReview() {
+  const stars = state.reviewsSelectedStars || state.reviewsData?.own?.stars || 0;
+  const comment = ($("#reviewComment")?.value || "").trim();
+  if (![4, 5].includes(stars)) { showNotice("Please choose 4 stars or 5 stars.", "warning"); return; }
+  if (!comment) { showNotice("Write a short comment about your experience.", "warning"); return; }
+  const btn = $("#reviewSubmitBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "Saving…"; }
+  try {
+    const result = await window.erp.submitReview({ stars, comment });
+    if (!result || !result.ok) { showNotice(result?.message || "The review could not be saved.", "warning"); return; }
+    state.reviewsSelectedStars = 0;
+    showNotice(result.message || "Thank you — your review was saved.", "success");
+    await loadReviewsPanel();
+  } catch (error) {
+    showNotice(`The review could not be saved: ${error.message}`, "warning");
+  } finally {
+    if (btn) { btn.disabled = false; }
+  }
+}
+
+async function moderateReview(reviewId, action) {
+  try {
+    const result = await window.erp.moderateReview({ reviewId, action });
+    if (!result || !result.ok) { showNotice(result?.message || "The review could not be moderated.", "warning"); return; }
+    showNotice(result.message || "Done.", "success");
+    await loadReviewsPanel();
+  } catch (error) {
+    showNotice(`The review could not be moderated: ${error.message}`, "warning");
+  }
+}
 
 function changeView(view) {
   if (!view) return;
@@ -6743,7 +7063,7 @@ function changeView(view) {
     }[previousView] || previousView;
     if (previousView && window.erp && typeof window.erp.recordUsage === "function") {
       try {
-        window.erp.recordUsage({ module: previousLabel, seconds, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
+        window.erp.recordUsage({ module: previousLabel, moduleId: previousView, seconds, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
       } catch (e) {}
     }
     state.view = view;
@@ -7435,9 +7755,6 @@ function renderAccess() {
   if ($("#zkngAdminMaster")) {
     $("#zkngAdminMaster").classList.toggle("hidden", !isFullAdmin);
   }
-  if ($("#openShare")) {
-    $("#openShare").classList.toggle("hidden", !isFullAdmin);
-  }
   $$('nav button[data-view], .submodule-nav').forEach((button) => {
     button.classList.remove("hidden");
   });
@@ -7540,6 +7857,8 @@ function renderAccess() {
   // would otherwise un-hide it (Messages is not a module-access module).
   $("#userMessagesNav")?.classList.toggle("hidden", !state.authenticated);
   $("#headerProfileSoundBtn")?.classList.toggle("hidden", !state.authenticated);
+  $("#changeProfilePhotoButton")?.classList.toggle("hidden", !state.authenticated);
+  if (isMainAdmin) loadUserActivityPanel();
   renderUserMessageSoundButtons();
   renderSubAdmins();
   renderDepartmentFiles();
@@ -7565,6 +7884,294 @@ async function refreshSnapshot() {
   } catch (error) {
     console.warn("Snapshot refresh error:", error);
   }
+}
+
+// ---------------------------------------------------------------------------
+// User Activity Summary & Monitoring (Admin only)
+// ---------------------------------------------------------------------------
+// Data comes only from the recorded online activity log (Supabase
+// user_activity via /api/activity/user-activity) and the profiles —
+// nothing is invented. A user with no recorded
+// activity shows "No Historical Data Available".
+let userActivityPanelLoaded = false;
+const USER_ACTIVITY_ACTION_LABELS = {
+  login: "Login", logout: "Logout", module_open: "Module Open", file_access: "File Access",
+  upload: "Upload", download: "Download", import: "Import", export: "Export",
+  create: "Create", edit: "Edit", delete: "Delete", permission_change: "Permission Change",
+};
+async function loadUserActivityPanel(force = false) {
+  if (!force && userActivityPanelLoaded) return;
+  if (!window.erp || typeof window.erp.getUserActivity !== "function") return;
+  try {
+    const result = await window.erp.getUserActivity(state.userActivitySelected || "");
+    if (!result.ok) return;
+    state.userActivity = result;
+    userActivityPanelLoaded = true;
+    renderUserActivityPanel();
+  } catch {}
+}
+function userActivitySelectedUser() {
+  const users = state.userActivity?.users || [];
+  return users.find((u) => u.employeeId === state.userActivitySelected)
+    || users.find((u) => u.username === state.userActivitySelected)
+    || users[0] || null;
+}
+function userActivityFormatDate(value) {
+  if (!value) return "—";
+  const d = new Date(value);
+  return isNaN(d) ? "—" : d.toLocaleString();
+}
+function renderUserActivityPanel() {
+  const data = state.userActivity;
+  if (!data) return;
+  const users = data.users || [];
+  const overview = data.overview || {};
+  const overviewEl = $("#userActivityOverview");
+  if (overviewEl) {
+    const mostUsed = (overview.mostUsedModules || []).map((m) => `${m.moduleLabel || m.module} (${m.count})`).join(" · ") || "No module usage recorded yet";
+    overviewEl.innerHTML = "";
+    [
+      ["Total Users", String(overview.totalUsers || 0)],
+      ["Active Users", String(overview.activeUsers || 0)],
+      ["Inactive Users", String(overview.inactiveUsers || 0)],
+      ["Most Used Modules", mostUsed],
+    ].forEach(([label, value]) => {
+      const box = document.createElement("div");
+      box.className = "user-activity-overview-box";
+      const b = document.createElement("b");
+      b.textContent = value;
+      const span = document.createElement("span");
+      span.textContent = label;
+      box.appendChild(b);
+      box.appendChild(span);
+      overviewEl.appendChild(box);
+    });
+  }
+  const select = $("#userActivityUser");
+  if (select) {
+    const previous = state.userActivitySelected;
+    select.innerHTML = "";
+    users.forEach((user) => {
+      const option = document.createElement("option");
+      option.value = user.employeeId;
+      option.textContent = `${user.fullName || user.username} — ${user.employeeId}`;
+      select.appendChild(option);
+    });
+    if (previous && users.some((u) => u.employeeId === previous)) select.value = previous;
+    else if (users.length) { select.value = users[0].employeeId; state.userActivitySelected = users[0].employeeId; }
+  }
+  renderUserActivityDetails();
+}
+function renderUserActivityDetails() {
+  const user = userActivitySelectedUser();
+  if (!user) return;
+  const profile = $("#userActivityProfile");
+  if (profile) {
+    const rows = [
+      ["Full Name", user.fullName || "—"],
+      ["Employee ID", user.employeeId || "—"],
+      ["Username", user.username || "—"],
+      ["Department", user.department || "—"],
+      ["Designation", user.designation || "—"],
+      ["Assigned Role", ({ guest: "Guest User", standard_user: "Standard User", power_user: "Power User", master_user: "Master User", department_head: "Department Head", admin: "Admin", main_admin: "Main Admin" })[user.role] || "Standard User"],
+      ["Account Status", user.active ? "Active" : "Inactive"],
+      ["Account Created", user.createdAt ? userActivityFormatDate(user.createdAt) : "Not recorded"],
+      ["Last Login", user.lastLoginAt ? userActivityFormatDate(user.lastLoginAt) : "Never"],
+      ["Last Logout", user.lastLogoutAt ? userActivityFormatDate(user.lastLogoutAt) : "Never"],
+    ];
+    profile.innerHTML = "";
+    rows.forEach(([label, value]) => {
+      const row = document.createElement("div");
+      row.className = "user-activity-kv";
+      const k = document.createElement("span");
+      k.textContent = label;
+      const v = document.createElement("b");
+      v.textContent = value;
+      row.appendChild(k);
+      row.appendChild(v);
+      profile.appendChild(row);
+    });
+  }
+  const perm = $("#userActivityPermissions");
+  if (perm) {
+    perm.innerHTML = "";
+    const modules = MODULE_ACCESS_MODULES || [];
+    const allowed = modules.filter((m) => user.moduleAccess?.[m.id] !== false);
+    const disabled = modules.filter((m) => user.moduleAccess?.[m.id] === false);
+    const section = (title, items, emptyText, cls) => {
+      const h = document.createElement("h5");
+      h.textContent = title;
+      perm.appendChild(h);
+      const wrap = document.createElement("div");
+      wrap.className = "user-activity-chips";
+      if (!items.length) {
+        const span = document.createElement("span");
+        span.className = "user-activity-chip muted";
+        span.textContent = emptyText;
+        wrap.appendChild(span);
+      } else {
+        items.forEach((item) => {
+          const span = document.createElement("span");
+          span.className = `user-activity-chip ${cls || ""}`;
+          span.textContent = item;
+          wrap.appendChild(span);
+        });
+      }
+      perm.appendChild(wrap);
+    };
+    section("Modules this user can access", allowed.map((m) => m.label), "None", "ok");
+    section("Modules disabled for this user", disabled.map((m) => m.label), "None disabled", "bad");
+    section("File access (account file permissions)", (user.filePermissions || []).length ? user.filePermissions : [], "No file permissions assigned", "");
+    section("Departments whose data this user can access", user.departments || [], "None", "");
+    const flags = user.permissions || {};
+    const flagRows = [
+      ["View", flags.view], ["Create", flags.create], ["Edit", flags.edit], ["Delete", flags.delete],
+      ["Upload", flags.upload], ["Import / Export", flags.importExport], ["Approve / Reject", flags.approve],
+    ];
+    const h = document.createElement("h5");
+    h.textContent = "Permissions";
+    perm.appendChild(h);
+    const flagWrap = document.createElement("div");
+    flagWrap.className = "user-activity-chips";
+    flagRows.forEach(([label, yes]) => {
+      const span = document.createElement("span");
+      span.className = `user-activity-chip ${yes ? "ok" : "bad"}`;
+      span.textContent = `${label}: ${yes ? "Yes" : "No"}`;
+      flagWrap.appendChild(span);
+    });
+    perm.appendChild(flagWrap);
+  }
+  const summary = $("#userActivitySummary");
+  if (summary) {
+    const s = user.activitySummary || {};
+    summary.innerHTML = "";
+    const cards = [
+      ["Last Used Module", s.lastModuleLabel || "No Historical Data Available"],
+      ["Last Used File", s.lastFile || "No Historical Data Available"],
+      ["Last Access", s.lastAccessAt ? userActivityFormatDate(s.lastAccessAt) : "No Historical Data Available"],
+      ["Total File Access", String(s.totalFileAccess || 0)],
+      ["Total Upload", String(s.totalUpload || 0)],
+      ["Total Download", String(s.totalDownload || 0)],
+      ["Total Import / Export", String(s.totalImportExport || 0)],
+      ["Last Data Update", s.lastDataUpdateAt ? userActivityFormatDate(s.lastDataUpdateAt) : "No Historical Data Available"],
+      ["Total Activities", String(s.totalActivities || 0)],
+    ];
+    cards.forEach(([label, value]) => {
+      const box = document.createElement("div");
+      box.className = "user-activity-card-box";
+      const b = document.createElement("b");
+      b.textContent = value;
+      const span = document.createElement("span");
+      span.textContent = label;
+      box.appendChild(b);
+      box.appendChild(span);
+      summary.appendChild(box);
+    });
+  }
+  renderUserActivityTable();
+}
+function userActivityFilteredEvents() {
+  const user = userActivitySelectedUser();
+  if (!user) return [];
+  const all = state.userActivity?.activity || [];
+  const matchIds = user.matchIds || [user.employeeId, user.username];
+  const events = all.filter((e) => matchIds.includes(e.by));
+  const search = ($("#userActivitySearch")?.value || "").trim().toLowerCase();
+  const from = $("#userActivityFrom")?.value || "";
+  const to = $("#userActivityTo")?.value || "";
+  const moduleFilter = $("#userActivityModuleFilter")?.value || "";
+  const fileFilter = ($("#userActivityFileFilter")?.value || "").trim().toLowerCase();
+  return events.filter((e) => {
+    if (search) {
+      const hay = `${e.action} ${e.moduleLabel || e.module || ""} ${e.file || ""} ${e.detail || ""}`.toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    if (from && String(e.at || "").slice(0, 10) < from) return false;
+    if (to && String(e.at || "").slice(0, 10) > to) return false;
+    if (moduleFilter && (e.module || e.moduleLabel) !== moduleFilter) return false;
+    if (fileFilter && !(e.file || "").toLowerCase().includes(fileFilter)) return false;
+    return true;
+  });
+}
+function renderUserActivityTable() {
+  const body = $("#userActivityTable");
+  if (!body) return;
+  const user = userActivitySelectedUser();
+  const events = userActivityFilteredEvents();
+  const count = $("#userActivityCount");
+  if (count) count.textContent = `${events.length} ACTIVIT${events.length === 1 ? "Y" : "IES"}`;
+  const moduleFilter = $("#userActivityModuleFilter");
+  if (moduleFilter) {
+    const current = moduleFilter.value;
+    const modules = [...new Set((state.userActivity?.activity || []).filter((e) => (user?.matchIds || []).includes(e.by)).map((e) => e.module || e.moduleLabel).filter(Boolean))];
+    moduleFilter.innerHTML = "";
+    const allOpt = document.createElement("option");
+    allOpt.value = "";
+    allOpt.textContent = "All modules";
+    moduleFilter.appendChild(allOpt);
+    modules.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m;
+      opt.textContent = m;
+      moduleFilter.appendChild(opt);
+    });
+    if (current && modules.includes(current)) moduleFilter.value = current;
+  }
+  body.innerHTML = "";
+  if (!events.length) {
+    const row = document.createElement("tr");
+    const cell = document.createElement("td");
+    cell.colSpan = 6;
+    cell.textContent = user?.hasActivity
+      ? "No activities match the current filters."
+      : "No Historical Data Available — no activity has been recorded for this user yet. Future activity will appear here automatically.";
+    row.appendChild(cell);
+    body.appendChild(row);
+    return;
+  }
+  events.forEach((e) => {
+    const row = document.createElement("tr");
+    const d = new Date(e.at);
+    const dateStr = isNaN(d) ? (e.at || "—") : d.toLocaleString();
+    const values = [
+      dateStr,
+      USER_ACTIVITY_ACTION_LABELS[e.action] || e.action || "—",
+      e.moduleLabel || e.module || "—",
+      e.file || "—",
+      e.detail || "—",
+      e.status === "failed" ? "Failed" : "Success",
+    ];
+    values.forEach((value) => {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      cell.title = String(value);
+      row.appendChild(cell);
+    });
+    body.appendChild(row);
+  });
+}
+function exportUserActivityCsv() {
+  const user = userActivitySelectedUser();
+  if (!user) return;
+  const events = userActivityFilteredEvents();
+  const esc = (v) => `"${String(v ?? "").replaceAll('"', '""')}"`;
+  const lines = [["Date & Time", "Action", "Module", "File", "Details", "Status"].map(esc).join(",")];
+  events.forEach((e) => {
+    lines.push([
+      e.at || "", USER_ACTIVITY_ACTION_LABELS[e.action] || e.action || "",
+      e.moduleLabel || e.module || "", e.file || "", e.detail || "",
+      e.status === "failed" ? "Failed" : "Success",
+    ].map(esc).join(","));
+  });
+  const blob = new Blob([lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `ZBOM-User-Activity-${(user.employeeId || "user").replace(/[^a-z0-9]+/gi, "-")}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 async function refreshAccess() {
@@ -7593,7 +8200,7 @@ async function checkSoftwareUpdate(silent = true) {
     const result = await window.erp.checkSoftwareUpdate();
     if (result.available) {
       $("#softwareUpdateTitle").textContent = `Update required · ZBOM ${result.manifest.version}`;
-      $("#softwareUpdateText").textContent = `New features are ready. Click Update Now to install and restart · Published ${formatDate(result.manifest.publishedAt)}`;
+      $("#softwareUpdateText").textContent = `New features are ready. Click Update Now to reload with the newest version · Published ${formatDate(result.manifest.publishedAt)}`;
       $("#softwareUpdate").classList.remove("hidden");
       if (!silent) showNotice(result.message, "success");
     } else {
@@ -7621,10 +8228,10 @@ async function updateData(force = false, silent = false) {
       renderState();
     }
     await refreshAccess();
-    setConnection(Boolean(result.ok), result.ok ? undefined : "Using saved offline data");
+    setConnection(Boolean(result.ok), result.ok ? undefined : "Could not refresh online data");
     if (!silent || result.changed) showNotice(result.message, result.ok ? "success" : "warning");
   } catch (error) {
-    setConnection(false, "Using saved offline data");
+    setConnection(false, "Could not refresh online data");
     if (!silent) showNotice(`Update failed: ${error.message}`, "warning");
   } finally {
     state.updating = false;
@@ -7652,7 +8259,7 @@ async function updateEverything() {
   }
   $("#updateNow").disabled = false;
   $("#updateNow").textContent = "Update Now";
-  showNotice(software?.ok ? "All data, permissions and software are up to date." : "Data updated. Software update folder is not available.", software?.ok ? "success" : "warning");
+  showNotice(software?.ok ? (software.message || "All data and permissions are up to date.") : "Data updated. The website version could not be checked.", software?.ok ? "success" : "warning");
   // On the website there is no desktop installer to run, so pull the
   // newest deployed version by reloading the page. The current view is
   // saved and restored after the reload (see initialize). Desktop loads
@@ -7723,6 +8330,7 @@ async function exportCurrent(format) {
     state.lastDownloadedFile = result.path;
     $("#downloadedFileName").textContent = `${result.path.split(/[\\/]/).pop()} · ${rows.length.toLocaleString()} rows`;
     $("#downloadComplete").classList.remove("hidden");
+    window.erp.recordUsage({ action: "download", module: "Search Results Download", moduleId: state.view, seconds: 0, file: result.path.split(/[\\/]/).pop(), detail: `Downloaded ${rows.length.toLocaleString()} rows.` }).catch(() => {});
     showNotice("Search results saved successfully.", "success");
   } else if (result.message) {
     showNotice(result.message, "warning");
@@ -7768,7 +8376,6 @@ async function initialize() {
     state.codeRequirementPreview = initial.codeRequirementPreview || state.codeRequirementPreview;
     if ($("#currentAppVersion")) $("#currentAppVersion").textContent = `Current version ${initial.appVersion || "1.0.0"}`;
     if ($("#settingsCurrentVersion")) $("#settingsCurrentVersion").textContent = `Current version ${initial.appVersion || "1.0.0"}`;
-    if ($("#sharePath")) $("#sharePath").value = initial.config?.sharePath || "";
     if ($("#autoUpdate")) $("#autoUpdate").checked = initial.config?.autoUpdate !== false;
 
     renderAccess();
@@ -7780,7 +8387,7 @@ async function initialize() {
   startUserMessagesPolling();
 
   // Non-blocking background data sync
-  setConnection(false, "Checking shared folder…");
+  setConnection(false, "Checking connection…");
   updateData(false, true).catch(() => {});
   checkSoftwareUpdate(true).catch(() => {});
 
@@ -8548,18 +9155,12 @@ renderSummaryCategoryOptions();
 $("#finishTypeSearch")?.addEventListener("input", debounce(() => refreshFilteredTable("finishType"), 120));
 $("#updateNow")?.addEventListener("click", updateEverything);
 $("#forceUpdate")?.addEventListener("click", () => updateData(true));
-$("#browseFolder")?.addEventListener("click", async () => {
-  const folder = await window.erp.chooseFolder();
-  if (folder) $("#sharePath").value = folder;
-});
 $("#saveSettings")?.addEventListener("click", async () => {
   state.config = await window.erp.saveSettings({
-    sharePath: $("#sharePath").value.trim(),
     autoUpdate: $("#autoUpdate").checked,
   });
-  showNotice("Settings saved on this computer.", "success");
+  showNotice("Settings saved in this browser.", "success");
 });
-$("#openShare")?.addEventListener("click", () => window.erp.openPath($("#sharePath").value.trim()));
 $("#openDownloadedFile")?.addEventListener("click", () => {
   if (state.lastDownloadedFile) window.erp.openPath(state.lastDownloadedFile);
   $("#downloadComplete").classList.add("hidden");
@@ -8567,21 +9168,13 @@ $("#openDownloadedFile")?.addEventListener("click", () => {
 $("#closeDownloadNotice")?.addEventListener("click", () => $("#downloadComplete").classList.add("hidden"));
 $("#checkSoftwareUpdate")?.addEventListener("click", () => checkSoftwareUpdate(false));
 $("#installSoftwareUpdate")?.addEventListener("click", async () => {
+  // Website: no installer — Update Now reloads the newest deployed
+  // version with the latest data (updateEverything).
   $("#installSoftwareUpdate").disabled = true;
-  $("#installSoftwareUpdate").textContent = "Verifying…";
-  const result = await window.erp.installSoftwareUpdate();
-  if (!result.ok) {
-    showNotice(result.message, "warning");
-    $("#installSoftwareUpdate").disabled = false;
-    $("#installSoftwareUpdate").textContent = "Update Now & Restart";
-  }
-});
-$("#publishSoftwareUpdate")?.addEventListener("click", async () => {
-  const version = $("#publishVersion").value.trim();
-  const result = await window.erp.publishSoftwareUpdate(version);
-  if (result.canceled) return;
-  showNotice(result.message, result.ok ? "success" : "warning");
-  if (result.ok) checkSoftwareUpdate(true);
+  $("#installSoftwareUpdate").textContent = "Updating…";
+  await updateEverything();
+  $("#installSoftwareUpdate").disabled = false;
+  $("#installSoftwareUpdate").textContent = "Update Now & Restart";
 });
 $("#uploadScope")?.addEventListener("change", () => {
   const departmentScope = $("#uploadScope").value === "department";
@@ -8802,9 +9395,20 @@ $("#changeOwnPassword")?.addEventListener("click", async () => {
 // Header profile dropdown (1.0.24, web parity batch 1): same as desktop —
 // the name (left) and the avatar (right) open the same dropdown; it closes
 // on outside click, Escape, or after choosing an action. The web dropdown
-// holds account info, Message sound, Support (Messages with the Main
-// Admin, 1.0.61) and Sign In / Logout. Change Photo still does not work
-// on web (chooseProfileImage is a desktop-only no-op — Batch C).
+// holds account info, Change Photo (1.0.63 — browser file picker,
+// photo kept in this browser's localStorage, like the desktop photo
+// is kept on that computer), Message sound, Support (Messages with
+// the Main Admin, 1.0.61) and Sign In / Logout.
+async function selectProfilePhoto() {
+  const result = await window.erp.chooseProfileImage();
+  if (result.canceled) return;
+  showNotice(result.message, result.ok ? "success" : "warning");
+  if (result.ok) {
+    state.profileImageDataUrl = result.imageDataUrl;
+    state.profileImagesByUser[state.access.username] = result.imageDataUrl;
+    renderProfileImage();
+  }
+}
 function toggleHeaderProfileDropdown(show) {
   const drop = $("#headerProfileDropdown");
   const btn = $("#headerProfileBtn");
@@ -8939,6 +9543,7 @@ $("#importRoutingMaterial")?.addEventListener("click", async () => {
     const result = await window.erp.importRoutingMaterial();
     hideProcessingOverlay();
     if (result.canceled) return;
+    if (result.ok) window.erp.recordUsage({ action: "import", module: "ROUTING Material Import", moduleId: "routingUploadFormat", seconds: 0, file: result.state.materialFile || "", detail: result.message }).catch(() => {});
     showNotice(result.message, result.ok && !result.state?.unmatchedRows ? "success" : "warning");
     if (result.state) {
       state.routing = result.state;
@@ -8962,6 +9567,7 @@ $("#importZkngMaterial")?.addEventListener("click", async () => {
     const result = await window.erp.importZkngMaterial();
     hideProcessingOverlay();
     if (result.canceled) return;
+    if (result.ok) window.erp.recordUsage({ action: "import", module: "ZKNG Material Import", moduleId: "zkngMaterialUpload", seconds: 0, file: result.state.materialFile || "", detail: result.message }).catch(() => {});
     showNotice(result.message, result.ok && !result.state?.unmatchedRows ? "success" : "warning");
     if (result.state) { state.zkng = result.state; renderZkngState(); }
   } catch (error) {
@@ -9062,6 +9668,7 @@ $("#importLsmwBomMaterial")?.addEventListener("click", async () => {
       const result = await window.erp.importLsmwBomMaterial();
       hideProcessingOverlay();
       if (result.canceled) return;
+      if (result.ok) window.erp.recordUsage({ action: "import", module: "LSMW BOM Import", moduleId: "lsmwBomUpload", seconds: 0, file: result.state.materialFile || "", detail: result.message }).catch(() => {});
       showNotice(result.message, result.ok ? "success" : "warning");
       if (result.state) { state.lsmwBom = result.state; renderLsmwBomState(); }
     } else {
@@ -9085,6 +9692,7 @@ async function handleLsmwBomDownload(fileType) {
       state.lastDownloadedFile = result.path;
       $("#downloadedFileName").textContent = (result.paths || [result.path]).map((f) => f.split(/[\\/]/).pop()).join(" + ");
       $("#downloadComplete").classList.remove("hidden");
+      window.erp.recordUsage({ module: "LSMW BOM Ready File Download", moduleId: "lsmwBomUpload", seconds: 0, file: $("#downloadedFileName").textContent }).catch(() => {});
     }
   }
 }
@@ -9223,6 +9831,7 @@ $("#downloadBomCheckV2Report")?.addEventListener("click", async () => {
       state.lastDownloadedFile = result.path;
       $("#downloadedFileName").textContent = result.path.split(/[\\/]/).pop();
       $("#downloadComplete").classList.remove("hidden");
+      window.erp.recordUsage({ module: "BOM Check Result Download", moduleId: "bomCheck", seconds: 0, file: $("#downloadedFileName").textContent }).catch(() => {});
     }
   }
 });
@@ -9243,6 +9852,7 @@ $("#importCharacteristicsMaterial")?.addEventListener("click", async () => {
       const result = await window.erp.importCharacteristicsMaterial();
       hideProcessingOverlay();
       if (result.canceled) return;
+      if (result.ok) window.erp.recordUsage({ action: "import", module: "Characteristics Import", moduleId: "characteristicsUpload", seconds: 0, file: result.state.materialFile || "", detail: result.message }).catch(() => {});
       showNotice(result.message, result.ok ? "success" : "warning");
       if (result.state) { state.characteristics = result.state; renderCharacteristicsState(); }
     }
@@ -9636,6 +10246,15 @@ $("#clearCharacteristicsMaterial")?.addEventListener("click", async () => {
     showNotice(result.message, result.ok ? "success" : "warning");
   }
 });
+$("#userActivityUser")?.addEventListener("change", (event) => {
+  state.userActivitySelected = event.target.value;
+  renderUserActivityDetails();
+});
+["userActivitySearch", "userActivityFrom", "userActivityTo", "userActivityModuleFilter", "userActivityFileFilter"].forEach((id) => {
+  $(`#${id}`)?.addEventListener("input", () => renderUserActivityTable());
+  $(`#${id}`)?.addEventListener("change", () => renderUserActivityTable());
+});
+$("#userActivityExport")?.addEventListener("click", () => exportUserActivityCsv());
 $$(".export").forEach((button) => button.addEventListener("click", () => exportCurrent(button.dataset.format)));
 
 initialize().catch((error) => showNotice(`Software could not start: ${error.message}`, "warning"));

@@ -5,7 +5,7 @@
 -- ZBOM's tables were created without GRANTs, so the server gets
 -- 403 / code 42501 "permission denied for table ..." and masters,
 -- regular-user sign-in and Messages all fail with 503. This file
--- grants the 14 ZBOM tables to service_role ONLY (never
+-- grants the 15 ZBOM tables to service_role ONLY (never
 -- anon/authenticated -- Row Level Security deny-all stays intact;
 -- only the server-side secret key can reach the data).
 --
@@ -19,7 +19,7 @@
 --
 -- Note: every table below must already exist (the schema files
 -- zbom-remote-admin-schema.sql, zbom-masters-schema.sql and
--- zbom-messages-schema.sql create them). If Run reports a missing
+-- zbom-messages-schema.sql and zbom-reviews-schema.sql create them). If Run reports a missing
 -- table, run that table's schema file first, then this file again.
 
 -- Table GRANTs (1.0.62): Supabase stopped auto-granting new public
@@ -29,5 +29,5 @@
 -- service_role (BYPASSRLS does not bypass table grants). Grant to
 -- service_role ONLY -- never anon/authenticated, which would defeat
 -- the RLS deny-all posture above. Idempotent: safe to run again.
-grant select, insert, update, delete on table public.profiles, public.module_access, public.module_grants, public.recovery_requests, public.user_activity, public.pending_ops, public.update_files, public.sync_state, public.masters, public.msg_conversations, public.msg_members, public.msg_messages, public.msg_reads, public.msg_attachments to service_role;
+grant select, insert, update, delete on table public.profiles, public.module_access, public.module_grants, public.recovery_requests, public.user_activity, public.pending_ops, public.update_files, public.sync_state, public.masters, public.msg_conversations, public.msg_members, public.msg_messages, public.msg_reads, public.msg_attachments, public.reviews to service_role;
 notify pgrst, 'reload schema';

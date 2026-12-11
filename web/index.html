@@ -54,24 +54,26 @@
           <button class="submodule-nav" data-view="administration" data-admin-section="adminPasswordPanel"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" /><circle cx="16.5" cy="7.5" r=".5" fill="currentColor" /></svg></i> Password Control</button>
           <button class="submodule-nav" data-view="administration" data-admin-section="departmentUploadPanel"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12" /><path d="m17 8-5-5-5 5" /><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /></svg></i> File Upload</button>
           <button class="submodule-nav" data-view="administration" data-admin-section="accountManagementPanel"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 15H6a4 4 0 0 0-4 4v2" /><path d="m14.305 16.53.923-.382" /><path d="m15.228 13.852-.923-.383" /><path d="m16.852 12.228-.383-.923" /><path d="m16.852 17.772-.383.924" /><path d="m19.148 12.228.383-.923" /><path d="m19.53 18.696-.382-.924" /><path d="m20.772 13.852.924-.383" /><path d="m20.772 16.148.924.383" /><circle cx="18" cy="15" r="3" /><circle cx="9" cy="7" r="4" /></svg></i> Account Management</button>
+          <button class="submodule-nav" data-view="administration" data-admin-section="userActivityPanel"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" /></svg></i> User Activity Summary</button>
         </div>
         <a href="/web/admin.html" id="adminPanelNav" style="height:40px;text-decoration:none;color:#354a5f;padding:0 11px;display:flex;align-items:center;gap:10px"><i style="width:20px;text-align:center;color:var(--blue);font-style:normal;display:inline-flex;align-items:center;justify-content:center"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg></i> <span>Admin Panel</span></a>
         <button data-view="userMessages" id="userMessagesNav" class="hidden"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" /></svg></i> Messages <span class="message-unread-count hidden" id="userMessagesNavBadge"></span></button>
         <button data-view="settings"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" /><circle cx="12" cy="12" r="3" /></svg></i> Settings</button>
       </nav>
-      <div class="side-status hidden" id="sideStatus"><i></i><span><b>Checking LAN…</b><small id="sideUpdated">No local update</small></span></div>
+      <div class="side-status hidden" id="sideStatus"><i></i><span><b>Checking connection…</b><small id="sideUpdated">No update yet</small></span></div>
       <div class="trial-status hidden" id="validityStatus"></div>
     </aside>
 
     <main>
       <header>
         <div><small>ZBOM</small><div class="page-title-row"><h1 id="pageTitle">Overview</h1><span class="header-last-updated hidden" id="headerLastUpdated">Last updated: <strong>Not updated yet</strong></span></div></div>
-        <div class="actions"><span class="preview-badge hidden" id="previewBadge">PREVIEW MODE · AUTO REFRESH</span><span class="connection" id="connection">● Checking</span><button class="secondary" id="openShare">Open Shared Folder</button><button class="secondary" id="reloadApp" title="Reload ZBOM Desktop Software (F5 / Ctrl+R)">↻ Reload App</button>
+        <div class="actions"><span class="preview-badge hidden" id="previewBadge">PREVIEW MODE · AUTO REFRESH</span><span class="connection" id="connection">● Checking</span><button class="secondary" id="calculatorBtn" title="Calculator">🧮 Calculator</button><button class="secondary" id="reloadApp" title="Reload ZBOM Website (F5 / Ctrl+R)">↻ Reload App</button>
           <div class="header-profile" id="headerProfile">
             <button type="button" class="header-profile-name-btn" id="headerProfileNameBtn" aria-haspopup="true" aria-expanded="false" title="Account settings"><span class="header-profile-name" id="profileName">Guest User</span></button>
             <button type="button" class="header-profile-avatar-btn" id="headerProfileBtn" aria-haspopup="true" aria-expanded="false" title="Account settings"><span class="header-profile-photo"><span id="profileInitials">GU</span><img class="hidden" id="profileImage" alt="Profile"></span><span class="header-profile-chevron">▾</span></button>
             <div class="header-profile-dropdown hidden" id="headerProfileDropdown" role="menu">
               <div class="header-profile-info"><b id="profileFullName">Guest User</b><small id="profileRole">Guest User</small><small id="profileEmployeeId" class="hidden"></small></div>
+              <button type="button" class="header-profile-item hidden" id="changeProfilePhotoButton">Change Photo</button>
               <button type="button" class="header-profile-item hidden" id="headerProfileSoundBtn">🔊 Message sound: On</button>
               <div class="header-profile-divider"></div>
               <button type="button" class="header-profile-item" id="headerProfileSupportBtn">💬 Support</button>
@@ -93,17 +95,17 @@
 
       <section class="view active" id="dashboard">
         <div class="overview-hero">
-          <div><span>ZBOM ERP WORKSPACE</span><h2>Welcome, <b id="overviewUserName">User</b></h2><p><strong id="overviewUserRole">User</strong> · Data remains available offline.</p></div>
+          <div><span>ZBOM ERP WORKSPACE</span><h2>Welcome, <b id="overviewUserName">User</b></h2><p><strong id="overviewUserRole">User</strong> · Data is loaded online from the ZBOM server.</p></div>
           <div class="quick"><button data-go="materials">⌕ <span>Fabric Material Code<small>Search codes and specifications</small></span></button><button data-go="summary">▥ <span id="dashboardSummaryName">Circular Knitting<small>Orders, running and balance</small></span></button></div>
         </div>
         <div class="metrics overview-metrics">
-          <article><small>Material Records</small><strong id="materialCount">0</strong><em>available offline</em></article>
+          <article><small>Material Records</small><strong id="materialCount">0</strong><em>available online</em></article>
           <article><small>Finish Type Entries</small><strong id="finishTypeCount">0</strong><em>searchable records</em></article>
           <article><small>Department Files</small><strong id="departmentFilesCount">0 / 0</strong><em>files currently available</em></article>
           <article><small>Last Data Sync</small><strong class="date" id="lastUpdate">Never</strong><em id="dataStatus">Update required</em></article>
         </div>
         <div class="panel overview-status-panel">
-          <div class="panel-title"><div><h3>Department Update Status</h3><p>Each module shows its own latest file and update time.</p></div><span class="overview-status-summary" id="overviewStatusSummary">Available offline</span></div>
+          <div class="panel-title"><div><h3>Department Update Status</h3><p>Each module shows its own latest file and update time.</p></div><span class="overview-status-summary" id="overviewStatusSummary">Available online</span></div>
           <div class="overview-status-list" id="overviewDepartmentStatus"></div>
         </div>
         <div class="hidden" aria-hidden="true"><span id="summaryCount"></span><span id="summaryMetricName"></span><span id="materialSource"></span><span id="finishTypeSource"></span><span id="summarySource"></span><span id="summarySourceName"></span></div>
@@ -730,6 +732,36 @@
             </div>
             <div class="subadmin-list" id="subAdminList"></div>
           </div>
+          <div class="panel main-admin-only" id="userActivityPanel">
+            <div class="panel-title"><div><h3>User Activity Summary &amp; Monitoring</h3><p>Select any user to see their profile, permissions, and full activity history. Activity comes only from the recorded online audit log (website sign-ins, module opens, uploads and downloads) — when a user has no recorded activity, it shows "No Historical Data Available".</p></div><span class="role-chip">MAIN ADMIN ONLY</span></div>
+            <div class="user-activity-overview" id="userActivityOverview"></div>
+            <div class="admin-form">
+              <label>User<select id="userActivityUser"></select></label>
+            </div>
+            <div class="user-activity-grid">
+              <div class="user-activity-card">
+                <h4>User Profile Summary</h4>
+                <div class="user-activity-profile" id="userActivityProfile"></div>
+              </div>
+              <div class="user-activity-card">
+                <h4>Permission Summary</h4>
+                <div id="userActivityPermissions"></div>
+              </div>
+            </div>
+            <div class="user-activity-cards" id="userActivitySummary"></div>
+            <div class="user-activity-history">
+              <div class="panel-title"><div><h3>Complete Activity History</h3><p>Every recorded action for the selected user.</p></div><span class="role-chip" id="userActivityCount">0 ACTIVITIES</span></div>
+              <div class="user-activity-filters">
+                <input id="userActivitySearch" placeholder="Search activity, file, module…">
+                <input type="date" id="userActivityFrom" title="From date">
+                <input type="date" id="userActivityTo" title="To date">
+                <select id="userActivityModuleFilter"><option value="">All modules</option></select>
+                <input id="userActivityFileFilter" placeholder="Filter by file…">
+                <button class="secondary" id="userActivityExport">Export CSV</button>
+              </div>
+              <div class="admin-user-table-wrap"><table class="department-file-table"><thead><tr><th>Date &amp; Time</th><th>Action</th><th>Module</th><th>File</th><th>Details</th><th>Status</th></tr></thead><tbody id="userActivityTable"></tbody></table></div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -764,10 +796,9 @@
           </div>
         </div>
         <div class="panel settings">
-          <div class="panel-title"><div><h3>Shared-folder connection</h3><p>Windows shared-folder permissions continue to control network access.</p></div></div>
-          <label>Network shared folder<div class="path-input"><input id="sharePath"><button class="secondary" id="browseFolder">Browse</button></div></label>
-          <label class="check"><input type="checkbox" id="autoUpdate" checked><span>Automatically check every 5 minutes while LAN is available</span></label>
-          <div class="settings-actions"><button class="secondary" id="reloadAppSettings">↻ Reload Software Window</button><button class="secondary" id="forceUpdate">Force full update</button><button class="primary" id="saveSettings">Save Settings</button></div>
+          <div class="panel-title"><div><h3>Website connection</h3><p>This is the ZBOM website — data comes from the online server, not from an office shared folder. The office desktop app keeps using the LAN shared folder; nothing here changes it.</p></div></div>
+          <label class="check"><input type="checkbox" id="autoUpdate" checked><span>Automatically check for new data every minute while this page is open</span></label>
+          <div class="settings-actions"><button class="secondary" id="reloadAppSettings">↻ Reload Website</button><button class="secondary" id="forceUpdate">Force full update</button><button class="primary" id="saveSettings">Save Settings</button></div>
         </div>
         <div class="panel settings">
           <div class="panel-title"><div><h3>Update</h3><p>Download the latest data and reload the newest version of this website.</p></div><span id="settingsCurrentVersion">Current version</span></div>
@@ -775,18 +806,48 @@
           <div class="settings-actions"><button class="primary" id="updateNow">Update Now</button></div>
         </div>
         <div class="panel software-admin main-admin-only">
-          <div class="panel-title"><div><h3>Software Auto Update</h3><p>Main Admin publishes an approved installer; every ZBOM client detects it automatically.</p></div><span id="currentAppVersion">Current version</span></div>
+          <div class="panel-title"><div><h3>Software Version</h3><p>The website always runs the newest deployed version — there is no installer to publish or install here. Desktop installer publishing stays in the desktop app.</p></div><span id="currentAppVersion">Current version</span></div>
           <div class="software-publish">
-            <label>New version<input id="publishVersion" placeholder="Example: 1.0.2"></label>
-            <button class="secondary" id="checkSoftwareUpdate">Check Now</button>
-            <button class="primary" id="publishSoftwareUpdate">Select Installer &amp; Publish</button>
+            <button class="secondary" id="checkSoftwareUpdate">Check Version</button>
           </div>
-          <small class="security-note">Every installer is verified with SHA-256 before installation.</small>
+          <small class="security-note">Press Update Now above to reload the page with the newest deployed version and latest data.</small>
         </div>
-        <div class="panel help"><h3>How it works</h3><ol><li>An authorized Admin uploads the latest department file.</li><li>Users press Update Now, or wait for automatic checking.</li><li>New data is copied into each computer’s offline database.</li><li>LAN can disconnect; search and filtered downloads continue working.</li></ol></div>
+        <div class="panel help"><h3>How it works</h3><ol><li>An authorized Admin uploads the latest master file.</li><li>Users press Update Now, or wait for the automatic check.</li><li>The website loads the newest deployed version and latest data from the server.</li><li>An internet connection is needed — the office desktop app keeps working offline on the LAN.</li></ol></div>
       </section>
-      <footer>ZBOM · Offline ERP Workspace</footer>
+      <footer>ZBOM · Online ERP Workspace</footer>
     </main>
+  </div>
+  <button type="button" class="review-fab" id="reviewFab" title="Review ZBOM — share your experience">★ Review</button>
+  <div class="calculator-panel hidden" id="calculatorPanel">
+    <div class="calculator-head"><b>Calculator</b><button type="button" class="calculator-close" id="calculatorCloseBtn" title="Close (Esc)">✕</button></div>
+    <div class="calculator-display" id="calculatorDisplay">0</div>
+    <div class="calculator-keys" id="calculatorKeys">
+      <button type="button" data-calc-key="C" class="calc-fn">C</button>
+      <button type="button" data-calc-key="⌫" class="calc-fn">⌫</button>
+      <button type="button" data-calc-key="%" class="calc-fn">%</button>
+      <button type="button" data-calc-key="÷" class="calc-op">÷</button>
+      <button type="button" data-calc-key="7">7</button>
+      <button type="button" data-calc-key="8">8</button>
+      <button type="button" data-calc-key="9">9</button>
+      <button type="button" data-calc-key="×" class="calc-op">×</button>
+      <button type="button" data-calc-key="4">4</button>
+      <button type="button" data-calc-key="5">5</button>
+      <button type="button" data-calc-key="6">6</button>
+      <button type="button" data-calc-key="-" class="calc-op">−</button>
+      <button type="button" data-calc-key="1">1</button>
+      <button type="button" data-calc-key="2">2</button>
+      <button type="button" data-calc-key="3">3</button>
+      <button type="button" data-calc-key="+" class="calc-op">+</button>
+      <button type="button" data-calc-key="0">0</button>
+      <button type="button" data-calc-key=".">.</button>
+      <button type="button" data-calc-key="=" class="calc-eq">=</button>
+    </div>
+  </div>
+  <div class="review-panel hidden" id="reviewPanel">
+    <div class="review-panel-head"><b>Review ZBOM</b><span>Only 4 or 5 stars — your honest experience</span><button type="button" class="review-close" id="reviewCloseBtn" title="Close">×</button></div>
+    <div class="review-summary" id="reviewSummary"></div>
+    <div class="review-list" id="reviewList"></div>
+    <div class="review-form" id="reviewForm"></div>
   </div>
   <div class="admin-login-overlay hidden" id="adminLoginOverlay">
     <div class="admin-login-card">

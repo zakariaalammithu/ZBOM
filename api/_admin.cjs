@@ -295,7 +295,8 @@ function createSupabaseDb(env = process.env, fetchImpl = fetch) {
     .replace(/\/+$/, "");
   const key = normalizeEnvValue(env.SUPABASE_SERVICE_ROLE_KEY)
     || normalizeEnvValue(env.SUPABASE_SECRET_KEY);
-  if (!/^https:\/\/[^\/\s]+$/.test(url) || !key) {
+  // https everywhere; plain http only for a localhost mock (tests).
+  if (!(/^(https:\/\/[^\/\s]+|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?)$/.test(url)) || !key) {
     const error = new Error("Supabase is not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).");
     error.code = "not-configured";
     error.upstreamStatus = 0;
@@ -2076,6 +2077,9 @@ function createWebLoginHandlers(deps = {}) {
       if (!token) { fail(); return; }
       ipLimiter.recordSuccess(ip);
       accountLimiter.recordSuccess(employeeId);
+      // User Activity (1.0.63): Main Admin sign-ins are recorded too
+      // (best effort — logActivity no-ops without a database).
+      await logActivity("31001625", "web-online-login", "31001625", {});
       const moduleAccess = effectiveModuleAccess(null, null, "31001625", "", true);
       sendJson(res, 200, {
         ok: true,

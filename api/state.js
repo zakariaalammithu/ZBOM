@@ -20,13 +20,16 @@
 //
 // Online Messages (1.0.61, parity Batch B) also route through THIS
 // function: vercel.json rewrites /api/messages/<route> here as
-// ?__msg=<route> (see api/_messages.cjs). Still exactly 5 functions.
+// ?__msg=<route> (see api/_messages.cjs). Reviews + User Activity
+// (1.0.63, parity Batch C) do the same via ?__rev= / ?__act=
+// (see api/_parity.cjs). Still exactly 5 functions.
 "use strict";
 
 const auth = require("./_auth.cjs");
 const adminCore = require("./_admin.cjs");
 const mastersModule = require("./_masters.cjs");
 const messagesModule = require("./_messages.cjs");
+const parityModule = require("./_parity.cjs");
 
 const DEPARTMENTS = [
   "Circular Knitting",
@@ -62,9 +65,20 @@ module.exports = async (req, res) => {
   // Website shared-master read (1.0.58): /api/masters/<key> rewrites
   // here as ?__master=<key> so no new serverless function is added.
   try {
-    const msgRoute = new URL(req.url || "/", "http://localhost").searchParams.get("__msg");
+    const params = new URL(req.url || "/", "http://localhost").searchParams;
+    const msgRoute = params.get("__msg");
     if (msgRoute) {
       await messagesModule.dispatchMessages(req, res, msgRoute);
+      return;
+    }
+    const revRoute = params.get("__rev");
+    if (revRoute) {
+      await parityModule.dispatchParity(req, res, "reviews", revRoute);
+      return;
+    }
+    const actRoute = params.get("__act");
+    if (actRoute) {
+      await parityModule.dispatchParity(req, res, "activity", actRoute);
       return;
     }
     const masterKey = new URL(req.url || "/", "http://localhost").searchParams.get("__master");
@@ -122,10 +136,10 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.62",
+    appVersion: "1.0.63",
     phase: 1,
     online: true,
-    config: { sharePath: "", autoUpdate: false },
+    config: { autoUpdate: false },
     snapshot: {
       materials: [],
       summary: [],

@@ -426,10 +426,17 @@
       box.innerHTML = '<p class="muted">No activity yet.</p>';
       return;
     }
-    box.innerHTML = data.activity.slice(0, 30).map(function (entry) {
+    // 1.0.63: web usage (sign-in, module opens, uploads/downloads)
+    // is recorded too — show the latest 100 with module/file/detail.
+    // The full per-user view with filters + CSV export is in the web
+    // app: Administration -> User Activity Summary (desktop parity).
+    box.innerHTML = data.activity.slice(0, 100).map(function (entry) {
+      var detail = entry.detail || {};
+      var extra = detail.detail || detail.moduleLabel || detail.file || "";
       return '<div style="border-bottom:1px solid var(--line);padding:6px 0;font-size:13.5px">'
         + "<strong>" + esc(entry.action) + "</strong>"
         + (entry.targetEmployeeId ? " · " + esc(entry.targetEmployeeId) : "")
+        + (extra ? " · " + esc(extra) : "")
         + ' <span class="muted">by ' + esc(entry.actor) + " · " + esc(fmtDate(entry.at)) + "</span></div>";
     }).join("");
   }
