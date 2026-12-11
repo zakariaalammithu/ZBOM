@@ -248,6 +248,29 @@
     await refreshRecovery();
     await refreshAccessAndGrants();
     await refreshActivity();
+    await refreshMasters();
+  }
+
+  async function refreshMasters() {
+    var body = $("mastersBody");
+    try {
+      var data = await apiJson("/api/admin/masters");
+      var rows = (data.masters || []).map(function (m) {
+        return "<tr><td>" + esc(m.label) + "</td><td>"
+          + (m.uploaded ? '<span class="pill green">Uploaded</span>' : '<span class="pill grey">Bundled data</span>')
+          + "</td><td>" + Number(m.rowCount || 0).toLocaleString() + "</td><td>" + esc(m.sourceFilename || "—")
+          + "</td><td>" + fmtDate(m.updatedAt) + "</td></tr>";
+      });
+      if (data.fabricMaster) {
+        rows.push("<tr><td>" + esc(data.fabricMaster.label) + '</td><td><span class="pill amber">Not yet</span></td><td colspan="3" class="muted">'
+          + esc(data.fabricMaster.blocked) + "</td></tr>");
+      }
+      body.innerHTML = rows.join("");
+      $("mastersNote").textContent = "";
+    } catch (error) {
+      body.innerHTML = '<tr><td colspan="5" class="muted">Master storage is not set up yet.</td></tr>';
+      $("mastersNote").textContent = "One-time setup: run supabase/zbom-masters-schema.sql in the Supabase SQL editor, then refresh this panel.";
+    }
   }
 
   function fillDepartments() {

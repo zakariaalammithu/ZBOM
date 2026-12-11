@@ -139,6 +139,44 @@
     return data;
   }
 
+  // Website shared masters (1.0.58): admin uploads are saved server-side
+  // (Supabase via /api/admin/masters/<key>) and served to everyone on
+  // read (/api/masters/<key>), subject to each module's existing gating.
+  // Any failure falls back to the bundled seed — never a blank page.
+  // This updates the WEBSITE only; desktop masters stay on the office
+  // LAN share.
+  async function fetchServerMaster(key) {
+    try {
+      var res = await fetch("/api/masters/" + key, { headers: authHeaders() });
+      if (!res.ok) return null;
+      var data = await res.json().catch(function () { return null; });
+      return data && data.ok && data.payload ? data : null;
+    } catch (error) { return null; }
+  }
+  async function persistMaster(key, payload, sourceFilename) {
+    try {
+      var token = getToken();
+      if (!token) return { ok: false, message: "not signed in" };
+      var res = await fetch("/api/admin/masters/" + key, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
+        body: JSON.stringify({ payload: payload, sourceFilename: sourceFilename || "" })
+      });
+      var data = await res.json().catch(function () { return null; });
+      if (!res.ok || !data || data.ok === false) {
+        return { ok: false, message: (data && data.message) || ("save failed (" + res.status + ")") };
+      }
+      return { ok: true, master: data.master };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+  function masterSavedNote(saved) {
+    return saved && saved.ok
+      ? " Saved on the website for everyone (website only — the office desktop master is unchanged)."
+      : " WARNING: could not save on the website (" + ((saved && saved.message) || "unknown error") + ") — kept in this browser session only.";
+  }
+
   function guestAccess() {
     return {
       role: "guest",
@@ -217,6 +255,17 @@
     // the session token is valid; otherwise it returns guest. Trust the
     // server's answer — never upgrade the role in the browser.
     var authenticated = Boolean(meta.authenticated);
+    try {
+      var diaMaster = await fetchServerMaster("diaWiseSummary");
+      if (diaMaster && diaMaster.payload && Array.isArray(diaMaster.payload.rows) && diaMaster.payload.rows.length) {
+        snapshot.zSummary = diaMaster.payload.rows;
+        snapshot.zSummaryMeta = diaMaster.payload.meta || {
+          filename: diaMaster.master.sourceFilename || "Z Summary",
+          uploadedAt: diaMaster.master.updatedAt, rowCount: diaMaster.master.rowCount, hasBoking: true
+        };
+        snapshot.sources.zSummary = { filename: snapshot.zSummaryMeta.filename, size: 0, modifiedAt: diaMaster.master.updatedAt };
+      }
+    } catch (error) { /* Dia Wise stays empty, as before */ }
     return {
       config: meta.config || {},
       snapshot: snapshot,
@@ -1624,9 +1673,15 @@
       };
       state.snapshot.sources = state.snapshot.sources || {};
       state.snapshot.sources.zSummary = { filename: file.name, size: file.size || 0, modifiedAt: null };
+      var diaNote = " The file is kept in this browser session only.";
+      if (await bomCheckV2IsAdmin()) {
+        var diaSaved = await persistMaster("diaWiseSummary",
+          { rows: parsed.rows, meta: state.snapshot.zSummaryMeta }, file.name);
+        diaNote = masterSavedNote(diaSaved);
+      }
       return {
         ok: true,
-        message: "Z Summary uploaded: " + file.name + " (" + Number(parsed.rows.length).toLocaleString() + " rows). The file is kept in this browser session only.",
+        message: "Z Summary uploaded: " + file.name + " (" + Number(parsed.rows.length).toLocaleString() + " rows)." + diaNote,
         snapshot: state.snapshot,
       };
     } catch (error) {
@@ -3557,6 +3612,13 @@ async function ensureSapAssistantSeed() {
   if (sapAssistantSeedState.loading) return sapAssistantSeedState.loading;
   sapAssistantSeedState.loading = (async function () {
     try {
+      var serverMaster = await fetchServerMaster("sapAssistant");
+      if (serverMaster && serverMaster.payload.tables) {
+        sapAssistantSession.data = serverMaster.payload;
+        sapAssistantSession.meta = { filename: serverMaster.master.sourceFilename || "SAP Assistant.xlsx", uploadedAt: serverMaster.master.updatedAt, size: 0 };
+        sapAssistantSeedState.tried = true;
+        return;
+      }
       var seed = await fetchMasterJson("/web/masters-data/sap-assistant.json");
       var data = sapSeedToData(seed);
       if (!(data.sheetOrder || []).length) throw new Error("SAP Assistant seed is empty.");
@@ -3678,7 +3740,7 @@ async function ensureSapAssistantSeed() {
       var t = merged.result.totals;
       return {
         ok: true,
-        message: "SAP Assistant merged: " + t.added + " new, " + t.updated + " updated, " + t.unchanged + " unchanged, " + t.skipped + " skipped. The data is kept in this browser session only.",
+        message: "SAP Assistant merged: " + t.added + " new, " + t.updated + " updated, " + t.unchanged + " unchanged, " + t.skipped + " skipped." + masterSavedNote(await persistMaster("sapAssistant", sapAssistantSession.data, file.name)),
         result: merged.result,
         state: await getSapAssistantState()
       };
@@ -3736,6 +3798,14 @@ async function ensureSapAssistantSeed() {
     if (manpowerSeedState.loading) return manpowerSeedState.loading;
     manpowerSeedState.loading = (async function () {
       try {
+        var serverMaster = await fetchServerMaster("manpower");
+        if (serverMaster && Array.isArray(serverMaster.payload.rows) && serverMaster.payload.rows.length
+          && !serverMaster.payload.rows.some(function (r) { return Object.keys(r || {}).some(function (k) { return /salar|sellary/i.test(k); }); })) {
+          manpowerSession.data = { rows: serverMaster.payload.rows, meta: { sourceFile: serverMaster.master.sourceFilename, updatedAt: serverMaster.master.updatedAt } };
+          manpowerSession.meta = { filename: serverMaster.master.sourceFilename || "Manpawer.xlsx", uploadedAt: serverMaster.master.updatedAt, size: 0 };
+          manpowerSeedState.tried = true;
+          return;
+        }
         var seed = await fetchMasterJson("/web/masters-data/manpower.json");
         var data = mpSeedToData(seed);
         if (!data.rows.length) throw new Error("Manpower seed is empty.");
@@ -3845,7 +3915,7 @@ async function ensureSapAssistantSeed() {
       var t = merged.result.totals;
       return {
         ok: true,
-        message: "Manpower merged: " + t.added + " new, " + t.updated + " updated, " + t.unchanged + " unchanged, " + t.skipped + " skipped. The data is kept in this browser session only.",
+        message: "Manpower merged: " + t.added + " new, " + t.updated + " updated, " + t.unchanged + " unchanged, " + t.skipped + " skipped." + masterSavedNote(await persistMaster("manpower", { rows: stripManpowerSalary(manpowerSession.data.rows) }, file.name)),
         result: merged.result,
         state: await getManpowerState()
       };
@@ -3887,7 +3957,9 @@ async function ensureSapAssistantSeed() {
     manpowerSession.data.rows.forEach(function (r) { if (String(r.id) === String(payload && payload.id)) person = r; });
     if (!person) return { ok: false, message: "Person not found." };
     person.sop = String(payload && payload.sop || "").trim();
-    return { ok: true, message: "SOP saved (this browser session only — a reload returns to the seed)." };
+    var sopSaved = await persistMaster("manpower", { rows: stripManpowerSalary(manpowerSession.data.rows) },
+      manpowerSession.meta ? manpowerSession.meta.filename : "");
+    return { ok: true, message: "SOP saved." + masterSavedNote(sopSaved) };
   }
 
   // Machine Profile session (1.0.33): bundled seed + in-memory admin merge,
@@ -3914,6 +3986,13 @@ async function ensureSapAssistantSeed() {
     if (machineProfileSeedState.loading) return machineProfileSeedState.loading;
     machineProfileSeedState.loading = (async function () {
       try {
+        var serverMaster = await fetchServerMaster("machineProfile");
+        if (serverMaster && Array.isArray(serverMaster.payload.rows) && serverMaster.payload.rows.length) {
+          machineProfileSession.data = { rows: serverMaster.payload.rows, meta: { sourceFile: serverMaster.master.sourceFilename, updatedAt: serverMaster.master.updatedAt } };
+          machineProfileSession.meta = { filename: serverMaster.master.sourceFilename || "Machine_profile.xls", uploadedAt: serverMaster.master.updatedAt, size: 0 };
+          machineProfileSeedState.tried = true;
+          return;
+        }
         var seed = await fetchMasterJson("/web/masters-data/machine-profile.json");
         var data = mcpSeedToData(seed);
         if (!data.rows.length) throw new Error("Machine Profile seed is empty.");
@@ -4044,7 +4123,9 @@ async function ensureSapAssistantSeed() {
       machine.sl = data.rows[index].sl;
       data.rows[index] = machine;
     }
-    return { ok: true, message: isAdd ? ("Machine " + machine.workCenter + " added (this browser session only — a reload returns to the seed).") : ("Machine " + machine.workCenter + " updated (this browser session only — a reload returns to the seed)."), machine: machine };
+    var machineSaved = await persistMaster("machineProfile", { rows: data.rows },
+      machineProfileSession.meta ? machineProfileSession.meta.filename : "");
+    return { ok: true, message: (isAdd ? ("Machine " + machine.workCenter + " added.") : ("Machine " + machine.workCenter + " updated.")) + masterSavedNote(machineSaved), machine: machine };
   }
 
   async function deleteMachineProfileMachine(payload) {
@@ -4056,7 +4137,9 @@ async function ensureSapAssistantSeed() {
     data.rows.forEach(function (r, i) { if (String(r.workCenter).toUpperCase() === workCenter) index = i; });
     if (index < 0) return { ok: false, message: "Machine not found." };
     data.rows.splice(index, 1);
-    return { ok: true, message: "Machine " + workCenter + " deleted (this browser session only — a reload returns to the seed)." };
+    var deleteSaved = await persistMaster("machineProfile", { rows: data.rows },
+      machineProfileSession.meta ? machineProfileSession.meta.filename : "");
+    return { ok: true, message: "Machine " + workCenter + " deleted." + masterSavedNote(deleteSaved) };
   }
 
   async function uploadMachineProfileFile() {
@@ -4083,7 +4166,7 @@ async function ensureSapAssistantSeed() {
       var t = merged.result.totals;
       return {
         ok: true,
-        message: "Machine Profile merged: " + t.added + " new, " + t.updated + " updated, " + t.unchanged + " unchanged, " + t.skipped + " skipped. The data is kept in this browser session only.",
+        message: "Machine Profile merged: " + t.added + " new, " + t.updated + " updated, " + t.unchanged + " unchanged, " + t.skipped + " skipped." + masterSavedNote(await persistMaster("machineProfile", { rows: machineProfileSession.data.rows }, file.name)),
         result: merged.result,
         state: await getMachineProfileState()
       };

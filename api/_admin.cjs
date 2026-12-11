@@ -27,6 +27,7 @@
 
 const crypto = require("node:crypto");
 const auth = require("./_auth.cjs");
+const mastersModule = require("./_masters.cjs");
 
 // ---------------------------------------------------------------------------
 // Constants mirrored from desktop-client/main.cjs (keep in sync by hand;
@@ -1426,6 +1427,15 @@ function createAdminHandlers(deps = {}) {
     exportUpdate,
     exportLog,
     activity,
+    // Website shared masters (1.0.58, api/_masters.cjs). The handler()
+    // wrapper enforces Main-Admin auth + body cap; saveMaster receives
+    // the already-parsed body.
+    listMasters: handler("GET", async ({ req, res }) => {
+      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).listMasters(req, res);
+    }),
+    saveMaster: (key) => handler("POST", async ({ req, res, actor, body }) => {
+      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).saveMaster(key)(req, res, actor, body);
+    }, mastersModule.MAX_MASTER_BYTES + 65536),
   };
 }
 
@@ -1775,6 +1785,11 @@ function adminRouteKey(req) {
 }
 
 function resolveAdminHandler(handlers, key, method) {
+  if (key === "masters") return handlers.listMasters;
+  if (key.startsWith("masters/")) {
+    const masterKey = key.slice("masters/".length);
+    return mastersModule.MASTER_DEFS[masterKey] ? handlers.saveMaster(masterKey) : null;
+  }
   if (key === "module-access") {
     return method === "GET" ? handlers.getModuleAccess : handlers.setModuleAccess;
   }
@@ -1808,7 +1823,8 @@ function hasValidAdminToken(req) {
 // (never 404/503); a valid token with no database config gets 503.
 async function dispatchAdmin(req, res) {
   const key = adminRouteKey(req);
-  const known = key === "module-access" || key === "module-grants"
+  const known = key === "module-access" || key === "module-grants" || key === "masters"
+    || (key.startsWith("masters/") && Boolean(mastersModule.MASTER_DEFS[key.slice("masters/".length)]))
     || Object.prototype.hasOwnProperty.call(ADMIN_ROUTE_HANDLERS, key);
   if (!known) {
     sendJson(res, 404, { ok: false, message: "Not found." });

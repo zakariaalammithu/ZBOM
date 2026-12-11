@@ -16,6 +16,8 @@
 "use strict";
 
 const auth = require("./_auth.cjs");
+const adminCore = require("./_admin.cjs");
+const mastersModule = require("./_masters.cjs");
 
 const DEPARTMENTS = [
   "Circular Knitting",
@@ -47,7 +49,19 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-module.exports = (req, res) => {
+module.exports = async (req, res) => {
+  // Website shared-master read (1.0.58): /api/masters/<key> rewrites
+  // here as ?__master=<key> so no new serverless function is added.
+  try {
+    const masterKey = new URL(req.url || "/", "http://localhost").searchParams.get("__master");
+    if (masterKey) {
+      let db;
+      try { db = adminCore.createSupabaseDb(); }
+      catch (error) { sendJson(res, 503, { ok: false, message: "Master storage is not available right now." }); return; }
+      await mastersModule.createMasterHandlers({ db }).getMaster(req, res, masterKey);
+      return;
+    }
+  } catch (error) { /* fall through to normal state */ }
   if (req.method !== "GET") {
     res.writeHead(405, { Allow: "GET" });
     res.end("Method Not Allowed");
@@ -69,7 +83,7 @@ module.exports = (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.57",
+    appVersion: "1.0.58",
     phase: 1,
     online: true,
     config: { sharePath: "", autoUpdate: false },
