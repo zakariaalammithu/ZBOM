@@ -1483,6 +1483,62 @@ function createAdminHandlers(deps = {}) {
     });
   });
 
+  // Account edit / activate-deactivate from the in-app Administration
+  // panels (1.0.64, parity Batch D). Desktop saveSubAdmin edits the
+  // registry record; online the profile row is the record and the
+  // change ships to the office as an upsert-account op.
+  const updateUser = handler("POST", async ({ res, actor, body }) => {
+    const employeeId = normalizeId(body.employeeId);
+    if (!employeeId || isMainAdminId(employeeId)) {
+      sendJson(res, 400, { ok: false, message: "A valid Employee ID is required." });
+      return;
+    }
+    const existing = await getProfile(employeeId);
+    if (!existing) {
+      sendJson(res, 404, { ok: false, message: "No account was found for this Employee ID." });
+      return;
+    }
+    const patch = { updated_at: nowFn().toISOString(), updated_by: actor };
+    const text = (v, max) => String(v == null ? "" : v).trim().slice(0, max);
+    if (body.fullName !== undefined) patch.full_name = text(body.fullName, 120) || existing.full_name;
+    if (body.mobile !== undefined) patch.mobile = text(body.mobile, 40);
+    if (body.telephone !== undefined) patch.telephone = text(body.telephone, 40);
+    if (body.designation !== undefined) patch.designation = text(body.designation, 120);
+    if (body.department !== undefined) patch.department = text(body.department, 120) || existing.department;
+    if (body.company !== undefined) patch.company = text(body.company, 40) || existing.company;
+    if (body.active !== undefined) patch.active = body.active !== false;
+    const [saved] = await db.update("profiles", { employee_id: employeeId }, patch);
+    const merged = saved || { ...existing, ...patch };
+    await appendOp({ type: "upsert-account", account: accountRecordFromProfile(merged) }, actor);
+    await logActivity(actor, "user-updated", employeeId, { active: merged.active !== false });
+    sendJson(res, 200, { ok: true, user: publicProfile(merged), message: "Account updated." });
+  });
+
+  // Department rename propagation (1.0.64): desktop renames the
+  // department in the registry and every account in it. Online the
+  // department list lives in masters.departments (saved by the
+  // client); this moves the profiles.
+  const renameDepartment = handler("POST", async ({ res, actor, body }) => {
+    const oldName = String(body.oldName || "").trim();
+    const newName = String(body.newName || "").trim();
+    if (!oldName || !newName || oldName === newName) {
+      sendJson(res, 400, { ok: false, message: "Old and new department names are required." });
+      return;
+    }
+    const rows = await db.select("profiles", { eq: { department: oldName } });
+    for (const row of rows) {
+      await db.update("profiles", { employee_id: row.employee_id }, {
+        department: newName, updated_at: nowFn().toISOString(), updated_by: actor,
+      });
+      await appendOp({
+        type: "upsert-account",
+        account: accountRecordFromProfile({ ...row, department: newName }),
+      }, actor);
+    }
+    await logActivity(actor, "department-renamed", null, { oldName, newName, users: rows.length });
+    sendJson(res, 200, { ok: true, moved: rows.length, message: oldName + " renamed to " + newName + "." });
+  });
+
   return {
     getState,
     listUsers,
@@ -1498,6 +1554,8 @@ function createAdminHandlers(deps = {}) {
     listRecoveryRequests,
     respondRecovery,
     resetPassword,
+    updateUser,
+    renameDepartment,
     importStateDiff,
     importStateConfirm,
     exportUpdate,
@@ -1524,6 +1582,9 @@ function createAdminHandlers(deps = {}) {
     importMasterConfirm: (key) => handler("POST", async ({ req, res, actor, body }) => {
       await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).importMasterConfirm(key)(req, res, actor, body);
     }, mastersModule.MAX_MASTER_BYTES + 65536),
+    clearMaster: (key) => handler("POST", async ({ req, res, actor }) => {
+      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).clearMaster(key)(req, res, actor);
+    }),
   };
 }
 
@@ -2331,6 +2392,8 @@ const ADMIN_ROUTE_HANDLERS = {
   "users/renew": "renewUser",
   "users/role": "setRole",
   "users/reset-password": "resetPassword",
+  "users/update": "updateUser",
+  "departments/rename": "renameDepartment",
   "import-state/diff": "importStateDiff",
   "import-state/confirm": "importStateConfirm",
   "subadmin-review": "subadminReview",
@@ -2375,6 +2438,7 @@ function resolveAdminHandler(handlers, key, method) {
     if (action === "export-sealed") return handlers.exportSealedMaster(masterKey);
     if (action === "import-diff") return handlers.importMasterDiff(masterKey);
     if (action === "import-confirm") return handlers.importMasterConfirm(masterKey);
+    if (action === "clear") return handlers.clearMaster(masterKey);
     return null;
   }
   if (key === "module-access") {
@@ -2415,7 +2479,7 @@ async function dispatchAdmin(req, res) {
     : null;
   const known = key === "module-access" || key === "module-grants" || key === "masters"
     || Boolean(masterRoute && mastersModule.MASTER_DEFS[masterRoute[0]]
-      && (!masterRoute[1] || ["export-sealed", "import-diff", "import-confirm"].includes(masterRoute[1]))
+      && (!masterRoute[1] || ["export-sealed", "import-diff", "import-confirm", "clear"].includes(masterRoute[1]))
       && masterRoute.length <= 2)
     || Object.prototype.hasOwnProperty.call(ADMIN_ROUTE_HANDLERS, key);
   if (!known) {

@@ -908,9 +908,16 @@ function renderBomCheckHistory() {
   const meta = $("#bomCheckHistoryMeta");
   if (meta) meta.textContent = `${history.length} run${history.length === 1 ? "" : "s"}`;
   const rows = [...history].reverse();
-  table.innerHTML = `<thead><tr><th>When</th><th>Kind</th><th>BOM file</th><th>Yarn master</th><th>Checked</th><th>OK</th><th>NOT OK</th><th>Skipped</th></tr></thead><tbody>${
-    rows.map((entry) => `<tr><td>${escapeHtml(formatDate(entry.at))}</td><td>${escapeHtml(entry.kind === "recheck" ? "Recheck" : "Check")}</td><td>${escapeHtml(entry.bomFile || "")}</td><td>${escapeHtml(formatDate(entry.yarnMasterAt))}</td><td>${escapeHtml(Number(entry.totals?.checked || 0))}</td><td>${escapeHtml(Number(entry.totals?.ok || 0))}</td><td>${escapeHtml(Number(entry.totals?.notOk || 0))}</td><td>${escapeHtml(Number(entry.totals?.skipped || 0))}</td></tr>`).join("")
+  table.innerHTML = `<thead><tr><th>When</th><th>Kind</th><th>BOM file</th><th>Yarn master</th><th>Checked</th><th>OK</th><th>NOT OK</th><th>Skipped</th><th>Report</th></tr></thead><tbody>${
+    rows.map((entry) => `<tr><td>${escapeHtml(formatDate(entry.at))}</td><td>${escapeHtml(entry.kind === "recheck" ? "Recheck" : "Check")}</td><td>${escapeHtml(entry.bomFile || "")}</td><td>${escapeHtml(formatDate(entry.yarnMasterAt))}</td><td>${escapeHtml(Number(entry.totals?.checked || 0))}</td><td>${escapeHtml(Number(entry.totals?.ok || 0))}</td><td>${escapeHtml(Number(entry.totals?.notOk || 0))}</td><td>${escapeHtml(Number(entry.totals?.skipped || 0))}</td><td><button type="button" class="table-action bom-history-open" data-history-id="${escapeHtml(entry.id || "")}">Open</button></td></tr>`).join("")
   }</tbody>`;
+  table.querySelectorAll(".bom-history-open").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const result = await window.erp.openBomCheckHistoryEntry(button.dataset.historyId);
+      showNotice(result.message, result.ok ? "success" : "warning");
+      if (result.ok && result.state) { state.bomCheck = result.state; renderBomCheckState(); }
+    });
+  });
 }
 
 async function refreshBomCheckState() {
@@ -7470,6 +7477,19 @@ function renderDepartmentFiles() {
       cell.title = value || "";
       row.appendChild(cell);
     });
+    if (!file.empty && file.id) {
+      const actionCell = document.createElement("td");
+      const download = document.createElement("button");
+      download.type = "button";
+      download.className = "table-action";
+      download.textContent = "Download";
+      download.addEventListener("click", async () => {
+        const result = await window.erp.downloadDepartmentFile(file.id);
+        showNotice(result.message, result.ok ? "success" : "warning");
+      });
+      actionCell.appendChild(download);
+      row.appendChild(actionCell);
+    }
     body.appendChild(row);
   });
   renderUploadFileSlots();
@@ -7739,6 +7759,204 @@ function ensureMasterFileControls() {
   });
 }
 
+
+// ---- Administration panels in web main UI (1.0.64, parity Batch D) --
+// Module Access / Restricted Module Access (grants) / Account
+// Validity / Temporary Password, wired to the same /api/admin/*
+// endpoints as the Admin Panel page. Main Admin only (server
+// enforces). Audit tables show the recorded activity entries for
+// these actions (user_activity) — the panel API has no separate
+// audit store, so nothing is invented.
+const GRANT_MODULES = [
+  { id: "materials", label: "Fabric Material Code" },
+  { id: "diaWiseSummary", label: "Dia Wise Summary" },
+  { id: "manpowerSalary", label: "Manpower Salary" },
+  { id: "manpowerSalaryOwn", label: "Manpower Salary — Own only" },
+  { id: "manpowerSalaryFloorUnit1", label: "Manpower Salary — Floor Unit-1" },
+  { id: "manpowerSalaryFloorUnit2", label: "Manpower Salary — Floor Unit-2" },
+  { id: "manpowerSalaryFloorUnit3", label: "Manpower Salary — Floor Unit-3" },
+  { id: "manpowerSalaryFloorFlat", label: "Manpower Salary — Floor Flat Knitting" },
+  { id: "manpowerSalaryDeptKnitting", label: "Manpower Salary — Department Knitting" },
+  { id: "manpowerSalaryDeptFlat", label: "Manpower Salary — Department Flat Knitting" },
+];
+let adminPanelData = null;
+let adminPanelLoading = false;
+async function loadAdminPanels(force = false) {
+  if (state.access.role !== "main_admin") return;
+  if (adminPanelLoading || (adminPanelData && !force)) { renderAdminPanels(); return; }
+  if (typeof window.erp?.getAdminPanelData !== "function") return;
+  adminPanelLoading = true;
+  try {
+    const data = await window.erp.getAdminPanelData();
+    if (data?.ok) adminPanelData = data;
+  } catch (e) { /* panels stay with honest empty state */ }
+  adminPanelLoading = false;
+  renderAdminPanels();
+}
+function adminPanelUsers() {
+  return (adminPanelData?.users || []).filter((u) => u.active !== false);
+}
+function fillUserSelect(select, users) {
+  if (!select) return;
+  const previous = select.value;
+  select.innerHTML = "";
+  users.forEach((u) => {
+    const option = document.createElement("option");
+    option.value = u.employeeId;
+    option.textContent = `${u.fullName} (${u.employeeId}) — ${u.department || ""}`;
+    select.appendChild(option);
+  });
+  if (previous && users.some((u) => u.employeeId === previous)) select.value = previous;
+}
+function renderAdminPanels() {
+  if (!adminPanelData) return;
+  const users = adminPanelUsers();
+  // Module Access
+  const scopeType = $("#moduleAccessScopeType");
+  const deptSelect = $("#moduleAccessDepartment");
+  const userSelect = $("#moduleAccessUser");
+  if (deptSelect && !deptSelect.options.length) {
+    (state.departments || []).forEach((d) => {
+      const option = document.createElement("option");
+      option.value = d; option.textContent = d;
+      deptSelect.appendChild(option);
+    });
+  }
+  fillUserSelect(userSelect, users);
+  const scope = scopeType?.value || "department";
+  $("#moduleAccessUserField")?.classList.toggle("hidden", scope !== "user");
+  deptSelect?.closest("label")?.classList.toggle("hidden", scope === "user");
+  const denies = scope === "user"
+    ? (adminPanelData.moduleAccess.userDenies?.[String(userSelect?.value || "").toLowerCase()] || [])
+    : (adminPanelData.moduleAccess.departmentDenies?.[String(deptSelect?.value || "").toLowerCase()] || []);
+  const list = $("#moduleAccessList");
+  if (list) {
+    list.innerHTML = "";
+    MODULE_ACCESS_MODULES.forEach((mod) => {
+      const row = document.createElement("label");
+      row.className = "module-access-row";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = !denies.includes(mod.id);
+      checkbox.dataset.moduleId = mod.id;
+      checkbox.addEventListener("change", () => saveModuleAccessRule(mod, checkbox.checked));
+      const text = document.createElement("span");
+      text.textContent = `${mod.label} — ${checkbox.checked ? "Enabled" : "Disabled"}`;
+      row.append(checkbox, text);
+      list.appendChild(row);
+    });
+  }
+  // Grants
+  fillUserSelect($("#moduleGrantsUser"), users);
+  const grantsUser = String($("#moduleGrantsUser")?.value || "").toLowerCase();
+  const grantsList = $("#moduleGrantsList");
+  if (grantsList) {
+    grantsList.innerHTML = "";
+    GRANT_MODULES.forEach((mod) => {
+      const granted = (adminPanelData.grants?.[mod.id] || []).includes(grantsUser);
+      const row = document.createElement("label");
+      row.className = "module-access-row";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = granted;
+      checkbox.addEventListener("change", () => saveModuleGrant(mod, checkbox.checked));
+      const text = document.createElement("span");
+      text.textContent = `${mod.label} — ${granted ? "Granted" : "Not granted"}`;
+      row.append(checkbox, text);
+      grantsList.appendChild(row);
+    });
+  }
+  // Validity
+  const validityBody = $("#validityUserTable");
+  if (validityBody) {
+    validityBody.innerHTML = "";
+    const now = Date.now();
+    adminPanelData.users.forEach((u) => {
+      const row = document.createElement("tr");
+      const until = Date.parse(u.validUntil || "");
+      const status = u.active === false ? "Inactive"
+        : (!Number.isFinite(until) || until <= now) ? "Expired" : "Valid";
+      [u.fullName, u.role, u.department, formatDate(u.createdAt),
+        u.validUntil ? formatDate(u.validUntil) : "—", status].forEach((value) => {
+        const cell = document.createElement("td");
+        cell.textContent = value || "";
+        row.appendChild(cell);
+      });
+      validityBody.appendChild(row);
+    });
+  }
+  fillUserSelect($("#validityUserSelect"), users);
+  const requests = (adminPanelData.recoveryRequests || []).filter((r) => r.status === "pending");
+  const requestsEl = $("#validityRequests");
+  if (requestsEl) {
+    requestsEl.innerHTML = "";
+    if (!requests.length) {
+      requestsEl.innerHTML = '<p class="module-access-note">No pending recovery requests.</p>';
+    }
+    requests.forEach((r) => {
+      const row = document.createElement("div");
+      row.className = "module-access-row";
+      const text = document.createElement("span");
+      text.textContent = `${r.employeeId} — requested ${formatDate(r.requestedAt)}${r.note ? " · " + r.note : ""}`;
+      const approve = document.createElement("button");
+      approve.type = "button"; approve.className = "secondary"; approve.textContent = "Approve (3 months)";
+      approve.addEventListener("click", () => respondRecoveryPanel(r.id, true));
+      const reject = document.createElement("button");
+      reject.type = "button"; reject.className = "secondary"; reject.textContent = "Reject";
+      reject.addEventListener("click", () => respondRecoveryPanel(r.id, false));
+      row.append(text, approve, reject);
+      requestsEl.appendChild(row);
+    });
+  }
+  // Temp password
+  fillUserSelect($("#tempPasswordUser"), users);
+}
+async function saveModuleAccessRule(mod, enabled) {
+  const scope = $("#moduleAccessScopeType")?.value || "department";
+  const key = scope === "user"
+    ? String($("#moduleAccessUser")?.value || "").toLowerCase()
+    : String($("#moduleAccessDepartment")?.value || "").toLowerCase();
+  if (!key) { showNotice("Choose a department or a user first.", "warning"); return; }
+  const userDenies = JSON.parse(JSON.stringify(adminPanelData.moduleAccess.userDenies || {}));
+  const departmentDenies = JSON.parse(JSON.stringify(adminPanelData.moduleAccess.departmentDenies || {}));
+  const map = scope === "user" ? userDenies : departmentDenies;
+  const current = new Set(map[key] || []);
+  if (enabled) current.delete(mod.id); else current.add(mod.id);
+  if (current.size) map[key] = [...current]; else delete map[key];
+  const result = await window.erp.adminPanelApi("module-access", "POST", { userDenies, departmentDenies });
+  showNotice(result.ok
+    ? `${mod.label} ${enabled ? "enabled" : "disabled"} for ${key}. Changes apply immediately.`
+    : (result.message || "Module access could not be saved."), result.ok ? "success" : "warning");
+  if (result.ok) {
+    adminPanelData.moduleAccess.userDenies = userDenies;
+    adminPanelData.moduleAccess.departmentDenies = departmentDenies;
+  }
+  renderAdminPanels();
+}
+async function saveModuleGrant(mod, granted) {
+  const employeeId = String($("#moduleGrantsUser")?.value || "").toLowerCase();
+  if (!employeeId) { showNotice("Choose a user first.", "warning"); return; }
+  const grants = JSON.parse(JSON.stringify(adminPanelData.grants || {}));
+  const current = new Set(grants[mod.id] || []);
+  if (granted) current.add(employeeId); else current.delete(employeeId);
+  if (current.size) grants[mod.id] = [...current]; else delete grants[mod.id];
+  const result = await window.erp.adminPanelApi("module-grants", "POST", { grants });
+  showNotice(result.ok
+    ? `${mod.label} ${granted ? "granted to" : "revoked from"} ${employeeId}. Changes apply immediately.`
+    : (result.message || "Grant could not be saved."), result.ok ? "success" : "warning");
+  if (result.ok) adminPanelData.grants = grants;
+  renderAdminPanels();
+}
+async function respondRecoveryPanel(requestId, approved) {
+  const result = await window.erp.adminPanelApi("recovery-requests/respond", "POST", {
+    requestId, approved, months: 3,
+  });
+  showNotice(result.ok
+    ? (approved ? "Recovery approved — account renewed." : "Recovery request rejected.")
+    : (result.message || "Recovery request could not be answered."), result.ok ? "success" : "warning");
+  if (result.ok) loadAdminPanels(true);
+}
+
 function renderAccess() {
   const isMainAdmin = state.access.role === "main_admin";
   const isFullAdmin = isMainAdmin || state.access.role === "admin";
@@ -7864,6 +8082,7 @@ function renderAccess() {
   renderDepartmentFiles();
   if (isFullAdmin) renderPasswordAccounts();
   if (isFullAdmin) renderAdminDashboard();
+  if (isMainAdmin) loadAdminPanels();
   renderProfileImage();
   renderOverviewStatus();
 }
@@ -8402,6 +8621,15 @@ async function initialize() {
 async function openAdminLogin() {
   const overlay = $("#adminLoginOverlay");
   if (overlay) overlay.classList.remove("hidden");
+  // Remember Me prefill (1.0.64): Employee ID only, never a password.
+  try {
+    const remembered = window.erp.getRememberedLogin?.();
+    if (remembered?.employeeId) {
+      $("#adminLoginUsername").value = remembered.employeeId;
+      const box = $("#rememberMeCheckbox");
+      if (box) box.checked = true;
+    }
+  } catch (e) {}
 
   const usernameInput = $("#adminLoginUsername");
   const passwordInput = $("#adminLoginPassword");
@@ -8437,7 +8665,7 @@ async function confirmAdminLogin() {
   signInButton.textContent = "Signing In...";
   let result;
   try {
-    result = await window.erp.adminLogin({ username, password, remember: false });
+    result = await window.erp.adminLogin({ username, password, rememberMe: $("#rememberMeCheckbox")?.checked === true });
   } catch (error) {
     $("#adminLoginError").textContent = `Sign in failed: ${error.message}`;
     $("#adminLoginError").classList.remove("hidden");
@@ -9376,6 +9604,39 @@ $("#setAdminPassword")?.addEventListener("click", async () => {
   $("#newAdminPassword").value = "";
   $("#confirmAdminPassword").value = "";
   await refreshAccess();
+});
+
+$("#moduleAccessScopeType")?.addEventListener("change", renderAdminPanels);
+$("#moduleAccessDepartment")?.addEventListener("change", renderAdminPanels);
+$("#moduleAccessUser")?.addEventListener("change", renderAdminPanels);
+$("#moduleGrantsUser")?.addEventListener("change", renderAdminPanels);
+$("#validityDuration")?.addEventListener("change", () => {
+  $("#validityCustomDateField")?.classList.toggle("hidden", $("#validityDuration").value !== "custom");
+});
+$("#validityRenewBtn")?.addEventListener("click", async () => {
+  const employeeId = $("#validityUserSelect")?.value;
+  if (!employeeId) { showNotice("Choose a user first.", "warning"); return; }
+  const duration = $("#validityDuration")?.value || "3";
+  const body = duration === "custom"
+    ? { employeeId, customDate: $("#validityCustomDate")?.value }
+    : { employeeId, months: Number(duration) };
+  const result = await window.erp.adminPanelApi("users/renew", "POST", body);
+  showNotice(result.ok
+    ? `Account renewed for ${employeeId} until ${formatDate(result.user?.validUntil)}.`
+    : (result.message || "Account could not be renewed."), result.ok ? "success" : "warning");
+  if (result.ok) loadAdminPanels(true);
+});
+$("#tempPasswordIssueBtn")?.addEventListener("click", async () => {
+  const employeeId = $("#tempPasswordUser")?.value;
+  if (!employeeId) { showNotice("Choose a user first.", "warning"); return; }
+  const result = await window.erp.adminPanelApi("users/reset-password", "POST", { employeeId });
+  const note = $("#tempPasswordResult");
+  if (result.ok) {
+    if (note) note.textContent = `Temporary password for ${employeeId} (shown once, valid 24 hours): ${result.tempPassword} — give it to the user directly. They must change it at next sign-in.`;
+    showNotice("Temporary password issued.", "success");
+  } else {
+    showNotice(result.message || "Temporary password could not be issued.", "warning");
+  }
 });
 $("#changeOwnPassword")?.addEventListener("click", async () => {
   const currentPassword = $("#currentOwnPassword").value;

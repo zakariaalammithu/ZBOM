@@ -21,7 +21,8 @@
 // Online Messages (1.0.61, parity Batch B) also route through THIS
 // function: vercel.json rewrites /api/messages/<route> here as
 // ?__msg=<route> (see api/_messages.cjs). Reviews + User Activity
-// (1.0.63, parity Batch C) do the same via ?__rev= / ?__act=
+// (1.0.63, parity Batch C) do the same via ?__rev= / ?__act=;
+// BOM history + department files (1.0.64, Batch D) via ?__pd=
 // (see api/_parity.cjs). Still exactly 5 functions.
 "use strict";
 
@@ -30,6 +31,7 @@ const adminCore = require("./_admin.cjs");
 const mastersModule = require("./_masters.cjs");
 const messagesModule = require("./_messages.cjs");
 const parityModule = require("./_parity.cjs");
+const persistModule = require("./_persist.cjs");
 
 const DEPARTMENTS = [
   "Circular Knitting",
@@ -79,6 +81,11 @@ module.exports = async (req, res) => {
     const actRoute = params.get("__act");
     if (actRoute) {
       await parityModule.dispatchParity(req, res, "activity", actRoute);
+      return;
+    }
+    const pdRoute = params.get("__pd");
+    if (pdRoute) {
+      await persistModule.dispatchPersist(req, res, pdRoute);
       return;
     }
     const masterKey = new URL(req.url || "/", "http://localhost").searchParams.get("__master");
@@ -136,7 +143,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.63",
+    appVersion: "1.0.64",
     phase: 1,
     online: true,
     config: { autoUpdate: false },

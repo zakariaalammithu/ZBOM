@@ -33,12 +33,9 @@
 //     user's file is read with a file picker and never leaves their
 //     computer; the ready file is generated in memory and downloaded
 //     with a Blob. A page reload loses the ready file.
-//   - exportRows — client-side CSV download (Blob). Excel (.xlsx) is NOT
-//     done in the browser: no SheetJS is loaded; the button gets a clear
-//     message instead. NOTE: renderer.js only calls exportRows after a
-//     sign-in + export permission check, and sign-in is Phase 2, so in
-//     Phase 1 the export buttons open the sign-in dialog. exportRows
-//     itself is implemented and working when called.
+//   - exportRows — client-side CSV *and* real Excel (.xlsx) download
+//     (1.0.64): same columns, Dia Wise report header/totals and
+//     filename as desktop erp:export, styled via xlsx-style.js.
 //   - saveSettings — echoes the settings back (no server settings store yet).
 //   - Reviews (1.0.63, parity Batch C) — REAL: getReviews /
 //     submitReview / moderateReview POST to /api/reviews/<route>
@@ -80,12 +77,26 @@
 //     /api/web-change-password; the new password also queues for the
 //     office via the sealed update file). The Main Admin panel
 //     password still lives in Vercel env and cannot change in-app.
-//   - All master uploads (uploadZkngMaster, uploadLsmwBomMaster,
-//     uploadRoutingMaster, uploadCharacteristicsMaster, uploadMasterSection,
-//     clearMasterSection) — the bundled seed masters are fixed: replacing
-//     a master is still an admin job for later (Phase 2). The upload
-//     buttons answer with a Phase 2 message.
-//   - Department files, sub-admin and role management — { ok: false } with a Phase 2 message.
+//   - Master uploads (1.0.64, parity Batch D) — REAL: ZKNG / LSMW /
+//     ROUTING / Characteristics / Finish Type / Summary / Code
+//     Requirement / Yarn for BOM Check replace the website master
+//     (desktop replace semantics; merge masters stay merge), Fabric
+//     Master uploads gzipped (~2.1 MB) and is served by
+//     /api/materials with bundled fallback. Main-Admin-only online
+//     (panel authority); seed fallback when nothing uploaded.
+//   - BOM Check persistence (1.0.64) — yarn master + per-admin check
+//     history + report data in Supabase, survive reload; guest /
+//     signed-out keeps localStorage history metadata only.
+//   - Department files (1.0.64) — upload/list/download/status via
+//     Supabase, desktop gating, 2.5 MB/file online cap (honest).
+//   - Administration panels (1.0.64) — in-app panels wired to
+//     /api/admin/* (users/roles/validity/recovery/module-access/
+//     grants/temp-reset/activity); departments managed in-app.
+//   - Remember Me (1.0.64) — checkbox prefills the Employee ID and
+//     keeps the 30-minute session token in localStorage across tab
+//     close; the password is NEVER stored (desktop encrypts it with
+//     DPAPI — a browser has no equivalent, so online Remember Me
+//     deliberately does not save the password).
 //   - Desktop-only actions (chooseFolder, openPath, reloadApp,
 //     installer publish/install, saved accounts on this computer) —
 //     safe no-ops / honest messages, they cannot exist in a browser.
@@ -101,7 +112,7 @@
   var REGISTER_MESSAGE =
     "Online account creation is not available on the website. Accounts are created by the Main Admin (Admin Panel) or in the office desktop app — ask the Main Admin for your account and temporary password, then sign in here with your Employee ID.";
   var PHASE2_FEATURE =
-    "এই কাজটি অনলাইনে এখনো আসেনি — Phase 2-এ আসছে (ডেটাবেস লাগবে)।";
+    "এই কাজটি ওয়েবসাইটে করা যায় না — ডেস্কটপ অ্যাপে করুন।";
   var DESKTOP_ONLY = "এই কাজটি শুধু ডেস্কটপ অ্যাপে হয়, অনলাইনে উপলব্ধ নয়।";
   var PASSWORD_CHANGE_MESSAGE =
     "অনলাইন অ্যাডমিন পাসওয়ার্ড অ্যাপ থেকে বদলানো যায় না — Vercel-এ ZBOM_ADMIN_PASSWORD_HASH বদলে আবার ডেপ্লয় করতে হবে।";
@@ -141,20 +152,41 @@
     return { ok: false, message: message || PHASE2_FEATURE };
   }
 
-  // Session token storage. sessionStorage is per-tab and disappears when
-  // the tab closes — the right scope for a 30-minute admin session.
-  // Guarded: some sandboxes have no sessionStorage at all.
+  // Session token storage + Remember Me (1.0.64, desktop parity).
+  // Default: sessionStorage (per-tab, gone when the tab closes).
+  // Remember Me CHECKED at sign-in: the token goes to localStorage
+  // so the session survives tab close — still bounded by the
+  // server-side 30-minute token expiry, and the Employee ID is
+  // remembered for prefill. The PASSWORD IS NEVER STORED online:
+  // desktop encrypts it with DPAPI/machine key; a browser has no
+  // equivalent secret store, so saving it would be plain-text
+  // credential storage. Unchecked sign-in forgets the remembered ID.
+  var REMEMBER_ID_KEY = "zbom-remembered-employee-id";
   function getToken() {
     try {
-      return window.sessionStorage ? window.sessionStorage.getItem(TOKEN_KEY) : null;
+      return (window.sessionStorage && window.sessionStorage.getItem(TOKEN_KEY))
+        || (window.localStorage && window.localStorage.getItem(TOKEN_KEY))
+        || null;
     } catch (error) {
       return null;
     }
   }
 
-  function setToken(token) {
+  function setToken(token, remember, employeeId) {
     try {
-      if (window.sessionStorage) window.sessionStorage.setItem(TOKEN_KEY, token);
+      if (remember) {
+        if (window.localStorage) {
+          window.localStorage.setItem(TOKEN_KEY, token);
+          if (employeeId) window.localStorage.setItem(REMEMBER_ID_KEY, String(employeeId));
+        }
+        if (window.sessionStorage) window.sessionStorage.removeItem(TOKEN_KEY);
+      } else {
+        if (window.sessionStorage) window.sessionStorage.setItem(TOKEN_KEY, token);
+        if (window.localStorage) {
+          window.localStorage.removeItem(TOKEN_KEY);
+          window.localStorage.removeItem(REMEMBER_ID_KEY);
+        }
+      }
     } catch (error) {
       // Storage unavailable — the login still succeeds, the session just
       // will not survive a reload.
@@ -164,8 +196,18 @@
   function clearToken() {
     try {
       if (window.sessionStorage) window.sessionStorage.removeItem(TOKEN_KEY);
+      if (window.localStorage) window.localStorage.removeItem(TOKEN_KEY);
     } catch (error) {
       // Nothing to clear.
+    }
+  }
+
+  function getRememberedLogin() {
+    try {
+      var id = window.localStorage && window.localStorage.getItem(REMEMBER_ID_KEY);
+      return id ? { employeeId: id, remember: true } : { employeeId: "", remember: false };
+    } catch (error) {
+      return { employeeId: "", remember: false };
     }
   }
 
@@ -252,6 +294,111 @@
       : " WARNING: could not save on the website (" + ((saved && saved.message) || "unknown error") + ") — kept in this browser session only.";
   }
 
+
+  // ---- Batch D persistence helpers (1.0.64) -------------------------
+  async function adminApi(path, method, body) {
+    var token = getToken();
+    if (!token) return { ok: false, message: "Main Admin sign-in is required." };
+    try {
+      var res = await fetch("/api/admin/" + path, {
+        method: method || "GET",
+        headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
+        body: method && method !== "GET" ? JSON.stringify(body || {}) : undefined,
+      });
+      var data = await res.json().catch(function () { return null; });
+      return data && typeof data === "object" ? data
+        : { ok: false, message: "Request failed: " + res.status };
+    } catch (error) {
+      return { ok: false, message: "Online storage is not available right now. Please try again." };
+    }
+  }
+  async function persistApi(route, body) {
+    try {
+      var res = await fetch("/api/persist/" + route, {
+        method: "POST",
+        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+        body: JSON.stringify(body || {}),
+      });
+      var data = await res.json().catch(function () { return null; });
+      return data && typeof data === "object" ? data
+        : { ok: false, message: "Request failed: " + res.status };
+    } catch (error) {
+      return { ok: false, message: "Online storage is not available right now. Please try again." };
+    }
+  }
+  function bytesToB64(bytes) {
+    var binary = "";
+    var chunk = 0x8000;
+    for (var i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+  function b64ToBytes(b64) {
+    var binary = atob(b64);
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  }
+  // Fabric Master gzip (1.0.64): ~17.9 MB index JSON -> ~2.1 MB gzip.
+  async function gzipTextToB64(text) {
+    if (typeof CompressionStream === "undefined") {
+      throw new Error("This browser cannot compress the Fabric Master. Please use a current Chrome/Edge browser.");
+    }
+    var stream = new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"));
+    var buffer = await new Response(stream).arrayBuffer();
+    return bytesToB64(new Uint8Array(buffer));
+  }
+  async function readWorkbookAllSheets(file) {
+    var XLSXLib = requireSheetJS();
+    var buffer = await file.arrayBuffer();
+    return XLSXLib.read(buffer, { type: "array", cellDates: true });
+  }
+  function sheetGrid(wb, sheetName) {
+    var XLSXLib = requireSheetJS();
+    return XLSXLib.utils.sheet_to_json(wb.Sheets[sheetName], {
+      header: 1, defval: "", raw: false, dateNF: "dd.mm.yyyy",
+    });
+  }
+  function uniqueHeaders(headerRow) {
+    var seen = {};
+    return (headerRow || []).map(function (value, index) {
+      var name = String(value == null ? "" : value).trim() || ("Column " + (index + 1));
+      if (seen[name]) { seen[name] += 1; name = name + " (" + seen[name] + ")"; }
+      else seen[name] = 1;
+      return name;
+    });
+  }
+  // Main-Admin-only master replace with honest failure (desktop
+  // master_user/admin may also upload; online authority is the
+  // Main Admin panel token — documented DIFFERENT).
+  async function replaceServerMaster(key, payload, sourceFilename, label) {
+    var accessState = await getAccessState();
+    var role = accessState && accessState.access && accessState.access.role;
+    if (role !== "main_admin") {
+      return {
+        ok: false,
+        message: "Access Restricted. On the website, " + label + " can be replaced by the Main Admin only. Please sign in as Main Admin.",
+      };
+    }
+    var saved = await persistMaster(key, payload, sourceFilename);
+    if (!saved.ok) {
+      return { ok: false, message: label + " could not be saved on the website (" + saved.message + "). Nothing was changed." };
+    }
+    return { ok: true, master: saved.master };
+  }
+  async function clearServerMaster(key, label) {
+    var accessState = await getAccessState();
+    var role = accessState && accessState.access && accessState.access.role;
+    if (role !== "main_admin") {
+      return { ok: false, message: "Access Restricted. On the website, " + label + " can be cleared by the Main Admin only." };
+    }
+    var result = await adminApi("masters/" + key + "/clear", "POST", {});
+    return result.ok
+      ? { ok: true, message: "Old master file and its cached data were cleared successfully." }
+      : { ok: false, message: result.message || "Master could not be cleared." };
+  }
+
   function guestAccess() {
     return {
       role: "guest",
@@ -295,6 +442,62 @@
       return [];
     }
   }
+
+
+  // Administration state for the in-app panels (1.0.64): Main Admin
+  // gets the real user list (desktop subAdmins shape), everyone
+  // signed in gets department files/status; departments come from
+  // the managed server list when one was saved. All best-effort:
+  // Supabase down = empty panels with honest messages on write.
+  var adminStateCache = { at: 0, key: "", value: null };
+  async function loadAdminState(meta) {
+    var cacheKey = (meta && meta.authenticated ? (meta.access && meta.access.role) || "user" : "guest")
+      + "|" + (getToken() || "").slice(-12);
+    if (adminStateCache.value && adminStateCache.key === cacheKey
+      && Date.now() - adminStateCache.at < 15000) return adminStateCache.value;
+    var out = {
+      departments: (meta && meta.departments) || [],
+      departmentFiles: [], departmentStatuses: {}, subAdmins: null,
+    };
+    var jobs = [];
+    jobs.push(fetchServerMaster("departments").then(function (data) {
+      if (data && data.payload && Array.isArray(data.payload.rows) && data.payload.rows.length) {
+        out.departments = data.payload.rows.map(function (r) { return r.name; }).filter(Boolean);
+      }
+    }).catch(function () {}));
+    if (meta && meta.authenticated) {
+      jobs.push(persistApi("dept-list", {}).then(function (data) {
+        if (data && data.ok) {
+          out.departmentFiles = data.files || [];
+          out.departmentStatuses = data.departmentStatuses || {};
+        }
+      }).catch(function () {}));
+      if (meta.access && meta.access.role === "main_admin") {
+        jobs.push(adminApi("users", "GET").then(function (data) {
+          if (data && data.ok && Array.isArray(data.users)) {
+            out.subAdmins = data.users.map(function (u) {
+              return {
+                fullName: u.fullName, employeeId: u.employeeId,
+                windowsUsername: u.employeeId, username: u.employeeId,
+                mobile: u.mobile || "", telephone: u.telephone || "",
+                designation: u.designation || "", department: u.department || "",
+                company: u.company || "SFL", role: u.role || "standard_user",
+                active: u.active !== false, passwordSet: u.passwordSet === true,
+                validUntil: u.validUntil || "", createdAt: u.createdAt || "",
+                requestStatus: u.requestStatus || "none",
+                filePermissions: null, lastSeenAt: null,
+                totalUsageSeconds: 0, loginCount: 0,
+              };
+            });
+          }
+        }).catch(function () {}));
+      }
+    }
+    await Promise.all(jobs);
+    adminStateCache = { at: Date.now(), key: cacheKey, value: out };
+    return out;
+  }
+  function invalidateAdminState() { adminStateCache = { at: 0, key: "", value: null }; }
 
   async function getState() {
     var meta = await apiJson("/api/state");
@@ -343,17 +546,57 @@
         snapshot.sources.zSummary = { filename: snapshot.zSummaryMeta.filename, size: 0, modifiedAt: diaMaster.master.updatedAt };
       }
     } catch (error) { /* Dia Wise stays empty, as before */ }
+    // Uploaded frozen masters override the bundled seeds (1.0.64).
+    try {
+      var serverMasters = await Promise.all([
+        fetchServerMaster("finishType"), fetchServerMaster("summary"),
+        fetchServerMaster("codeRequirement"),
+      ]);
+      var finishMaster = serverMasters[0];
+      if (finishMaster && finishMaster.payload && Array.isArray(finishMaster.payload.rows)
+        && finishMaster.payload.rows.length) {
+        snapshot.finishType = finishMaster.payload.rows;
+        snapshot.sources.finishType = {
+          filename: finishMaster.master.sourceFilename || "Finish Type Short Name.xlsx",
+          sheet: "Sheet1", modifiedAt: finishMaster.master.updatedAt,
+        };
+      }
+      var summaryMaster = serverMasters[1];
+      if (summaryMaster && summaryMaster.payload && Array.isArray(summaryMaster.payload.rows)
+        && summaryMaster.payload.rows.length) {
+        snapshot.summary = summaryMaster.payload.rows;
+        snapshot.sources.summary = {
+          filename: summaryMaster.master.sourceFilename || "Circular Knitting.xlsx",
+          sheet: summaryMaster.payload.sheetName || "Mastar File",
+          modifiedAt: summaryMaster.master.updatedAt,
+        };
+      }
+      var codeMaster = serverMasters[2];
+      if (codeMaster && codeMaster.payload && Array.isArray(codeMaster.payload.rows)
+        && codeMaster.payload.rows.length) {
+        codeRequirementPreview = {
+          rows: codeMaster.payload.rows,
+          file: codeMaster.master.sourceFilename || "Code Requirement.xlsx",
+          sheetName: codeMaster.payload.sheetName || "",
+          worksheetRange: codeMaster.payload.worksheetRange || "",
+          columnWidths: codeMaster.payload.columnWidths || [],
+        };
+      }
+    } catch (error) { /* seeds stay */ }
+    var adminState = await loadAdminState(meta);
+    var accessOut = authenticated && meta.access ? meta.access : guestAccess();
+    if (adminState.subAdmins) accessOut = Object.assign({}, accessOut, { subAdmins: adminState.subAdmins });
     return {
       config: meta.config || {},
       snapshot: snapshot,
       appVersion: meta.appVersion || "1.0.1",
-      access: authenticated && meta.access ? meta.access : guestAccess(),
+      access: accessOut,
       moduleAccess: authenticated ? (meta.moduleAccess || {}) : {},
       lockedModules: authenticated ? (meta.lockedModules || []) : [],
       validity: authenticated ? (meta.validity || null) : null,
-      departments: meta.departments || [],
-      departmentStatuses: {},
-      departmentFiles: [],
+      departments: adminState.departments,
+      departmentStatuses: adminState.departmentStatuses,
+      departmentFiles: adminState.departmentFiles,
       usageAnalytics: [],
       authenticated: authenticated,
       profileImageDataUrl: profileImageFor(noteIdentity(meta.access, authenticated)),
@@ -364,14 +607,17 @@
   async function getAccessState() {
     var meta = await apiJson("/api/state");
     var authenticated = Boolean(meta.authenticated);
+    var adminState = await loadAdminState(meta);
+    var accessOut = authenticated && meta.access ? meta.access : guestAccess();
+    if (adminState.subAdmins) accessOut = Object.assign({}, accessOut, { subAdmins: adminState.subAdmins });
     return {
-      access: authenticated && meta.access ? meta.access : guestAccess(),
+      access: accessOut,
       moduleAccess: authenticated ? (meta.moduleAccess || {}) : {},
       lockedModules: authenticated ? (meta.lockedModules || []) : [],
       validity: authenticated ? (meta.validity || null) : null,
-      departments: meta.departments || [],
-      departmentStatuses: {},
-      departmentFiles: [],
+      departments: adminState.departments,
+      departmentStatuses: adminState.departmentStatuses,
+      departmentFiles: adminState.departmentFiles,
       usageAnalytics: [],
       authenticated: authenticated,
       profileImageDataUrl: profileImageFor(noteIdentity(meta.access, authenticated)),
@@ -394,18 +640,14 @@
     return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
   }
 
-  // Client-side CSV download. Called by renderer.js exportCurrent() only
-  // after its sign-in/export-permission gate (Phase 2), but implemented
-  // here so it works as soon as that gate can pass.
+  // Client-side CSV + Excel download (1.0.64): mirrors desktop
+  // erp:export — same columns, Dia Wise Summary report header +
+  // totals lines, same default filename (browser adds its own
+  // dedup), 50,000-row Fabric cap. Excel goes through SheetJS +
+  // xlsx-style.js like every other web workbook.
   async function exportRows(payload) {
     var rows = (payload && payload.rows) || [];
     var format = (payload && payload.format) || "csv";
-    if (format !== "csv") {
-      return {
-        ok: false,
-        message: "Excel (.xlsx) export অনলাইনে এখনো আসেনি — CSV ডাউনলোড করুন (Phase 2-এ আসছে)।",
-      };
-    }
     if (rows.length > 50000) {
       return {
         ok: false,
@@ -414,22 +656,53 @@
       };
     }
     var columns = rows.length ? Object.keys(rows[0]) : [];
-    var lines = [columns.map(csvCell).join(",")];
-    rows.forEach(function (row) {
-      lines.push(columns.map(function (column) { return csvCell(row[column]); }).join(","));
-    });
     var name = String((payload && payload.defaultName) || "Zbom-Download").replace(/[<>:"/\\|?*\x00-\x1f]/g, "-");
-    var filename = name + ".csv";
-    var blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
-    var url = URL.createObjectURL(blob);
-    var link = document.createElement("a");
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
-    return { ok: true, path: filename };
+    if (format === "csv") {
+      var lines = [columns.map(csvCell).join(",")];
+      rows.forEach(function (row) {
+        lines.push(columns.map(function (column) { return csvCell(row[column]); }).join(","));
+      });
+      var filename = name + ".csv";
+      var blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+      triggerDownload(blob, filename);
+      return { ok: true, path: filename };
+    }
+    var XLSXLib = requireSheetJS();
+    var sheet;
+    var sheetName = "Search Results";
+    if (payload && payload.tableType === "diaWiseSummary") {
+      sheetName = "Dia Wise Summary";
+      var totalLines = (Array.isArray(payload.diaTotals) ? payload.diaTotals : []).reduce(function (acc, item, index) {
+        if (index % 6 === 0) acc.push([]);
+        acc[acc.length - 1].push(item.label + ": " + Math.round((Number(item.value) || 0) / 1000) + " Ton");
+        return acc;
+      }, []);
+      var report = [["DIA WISE SUMMARY"],
+        ["Generated: " + new Date().toLocaleString("en-GB")],
+        ["Knitting Balance Qty: " + Math.round((Number(payload.knittingBalance) || 0) / 1000) + " Ton"],
+        []].concat(totalLines).concat([[], columns],
+        rows.map(function (row) {
+          return columns.map(function (column) { return row[column] == null ? "" : row[column]; });
+        }));
+      sheet = XLSXLib.utils.aoa_to_sheet(report);
+      var detailHeaderRow = 5 + totalLines.length;
+      var endColumn = Math.max(0, columns.length - 1);
+      sheet["!merges"] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: Math.min(endColumn, 5) } }];
+      sheet["!cols"] = columns.map(function (column) {
+        return { wch: Math.min(28, Math.max(11, String(column).length + 3)) };
+      });
+      sheet["!pageSetup"] = { orientation: "landscape", fitToWidth: 1, fitToHeight: 0, paperSize: 9 };
+      sheet["!autofilter"] = {
+        ref: "A" + (detailHeaderRow + 1) + ":" + XLSXLib.utils.encode_col(endColumn) + report.length,
+      };
+    } else {
+      sheet = XLSXLib.utils.json_to_sheet(rows);
+    }
+    var workbook = XLSXLib.utils.book_new();
+    XLSXLib.utils.book_append_sheet(workbook, sheet, sheetName);
+    var xlsxName = name + ".xlsx";
+    await downloadXlsxWorkbook(workbook, xlsxName);
+    return { ok: true, path: xlsxName };
   }
 
   // ------------------------------------------------------------------
@@ -957,10 +1230,43 @@
   var routingSession = { state: initialRoutingState(), workbook: null, filename: null };
   var characteristicsSession = { state: initialCharacteristicsState(), workbook: null, filename: null };
 
-  async function getZkngState() { return zkngSession.state; }
-  async function getLsmwBomState() { return lsmwSession.state; }
-  async function getRoutingState() { return routingSession.state; }
-  async function getCharacteristicsState() { return characteristicsSession.state; }
+  // Ready-file restore after reload (1.0.64).
+  function restoreReady(kind, session, apply) {
+    if (session.state && session.state.ready) return;
+    var stored = loadReadyFile(kind);
+    if (stored && stored.state && stored.files && stored.files.length) apply(stored);
+  }
+  async function getZkngState() {
+    restoreReady("zkng", zkngSession, function (stored) {
+      zkngSession.state = stored.state;
+      zkngSession.storedFile = stored.files[0];
+      zkngSession.filename = stored.files[0].name;
+    });
+    return zkngSession.state;
+  }
+  async function getLsmwBomState() {
+    restoreReady("lsmw", lsmwSession, function (stored) {
+      lsmwSession.state = stored.state;
+      lsmwSession.storedFiles = stored.files;
+    });
+    return lsmwSession.state;
+  }
+  async function getRoutingState() {
+    restoreReady("routing", routingSession, function (stored) {
+      routingSession.state = stored.state;
+      routingSession.storedFile = stored.files[0];
+      routingSession.filename = stored.files[0].name;
+    });
+    return routingSession.state;
+  }
+  async function getCharacteristicsState() {
+    restoreReady("characteristics", characteristicsSession, function (stored) {
+      characteristicsSession.state = stored.state;
+      characteristicsSession.storedFile = stored.files[0];
+      characteristicsSession.filename = stored.files[0].name;
+    });
+    return characteristicsSession.state;
+  }
 
   async function importZkngMaterial() {
     try {
@@ -969,7 +1275,10 @@
       if (!file) return { ok: false, canceled: true };
       var matRows = await readInputWorkbook(file);
       if (!matRows.length) return { ok: false, message: "No valid rows were found in the selected Material Code file." };
-      var template = await fetchMasterJson("/web/masters-data/zkng-template.json");
+      var serverTemplate = await fetchServerMaster("zkng");
+      var template = serverTemplate && serverTemplate.payload && serverTemplate.payload.cells
+        ? serverTemplate.payload
+        : await fetchMasterJson("/web/masters-data/zkng-template.json");
       var dateStr = todayDateStr();
       var generated = generateZkngWorkbook(template, matRows);
       var readyName = "ZKNG Material Upload File - Ready-" + dateStr + ".xlsx";
@@ -980,7 +1289,9 @@
       });
       zkngSession.state = nextState;
       zkngSession.workbook = generated.wb;
+      zkngSession.storedFile = null;
       zkngSession.filename = readyName;
+      saveReadyFile("zkng", nextState, [{ name: readyName, wb: generated.wb }]);
       return { ok: true, message: "Processing completed: " + generated.rowCount + " rows added to the ZKNG Material Upload Ready file.", state: nextState };
     } catch (error) {
       return { ok: false, message: error && error.message ? error.message : String(error) };
@@ -988,10 +1299,13 @@
   }
 
   async function downloadZkngReady() {
-    if (!zkngSession.workbook || !zkngSession.state.materialReady) {
+    await getZkngState();
+    if (!zkngSession.state.materialReady || (!zkngSession.workbook && !zkngSession.storedFile)) {
       return { ok: false, message: "No ready ZKNG Material Upload file available." };
     }
-    var filename = await downloadXlsxWorkbook(zkngSession.workbook, zkngSession.filename);
+    var filename = zkngSession.workbook
+      ? await downloadXlsxWorkbook(zkngSession.workbook, zkngSession.filename)
+      : downloadStoredReady(zkngSession.storedFile);
     return { ok: true, path: filename, message: "Downloaded " + filename + " to Downloads." };
   }
 
@@ -1013,6 +1327,8 @@
       });
       lsmwSession.state = nextState;
       lsmwSession.files = generated.files;
+      lsmwSession.storedFiles = null;
+      saveReadyFile("lsmw", nextState, generated.files);
       lsmwSession.headerRows = generated.headerRows;
       lsmwSession.itemRows = generated.itemRows;
       return { ok: true, message: "Processing completed: " + generated.itemRows.length + " rows added to the LSMW BOM Upload Ready files.", state: nextState };
@@ -1022,7 +1338,8 @@
   }
 
   async function downloadLsmwBomReady(fileType) {
-    var files = lsmwSession.files;
+    await getLsmwBomState();
+    var files = lsmwSession.files || lsmwSession.storedFiles;
     if (!lsmwSession.state.ready || !files || !files.length) {
       return { ok: false, message: "No ready LSMW BOM files available." };
     }
@@ -1039,7 +1356,8 @@
     if (!selected.length) return { ok: false, message: "Requested LSMW BOM file not found." };
     var downloaded = [];
     for (var i = 0; i < selected.length; i++) {
-      await downloadLsmwFile(selected[i]);
+      if (selected[i].wb || selected[i].text !== undefined) await downloadLsmwFile(selected[i]);
+      else downloadStoredReady(selected[i]);
       downloaded.push(selected[i].name);
     }
     if (fileType === "all") {
@@ -1547,6 +1865,7 @@
     if (kind === "recheck" && !(session.runs || []).length) {
       return { ok: false, message: "Run BOM Check first — there is no earlier check to recheck." };
     }
+    await ensureYarnMasterLoaded();
     var fabricStatus = await getBomCheckV2FabricStatus();
     if (!fabricStatus.rows) {
       return { ok: false, message: "Fabric Material Code master not loaded. Update the Fabric Material Code master first." };
@@ -1586,19 +1905,151 @@
     if (runs.length) delete runs[runs.length - 1].results;
     runs.push(run);
     session.runs = runs;
-    session.history = (session.history || []).concat([{
+    var historyEntry = {
       id: run.id, at: run.at, kind: kind, bomFile: run.bomFile,
       yarnMasterAt: run.yarnMasterAt, totals: run.totals,
-    }]).slice(-BOM_CHECK_V2_HISTORY_KEEP);
+    };
+    session.history = (session.history || []).concat([historyEntry]);
+    bomSaveLocalHistory(historyEntry);
+    var saved = await persistApi("bom-save-run", {
+      run: run, grid: session.grid, sheetName: session.bomSheetName,
+      headerRow: session.headerRow, headers: session.headers,
+      bomRows: session.rows,
+      hasComponentCol: session.hasComponentCol,
+      hasMaterialDescCol: session.hasMaterialDescCol,
+      hasComponentDescCol: session.hasComponentDescCol,
+      reportName: bomReportName(run.bomFile, run.at),
+    });
     return {
       ok: true,
-      message: "BOM Check complete: " + run.totals.ok + " OK, " + run.totals.notOk + " NOT OK out of " + run.totals.checked + " materials (" + run.totals.skipped + " skipped).",
+      message: "BOM Check complete: " + run.totals.ok + " OK, " + run.totals.notOk + " NOT OK out of " + run.totals.checked + " materials (" + run.totals.skipped + " skipped)."
+        + (saved && saved.ok ? " Saved to history — it will still be here after a reload."
+          : " WARNING: history could not be saved online (" + ((saved && saved.message) || "unknown error") + ") — kept in this browser only."),
       run: run,
+    };
+  }
+
+
+  // ---- BOM Check persistence (1.0.64) -------------------------------
+  var BOM_LOCAL_HISTORY_KEY = "zbom-bom-check-history-meta";
+  function bomLocalHistory() {
+    try {
+      var parsed = JSON.parse(window.localStorage.getItem(BOM_LOCAL_HISTORY_KEY) || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (error) { return []; }
+  }
+  function bomSaveLocalHistory(entry) {
+    try {
+      var all = bomLocalHistory().filter(function (e) { return e.id !== entry.id; });
+      all.push(entry);
+      window.localStorage.setItem(BOM_LOCAL_HISTORY_KEY, JSON.stringify(all.slice(-50)));
+    } catch (error) {}
+  }
+  async function ensureYarnMasterLoaded() {
+    if (yarnMasterSession.meta && yarnMasterSession.byComponent) return true;
+    try {
+      var data = await fetchServerMaster("yarnBomCheck");
+      if (data && data.payload && Array.isArray(data.payload.rows) && data.payload.rows.length) {
+        var byComponent = new Map();
+        data.payload.rows.forEach(function (entry) {
+          if (entry && entry.component) byComponent.set(normBomText(entry.component), entry);
+        });
+        yarnMasterSession.byComponent = byComponent;
+        yarnMasterSession.meta = data.payload.meta || {
+          file: BOM_CHECK_V2_YARN_FILE,
+          uploadedAt: data.master.updatedAt,
+          uploadedBy: data.master.updatedBy || "",
+          rows: data.payload.rows.length,
+          components: byComponent.size,
+          duplicates: 0,
+          sourceFileName: data.master.sourceFilename || "",
+        };
+        yarnMasterSession.history = Array.isArray(data.payload.history)
+          ? data.payload.history : yarnMasterSession.history;
+        return true;
+      }
+    } catch (error) {}
+    return false;
+  }
+  async function loadBomServerHistory() {
+    try {
+      var data = await persistApi("bom-history", {});
+      if (data && data.ok && Array.isArray(data.history)) {
+        var byId = {};
+        bomCheckV2Session.history.forEach(function (e) { byId[e.id] = e; });
+        data.history.forEach(function (e) { byId[e.id] = e; });
+        bomCheckV2Session.history = Object.values(byId).sort(function (a, b) {
+          return String(a.at).localeCompare(String(b.at));
+        });
+        return true;
+      }
+    } catch (error) {}
+    return false;
+  }
+  function bomReportName(bomFile, at) {
+    var baseName = String(bomFile || "BOM").replace(/\.[^.]*$/, "");
+    return "ZBOM_BOM-Check-" + baseName + "_" + bomCheckV2Stamp(at ? new Date(at) : new Date()) + ".xlsx";
+  }
+  function bomDedupReportName(name) {
+    try {
+      var key = "zbom-bom-report-names";
+      var used = JSON.parse(window.localStorage.getItem(key) || "[]");
+      var candidate = name;
+      var n = 1;
+      while (used.indexOf(candidate) >= 0) {
+        candidate = name.replace(/\.xlsx$/i, "_" + n + ".xlsx");
+        n += 1;
+      }
+      used.push(candidate);
+      window.localStorage.setItem(key, JSON.stringify(used.slice(-200)));
+      return candidate;
+    } catch (error) { return name; }
+  }
+  async function openBomCheckHistoryEntry(id) {
+    if (!(await bomCheckV2IsAdmin())) {
+      return { ok: false, message: "Access Restricted. Please sign in as Admin to view BOM Check history." };
+    }
+    var data = await persistApi("bom-run", { id: id });
+    if (!data || !data.ok) {
+      return { ok: false, message: (data && data.message) || "That history entry could not be opened." };
+    }
+    var payload = data.payload || {};
+    if (!payload.grid && !(payload.results && payload.results.length)) {
+      return {
+        ok: false,
+        message: "This history entry was too large to store its report data online (2.5 MB cap). Its totals are kept in the history list.",
+      };
+    }
+    bomCheckV2Session.bomFile = data.entry.bomFile;
+    bomCheckV2Session.bomSheetName = payload.sheetName || "Sheet1";
+    bomCheckV2Session.headerRow = payload.headerRow || 1;
+    bomCheckV2Session.headers = payload.headers || [];
+    bomCheckV2Session.hasComponentCol = Boolean(payload.hasComponentCol);
+    bomCheckV2Session.hasMaterialDescCol = Boolean(payload.hasMaterialDescCol);
+    bomCheckV2Session.hasComponentDescCol = Boolean(payload.hasComponentDescCol);
+    bomCheckV2Session.grid = payload.grid || null;
+    bomCheckV2Session.rows = payload.bomRows || [];
+    bomCheckV2Session.runs = [{
+      id: data.entry.id, at: data.entry.at, kind: data.entry.kind,
+      bomFile: data.entry.bomFile, yarnMasterAt: data.entry.yarnMasterAt,
+      yarnMasterFile: data.entry.yarnMasterFile, totals: data.entry.totals,
+      results: payload.results || [],
+    }];
+    return {
+      ok: true,
+      message: "History result opened: " + data.entry.bomFile + ". Download the report or Recheck against the current masters.",
+      state: await getBomCheckV2State(),
     };
   }
 
   async function getBomCheckV2State() {
     var canUpload = await bomCheckV2IsAdmin();
+    if (canUpload) {
+      await ensureYarnMasterLoaded();
+      await loadBomServerHistory();
+    } else if (!bomCheckV2Session.history.length) {
+      bomCheckV2Session.history = bomLocalHistory();
+    }
     var fabricMaster = await getBomCheckV2FabricStatus();
     return bomCheckV2StateShape({
       canUploadYarnMaster: canUpload,
@@ -1642,9 +2093,17 @@
         file: file.name, uploadedAt: uploadedAt, uploadedBy: uploadedBy,
         rows: parsed.rows, components: parsed.components, valid: true,
       }]).slice(-BOM_CHECK_V2_YARN_HISTORY_KEEP);
+      var yarnSaved = await persistMaster("yarnBomCheck", {
+        rows: Array.from(parsed.byComponent.values()),
+        meta: yarnMasterSession.meta,
+        history: yarnMasterSession.history,
+      }, file.name);
       return {
         ok: true,
-        message: "Yarn master replaced: " + file.name + " (" + Number(parsed.rows).toLocaleString() + " rows, " + Number(parsed.components).toLocaleString() + " components). BOM Check will use the new master. The master is kept in this browser session only.",
+        message: "Yarn master replaced: " + file.name + " (" + Number(parsed.rows).toLocaleString() + " rows, " + Number(parsed.components).toLocaleString() + " components). BOM Check will use the new master."
+          + (yarnSaved.ok
+            ? " Saved on the website — it survives reload for every admin."
+            : " WARNING: could not save on the website (" + yarnSaved.message + ") — kept in this browser session only. Main Admin sign-in is required to save it permanently."),
         state: await getBomCheckV2State(),
       };
     } catch (error) {
@@ -4327,7 +4786,269 @@ async function ensureSapAssistantSeed() {
       return { ok: false, message: error && error.message ? error.message : String(error) };
     }
   }
+
+  // ---- Frozen-master uploads + ready-file persistence (1.0.64) -----
+  // Desktop replaces these master files wholesale. Online the parsed
+  // compact shape is stored in Supabase masters and served to
+  // everyone; the bundled seed is the fallback. Main-Admin-only.
+  async function uploadZkngMaster(pickedFile) {
+    try {
+      requireSheetJS();
+      var file = pickedFile || await pickFile(".xlsx,.xls");
+      if (!file) return { ok: false, canceled: true };
+      var wb = await readWorkbookAllSheets(file);
+      var sheetName = wb.SheetNames[0];
+      var ws = wb.Sheets[sheetName];
+      var XLSXLib = requireSheetJS();
+      var cells = {};
+      for (var r = 1; r <= 4; r += 1) {
+        for (var c = 0; c < 162; c += 1) {
+          var ref = XLSXLib.utils.encode_cell({ r: r - 1, c: c });
+          var cell = ws[ref];
+          if (!cell) continue;
+          var out = {};
+          if (cell.t !== undefined) out.t = cell.t;
+          if (cell.f !== undefined) out.f = cell.f;
+          if (cell.v !== undefined) out.v = cell.v instanceof Date ? cell.v.toISOString() : cell.v;
+          if (cell.z !== undefined) out.z = cell.z;
+          if (out.v !== undefined || out.f !== undefined) cells[ref] = out;
+        }
+      }
+      if (!Object.keys(cells).length) return { ok: false, message: "ZKNG Master template rows were not found in this file." };
+      var saved = await replaceServerMaster("zkng",
+        { source: file.name, sheetName: sheetName, columns: 162, templateRow: 4, cells: cells },
+        file.name, "ZKNG Master");
+      if (!saved.ok) return saved;
+      zkngSession.state = Object.assign({}, zkngSession.state, {
+        zkngMasterFile: file.name, zkngMasterUpdatedAt: new Date().toISOString(),
+      });
+      return { ok: true, message: "ZKNG Master replaced and published to all users: " + file.name, state: zkngSession.state };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+  async function uploadRoutingMaster(pickedFile) {
+    try {
+      requireSheetJS();
+      var file = pickedFile || await pickFile(".xlsx,.xls");
+      if (!file) return { ok: false, canceled: true };
+      var wb = await readWorkbookAllSheets(file);
+      var sheetName = wb.SheetNames[0];
+      var matrix = sheetGrid(wb, sheetName);
+      var entries = {};
+      matrix.slice(2).forEach(function (masterRow) {
+        var link = (String(masterRow[1] || "").trim() + String(masterRow[2] || "").trim()
+          + String(masterRow[3] || "").trim()).replace(/\s+/g, "").toLowerCase();
+        if (!link || /^coming soon/i.test(link) || entries[link]) return;
+        entries[link] = {
+          unit: String(masterRow[4] || "").trim(),
+          workCentre: String(masterRow[5] || "").trim(),
+          controlKey: String(masterRow[6] || "").trim(),
+          operationDescription: String(masterRow[7] || "").trim(),
+          baseQuantity: String(masterRow[8] || "").trim(),
+        };
+      });
+      if (!Object.keys(entries).length) return { ok: false, message: "No ROUTING lookup rows were found in this master file." };
+      var saved = await replaceServerMaster("routing",
+        { source: file.name, sheetName: sheetName, entries: entries, count: Object.keys(entries).length },
+        file.name, "ROUTING Master");
+      if (!saved.ok) return saved;
+      routingLookupMap = null;
+      routingSession.state = Object.assign({}, routingSession.state, {
+        masterFile: file.name, masterUpdatedAt: new Date().toISOString(),
+      });
+      return { ok: true, message: "ROUTING Master updated and published to all users: " + file.name, state: routingSession.state };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+  // LSMW / Characteristics masters are recorded files on desktop —
+  // generation computes from the uploaded material rows and never
+  // reads the master. Online the master file identity + row count
+  // is stored and shown; generation is unchanged (honest parity).
+  async function uploadRecordedMaster(key, label, session, statePatch, pickedFile) {
+    try {
+      requireSheetJS();
+      var file = pickedFile || await pickFile(".xlsx,.xls");
+      if (!file) return { ok: false, canceled: true };
+      var wb = await readWorkbookAllSheets(file);
+      var sheetName = wb.SheetNames[0];
+      var matrix = sheetGrid(wb, sheetName);
+      var saved = await replaceServerMaster(key,
+        { rows: [{ fileName: file.name, sheetName: sheetName, rowCount: Math.max(0, matrix.length - 1) }] },
+        file.name, label);
+      if (!saved.ok) return saved;
+      session.state = Object.assign({}, session.state, statePatch(file.name));
+      return { ok: true, message: label + " replaced and published to all users: " + file.name, state: session.state };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+  function uploadLsmwBomMaster(pickedFile) {
+    return uploadRecordedMaster("lsmwBom", "LSMW BOM Master", lsmwSession, function (name) {
+      return { lsmwBomMasterFile: name, lsmwBomMasterUpdatedAt: new Date().toISOString() };
+    }, pickedFile);
+  }
+  function uploadCharacteristicsMaster(pickedFile) {
+    return uploadRecordedMaster("characteristics", "Characteristics Master", characteristicsSession, function (name) {
+      return { masterFile: name, masterUpdatedAt: new Date().toISOString() };
+    }, pickedFile);
+  }
+  async function uploadMasterSection(section, pickedFile) {
+    try {
+      requireSheetJS();
+      if (section === "zkngMaterialUpload") return uploadZkngMaster();
+      if (section === "lsmwBomUpload") return uploadLsmwBomMaster();
+      if (section === "routingUploadFormat") return uploadRoutingMaster();
+      if (section === "characteristicsUpload") return uploadCharacteristicsMaster();
+      if (section === "diaWiseSummary") return uploadZSummaryFile();
+      var file = pickedFile || await pickFile(".xlsx,.xls,.csv");
+      if (!file) return { ok: false, canceled: true };
+      var wb = await readWorkbookAllSheets(file);
+      if (section === "materials") {
+        var fabricSheet = wb.SheetNames.filter(function (n) { return /mastar\s*file/i.test(n); })[0]
+          || wb.SheetNames[0];
+        var fabricGrid = sheetGrid(wb, fabricSheet);
+        var headerIdx = -1;
+        for (var i = 0; i < Math.min(fabricGrid.length, 10); i += 1) {
+          var joined = (fabricGrid[i] || []).join(" ").toUpperCase();
+          if (joined.indexOf("DESCRIPTION") >= 0 && joined.indexOf("FABRIC TYPE") >= 0) { headerIdx = i; break; }
+        }
+        if (headerIdx < 0) return { ok: false, message: "Fabric Master header row (DESCRIPTION / FABRIC TYPE) was not found in this file." };
+        var columns = uniqueHeaders(fabricGrid[headerIdx]);
+        var fabricRows = fabricGrid.slice(headerIdx + 1).filter(function (row) {
+          return row.some(function (v) { return String(v == null ? "" : v).trim(); });
+        }).map(function (row) {
+          return columns.map(function (_, idx) {
+            var value = row[idx] == null ? "" : row[idx];
+            return typeof value === "string" && /^\d+$/.test(value.trim())
+              && Number.isSafeInteger(Number(value)) ? Number(value) : value;
+          });
+        });
+        if (!fabricRows.length) return { ok: false, message: "No Fabric Master rows were found in this file." };
+        var gzipB64 = await gzipTextToB64(JSON.stringify({
+          generatedAt: new Date().toISOString(), columns: columns, rows: fabricRows,
+        }));
+        var fabricSaved = await replaceServerMaster("fabricMaster",
+          { gzipB64: gzipB64, columns: columns, rowCount: fabricRows.length },
+          file.name, "Fabric Master");
+        if (!fabricSaved.ok) return fabricSaved;
+        return {
+          ok: true,
+          message: "Fabric Master uploaded and activated for everyone: " + file.name
+            + " (" + fabricRows.length.toLocaleString() + " rows). Search now uses the new master.",
+        };
+      }
+      if (section === "finishType" || section === "summary" || section === "codeRequirement") {
+        var sheetName = section === "summary"
+          ? (wb.SheetNames.filter(function (n) { return /mastar\s*file/i.test(n); })[0] || wb.SheetNames[0])
+          : wb.SheetNames[0];
+        var grid = sheetGrid(wb, sheetName);
+        var start = 0;
+        if (section === "summary") {
+          start = grid.findIndex(function (row) {
+            return row.some(function (v) { return /buyer/i.test(String(v)); })
+              && row.some(function (v) { return /knitted\s*qty/i.test(String(v)); });
+          });
+          if (start < 0) return { ok: false, message: "Circular Knitting Summary header row (Buyer / Knitted Qty) was not found." };
+        }
+        var headers = uniqueHeaders(grid[start]);
+        var rows = grid.slice(start + 1).filter(function (row) {
+          return row.some(function (v) { return String(v == null ? "" : v).trim(); });
+        }).map(function (row) {
+          var obj = {};
+          headers.forEach(function (header, idx) { obj[header] = row[idx] == null ? "" : row[idx]; });
+          return obj;
+        });
+        if (section === "summary") {
+          rows = rows.filter(function (row) {
+            return String(row["Order NO"] || "").trim() || String(row.Buyer || "").trim();
+          });
+        }
+        if (!rows.length) return { ok: false, message: "No data rows were found in this file." };
+        var label = section === "finishType" ? "Finish Type Short Name"
+          : section === "summary" ? "Circular Knitting Summary" : "Code Requirement File";
+        var payload = section === "codeRequirement"
+          ? { rows: grid.slice(0, 200), sheetName: sheetName, worksheetRange: "", columnWidths: [] }
+          : { rows: rows, columns: headers, sheetName: sheetName };
+        var saved = await replaceServerMaster(section, payload, file.name, label);
+        if (!saved.ok) return saved;
+        var state = await getState();
+        return {
+          ok: true,
+          message: "New master file uploaded, activated and published to all users. (" + rows.length.toLocaleString() + " rows)",
+          snapshot: state.snapshot,
+        };
+      }
+      return { ok: false, message: "This section does not have a master-file control." };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+  async function clearMasterSection(section) {
+    var map = {
+      materials: ["fabricMaster", "Fabric Master"],
+      finishType: ["finishType", "Finish Type Short Name"],
+      summary: ["summary", "Circular Knitting Summary"],
+      diaWiseSummary: ["diaWiseSummary", "Dia Wise Summary"],
+      codeRequirement: ["codeRequirement", "Code Requirement File"],
+      routingUploadFormat: ["routing", "ROUTING Master"],
+      zkngMaterialUpload: ["zkng", "ZKNG Master"],
+      lsmwBomUpload: ["lsmwBom", "LSMW BOM Master"],
+      characteristicsUpload: ["characteristics", "Characteristics Master"],
+    };
+    var entry = map[section];
+    if (!entry) return { ok: false, message: "This section does not have a master-file control." };
+    var result = await clearServerMaster(entry[0], entry[1]);
+    if (result.ok) {
+      if (section === "routingUploadFormat") routingLookupMap = null;
+      var state = await getState();
+      result.snapshot = state.snapshot;
+    }
+    return result;
+  }
+
+  // Generator ready files survive reload (1.0.64): the generated
+  // workbook bytes + state are kept in localStorage (cap ~3.5 MB
+  // base64 — larger ready files stay session-only and say so in
+  // the console; download still works). Browser download progress /
+  // blocked events: a Blob download gives no progress or blocked
+  // signal in any browser, so there is nothing honest to wire —
+  // the download-complete card is the confirmation (documented).
+  var READY_CAP_B64 = 3.5 * 1024 * 1024;
+  function saveReadyFile(kind, state, files) {
+    try {
+      var XLSXLib = requireSheetJS();
+      var stored = files.map(function (f) {
+        if (f.text !== undefined) return { name: f.name, kind: "txt", text: f.text };
+        var bytes = XLSXLib.write(f.wb, { bookType: "xlsx", type: "array" });
+        return { name: f.name, kind: "xlsx", b64: bytesToB64(new Uint8Array(bytes)) };
+      });
+      var payload = JSON.stringify({ state: state, files: stored, at: new Date().toISOString() });
+      if (payload.length > READY_CAP_B64) return false;
+      window.localStorage.setItem("zbom-ready-" + kind, payload);
+      return true;
+    } catch (error) { return false; }
+  }
+  function loadReadyFile(kind) {
+    try {
+      var raw = window.localStorage && window.localStorage.getItem("zbom-ready-" + kind);
+      return raw ? JSON.parse(raw) : null;
+    } catch (error) { return null; }
+  }
+  function clearReadyFile(kind) {
+    try { window.localStorage.removeItem("zbom-ready-" + kind); } catch (error) {}
+  }
+  function downloadStoredReady(file) {
+    if (file.kind === "txt") return downloadTextFile(file.text, file.name);
+    var blob = new Blob([b64ToBytes(file.b64)], {
+      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    });
+    return triggerDownload(blob, file.name);
+  }
+
   async function getYarnMasterHistory() {
+    await ensureYarnMasterLoaded();
     return { history: yarnMasterSession.history || [] };
   }
 
@@ -4436,19 +5157,22 @@ async function ensureSapAssistantSeed() {
     sheet["!autofilter"] = { ref: "A" + (headerIdx + 1) + ":" + lastCol + outRows.length };
     var workbook = XLSXLib.utils.book_new();
     XLSXLib.utils.book_append_sheet(workbook, sheet, sheetName);
-    var baseName = String(session.bomFile || "BOM").replace(/\.[^.]*$/, "");
-    var fileName = "ZBOM_BOM-Check-" + baseName + "_" + bomCheckV2Stamp() + ".xlsx";
+    var fileName = bomDedupReportName(bomReportName(session.bomFile, lastRun.at));
     await downloadXlsxWorkbook(workbook, fileName);
     return { ok: true, path: fileName, message: "Downloaded " + fileName + " to Downloads." };
   }
 
   async function getBomCheckV2History() {
+    if (await bomCheckV2IsAdmin()) await loadBomServerHistory();
+    else if (!bomCheckV2Session.history.length) bomCheckV2Session.history = bomLocalHistory();
     return { history: bomCheckV2Session.history || [] };
   }
 
   async function clearLsmwBomSession() {
+    clearReadyFile("lsmw");
     lsmwSession.state = initialLsmwState();
     lsmwSession.files = null;
+    lsmwSession.storedFiles = null;
     lsmwSession.headerRows = null;
     lsmwSession.itemRows = null;
     return { ok: true, message: "LSMW BOM session cleared.", state: lsmwSession.state };
@@ -4461,7 +5185,11 @@ async function ensureSapAssistantSeed() {
       if (!file) return { ok: false, canceled: true };
       var sourceRows = await readInputWorkbook(file);
       if (!sourceRows.length) return { ok: false, message: "No valid Material Code rows were found." };
-      var lookupData = await fetchMasterJson("/web/masters-data/routing-lookup.json");
+      var serverRouting = await fetchServerMaster("routing");
+      var lookupData = serverRouting && serverRouting.payload && serverRouting.payload.entries
+        ? serverRouting.payload
+        : await fetchMasterJson("/web/masters-data/routing-lookup.json");
+      if (serverRouting && serverRouting.payload) routingLookupMap = null;
       var lookup = getRoutingLookup(lookupData);
       var matched = matchRoutingRows(lookup, sourceRows);
       if (!matched.importedRows) return { ok: false, message: "A Material Number or Material Code column is required." };
@@ -4483,6 +5211,10 @@ async function ensureSapAssistantSeed() {
         routingSession.filename = readyFile;
       }
       routingSession.state = next;
+      routingSession.storedFile = null;
+      if (!hasUnmatched && routingSession.workbook) {
+        saveReadyFile("routing", next, [{ name: readyFile, wb: routingSession.workbook }]);
+      }
       return {
         ok: !hasUnmatched,
         message: hasUnmatched
@@ -4496,10 +5228,13 @@ async function ensureSapAssistantSeed() {
   }
 
   async function downloadRoutingReady() {
-    if (!routingSession.workbook || !routingSession.state.ready) {
+    await getRoutingState();
+    if (!routingSession.state.ready || (!routingSession.workbook && !routingSession.storedFile)) {
       return { ok: false, message: "No ready ROUTING Upload file available." };
     }
-    var filename = await downloadXlsxWorkbook(routingSession.workbook, routingSession.filename);
+    var filename = routingSession.workbook
+      ? await downloadXlsxWorkbook(routingSession.workbook, routingSession.filename)
+      : downloadStoredReady(routingSession.storedFile);
     return { ok: true, path: filename, message: "Downloaded " + filename + " to Downloads." };
   }
 
@@ -4508,13 +5243,17 @@ async function ensureSapAssistantSeed() {
   // calls it the same way.
   async function clearRoutingSession(kind) {
     if (kind === "zkng") {
+      clearReadyFile("zkng");
       zkngSession.state = initialZkngState();
       zkngSession.workbook = null;
+      zkngSession.storedFile = null;
       zkngSession.filename = null;
       return { ok: true, message: "ZKNG session cleared.", state: zkngSession.state };
     }
+    clearReadyFile("routing");
     routingSession.state = initialRoutingState();
     routingSession.workbook = null;
+    routingSession.storedFile = null;
     routingSession.filename = null;
     return { ok: true, message: "ROUTING session cleared.", state: routingSession.state };
   }
@@ -4536,7 +5275,9 @@ async function ensureSapAssistantSeed() {
       });
       characteristicsSession.state = nextState;
       characteristicsSession.workbook = generated.wb;
+      characteristicsSession.storedFile = null;
       characteristicsSession.filename = readyName;
+      saveReadyFile("characteristics", nextState, [{ name: readyName, wb: generated.wb }]);
       return { ok: true, message: "Processing completed: " + generated.rowCount + " rows added to the Characteristics Upload Ready file.", state: nextState };
     } catch (error) {
       return { ok: false, message: error && error.message ? error.message : String(error) };
@@ -4544,16 +5285,22 @@ async function ensureSapAssistantSeed() {
   }
 
   async function downloadCharacteristicsReady() {
-    if (!characteristicsSession.workbook || !characteristicsSession.state.materialReady) {
+    await getCharacteristicsState();
+    if (!characteristicsSession.state.materialReady
+      || (!characteristicsSession.workbook && !characteristicsSession.storedFile)) {
       return { ok: false, message: "No ready Characteristics Upload file available." };
     }
-    var filename = await downloadXlsxWorkbook(characteristicsSession.workbook, characteristicsSession.filename);
+    var filename = characteristicsSession.workbook
+      ? await downloadXlsxWorkbook(characteristicsSession.workbook, characteristicsSession.filename)
+      : downloadStoredReady(characteristicsSession.storedFile);
     return { ok: true, path: filename, message: "Downloaded " + filename + " to Downloads." };
   }
 
   async function clearCharacteristicsSession() {
+    clearReadyFile("characteristics");
     characteristicsSession.state = initialCharacteristicsState();
     characteristicsSession.workbook = null;
+    characteristicsSession.storedFile = null;
     characteristicsSession.filename = null;
     return { ok: true, message: "Characteristics session cleared.", state: characteristicsSession.state };
   }
@@ -4714,6 +5461,262 @@ async function ensureSapAssistantSeed() {
     });
   }
 
+
+  // ---- Department files + Administration panels (1.0.64) ----------
+  var pendingDeptUpload = null;
+  async function uploadDepartmentFile(payload) {
+    try {
+      var scope = payload && payload.scope;
+      var department = scope === "material"
+        ? "Material Related Files"
+        : String((payload && payload.department) || "").trim();
+      var fileSlot = String((payload && (payload.fileSlot || payload.slot)) || "").trim();
+      if (!fileSlot) return { ok: false, message: "Enter the separate file name / slot before uploading." };
+      if (!department) return { ok: false, message: "No department upload permission is assigned to this user." };
+      var file = await pickFile("");
+      if (!file) return { ok: false, canceled: true };
+      if (file.size > 2.5 * 1024 * 1024) {
+        return {
+          ok: false,
+          message: "Department files on the website are limited to 2.5 MB per file. This file is "
+            + (file.size / 1024 / 1024).toFixed(1) + " MB — upload it from the desktop app instead.",
+        };
+      }
+      pendingDeptUpload = {
+        pendingId: "pending-" + Date.now().toString(36),
+        scope: scope || "department", department: department,
+        fileSlot: fileSlot, file: file,
+      };
+      return {
+        ok: true, pending: true, pendingId: pendingDeptUpload.pendingId,
+        file: file.name, headerCheck: null,
+        message: file.name + " selected for " + fileSlot + ". Press Save to make it active.",
+      };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+  async function saveDepartmentFile(payload) {
+    var pending = pendingDeptUpload;
+    if (!pending || (payload && payload.pendingId && payload.pendingId !== pending.pendingId)) {
+      return { ok: false, message: "Select a file before saving." };
+    }
+    try {
+      var buffer = await pending.file.arrayBuffer();
+      var result = await persistApi("dept-upload", {
+        department: pending.department,
+        fileSlot: pending.fileSlot,
+        fileName: pending.file.name,
+        size: pending.file.size,
+        mime: pending.file.type || "application/octet-stream",
+        dataB64: bytesToB64(new Uint8Array(buffer)),
+      });
+      if (!result.ok) return result;
+      pendingDeptUpload = null;
+      invalidateAdminState();
+      var note = "";
+      // Material Related Files also activate the matching master,
+      // like desktop (slot name decides the master).
+      if (pending.scope === "material") {
+        var slot = pending.fileSlot.toLowerCase();
+        var masterResult = null;
+        if (slot.indexOf("fabric material") >= 0) masterResult = await uploadMasterSection("materials", pending.file);
+        else if (slot.indexOf("finish type") >= 0) masterResult = await uploadMasterSection("finishType", pending.file);
+        else if (slot.indexOf("zkng") >= 0) masterResult = await uploadZkngMaster(pending.file);
+        else if (slot.indexOf("lsmw") >= 0) masterResult = await uploadLsmwBomMaster(pending.file);
+        else if (slot.indexOf("routing") >= 0) masterResult = await uploadRoutingMaster(pending.file);
+        else if (slot.indexOf("code requirement") >= 0) masterResult = await uploadMasterSection("codeRequirement", pending.file);
+        if (masterResult) {
+          note = masterResult.ok
+            ? " " + masterResult.message
+            : " WARNING: the master was not activated (" + masterResult.message + ")";
+        }
+      }
+      return { ok: true, message: result.message + note, manifest: result.manifest };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+  async function downloadDepartmentFile(id) {
+    var result = await persistApi("dept-download", { id: id });
+    if (!result.ok) return result;
+    var blob = new Blob([b64ToBytes(result.dataB64)], { type: result.mime || "application/octet-stream" });
+    triggerDownload(blob, result.file.file);
+    return { ok: true, path: result.file.file, message: "Downloaded " + result.file.file + "." };
+  }
+  async function refreshSubAdmins() {
+    invalidateAdminState();
+    var accessState = await getAccessState();
+    return (accessState.access && accessState.access.subAdmins) || [];
+  }
+  async function saveSubAdmin(record) {
+    record = record || {};
+    var employeeId = String(record.employeeId || "").trim().toLowerCase();
+    if (!record.fullName || !employeeId || !record.department) {
+      return { ok: false, message: "Full Name, Employee ID, and Department are required." };
+    }
+    if (record.role === "guest") {
+      return { ok: false, message: "Guest is not an account role online. Choose Standard User or higher." };
+    }
+    var existing = (await refreshSubAdmins()).filter(function (u) {
+      return String(u.employeeId).toLowerCase() === employeeId;
+    })[0];
+    if (existing) {
+      var updated = await adminApi("users/update", "POST", {
+        employeeId: employeeId, fullName: record.fullName, mobile: record.mobile,
+        telephone: record.telephone, designation: record.designation,
+        department: record.department, company: record.company, active: true,
+      });
+      if (!updated.ok) return updated;
+      if (record.role && record.role !== existing.role) {
+        var roleResult = await adminApi("users/role", "POST", { employeeId: employeeId, role: record.role });
+        if (!roleResult.ok) return roleResult;
+      }
+      return {
+        ok: true,
+        message: "Account updated for " + record.fullName + " (" + employeeId + ")."
+          + (record.password ? " The password field is not used online — use Password Control to issue a temporary password." : ""),
+        subAdmins: await refreshSubAdmins(),
+      };
+    }
+    var created = await adminApi("users/create", "POST", {
+      fullName: record.fullName, employeeId: employeeId, mobile: record.mobile,
+      telephone: record.telephone, designation: record.designation,
+      department: record.department, company: record.company || "SFL",
+      role: record.role || "standard_user",
+    });
+    if (!created.ok) return created;
+    return {
+      ok: true,
+      message: "Account created for " + record.fullName + ". Temporary password (shown once, valid 24 hours): "
+        + created.tempPassword + " — the user must change it at first sign-in."
+        + (record.password ? " The typed initial password is not used online." : ""),
+      tempPassword: created.tempPassword,
+      subAdmins: await refreshSubAdmins(),
+    };
+  }
+  async function manageSubAdmin(action) {
+    action = action || {};
+    var employeeId = String(action.username || "").trim().toLowerCase();
+    var result;
+    if (action.mode === "delete") {
+      result = await adminApi("users/remove", "POST", {
+        employeeId: employeeId, reason: "Removed from the Administration panel.",
+      });
+      if (result.ok) result.message = "Account removed.";
+    } else if (action.mode === "toggle") {
+      result = await adminApi("users/update", "POST", {
+        employeeId: employeeId, active: action.active === true,
+      });
+      if (result.ok) result.message = action.active ? "Account activated." : "Account deactivated.";
+    } else {
+      return { ok: false, message: "Invalid account action." };
+    }
+    if (!result.ok) return result;
+    result.subAdmins = await refreshSubAdmins();
+    return result;
+  }
+  async function changeAccountRole(payload) {
+    var result = await adminApi("users/role", "POST", {
+      employeeId: String((payload && payload.username) || "").toLowerCase(),
+      role: payload && payload.role,
+    });
+    if (!result.ok) return result;
+    return { ok: true, message: "Role updated.", subAdmins: await refreshSubAdmins() };
+  }
+  async function reviewSubAdminRequest(payload) {
+    var result = await adminApi("subadmin-review", "POST", {
+      employeeId: String((payload && payload.username) || "").toLowerCase(),
+      approved: Boolean(payload && payload.approved),
+    });
+    if (!result.ok) return result;
+    return {
+      ok: true,
+      message: payload.approved ? "Sub-Admin request approved." : "Sub-Admin request rejected.",
+      subAdmins: await refreshSubAdmins(),
+    };
+  }
+  async function manageDepartment(action) {
+    action = action || {};
+    var accessState = await getAccessState();
+    if (!accessState.access || accessState.access.role !== "main_admin") {
+      return { ok: false, message: "Admin permission is required to manage departments." };
+    }
+    var departments = (accessState.departments || []).slice();
+    var newName = String(action.newName || "").trim();
+    var oldName = String(action.oldName || "").trim();
+    if (!newName) return { ok: false, message: "Enter a department name." };
+    if (departments.some(function (name) {
+      return name.toLowerCase() === newName.toLowerCase() && name !== oldName;
+    })) return { ok: false, message: "That department already exists." };
+    if (action.mode === "add") {
+      departments.push(newName);
+    } else if (action.mode === "rename") {
+      var index = departments.indexOf(oldName);
+      if (index < 0) return { ok: false, message: "Select a valid department to rename." };
+      departments[index] = newName;
+    } else {
+      return { ok: false, message: "Invalid department action." };
+    }
+    var saved = await persistMaster("departments",
+      { rows: departments.map(function (name) { return { name: name }; }) }, "Departments");
+    if (!saved.ok) {
+      return { ok: false, message: "Departments could not be saved on the website (" + saved.message + ")." };
+    }
+    if (action.mode === "rename") {
+      await adminApi("departments/rename", "POST", { oldName: oldName, newName: newName });
+    }
+    invalidateAdminState();
+    return {
+      ok: true,
+      message: action.mode === "add" ? newName + " added." : oldName + " renamed to " + newName + ".",
+      departments: departments,
+      subAdmins: await refreshSubAdmins(),
+    };
+  }
+  async function setAdminPasswordOnline(payload) {
+    var target = String((payload && payload.targetUsername) || "").trim().toLowerCase();
+    var accessState = await getAccessState();
+    var ownId = accessState.access
+      ? String(accessState.access.employeeId || accessState.access.username || "").toLowerCase() : "";
+    if (!target || target === ownId || target === "31001625"
+      || (accessState.access && target === String(accessState.access.email || "").toLowerCase())) {
+      return { ok: false, message: PASSWORD_CHANGE_MESSAGE };
+    }
+    // Online there is deliberately no "set password to X": a
+    // generated temporary password is issued (shown once), exactly
+    // like the Admin Panel temp reset. Documented DIFFERENT.
+    var result = await adminApi("users/reset-password", "POST", { employeeId: target });
+    if (!result.ok) return result;
+    return {
+      ok: true,
+      message: "Temporary password for " + target + " (shown once, valid 24 hours): "
+        + result.tempPassword + " — the user must change it at next sign-in. "
+        + "Online passwords are never set to a typed value.",
+      tempPassword: result.tempPassword,
+    };
+  }
+  // Data + writes for the in-app Module Access / Grants / Validity /
+  // Temp Password panels (renderer port, 1.0.64).
+  async function getAdminPanelData() {
+    var results = await Promise.all([
+      adminApi("users", "GET"), adminApi("module-access", "GET"),
+      adminApi("module-grants", "GET"), adminApi("recovery-requests", "GET"),
+      adminApi("state", "GET"),
+    ]);
+    if (!results[0].ok) return results[0];
+    return {
+      ok: true,
+      users: results[0].users || [],
+      moduleAccess: results[1].ok ? results[1] : { userDenies: {}, departmentDenies: {} },
+      grants: results[2].ok ? (results[2].grants || {}) : {},
+      recoveryRequests: results[3].ok ? (results[3].requests || []) : [],
+      departments: results[4].ok ? (results[4].departments || []) : [],
+      moduleAccessModules: results[4].ok ? (results[4].moduleAccessModules || []) : [],
+      grantModules: results[4].ok ? (results[4].grantModules || []) : [],
+    };
+  }
+
   window.erp = {
     // ---- real in Phase 1 (API-backed) ----
     getState: getState,
@@ -4792,8 +5795,12 @@ async function ensureSapAssistantSeed() {
         return { ok: false, message: "অনলাইনে সাইন ইন করা যায়নি — পরে আবার চেষ্টা করুন।" };
       }
       if (result.ok && result.token) {
-        setToken(result.token);
+        var remember = Boolean(payload && (payload.rememberMe || payload.remember));
+        setToken(result.token, remember,
+          (result.access && (result.access.employeeId || result.access.username))
+          || (payload && payload.username) || "");
         noteIdentity(result.access, true);
+        invalidateAdminState();
         resetMasterSessions();
       }
       return result;
@@ -4807,6 +5814,7 @@ async function ensureSapAssistantSeed() {
       } catch (error) { /* logout must never block on logging */ }
       clearToken();
       currentUsername = "";
+      invalidateAdminState();
       resetMasterSessions();
       return { ok: true, message: "Signed out (Guest view)." };
     },
@@ -4856,15 +5864,15 @@ async function ensureSapAssistantSeed() {
         return { ok: false, message: "Recovery request could not be sent. Please try again." };
       }
     },
-    setAdminPassword: async function () { return notAvailable(PASSWORD_CHANGE_MESSAGE); },
+    setAdminPassword: setAdminPasswordOnline,
 
     // ---- uploads / imports / generation / downloads ----
     // The four upload modules are free for everyone (client-side, no
     // login); only master replacement stays admin-only (Phase 2).
-    uploadZkngMaster: async function () { return notAvailable(); },
+    uploadZkngMaster: uploadZkngMaster,
     importZkngMaterial,
     downloadZkngReady,
-    uploadLsmwBomMaster: async function () { return notAvailable(); },
+    uploadLsmwBomMaster: uploadLsmwBomMaster,
     importLsmwBomMaterial,
     downloadLsmwBomReady,
     clearLsmwBomSession,
@@ -4878,24 +5886,36 @@ async function ensureSapAssistantSeed() {
     recheckBomCheckV2,
     downloadBomCheckV2Report,
     getBomCheckV2History,
-    uploadRoutingMaster: async function () { return notAvailable(); },
+    uploadRoutingMaster: uploadRoutingMaster,
     importRoutingMaterial,
     downloadRoutingReady,
     clearRoutingSession,
-    uploadCharacteristicsMaster: async function () { return notAvailable(); },
+    uploadCharacteristicsMaster: uploadCharacteristicsMaster,
     importCharacteristicsMaterial,
     downloadCharacteristicsReady,
     clearCharacteristicsSession,
-    uploadMasterSection: async function () { return notAvailable(); },
-    clearMasterSection: async function () { return notAvailable(); },
-    uploadDepartmentFile: async function () { return notAvailable(); },
-    saveDepartmentFile: async function () { return notAvailable(); },
+    uploadMasterSection: uploadMasterSection,
+    clearMasterSection: clearMasterSection,
+    uploadDepartmentFile: uploadDepartmentFile,
+    saveDepartmentFile: saveDepartmentFile,
+    downloadDepartmentFile: downloadDepartmentFile,
     // The Code Requirement template is a free download for everyone,
     // like the upload modules. The workbook is a static file under
     // /web/masters-data/ (a copy of the desktop seed workbook).
     downloadResource: async function (resourceId) {
       if (resourceId !== "codeRequirement") return notAvailable();
       try {
+        var uploaded = await fetchServerMaster("codeRequirement");
+        if (uploaded && uploaded.payload && Array.isArray(uploaded.payload.rows)
+          && uploaded.payload.rows.length) {
+          var XLSXLib2 = requireSheetJS();
+          var wb2 = XLSXLib2.utils.book_new();
+          XLSXLib2.utils.book_append_sheet(wb2,
+            XLSXLib2.utils.aoa_to_sheet(uploaded.payload.rows),
+            String(uploaded.payload.sheetName || "Sheet1").slice(0, 31));
+          await downloadXlsxWorkbook(wb2, "Code Requirement.xlsx");
+          return { ok: true, message: "Code Requirement file downloaded.", path: "Code Requirement.xlsx" };
+        }
         var res = await fetch("/web/masters-data/code-requirement.xlsx");
         if (!res.ok) return { ok: false, message: "Code Requirement template is not available. Please reload the page and try again." };
         var blob = await res.blob();
@@ -4905,11 +5925,15 @@ async function ensureSapAssistantSeed() {
         return { ok: false, message: "Code Requirement template is not available. Please reload the page and try again." };
       }
     },
-    saveSubAdmin: async function () { return notAvailable(); },
-    manageSubAdmin: async function () { return notAvailable(); },
-    changeAccountRole: async function () { return notAvailable(); },
-    reviewSubAdminRequest: async function () { return notAvailable(); },
-    manageDepartment: async function () { return notAvailable(); },
+    saveSubAdmin: saveSubAdmin,
+    manageSubAdmin: manageSubAdmin,
+    changeAccountRole: changeAccountRole,
+    reviewSubAdminRequest: reviewSubAdminRequest,
+    manageDepartment: manageDepartment,
+    getAdminPanelData: getAdminPanelData,
+    adminPanelApi: adminApi,
+    openBomCheckHistoryEntry: openBomCheckHistoryEntry,
+    getRememberedLogin: getRememberedLogin,
 
     // ---- desktop-only: safe no-ops in a browser ----
     chooseFolder: async function () { return null; },

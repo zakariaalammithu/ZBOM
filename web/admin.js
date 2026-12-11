@@ -272,13 +272,14 @@
           + (m.uploaded ? '<span class="pill green">Uploaded</span>' : '<span class="pill grey">Bundled data</span>')
           + "</td><td>" + Number(m.rowCount || 0).toLocaleString() + "</td><td>" + esc(m.sourceFilename || "—")
           + "</td><td>" + fmtDate(m.updatedAt) + "</td>"
-          + '<td><button class="secondary master-export" data-master="' + esc(m.key) + '"'
-          + (m.uploaded ? "" : " disabled") + '>Export sealed update</button> '
-          + '<button class="secondary master-import" data-master="' + esc(m.key) + '">Import office file</button></td></tr>';
+          + (["manpower", "machineProfile", "sapAssistant", "diaWiseSummary"].indexOf(m.key) >= 0
+            ? '<td><button class="secondary master-export" data-master="' + esc(m.key) + '"'
+              + (m.uploaded ? "" : " disabled") + '>Export sealed update</button> '
+              + '<button class="secondary master-import" data-master="' + esc(m.key) + '">Import office file</button></td></tr>'
+            : '<td class="muted">Website master — upload from the website Administration / module page.</td></tr>');
       });
-      if (data.fabricMaster) {
-        rows.push("<tr><td>" + esc(data.fabricMaster.label) + '</td><td><span class="pill amber">Not yet</span></td><td colspan="4" class="muted">'
-          + esc(data.fabricMaster.blocked) + "</td></tr>");
+      if (data.fabricMasterNote) {
+        rows.push('<tr><td colspan="6" class="muted">' + esc(data.fabricMasterNote) + "</td></tr>");
       }
       body.innerHTML = rows.join("");
       body.querySelectorAll(".master-export").forEach(function (btn) {

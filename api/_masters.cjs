@@ -25,6 +25,34 @@ const MASTER_DEFS = {
   // Main Admin and users with the diaWiseSummary grant may read it;
   // guests and users without the grant may not.
   diaWiseSummary: { label: "Dia Wise Summary (Z Summary)", publicRead: false },
+  // Frozen seed masters (1.0.64, parity Batch D): desktop REPLACES
+  // these master files wholesale (no merge — merge-only masters are
+  // SAP Assistant / Manpower / Machine Profile above). The browser
+  // parses the uploaded workbook into the same compact shape the
+  // bundled seed JSON uses and POSTs it here; reads serve the upload,
+  // seed fallback when none. Upload stays Main-Admin-only through
+  // /api/admin/masters/<key> (existing masters system); desktop also
+  // lets master_user/admin upload — on the website those roles get
+  // the honest Main-Admin message (panel authority), documented.
+  zkng: { label: "ZKNG Master", publicRead: true },
+  lsmwBom: { label: "LSMW BOM Master", publicRead: true },
+  routing: { label: "ROUTING Master", publicRead: true },
+  characteristics: { label: "Characteristics Master", publicRead: true },
+  finishType: { label: "Finish Type Short Name", publicRead: true },
+  summary: { label: "Circular Knitting Summary", publicRead: true },
+  codeRequirement: { label: "Code Requirement File", publicRead: true },
+  // Yarn for BOM Check master (1.0.64): admin-uploaded on desktop,
+  // replace semantics. Signed-in read only (guests never had it).
+  yarnBomCheck: { label: "Yarn for BOM Check", publicRead: false },
+  // Fabric Master (1.0.64): the compact index is ~17.9 MB JSON but
+  // only ~2.1 MB gzipped (measured 2026-12-11 on the bundled index),
+  // so the browser gzips + base64s it (~2.8 MB, under the 4.5 MB
+  // body limit) and /api/materials serves the uploaded index,
+  // falling back to the bundled one. Never served raw to browsers:
+  // publicRead false and getMaster refuses this key outright.
+  fabricMaster: { label: "Fabric Master", publicRead: false },
+  // Department list managed in-app (1.0.64): rows of {name}.
+  departments: { label: "Departments", publicRead: true },
 };
 
 // Safe diagnostic for 503 bodies (1.0.62) -- duplicated 4-liner from
@@ -81,6 +109,9 @@ function masterRowCount(key, payload) {
     return Object.values(payload.tables || {}).reduce(
       (sum, t) => sum + (Array.isArray(t && t.rows) ? t.rows.length : 0), 0);
   }
+  if (key === "fabricMaster") return Number(payload.rowCount) || 0;
+  if (key === "zkng") return payload.cells && typeof payload.cells === "object" ? Object.keys(payload.cells).length : 0;
+  if (key === "routing") return payload.entries && typeof payload.entries === "object" ? Object.keys(payload.entries).length : 0;
   return Array.isArray(payload.rows) ? payload.rows.length : 0;
 }
 
@@ -95,6 +126,25 @@ function validateMasterPayload(key, payload) {
   if (key === "sapAssistant") {
     if (!clean.tables || typeof clean.tables !== "object" || !Array.isArray(clean.sheetOrder)) {
       return { ok: false, status: 400, message: "SAP Assistant data shape is invalid." };
+    }
+  } else if (key === "fabricMaster") {
+    if (typeof clean.gzipB64 !== "string" || !clean.gzipB64
+      || !Array.isArray(clean.columns) || !clean.columns.length
+      || !(Number(clean.rowCount) > 0)) {
+      return { ok: false, status: 400, message: "Fabric Master data shape is invalid." };
+    }
+    // gzip+base64 of the real index measured ~2.8 MB; cap with headroom
+    // under Vercel's ~4.5 MB body limit.
+    if (clean.gzipB64.length > 3.9 * 1024 * 1024) {
+      return { ok: false, status: 413, message: "Fabric Master is too large to save from the website (gzip limit about 3.9 MB). Split is not supported — use the desktop master + rebuild." };
+    }
+  } else if (key === "zkng") {
+    if (!clean.cells || typeof clean.cells !== "object" || Array.isArray(clean.cells)) {
+      return { ok: false, status: 400, message: "ZKNG Master data shape is invalid (template cells missing)." };
+    }
+  } else if (key === "routing") {
+    if (!clean.entries || typeof clean.entries !== "object" || Array.isArray(clean.entries)) {
+      return { ok: false, status: 400, message: "ROUTING Master data shape is invalid (lookup entries missing)." };
     }
   } else if (!Array.isArray(clean.rows)) {
     return { ok: false, status: 400, message: MASTER_DEFS[key].label + " data shape is invalid." };
@@ -132,6 +182,16 @@ const MASTER_MODULE_IDS = {
   machineProfile: "machineProfile",
   sapAssistant: "sapAssistant",
   diaWiseSummary: "diaWiseSummary",
+  zkng: "zkngMaterialUpload",
+  lsmwBom: "lsmwBomUpload",
+  routing: "routingUploadFormat",
+  characteristics: "characteristicsUpload",
+  finishType: "finishType",
+  summary: "summary",
+  codeRequirement: "codeRequirement",
+  yarnBomCheck: "lsmwBomUpload",
+  fabricMaster: "materials",
+  departments: "department",
 };
 
 function createMasterHandlers(deps = {}) {
@@ -171,12 +231,7 @@ function createMasterHandlers(deps = {}) {
         uploaded: Boolean(byKey[key]),
         ...(byKey[key] ? masterView(byKey[key]) : { rowCount: 0, sourceFilename: "", updatedAt: null, updatedBy: "" }),
       })),
-      fabricMaster: {
-        key: "fabricMaster",
-        label: "Fabric Master",
-        uploaded: false,
-        blocked: "The Fabric Master search index is about 18 MB (106,723 rows) — over the panel upload limit. It stays on the bundled index until a chunked/Storage upload is built.",
-      },
+      fabricMasterNote: "Fabric Master uploads are gzipped in the browser (~2.1 MB for the current index) and served by /api/materials; the bundled index is the fallback.",
     });
   };
 
@@ -222,6 +277,12 @@ function createMasterHandlers(deps = {}) {
   // Dia needs the grant, expired validity blocks data work.
   const getMaster = async (req, res, key) => {
     if (!MASTER_DEFS[key]) { sendJson(res, 404, { ok: false, message: "Unknown master." }); return; }
+    if (key === "fabricMaster") {
+      // The full Fabric index is never sent to a browser (desktop
+      // rule); search goes through /api/materials.
+      sendJson(res, 403, { ok: false, message: "Fabric Master is searched through /api/materials — the full index is not downloadable." });
+      return;
+    }
     let session = hasAdminToken(req) ? { kind: "main_admin" } : { kind: "guest" };
     if (resolveSession && session.kind === "guest") {
       try {
@@ -271,8 +332,16 @@ function createMasterHandlers(deps = {}) {
   // distinct format string so the watcher can tell them apart.
   // POST /api/admin/masters/<key>/export-sealed
   // -----------------------------------------------------------------
+  const BRIDGE_KEYS = ["manpower", "machineProfile", "sapAssistant", "diaWiseSummary"];
   const exportSealedMaster = (key) => async (req, res, actor) => {
     if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
+    if (!BRIDGE_KEYS.includes(key)) {
+      // The office desktop watcher applies sealed files for the four
+      // bridge masters only; the Batch D frozen masters are
+      // website-only until the desktop watcher learns them.
+      sendJson(res, 409, { ok: false, message: MASTER_DEFS[key].label + " is a website master — the sealed office bridge covers Manpower, Machine Profile, SAP Assistant and Dia Wise Summary only." });
+      return;
+    }
     if (!signUpdateFile || !signingKeyPem()) {
       sendJson(res, 503, { ok: false, message: "Update signing is not configured yet (ZBOM_UPDATE_SIGNING_PRIVATE_KEY).", ...supabaseDiag(null) });
       return;
@@ -420,6 +489,10 @@ function createMasterHandlers(deps = {}) {
   // POST /api/admin/masters/<key>/import-diff { state }
   const importMasterDiff = (key) => async (req, res, actor, parsedBody) => {
     if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
+    if (!BRIDGE_KEYS.includes(key)) {
+      sendJson(res, 409, { ok: false, message: MASTER_DEFS[key].label + " is a website master — office state import covers the four bridge masters only." });
+      return;
+    }
     const result = await masterImportDiff(key, parsedBody && parsedBody.state);
     if (!result.ok) { sendJson(res, result.status, { ok: false, message: result.message, ...(result.status === 503 ? supabaseDiag(result) : {}) }); return; }
     sendJson(res, 200, { ok: true, diff: result.diff });
@@ -462,7 +535,21 @@ function createMasterHandlers(deps = {}) {
     });
   };
 
-  return { listMasters, saveMaster, getMaster, exportSealedMaster, importMasterDiff, importMasterConfirm };
+  // POST /api/admin/masters/<key>/clear — desktop Clear: remove the
+  // uploaded master so the bundled seed / fallback applies again.
+  const clearMaster = (key) => async (req, res, actor) => {
+    if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
+    try {
+      await db.remove("masters", { key });
+    } catch (error) {
+      sendJson(res, 503, { ok: false, message: "Master could not be cleared right now.", ...supabaseDiag(error) });
+      return;
+    }
+    await logActivity(actor || "", "master-clear", null, { key });
+    sendJson(res, 200, { ok: true, message: MASTER_DEFS[key].label + " cleared — the built-in data applies again." });
+  };
+
+  return { listMasters, saveMaster, getMaster, exportSealedMaster, importMasterDiff, importMasterConfirm, clearMaster };
 }
 
 module.exports = {

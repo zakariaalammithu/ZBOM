@@ -41,6 +41,7 @@
 "use strict";
 
 const fs = require("node:fs");
+const zlib = require("node:zlib");
 const path = require("node:path");
 const auth = require("./_auth.cjs");
 const adminCore = require("./_admin.cjs");
@@ -89,6 +90,44 @@ const MAX_LIMIT = 100;
  }
 
 let cache = null; // { columns, rows, searchValues, generatedAt, sourceRows, chunksLoaded }
+
+// Uploaded Fabric Master (1.0.64, parity Batch D): the Main Admin can
+// replace the Fabric Master from the website — the browser gzips the
+// compact index (~17.9 MB JSON -> ~2.1 MB gzip, measured) and stores
+// it in Supabase masters.fabricMaster. Here it is loaded (cached 5 s
+// per instance) and served instead of the bundled index; any failure
+// (no upload, Supabase unreachable, bad payload) falls back to the
+// bundled index — search never breaks because of the upload path.
+let uploadedCache = null; // { index, checkedAt }
+async function loadUploadedIndex() {
+  const now = Date.now();
+  if (uploadedCache && now - uploadedCache.checkedAt < 5000) return uploadedCache.index;
+  let index = null;
+  try {
+    const db = adminCore.createSupabaseDb();
+    const rows = await db.select("masters", { eq: { key: "fabricMaster" }, limit: 1 });
+    const payload = rows[0] && rows[0].payload;
+    if (payload && typeof payload.gzipB64 === "string" && payload.gzipB64) {
+      const parsed = JSON.parse(zlib.gunzipSync(Buffer.from(payload.gzipB64, "base64")).toString("utf8"));
+      if (Array.isArray(parsed.columns) && Array.isArray(parsed.rows) && parsed.rows.length) {
+        index = {
+          columns: parsed.columns,
+          rows: parsed.rows,
+          generatedAt: rows[0].updated_at || parsed.generatedAt || null,
+          sourceRows: parsed.rows.length,
+          chunksLoaded: 1,
+          uploaded: true,
+          sourceFile: rows[0].source_filename || "Fabric Material code-.xlsx",
+          searchValues: parsed.rows.map((row) => row.map((value) => normalizedSearchText(value))),
+        };
+      }
+    }
+  } catch (error) {
+    index = null; // bundled fallback below
+  }
+  uploadedCache = { index, checkedAt: now };
+  return index;
+}
 
 function loadIndex() {
   if (cache) return cache;
@@ -201,9 +240,9 @@ module.exports = async (req, res) => {
     const gate = adminCore.moduleDataGate(session, "materials", "Fabric Material Code");
     if (gate) { sendJson(res, gate.status, gate.payload); return; }
   }
-  let index;
+  let index = await loadUploadedIndex();
   try {
-    index = loadIndex();
+    if (!index) index = loadIndex();
   } catch (error) {
     const message = String(error && error.message ? error.message : error);
     // The "not fully uploaded yet" case gets its own clear error message;
@@ -235,7 +274,7 @@ module.exports = async (req, res) => {
       returned: matches.length,
       limit,
       columns,
-      source: { file: "Fabric Material code-.xlsx", sheet: "Mastar file", indexGeneratedAt: index.generatedAt },
+      source: { file: index.sourceFile || "Fabric Material code-.xlsx", sheet: "Mastar file", indexGeneratedAt: index.generatedAt, uploaded: Boolean(index.uploaded) },
       rows: matches.map((i) => toObject(columns, rows[i])),
     });
     return;
@@ -255,7 +294,7 @@ module.exports = async (req, res) => {
     returned: matches.length,
     limit,
     columns,
-    source: { file: "Fabric Material code-.xlsx", sheet: "Mastar file", indexGeneratedAt: index.generatedAt },
+    source: { file: index.sourceFile || "Fabric Material code-.xlsx", sheet: "Mastar file", indexGeneratedAt: index.generatedAt, uploaded: Boolean(index.uploaded) },
     rows: matches.map((i) => toObject(columns, rows[i])),
   });
 };
