@@ -32,6 +32,7 @@
 
 const crypto = require("node:crypto");
 const auth = require("./_auth.cjs");
+const companyModule = require("./_company.cjs");
 
 const BOM_PAYLOAD_CAP = 2.5 * 1024 * 1024;
 const DEPT_FILE_CAP = 2.5 * 1024 * 1024;
@@ -91,9 +92,14 @@ async function resolveSession(db, req, deps) {
   if (!token || !config.secret) return { kind: "guest", employeeId: "", access: null };
   const adminUsername = auth.verifyToken(token, config.secret);
   if (adminUsername && adminUsername.toLowerCase() === config.username) {
+    const scope = companyModule.squareScope(
+      db ? await companyModule.loadSquareCompany(db) : null);
+    const access = auth.adminAccess(config.username);
+    access.company = companyModule.companyView(scope);
     return {
       kind: "main_admin", employeeId: "31001625",
-      access: auth.adminAccess(config.username),
+      access,
+      scope,
       validity: { expired: false, isMainAdmin: true },
     };
   }
@@ -110,7 +116,11 @@ async function resolveSession(db, req, deps) {
 
 function isBomAdmin(session) {
   const role = session && session.access && session.access.role;
-  return role === "admin" || role === "main_admin";
+  return role === "admin" || role === "main_admin" || role === "company_admin";
+}
+
+function sessionScope(session) {
+  return (session && session.scope) || companyModule.squareScope(null);
 }
 
 function bomHistoryView(row) {
@@ -179,9 +189,11 @@ function createPersistHandlers(deps = {}) {
     }
     if (truncated) payload.truncated = truncated;
     const id = capText(run.id, 80) || ("run-" + crypto.randomUUID());
+    const scope = sessionScope(session);
     const row = {
       id,
       employee_id: session.employeeId,
+      company_id: scope.isFree ? null : scope.companyId,
       kind: run.kind === "recheck" ? "recheck" : "check",
       bom_file: capText(run.bomFile, 300),
       yarn_master_at: run.yarnMasterAt || null,
@@ -192,7 +204,18 @@ function createPersistHandlers(deps = {}) {
       created_at: capText(run.at, 40) || nowFn().toISOString(),
     };
     try {
-      await db.upsert("bom_check_history", row, "id");
+      const existingRows = await companyModule.selectRows(db, "bom_check_history", {
+        eq: { id }, limit: 1,
+      });
+      const existing = existingRows[0] || null;
+      if (existing && (String(existing.employee_id) !== String(session.employeeId)
+        || !companyModule.rowMatchesScope(existing, scope))) {
+        // Another user's/company's run id: indistinguishable 404.
+        sendJson(res, 404, { ok: false, message: "That BOM Check history entry was not found." });
+        return;
+      }
+      if (existing) await companyModule.updateRows(db, "bom_check_history", { id }, row);
+      else await companyModule.insertRow(db, "bom_check_history", row);
     } catch (error) {
       sendJson(res, 503, {
         ok: false,
@@ -219,12 +242,15 @@ function createPersistHandlers(deps = {}) {
     }
     let rows;
     try {
-      rows = await db.select("bom_check_history", {
+      const allRows = await companyModule.selectRows(db, "bom_check_history", {
         eq: { employee_id: session.employeeId },
-        columns: "id,employee_id,kind,bom_file,yarn_master_at,yarn_master_file,totals,report_name,created_at",
+        columns: "id,employee_id,kind,bom_file,yarn_master_at,yarn_master_file,totals,report_name,created_at,company_id",
         order: { column: "created_at", ascending: false },
-        limit: 200,
+        limit: 500,
       });
+      rows = (allRows || [])
+        .filter((row) => companyModule.rowMatchesScope(row, sessionScope(session)))
+        .slice(0, 200);
     } catch (error) {
       sendJson(res, 503, { ok: false, message: "BOM Check history is not available right now.", ...supabaseDiag(error) });
       return;
@@ -251,9 +277,10 @@ function createPersistHandlers(deps = {}) {
       return;
     }
     const row = rows[0] || null;
-    // Per-user privacy: another admin's run is indistinguishable
-    // from a missing one.
-    if (!row || String(row.employee_id) !== String(session.employeeId)) {
+    // Per-user + per-company privacy: another admin's/company's run
+    // is indistinguishable from a missing one.
+    if (!row || String(row.employee_id) !== String(session.employeeId)
+      || !companyModule.rowMatchesScope(row, sessionScope(session))) {
       sendJson(res, 404, { ok: false, message: "That BOM Check history entry was not found." });
       return;
     }
@@ -263,6 +290,13 @@ function createPersistHandlers(deps = {}) {
   function deptGate(session, department) {
     if (!session || session.kind === "guest") {
       return { status: 401, message: "Sign in before using department files." };
+    }
+    const scope = sessionScope(session);
+    if (scope.isFree) {
+      return { status: 403, message: "Free accounts can use the calculators. Apply for a company workspace to access company data." };
+    }
+    if (scope.closed) {
+      return { status: 403, message: "This company workspace is closed. Please contact the Super Admin." };
     }
     if (session.validity && session.validity.expired) {
       return { status: 403, message: "Your Account Validity Has Expired! Please request the Admin to renew your account access." };
@@ -286,11 +320,14 @@ function createPersistHandlers(deps = {}) {
     }
     let rows;
     try {
-      rows = await db.select("department_files", {
-        columns: "id,department,file_slot,file_name,size,extension,category,uploaded_by,uploaded_at",
+      const allRows = await companyModule.selectRows(db, "department_files", {
+        columns: "id,department,file_slot,file_name,size,extension,category,uploaded_by,uploaded_at,company_id",
         order: { column: "uploaded_at", ascending: false },
-        limit: 500,
+        limit: 1000,
       });
+      rows = (allRows || [])
+        .filter((row) => companyModule.rowMatchesScope(row, sessionScope(session)))
+        .slice(0, 500);
     } catch (error) {
       sendJson(res, 503, {
         ok: false,
@@ -351,9 +388,11 @@ function createPersistHandlers(deps = {}) {
     let fileName = capText(body.fileName, 300).replace(/[\\/]/g, "-") || "file";
     let existing = [];
     try {
-      existing = await db.select("department_files", {
-        eq: { department }, columns: "file_name", limit: 500,
+      const existingRows = await companyModule.selectRows(db, "department_files", {
+        eq: { department }, columns: "file_name,company_id", limit: 1000,
       });
+      existing = (existingRows || [])
+        .filter((row) => companyModule.rowMatchesScope(row, sessionScope(session)));
     } catch (error) {
       sendJson(res, 503, { ok: false, message: "Department files are not available yet. Run supabase/zbom-persist-schema.sql in the Supabase SQL editor first.", ...supabaseDiag(error) });
       return;
@@ -368,8 +407,10 @@ function createPersistHandlers(deps = {}) {
       fileName = stem + "-" + n + ext;
     }
     const extension = (fileName.match(/\.[^.]*$/) || [""])[0].toLowerCase();
+    const scope = sessionScope(session);
     const row = {
       id: "dept-" + crypto.randomUUID(),
+      company_id: scope.isFree ? null : scope.companyId,
       department,
       file_slot: fileSlot,
       file_name: fileName,
@@ -383,7 +424,7 @@ function createPersistHandlers(deps = {}) {
       uploaded_at: nowFn().toISOString(),
     };
     try {
-      await db.insert("department_files", row);
+      await companyModule.insertRow(db, "department_files", row);
     } catch (error) {
       sendJson(res, 503, { ok: false, message: "The file could not be saved. Run supabase/zbom-persist-schema.sql in the Supabase SQL editor if you have not yet.", ...supabaseDiag(error) });
       return;
@@ -413,7 +454,8 @@ function createPersistHandlers(deps = {}) {
     }
     const row = rows[0] || null;
     const allowed = (session.access && session.access.departments) || [];
-    if (!row || (row.department !== "Material Related Files" && !allowed.includes(row.department))) {
+    if (!row || !companyModule.rowMatchesScope(row, sessionScope(session))
+      || (row.department !== "Material Related Files" && !allowed.includes(row.department))) {
       sendJson(res, 404, { ok: false, message: "That department file was not found." });
       return;
     }

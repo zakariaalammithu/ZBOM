@@ -28,6 +28,7 @@
 const crypto = require("node:crypto");
 const auth = require("./_auth.cjs");
 const mastersModule = require("./_masters.cjs");
+const companyModule = require("./_company.cjs");
 
 // ---------------------------------------------------------------------------
 // Constants mirrored from desktop-client/main.cjs (keep in sync by hand;
@@ -74,10 +75,17 @@ function stripLegacySalaryGrants(grants) {
 // Supabase needs supabase/zbom-roles-widening.sql before a widened role
 // can be SAVED (the profiles check constraint); reads/sign-in already
 // handle every role.
-const PANEL_ROLES = ["standard_user", "power_user", "master_user", "department_head", "admin"];
+// Batch B1 (1.0.67): company_admin manages only their own company.
+// free_user is deliberately NOT a panel role — free accounts are
+// self-registered (Batch B2), never created by an admin, and never
+// shipped to the Square desktop in a sealed file. A Square
+// company_admin ships to the desktop as "admin" (the desktop role
+// set has no company_admin; see accountRecordFromProfile).
+const PANEL_ROLES = ["standard_user", "power_user", "master_user", "department_head", "admin", "company_admin"];
 const PANEL_ROLE_LABELS = {
   standard_user: "Standard User", power_user: "Power User",
   master_user: "Master User", department_head: "Department Head", admin: "Admin",
+  company_admin: "Company Admin",
 };
 function panelRoleMessage() {
   return "Role must be one of: " + PANEL_ROLES.map((r) => PANEL_ROLE_LABELS[r]).join(", ") + ".";
@@ -382,8 +390,8 @@ function createSupabaseDb(env = process.env, fetchImpl = fetch) {
       const rows = await request("POST", table, row);
       return Array.isArray(rows) ? rows[0] : rows;
     },
-    async update(table, eq, patch) {
-      const rows = await request("PATCH", `${table}?${eqQuery(eq).join("&")}`, patch);
+    async update(table, eq, patch, opts) {
+      const rows = await request("PATCH", `${table}?${eqQuery(eq, opts && opts.isNull).join("&")}`, patch);
       return Array.isArray(rows) ? rows : [];
     },
     async upsert(table, row, onConflict) {
@@ -395,8 +403,8 @@ function createSupabaseDb(env = process.env, fetchImpl = fetch) {
       );
       return Array.isArray(rows) ? rows[0] : rows;
     },
-    async remove(table, eq) {
-      const rows = await request("DELETE", `${table}?${eqQuery(eq).join("&")}`);
+    async remove(table, eq, opts) {
+      const rows = await request("DELETE", `${table}?${eqQuery(eq, opts && opts.isNull).join("&")}`);
       return Array.isArray(rows) ? rows : [];
     },
   };
@@ -415,6 +423,12 @@ function publicProfile(row) {
     designation: row.designation || "",
     department: row.department || "",
     company: row.company || "",
+    companyId: row.company_id || null,
+    email: row.email || "",
+    phone: row.phone || "",
+    country: row.country || "",
+    companyName: row.company_name || "",
+    lastActiveAt: row.last_active_at || "",
     role: row.role || "standard_user",
     active: row.active !== false,
     validUntil: row.valid_until || "",
@@ -439,7 +453,12 @@ function accountRecordFromProfile(row, extra = {}) {
     designation: row.designation || "",
     department: row.department || "",
     company: row.company || "",
-    role: row.role || "standard_user",
+    // Sealed-file role mapping (B1): the Square desktop knows no
+    // company_admin/free_user role, so a Square Company Admin ships
+    // as "admin". Non-Square/free accounts never enter pending ops.
+    role: row.role === "company_admin" ? "admin"
+      : row.role === "free_user" ? "standard_user"
+      : (row.role || "standard_user"),
     active: row.active !== false,
     validUntil: row.valid_until || "",
     requestStatus: row.request_status || "none",
@@ -452,7 +471,7 @@ function accountRecordFromProfile(row, extra = {}) {
   };
 }
 
-function validateCreateInput(body) {
+function validateCreateInput(body, scope) {
   const input = {
     fullName: String(body.fullName || "").trim(),
     employeeId: normalizeId(body.employeeId),
@@ -463,8 +482,14 @@ function validateCreateInput(body) {
     company: String(body.company || "").trim(),
     role: String(body.role || "standard_user").trim(),
   };
+  // Square Fashions keeps the fixed department list. Another
+  // company names its own departments (its departments master is
+  // per-company); the company label defaults to the company name.
+  const isSquare = !scope || scope.isSquare;
+  if (!isSquare && !input.company) input.company = scope.name || "";
   if (!input.fullName || !input.employeeId || !input.mobile || !input.designation
-    || !input.company || !DEPARTMENTS.includes(input.department)) {
+    || !input.company || !input.department
+    || (isSquare && !DEPARTMENTS.includes(input.department))) {
     return { ok: false, message: "Complete all required fields and select a valid department." };
   }
   if (!PANEL_ROLES.includes(input.role)) {
@@ -537,6 +562,14 @@ function validateReverseState(raw) {
   const bad = (message) => ({ ok: false, message });
   if (!isPlainObject(raw)) return bad("The state file is not valid JSON data.");
   if (raw.format !== "zbom-user-state") return bad("This is not a ZBOM user state file. Export it from the desktop Admin panel (\"Export current user state…\").");
+  // Batch B1: the office desktop is Square Fashions only. A state
+  // file naming another company is refused; a legacy file with no
+  // company identity is accepted during the transition (the import
+  // is audit-logged as legacy by the caller).
+  if (raw.company && typeof raw.company === "object"
+    && raw.company.slug && !companyModule.isSquareSlug(raw.company.slug)) {
+    return bad("This user state file belongs to another company and cannot be imported into Square Fashions. Nothing was imported.");
+  }
   if (raw.version !== 1) return bad(`Unsupported state file version: ${raw.version}.`);
   if (!Number.isFinite(Date.parse(String(raw.exportedAt || "")))) return bad("The state file has no valid export date.");
   if (!/^[0-9a-f]{64}$/i.test(String(raw.registryFingerprint || ""))) return bad("The state file has no valid registry fingerprint.");
@@ -614,6 +647,13 @@ function validateReverseState(raw) {
   const state = {
     format: "zbom-user-state",
     version: 1,
+    company: (raw.company && typeof raw.company === "object")
+      ? {
+        id: raw.company.id || null,
+        name: String(raw.company.name || ""),
+        slug: String(raw.company.slug || ""),
+      }
+      : null,
     exportedAt: new Date(raw.exportedAt).toISOString(),
     exportedBy: String(raw.exportedBy || ""),
     registryFingerprint: String(raw.registryFingerprint).toLowerCase(),
@@ -741,26 +781,115 @@ function createAdminHandlers(deps = {}) {
   const db = deps.db;
   const nowFn = deps.now || (() => new Date());
   const signingKeyPem = () => deps.signingKeyPem || process.env.ZBOM_UPDATE_SIGNING_PRIVATE_KEY || "";
+  const applicationLimiter = deps.applicationLimiter
+    || companyModule.createRateLimiter({ max: 5, windowMs: 60 * 60 * 1000 });
 
-  function requireAdmin(req, res) {
+  // Panel actor (Batch B1): the env Main Admin token is the Super
+  // Admin (platform + Square Fashions); a web_user token whose
+  // profile role is company_admin is that company's admin and sees
+  // ONLY their own company. Anyone else gets 401 — the panel never
+  // widens a regular user's access.
+  async function resolvePanelActor(req) {
     const header = String((req.headers && req.headers.authorization) || "");
-    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
     const config = auth.loadAdminConfig();
-    const username = token && config.secret ? auth.verifyToken(token, config.secret) : null;
-    if (!username) {
-      sendJson(res, 401, { ok: false, message: "Main Admin sign-in is required." });
-      return null;
+    if (!token || !config.secret) return null;
+    const adminUsername = auth.verifyToken(token, config.secret);
+    if (adminUsername && adminUsername.toLowerCase() === config.username) {
+      const square = db ? await companyModule.loadSquareCompany(db) : null;
+      return {
+        kind: "super_admin",
+        actor: config.username,
+        employeeId: "31001625",
+        profile: null,
+        scope: companyModule.squareScope(square),
+      };
     }
-    return username;
+    const payload = auth.verifyWebToken(token, config.secret);
+    if (!payload || payload.mustChangePassword || !db) return null;
+    const employeeId = normalizeId(payload.u);
+    const rows = await companyModule.selectRows(db, "profiles", {
+      eq: { employee_id: employeeId },
+    });
+    const profile = companyModule.pickProfileCandidate(rows, payload.cid);
+    if (!profile || profile.active === false || profile.role !== "company_admin") return null;
+    const scope = await companyModule.scopeForProfile(db, profile);
+    return {
+      kind: "company_admin",
+      actor: employeeId,
+      employeeId,
+      profile,
+      scope,
+    };
   }
 
-  async function logActivity(actor, action, targetEmployeeId, detail) {
+  // Which company's private data may this request touch?
+  //   * Company Admin: always their own company; naming another
+  //     company is a 404 (indistinguishable from missing).
+  //   * Super Admin: Square Fashions by default; another company
+  //     only with an approved, unexpired support-access grant —
+  //     otherwise the same 404. Support use is audit-logged.
+  // Returns { scope, supportAccess } or { error: {status, payload} }.
+  async function resolvePanelScope(panelActor, req, body) {
+    const notFound = {
+      error: { status: 404, payload: { ok: false, message: "Not found." } },
+    };
+    let requestedId = "";
+    let requestedSlug = "";
     try {
-      await db.insert("user_activity", {
+      const url = new URL((req && req.url) || "/", "http://localhost");
+      requestedId = String(url.searchParams.get("companyId") || "").trim();
+      requestedSlug = normalizeId(url.searchParams.get("companySlug"));
+    } catch (error) { /* body-only request */ }
+    if (body && typeof body === "object") {
+      if (!requestedId && body.companyId) requestedId = String(body.companyId).trim();
+      if (!requestedSlug && body.companySlug) requestedSlug = normalizeId(body.companySlug);
+    }
+    if (panelActor.kind === "company_admin") {
+      if ((requestedId && String(requestedId) !== String(panelActor.scope.companyId || ""))
+        || (requestedSlug && requestedSlug !== normalizeId(panelActor.scope.slug))) {
+        return notFound;
+      }
+      if (panelActor.scope.closed) {
+        return {
+          error: {
+            status: 403,
+            payload: { ok: false, code: "company-closed", message: "This company workspace is closed. Please contact the Super Admin." },
+          },
+        };
+      }
+      return { scope: panelActor.scope, supportAccess: false };
+    }
+    // Super Admin.
+    if (!requestedId && !requestedSlug) {
+      return { scope: panelActor.scope, supportAccess: false };
+    }
+    const row = await companyModule.loadCompany(db, {
+      id: requestedId || undefined,
+      slug: requestedSlug || undefined,
+    });
+    if (!row) return notFound;
+    const scope = companyModule.scopeFromCompanyRow(row);
+    if (scope.isSquare) return { scope, supportAccess: false };
+    const allowed = await companyModule.hasActiveSupportGrant(db, scope.companyId, nowFn());
+    if (!allowed) return notFound;
+    await companyModule.audit(db, {
+      companyId: scope.companyId,
+      actor: panelActor.actor,
+      action: "support-access-used",
+      detail: { companySlug: scope.slug },
+    });
+    return { scope, supportAccess: true };
+  }
+
+  async function logActivity(actor, action, targetEmployeeId, detail, scope) {
+    try {
+      await companyModule.insertRow(db, "user_activity", {
         actor,
         action,
         target_employee_id: targetEmployeeId || null,
         detail: detail || {},
+        company_id: scope ? scope.companyId : null,
         at: nowFn().toISOString(),
       });
       const old = await db.select("user_activity", {
@@ -768,30 +897,81 @@ function createAdminHandlers(deps = {}) {
         limit: 500,
         offset: ACTIVITY_KEEP,
       });
-      for (const row of old) await db.remove("user_activity", { id: row.id });
+      for (const row of old) {
+        // Prune only this scope's rows (legacy rows are Square's).
+        if (!scope || companyModule.rowMatchesScope(row, scope)) {
+          await db.remove("user_activity", { id: row.id });
+        }
+      }
     } catch (error) {
       // Activity logging must never break the action itself.
       console.log("ZBOM admin activity log failed: " + error.message);
     }
   }
 
-  async function appendOp(op, actor) {
-    await db.insert("pending_ops", {
+  // Pending ops ship to the Square Fashions office desktop in the
+  // sealed update file. Another company's changes must NEVER enter
+  // that file, so ops are queued for the Square scope only.
+  async function appendOp(op, actor, scope) {
+    if (scope && !scope.isSquare) return false;
+    await companyModule.insertRow(db, "pending_ops", {
       op,
       created_at: nowFn().toISOString(),
       created_by: actor,
       exported_file_id: null,
+      company_id: scope ? scope.companyId : null,
+    });
+    return true;
+  }
+
+  // Profile lookup inside one company scope. The same Employee ID
+  // may exist in another company; that row is invisible here (the
+  // caller answers the same 404 as for a missing account).
+  async function getProfile(employeeId, scope) {
+    const rows = await companyModule.selectRows(db, "profiles", {
+      eq: { employee_id: normalizeId(employeeId) },
+    });
+    const list = rows || [];
+    if (!scope) return companyModule.pickProfileCandidate(list, null);
+    return list.find((row) => companyModule.rowMatchesScope(row, scope)) || null;
+  }
+
+  function profileEq(profile) {
+    return profile && profile.id
+      ? { id: profile.id }
+      : { employee_id: normalizeId(profile && profile.employee_id) };
+  }
+
+  // Whole-set stores (module_access / module_grants / sync_state):
+  // one row per company; the legacy Square row is id=1 with no
+  // company_id until the migration backfills it.
+  async function getSingleRowScoped(table, scope, defaults) {
+    const rows = await companyModule.selectRows(db, table, {});
+    const row = (rows || []).find((r) => companyModule.rowMatchesScope(r, scope));
+    return row || { ...defaults, company_id: scope ? scope.companyId : null };
+  }
+
+  async function saveSingleRowScoped(table, scope, fields) {
+    const rows = await companyModule.selectRows(db, table, {});
+    const existing = (rows || []).find((r) => companyModule.rowMatchesScope(r, scope));
+    const row = { ...fields, company_id: scope ? scope.companyId : null };
+    if (existing) {
+      const eq = existing.company_id
+        ? { company_id: existing.company_id }
+        : { id: existing.id };
+      const updated = await companyModule.updateRows(db, table, eq, row);
+      return (updated && updated[0]) || { ...existing, ...row };
+    }
+    return companyModule.insertRow(db, table, {
+      id: scope && scope.isSquare ? 1 : null,
+      ...row,
     });
   }
 
-  async function getProfile(employeeId) {
-    const rows = await db.select("profiles", { eq: { employee_id: normalizeId(employeeId) }, limit: 1 });
-    return rows[0] || null;
-  }
-
-  async function getSyncState() {
-    const rows = await db.select("sync_state", { eq: { id: 1 }, limit: 1 });
-    return rows[0] || { id: 1, last_office_fingerprint: null, last_office_import_at: null, last_export_file_id: null };
+  async function getSyncState(scope) {
+    return getSingleRowScoped("sync_state", scope || companyModule.squareScope(null), {
+      last_office_fingerprint: null, last_office_import_at: null, last_export_file_id: null,
+    });
   }
 
   function syncView(sync) {
@@ -803,23 +983,29 @@ function createAdminHandlers(deps = {}) {
     };
   }
 
-  async function pendingOps() {
-    return db.select("pending_ops", {
+  async function pendingOps(scope) {
+    const rows = await db.select("pending_ops", {
       isNull: ["exported_file_id"],
       order: { column: "created_at", ascending: true },
     });
+    const effective = scope || companyModule.squareScope(null);
+    return (rows || []).filter((row) => companyModule.rowMatchesScope(row, effective));
   }
 
-  // Wrap a handler: admin auth first, JSON body for POST, uniform errors.
-  function handler(method, fn, cap = MAX_BODY_BYTES) {
+  // Wrap a handler: panel auth first, JSON body for POST, uniform
+  // errors. opts.superOnly restricts to the Super Admin;
+  // opts.public skips auth (company application submit only, which
+  // does its own rate limiting); opts.scope === false skips company
+  // scope resolution (platform routes: companies/applications/
+  // support/audit, which scope themselves).
+  function handler(method, fn, cap = MAX_BODY_BYTES, opts = {}) {
+    if (typeof cap === "object") { opts = cap; cap = MAX_BODY_BYTES; }
     return async (req, res) => {
       if (req.method !== method) {
         res.writeHead(405, { Allow: method });
         res.end("Method Not Allowed");
         return;
       }
-      const actor = requireAdmin(req, res);
-      if (!actor) return;
       let body = {};
       if (method === "POST") {
         body = await readJsonBody(req, cap);
@@ -829,7 +1015,40 @@ function createAdminHandlers(deps = {}) {
         }
       }
       try {
-        await fn({ req, res, actor, body });
+        if (opts.public) {
+          await fn({ req, res, actor: "", panelActor: null, scope: null, body });
+          return;
+        }
+        const panelActor = await resolvePanelActor(req);
+        if (!panelActor) {
+          sendJson(res, 401, { ok: false, message: "Main Admin sign-in is required." });
+          return;
+        }
+        if (opts.superOnly && panelActor.kind !== "super_admin") {
+          sendJson(res, 403, { ok: false, message: "Only the Super Admin can do this." });
+          return;
+        }
+        let scope = panelActor.scope;
+        let supportAccess = false;
+        if (opts.scope !== false) {
+          const resolved = await resolvePanelScope(panelActor, req, body);
+          if (resolved.error) {
+            sendJson(res, resolved.error.status, resolved.error.payload);
+            return;
+          }
+          scope = resolved.scope;
+          supportAccess = resolved.supportAccess;
+        } else if (panelActor.kind === "company_admin" && panelActor.scope.closed
+          && !opts.allowClosedCompany) {
+          sendJson(res, 403, {
+            ok: false, code: "company-closed",
+            message: "This company workspace is closed. Please contact the Super Admin.",
+          });
+          return;
+        }
+        await fn({
+          req, res, actor: panelActor.actor, panelActor, scope, supportAccess, body,
+        });
       } catch (error) {
         console.log("ZBOM admin route failed: " + error.message);
         sendJson(res, 500, { ok: false, message: "The admin panel could not complete that. Please try again." });
@@ -837,24 +1056,37 @@ function createAdminHandlers(deps = {}) {
     };
   }
 
-  const getState = handler("GET", async ({ res }) => {
-    const [sync, ops] = await Promise.all([getSyncState(), pendingOps()]);
+  const getState = handler("GET", async ({ res, panelActor, scope }) => {
+    const [sync, ops] = await Promise.all([getSyncState(scope), pendingOps(scope)]);
     sendJson(res, 200, {
       ok: true,
+      // Batch B1: who is acting and for which company, so the panel
+      // shows Super Admin platform cards only to the Super Admin and
+      // a Company Admin only their own company's management.
+      actor: {
+        kind: panelActor.kind,
+        employeeId: panelActor.employeeId,
+        isSuperAdmin: panelActor.kind === "super_admin",
+        company: companyModule.companyView(scope),
+      },
       sync: syncView(sync),
       pendingOps: ops.map((row) => ({ id: row.id, op: row.op, createdAt: row.created_at, createdBy: row.created_by })),
       departments: DEPARTMENTS,
       moduleAccessModules: MODULE_ACCESS_MODULE_IDS,
       grantModules: GRANT_MODULE_IDS,
+      panelRoles: PANEL_ROLES,
     });
   });
 
-  const listUsers = handler("GET", async ({ req, res }) => {
+  const listUsers = handler("GET", async ({ req, res, scope }) => {
     const url = new URL(req.url, "http://localhost");
     const q = normalizeId(url.searchParams.get("q"));
     const department = String(url.searchParams.get("department") || "").trim();
     const validity = String(url.searchParams.get("validity") || "").trim();
-    const rows = await db.select("profiles", { order: { column: "full_name", ascending: true } });
+    const allRows = await companyModule.selectRows(db, "profiles", { order: { column: "full_name", ascending: true } });
+    // Company scope: another company's users (and free users) are
+    // never listed here.
+    const rows = (allRows || []).filter((row) => companyModule.rowMatchesScope(row, scope));
     const now = nowFn().getTime();
     const users = rows.map(publicProfile).filter((user) => {
       if (q && !(user.employeeId.includes(q) || user.fullName.toLowerCase().includes(q))) return false;
@@ -869,12 +1101,12 @@ function createAdminHandlers(deps = {}) {
       }
       return true;
     });
-    const sync = await getSyncState();
-    sendJson(res, 200, { ok: true, users, sync: syncView(sync) });
+    const sync = await getSyncState(scope);
+    sendJson(res, 200, { ok: true, users, sync: syncView(sync), company: companyModule.companyView(scope) });
   });
 
-  const createUser = handler("POST", async ({ res, actor, body }) => {
-    const validated = validateCreateInput(body);
+  const createUser = handler("POST", async ({ res, actor, body, scope }) => {
+    const validated = validateCreateInput(body, scope);
     if (!validated.ok) {
       sendJson(res, 400, { ok: false, message: validated.message });
       return;
@@ -884,7 +1116,7 @@ function createAdminHandlers(deps = {}) {
       sendJson(res, 400, { ok: false, message: "An account already exists for this Employee ID." });
       return;
     }
-    const existing = await getProfile(input.employeeId);
+    const existing = await getProfile(input.employeeId, scope);
     if (existing && existing.active !== false) {
       sendJson(res, 400, { ok: false, message: "An account already exists for this Employee ID." });
       return;
@@ -912,13 +1144,21 @@ function createAdminHandlers(deps = {}) {
       created_at: existing ? existing.created_at : now.toISOString(),
       updated_at: now.toISOString(),
       updated_by: actor,
+      company_id: scope.companyId,
+      email: String(body.email || "").trim().toLowerCase().slice(0, 200),
+      phone: String(body.phone || input.mobile || "").trim().slice(0, 40),
+      country: String(body.country || "").trim().slice(0, 80),
+      company_name: scope.name || input.company,
     };
-    const saved = await db.upsert("profiles", row, "employee_id");
+    const saved = existing
+      ? (await companyModule.updateRows(db, "profiles", profileEq(existing), row))[0]
+        || { ...existing, ...row }
+      : await companyModule.insertRow(db, "profiles", row);
     await appendOp({
       type: "upsert-account",
       account: accountRecordFromProfile(saved, { tempPasswordCredential: tempCredential }),
-    }, actor);
-    await logActivity(actor, "user-created", input.employeeId, { department: input.department, role: input.role });
+    }, actor, scope);
+    await logActivity(actor, "user-created", input.employeeId, { department: input.department, role: input.role }, scope);
     // The temp password plaintext is returned exactly once, here.
     sendJson(res, 200, {
       ok: true,
@@ -929,7 +1169,7 @@ function createAdminHandlers(deps = {}) {
     });
   });
 
-  const removeUser = handler("POST", async ({ res, actor, body }) => {
+  const removeUser = handler("POST", async ({ res, actor, body, scope }) => {
     const employeeId = normalizeId(body.employeeId);
     const reason = String(body.reason || "").trim();
     if (!employeeId || !reason) {
@@ -940,25 +1180,25 @@ function createAdminHandlers(deps = {}) {
       sendJson(res, 400, { ok: false, message: "The Main Admin account cannot be removed." });
       return;
     }
-    const existing = await getProfile(employeeId);
+    const existing = await getProfile(employeeId, scope);
     if (!existing) {
       sendJson(res, 404, { ok: false, message: "No account was found for this Employee ID." });
       return;
     }
     const now = nowFn();
-    const [saved] = await db.update("profiles", { employee_id: employeeId }, {
+    const [saved] = await companyModule.updateRows(db, "profiles", profileEq(existing), {
       active: false,
       updated_at: now.toISOString(),
       updated_by: actor,
     });
-    await appendOp({ type: "remove-account", employeeId }, actor);
-    await logActivity(actor, "user-removed", employeeId, { reason });
+    await appendOp({ type: "remove-account", employeeId }, actor, scope);
+    await logActivity(actor, "user-removed", employeeId, { reason }, scope);
     sendJson(res, 200, { ok: true, user: publicProfile(saved || { ...existing, active: false }) });
   });
 
-  const renewUser = handler("POST", async ({ res, actor, body }) => {
+  const renewUser = handler("POST", async ({ res, actor, body, scope }) => {
     const employeeId = normalizeId(body.employeeId);
-    const existing = employeeId ? await getProfile(employeeId) : null;
+    const existing = employeeId ? await getProfile(employeeId, scope) : null;
     if (!existing) {
       sendJson(res, 404, { ok: false, message: "No account was found for this Employee ID." });
       return;
@@ -969,20 +1209,20 @@ function createAdminHandlers(deps = {}) {
       return;
     }
     const now = nowFn();
-    const [saved] = await db.update("profiles", { employee_id: employeeId }, {
+    const [saved] = await companyModule.updateRows(db, "profiles", profileEq(existing), {
       valid_until: renewal.validUntil,
       updated_at: now.toISOString(),
       updated_by: actor,
     });
-    await appendOp({ type: "set-validity", employeeId, validUntil: renewal.validUntil }, actor);
+    await appendOp({ type: "set-validity", employeeId, validUntil: renewal.validUntil }, actor, scope);
     await logActivity(actor, "user-renewed", employeeId, {
       previousValidUntil: existing.valid_until || "",
       newValidUntil: renewal.validUntil,
-    });
+    }, scope);
     sendJson(res, 200, { ok: true, user: publicProfile(saved || { ...existing, valid_until: renewal.validUntil }) });
   });
 
-  const setRole = handler("POST", async ({ res, actor, body }) => {
+  const setRole = handler("POST", async ({ res, actor, body, scope }) => {
     const employeeId = normalizeId(body.employeeId);
     const role = String(body.role || "").trim();
     if (!PANEL_ROLES.includes(role)) {
@@ -993,26 +1233,30 @@ function createAdminHandlers(deps = {}) {
       sendJson(res, 400, { ok: false, message: "The Main Admin role cannot be changed from the panel." });
       return;
     }
-    const existing = employeeId ? await getProfile(employeeId) : null;
+    const existing = employeeId ? await getProfile(employeeId, scope) : null;
     if (!existing) {
       sendJson(res, 404, { ok: false, message: "No account was found for this Employee ID." });
       return;
     }
     const now = nowFn();
-    const [saved] = await db.update("profiles", { employee_id: employeeId }, {
+    const [saved] = await companyModule.updateRows(db, "profiles", profileEq(existing), {
       role,
       updated_at: now.toISOString(),
       updated_by: actor,
     });
-    await appendOp({ type: "set-role", employeeId, role }, actor);
-    await logActivity(actor, "user-role-changed", employeeId, { from: existing.role, to: role });
+    // Desktop role mapping for the sealed op (company_admin -> admin).
+    await appendOp({
+      type: "set-role", employeeId,
+      role: role === "company_admin" ? "admin" : role,
+    }, actor, scope);
+    await logActivity(actor, "user-role-changed", employeeId, { from: existing.role, to: role }, scope);
     sendJson(res, 200, { ok: true, user: publicProfile(saved || { ...existing, role }) });
   });
 
-  const subadminReview = handler("POST", async ({ res, actor, body }) => {
+  const subadminReview = handler("POST", async ({ res, actor, body, scope }) => {
     const employeeId = normalizeId(body.employeeId);
     const approved = body.approved === true;
-    const existing = employeeId ? await getProfile(employeeId) : null;
+    const existing = employeeId ? await getProfile(employeeId, scope) : null;
     if (!existing || existing.request_status !== "pending") {
       sendJson(res, 404, { ok: false, message: "No pending Sub-Admin request was found." });
       return;
@@ -1025,20 +1269,15 @@ function createAdminHandlers(deps = {}) {
       updated_at: now.toISOString(),
       updated_by: actor,
     };
-    const [saved] = await db.update("profiles", { employee_id: employeeId }, patch);
+    const [saved] = await companyModule.updateRows(db, "profiles", profileEq(existing), patch);
     const merged = saved || { ...existing, ...patch };
-    await appendOp({ type: "upsert-account", account: accountRecordFromProfile(merged) }, actor);
-    await logActivity(actor, approved ? "subadmin-approved" : "subadmin-rejected", employeeId, {});
+    await appendOp({ type: "upsert-account", account: accountRecordFromProfile(merged) }, actor, scope);
+    await logActivity(actor, approved ? "subadmin-approved" : "subadmin-rejected", employeeId, {}, scope);
     sendJson(res, 200, { ok: true, user: publicProfile(merged) });
   });
 
-  async function getSingleRow(table, defaults) {
-    const rows = await db.select(table, { eq: { id: 1 }, limit: 1 });
-    return rows[0] || { id: 1, ...defaults };
-  }
-
-  const getModuleAccess = handler("GET", async ({ res }) => {
-    const row = await getSingleRow("module_access", { user_denies: {}, department_denies: {} });
+  const getModuleAccess = handler("GET", async ({ res, scope }) => {
+    const row = await getSingleRowScoped("module_access", scope, { user_denies: {}, department_denies: {} });
     sendJson(res, 200, {
       ok: true,
       userDenies: row.user_denies || {},
@@ -1048,35 +1287,34 @@ function createAdminHandlers(deps = {}) {
     });
   });
 
-  const setModuleAccess = handler("POST", async ({ res, actor, body }) => {
+  const setModuleAccess = handler("POST", async ({ res, actor, body, scope }) => {
     const userDenies = validateRuleMap(body.userDenies, MODULE_ACCESS_MODULE_IDS, "User denies");
     if (!userDenies.ok) { sendJson(res, 400, { ok: false, message: userDenies.message }); return; }
     const departmentDenies = validateRuleMap(body.departmentDenies, MODULE_ACCESS_MODULE_IDS, "Department denies");
     if (!departmentDenies.ok) { sendJson(res, 400, { ok: false, message: departmentDenies.message }); return; }
-    const current = await getSingleRow("module_access", { user_denies: {}, department_denies: {}, synced_user_denies: {}, synced_department_denies: {} });
+    const current = await getSingleRowScoped("module_access", scope, { user_denies: {}, department_denies: {}, synced_user_denies: {}, synced_department_denies: {} });
     const now = nowFn();
-    await db.upsert("module_access", {
-      id: 1,
+    await saveSingleRowScoped("module_access", scope, {
       user_denies: userDenies.value,
       department_denies: departmentDenies.value,
       synced_user_denies: current.synced_user_denies || {},
       synced_department_denies: current.synced_department_denies || {},
       updated_at: now.toISOString(),
       updated_by: actor,
-    }, "id");
+    });
     await appendOp({
       type: "set-module-access",
       userDenies: userDenies.value,
       departmentDenies: departmentDenies.value,
       baseUserDenies: current.synced_user_denies || {},
       baseDepartmentDenies: current.synced_department_denies || {},
-    }, actor);
-    await logActivity(actor, "module-access-changed", null, {});
+    }, actor, scope);
+    await logActivity(actor, "module-access-changed", null, {}, scope);
     sendJson(res, 200, { ok: true, userDenies: userDenies.value, departmentDenies: departmentDenies.value });
   });
 
-  const getModuleGrants = handler("GET", async ({ res }) => {
-    const row = await getSingleRow("module_grants", { grants: {} });
+  const getModuleGrants = handler("GET", async ({ res, scope }) => {
+    const row = await getSingleRowScoped("module_grants", scope, { grants: {} });
     sendJson(res, 200, {
       ok: true,
       grants: stripLegacySalaryGrants(row.grants || {}),
@@ -1085,7 +1323,7 @@ function createAdminHandlers(deps = {}) {
     });
   });
 
-  const setModuleGrants = handler("POST", async ({ res, actor, body }) => {
+  const setModuleGrants = handler("POST", async ({ res, actor, body, scope }) => {
     // Grants map shape is {moduleId: [employeeId…]} — keys are module
     // ids (camelCase, exact), values are employee ids (lowercased).
     if (!body.grants || typeof body.grants !== "object" || Array.isArray(body.grants)) {
@@ -1106,29 +1344,31 @@ function createAdminHandlers(deps = {}) {
       const cleanIds = [...new Set(ids.map(normalizeId).filter(Boolean))];
       if (cleanIds.length) clean[moduleId] = cleanIds;
     }
-    const current = await getSingleRow("module_grants", { grants: {}, synced_grants: {} });
+    const current = await getSingleRowScoped("module_grants", scope, { grants: {}, synced_grants: {} });
     const now = nowFn();
-    await db.upsert("module_grants", {
-      id: 1,
+    await saveSingleRowScoped("module_grants", scope, {
       grants: clean,
       synced_grants: current.synced_grants || {},
       updated_at: now.toISOString(),
       updated_by: actor,
-    }, "id");
+    });
     await appendOp({
       type: "set-module-grants",
       grants: clean,
       baseGrants: current.synced_grants || {},
-    }, actor);
-    await logActivity(actor, "module-grants-changed", null, {});
+    }, actor, scope);
+    await logActivity(actor, "module-grants-changed", null, {}, scope);
     sendJson(res, 200, { ok: true, grants: clean });
   });
 
-  const listRecoveryRequests = handler("GET", async ({ res }) => {
-    const rows = await db.select("recovery_requests", {
+  const listRecoveryRequests = handler("GET", async ({ res, scope }) => {
+    const allRows = await companyModule.selectRows(db, "recovery_requests", {
       order: { column: "requested_at", ascending: false },
-      limit: 200,
+      limit: 500,
     });
+    const rows = (allRows || [])
+      .filter((row) => companyModule.rowMatchesScope(row, scope))
+      .slice(0, 200);
     sendJson(res, 200, {
       ok: true,
       requests: rows.map((row) => ({
@@ -1143,32 +1383,36 @@ function createAdminHandlers(deps = {}) {
     });
   });
 
-  const respondRecovery = handler("POST", async ({ res, actor, body }) => {
+  const respondRecovery = handler("POST", async ({ res, actor, body, scope }) => {
     const requestId = String(body.requestId || "").trim();
     const approved = body.approved === true;
     const rows = requestId
       ? await db.select("recovery_requests", { eq: { id: requestId }, limit: 1 })
       : [];
     const request = rows[0];
-    if (!request || request.status !== "pending") {
+    // Another company's request is indistinguishable from missing.
+    if (!request || request.status !== "pending"
+      || !companyModule.rowMatchesScope(request, scope)) {
       sendJson(res, 404, { ok: false, message: "No pending recovery request was found." });
       return;
     }
     const employeeId = normalizeId(request.employee_id);
     let validUntil = null;
     if (approved) {
-      const profile = await getProfile(employeeId);
+      const profile = await getProfile(employeeId, scope);
       const renewal = computeRenewal(profile && profile.valid_until, body, nowFn());
       if (!renewal.ok) {
         sendJson(res, 400, { ok: false, message: renewal.message });
         return;
       }
       validUntil = renewal.validUntil;
-      await db.update("profiles", { employee_id: employeeId }, {
-        valid_until: validUntil,
-        updated_at: nowFn().toISOString(),
-        updated_by: actor,
-      });
+      if (profile) {
+        await companyModule.updateRows(db, "profiles", profileEq(profile), {
+          valid_until: validUntil,
+          updated_at: nowFn().toISOString(),
+          updated_by: actor,
+        });
+      }
     }
     const now = nowFn();
     await db.update("recovery_requests", { id: requestId }, {
@@ -1178,8 +1422,8 @@ function createAdminHandlers(deps = {}) {
     });
     const op = { type: "respond-recovery", requestId: recoveryOfficeId(request) || requestId, employeeId, approved };
     if (validUntil) op.validUntil = validUntil;
-    await appendOp(op, actor);
-    await logActivity(actor, approved ? "recovery-approved" : "recovery-rejected", employeeId, { requestId });
+    await appendOp(op, actor, scope);
+    await logActivity(actor, approved ? "recovery-approved" : "recovery-rejected", employeeId, { requestId }, scope);
     sendJson(res, 200, { ok: true, requestId, employeeId, approved, validUntil });
   });
 
@@ -1189,13 +1433,13 @@ function createAdminHandlers(deps = {}) {
   // window at apply time. This is also the one-time panel password
   // set that gives an existing office account online sign-in later
   // (Batch 5) — there is deliberately no "set password to X" box.
-  const resetPassword = handler("POST", async ({ res, actor, body }) => {
+  const resetPassword = handler("POST", async ({ res, actor, body, scope }) => {
     const employeeId = normalizeId(body.employeeId);
     if (isMainAdminId(employeeId)) {
       sendJson(res, 400, { ok: false, message: "The Main Admin password cannot be reset from the panel." });
       return;
     }
-    const existing = employeeId ? await getProfile(employeeId) : null;
+    const existing = employeeId ? await getProfile(employeeId, scope) : null;
     if (!existing || existing.active === false) {
       sendJson(res, 404, { ok: false, message: "No active account was found for this Employee ID." });
       return;
@@ -1203,30 +1447,38 @@ function createAdminHandlers(deps = {}) {
     const now = nowFn();
     const tempPassword = generateTempPasswordValue();
     const tempCredential = buildTempCredential(tempPassword, actor, now);
-    await db.update("profiles", { employee_id: employeeId }, {
+    await companyModule.updateRows(db, "profiles", profileEq(existing), {
       temp_credential: tempCredential,
       updated_at: now.toISOString(),
       updated_by: actor,
     });
-    await appendOp({ type: "reset-password", employeeId, tempPasswordCredential: tempCredential }, actor);
-    await logActivity(actor, "password-reset", employeeId, {});
+    await appendOp({ type: "reset-password", employeeId, tempPasswordCredential: tempCredential }, actor, scope);
+    await logActivity(actor, "password-reset", employeeId, {}, scope);
     sendJson(res, 200, {
       ok: true,
       employeeId,
       tempPassword,
       tempExpiresAt: tempCredential.expiresAt,
-      message: "Temporary password created. Give it to the user — it is shown only once. It starts working in the office once the update file is applied there.",
+      message: scope.isSquare
+        ? "Temporary password created. Give it to the user — it is shown only once. It starts working in the office once the update file is applied there."
+        : "Temporary password created. Give it to the user — it is shown only once.",
     });
   });
 
-  async function loadImportContext() {
-    const [profiles, access, grants, recovery, ops] = await Promise.all([
-      db.select("profiles"),
-      getSingleRow("module_access", { user_denies: {}, department_denies: {} }),
-      getSingleRow("module_grants", { grants: {} }),
-      db.select("recovery_requests", { order: { column: "requested_at", ascending: false }, limit: 200 }),
-      pendingOps(),
+  async function loadImportContext(scope) {
+    const [allProfiles, access, grants, allRecovery, ops] = await Promise.all([
+      companyModule.selectRows(db, "profiles", {}),
+      getSingleRowScoped("module_access", scope, { user_denies: {}, department_denies: {} }),
+      getSingleRowScoped("module_grants", scope, { grants: {} }),
+      companyModule.selectRows(db, "recovery_requests", { order: { column: "requested_at", ascending: false }, limit: 500 }),
+      pendingOps(scope),
     ]);
+    // The office state file is Square Fashions only: other
+    // companies' profiles/requests never enter the diff (so they
+    // can never look "removed" and be deactivated by an import).
+    const profiles = (allProfiles || []).filter((r) => companyModule.rowMatchesScope(r, scope));
+    const recovery = (allRecovery || [])
+      .filter((r) => companyModule.rowMatchesScope(r, scope)).slice(0, 200);
     const pendingTargets = new Set();
     let pendingWholeSet = false;
     for (const row of ops) {
@@ -1240,15 +1492,16 @@ function createAdminHandlers(deps = {}) {
 
   // Diff only — stores nothing (plan §8). The panel shows this and the
   // Main Admin must explicitly confirm before anything is written.
-  const importStateDiff = handler("POST", async ({ res, body }) => {
+  const importStateDiff = handler("POST", async ({ res, body, scope }) => {
+    if (!scope.isSquare) { sendJson(res, 404, { ok: false, message: "Not found." }); return; }
     const validated = validateReverseState(body.state);
     if (!validated.ok) {
       sendJson(res, 400, { ok: false, message: validated.message });
       return;
     }
-    const ctx = await loadImportContext();
+    const ctx = await loadImportContext(scope);
     const diff = diffReverseState(validated.state, ctx.profiles, ctx.access, ctx.grants, ctx.recovery, ctx.pendingTargets);
-    const sync = await getSyncState();
+    const sync = await getSyncState(scope);
     sendJson(res, 200, {
       ok: true,
       diff,
@@ -1256,9 +1509,10 @@ function createAdminHandlers(deps = {}) {
       pendingOpsCount: ctx.ops.length,
       pendingWholeSetRules: ctx.pendingWholeSet,
     });
-  }, MAX_IMPORT_BODY_BYTES);
+  }, MAX_IMPORT_BODY_BYTES, { superOnly: true });
 
-  const importStateConfirm = handler("POST", async ({ res, actor, body }) => {
+  const importStateConfirm = handler("POST", async ({ res, actor, body, scope }) => {
+    if (!scope.isSquare) { sendJson(res, 404, { ok: false, message: "Not found." }); return; }
     if (body.confirm !== true) {
       sendJson(res, 400, { ok: false, message: "Import was not confirmed. Review the diff and confirm explicitly." });
       return;
@@ -1273,7 +1527,7 @@ function createAdminHandlers(deps = {}) {
       sendJson(res, 409, { ok: false, message: "The confirmed file does not match the diffed file. Upload it again and review the diff." });
       return;
     }
-    const ctx = await loadImportContext();
+    const ctx = await loadImportContext(scope);
     const diff = diffReverseState(state, ctx.profiles, ctx.access, ctx.grants, ctx.recovery, ctx.pendingTargets);
     const now = nowFn();
     const nowIso = now.toISOString();
@@ -1281,7 +1535,7 @@ function createAdminHandlers(deps = {}) {
 
     for (const account of state.accounts) {
       const existing = panelById.get(account.employeeId);
-      await db.upsert("profiles", {
+      const profileRow = {
         employee_id: account.employeeId,
         full_name: account.fullName || "",
         mobile: account.mobile || "",
@@ -1302,34 +1556,40 @@ function createAdminHandlers(deps = {}) {
         created_at: account.createdAt || (existing && existing.created_at) || nowIso,
         updated_at: account.updatedAt || nowIso,
         updated_by: account.updatedBy || actor,
-      }, "employee_id");
+        company_id: scope.companyId,
+      };
+      if (existing) {
+        await companyModule.updateRows(db, "profiles", profileEq(existing), profileRow);
+      } else {
+        await companyModule.insertRow(db, "profiles", profileRow);
+      }
     }
     for (const entry of diff.removed) {
-      await db.update("profiles", { employee_id: entry.employeeId }, {
-        active: false, updated_at: nowIso, updated_by: actor,
-      });
+      const removedProfile = panelById.get(entry.employeeId);
+      await companyModule.updateRows(
+        db, "profiles",
+        removedProfile ? profileEq(removedProfile) : { employee_id: entry.employeeId },
+        { active: false, updated_at: nowIso, updated_by: actor });
     }
 
     // Whole-set rules: the office file becomes the synced base. Panel
     // rule changes still waiting for export are kept as the current
     // set (their pending op ships with the new base on next export
     // only if re-saved; the diff warns about this).
-    await db.upsert("module_access", {
-      id: 1,
+    await saveSingleRowScoped("module_access", scope, {
       user_denies: ctx.pendingWholeSet ? (ctx.access.user_denies || {}) : state.moduleAccess.userDenies,
       department_denies: ctx.pendingWholeSet ? (ctx.access.department_denies || {}) : state.moduleAccess.departmentDenies,
       synced_user_denies: state.moduleAccess.userDenies,
       synced_department_denies: state.moduleAccess.departmentDenies,
       updated_at: nowIso,
       updated_by: actor,
-    }, "id");
-    await db.upsert("module_grants", {
-      id: 1,
+    });
+    await saveSingleRowScoped("module_grants", scope, {
       grants: ctx.pendingWholeSet ? (ctx.grants.grants || {}) : state.moduleGrants.grants,
       synced_grants: state.moduleGrants.grants,
       updated_at: nowIso,
       updated_by: actor,
-    }, "id");
+    });
 
     // Recovery: office pending set becomes the panel pending set.
     const fileRecoveryIds = new Set(state.recoveryRequests.map((r) => r.id));
@@ -1348,13 +1608,14 @@ function createAdminHandlers(deps = {}) {
           });
         }
       } else {
-        await db.insert("recovery_requests", {
+        await companyModule.insertRow(db, "recovery_requests", {
           employee_id: request.employeeId,
           requested_at: request.requestedAt,
           status: "pending",
           reviewed_at: null,
           reviewed_by: null,
           note: recoveryNote(request.id, request.note),
+          company_id: scope.companyId,
         });
       }
     }
@@ -1368,27 +1629,37 @@ function createAdminHandlers(deps = {}) {
       });
     }
 
-    const sync = await getSyncState();
-    await db.upsert("sync_state", {
-      id: 1,
+    const sync = await getSyncState(scope);
+    await saveSingleRowScoped("sync_state", scope, {
       last_office_fingerprint: state.registryFingerprint,
       last_office_import_at: nowIso,
       last_export_file_id: sync.last_export_file_id || null,
-    }, "id");
+    });
     await logActivity(actor, "office-state-imported", null, {
       exportedAt: state.exportedAt,
       counts: diff.counts,
-    });
+      legacyCompanyIdentity: !state.company,
+    }, scope);
+    if (!state.company) {
+      // Legacy state file without company identity: accepted during
+      // the B1 transition, audit-logged (see validateReverseState).
+      await companyModule.audit(db, {
+        companyId: scope.companyId, actor,
+        action: "legacy-state-import-accepted",
+        detail: { exportedAt: state.exportedAt },
+      });
+    }
     sendJson(res, 200, {
       ok: true,
       diff,
       sync: { synced: true, lastOfficeImportAt: nowIso, lastOfficeFingerprint: state.registryFingerprint, lastExportFileId: sync.last_export_file_id || null },
       message: "Office state imported. The panel base is now synced and export is unlocked.",
     });
-  }, MAX_IMPORT_BODY_BYTES);
+  }, MAX_IMPORT_BODY_BYTES, { superOnly: true });
 
-  const exportUpdate = handler("POST", async ({ res, actor }) => {
-    const sync = await getSyncState();
+  const exportUpdate = handler("POST", async ({ res, actor, scope }) => {
+    if (!scope.isSquare) { sendJson(res, 404, { ok: false, message: "Not found." }); return; }
+    const sync = await getSyncState(scope);
     if (!sync.last_office_import_at) {
       // Fail closed (plan §3): never export from an unsynced base.
       sendJson(res, 409, {
@@ -1402,7 +1673,7 @@ function createAdminHandlers(deps = {}) {
       sendJson(res, 503, { ok: false, message: "Update signing is not configured yet (ZBOM_UPDATE_SIGNING_PRIVATE_KEY)." });
       return;
     }
-    const ops = await pendingOps();
+    const ops = await pendingOps(scope);
     if (!ops.length) {
       sendJson(res, 400, { ok: false, message: "There are no pending changes to export." });
       return;
@@ -1416,6 +1687,14 @@ function createAdminHandlers(deps = {}) {
       fileId,
       createdAt: now.toISOString(),
       createdBy: actor,
+      // Batch B1: sealed files carry their company identity inside
+      // the signed payload; the Square desktop rejects a file that
+      // names another company before applying anything.
+      company: {
+        id: scope.companyId,
+        name: scope.name,
+        slug: scope.slug,
+      },
       base: {
         registryFingerprint: sync.last_office_fingerprint || "",
         exportedFrom: "panel",
@@ -1433,7 +1712,7 @@ function createAdminHandlers(deps = {}) {
     }
     const opsSummary = {};
     for (const op of opList) opsSummary[op.type] = (opsSummary[op.type] || 0) + 1;
-    await db.insert("update_files", {
+    await companyModule.insertRow(db, "update_files", {
       file_id: fileId,
       created_at: now.toISOString(),
       created_by: actor,
@@ -1442,17 +1721,17 @@ function createAdminHandlers(deps = {}) {
       status: "exported",
       applied_at: null,
       applied_by_pc: null,
+      company_id: scope.companyId,
     });
     for (const row of ops) {
       await db.update("pending_ops", { id: row.id }, { exported_file_id: fileId });
     }
-    await db.upsert("sync_state", {
-      id: 1,
+    await saveSingleRowScoped("sync_state", scope, {
       last_office_fingerprint: sync.last_office_fingerprint,
       last_office_import_at: sync.last_office_import_at,
       last_export_file_id: fileId,
-    }, "id");
-    await logActivity(actor, "update-exported", null, { fileId, opsSummary });
+    });
+    await logActivity(actor, "update-exported", null, { fileId, opsSummary }, scope);
     const body = JSON.stringify(signed, null, 2);
     res.writeHead(200, {
       "Content-Type": "application/json; charset=utf-8",
@@ -1461,13 +1740,16 @@ function createAdminHandlers(deps = {}) {
       "Content-Length": Buffer.byteLength(body),
     });
     res.end(body);
-  });
+  }, { superOnly: true });
 
-  const exportLog = handler("GET", async ({ res }) => {
-    const rows = await db.select("update_files", {
+  const exportLog = handler("GET", async ({ res, scope }) => {
+    const allRows = await companyModule.selectRows(db, "update_files", {
       order: { column: "created_at", ascending: false },
-      limit: 100,
+      limit: 500,
     });
+    const rows = (allRows || [])
+      .filter((row) => companyModule.rowMatchesScope(row, scope))
+      .slice(0, 100);
     sendJson(res, 200, {
       ok: true,
       files: rows.map((row) => ({
@@ -1483,11 +1765,14 @@ function createAdminHandlers(deps = {}) {
     });
   });
 
-  const activity = handler("GET", async ({ res }) => {
-    const rows = await db.select("user_activity", {
+  const activity = handler("GET", async ({ res, scope }) => {
+    const allRows = await companyModule.selectRows(db, "user_activity", {
       order: { column: "at", ascending: false },
-      limit: 200,
+      limit: 1000,
     });
+    const rows = (allRows || [])
+      .filter((row) => companyModule.rowMatchesScope(row, scope))
+      .slice(0, 200);
     sendJson(res, 200, {
       ok: true,
       activity: rows.map((row) => ({
@@ -1504,13 +1789,13 @@ function createAdminHandlers(deps = {}) {
   // panels (1.0.64, parity Batch D). Desktop saveSubAdmin edits the
   // registry record; online the profile row is the record and the
   // change ships to the office as an upsert-account op.
-  const updateUser = handler("POST", async ({ res, actor, body }) => {
+  const updateUser = handler("POST", async ({ res, actor, body, scope }) => {
     const employeeId = normalizeId(body.employeeId);
     if (!employeeId || isMainAdminId(employeeId)) {
       sendJson(res, 400, { ok: false, message: "A valid Employee ID is required." });
       return;
     }
-    const existing = await getProfile(employeeId);
+    const existing = await getProfile(employeeId, scope);
     if (!existing) {
       sendJson(res, 404, { ok: false, message: "No account was found for this Employee ID." });
       return;
@@ -1524,10 +1809,10 @@ function createAdminHandlers(deps = {}) {
     if (body.department !== undefined) patch.department = text(body.department, 120) || existing.department;
     if (body.company !== undefined) patch.company = text(body.company, 40) || existing.company;
     if (body.active !== undefined) patch.active = body.active !== false;
-    const [saved] = await db.update("profiles", { employee_id: employeeId }, patch);
+    const [saved] = await companyModule.updateRows(db, "profiles", profileEq(existing), patch);
     const merged = saved || { ...existing, ...patch };
-    await appendOp({ type: "upsert-account", account: accountRecordFromProfile(merged) }, actor);
-    await logActivity(actor, "user-updated", employeeId, { active: merged.active !== false });
+    await appendOp({ type: "upsert-account", account: accountRecordFromProfile(merged) }, actor, scope);
+    await logActivity(actor, "user-updated", employeeId, { active: merged.active !== false }, scope);
     sendJson(res, 200, { ok: true, user: publicProfile(merged), message: "Account updated." });
   });
 
@@ -1535,26 +1820,558 @@ function createAdminHandlers(deps = {}) {
   // department in the registry and every account in it. Online the
   // department list lives in masters.departments (saved by the
   // client); this moves the profiles.
-  const renameDepartment = handler("POST", async ({ res, actor, body }) => {
+  const renameDepartment = handler("POST", async ({ res, actor, body, scope }) => {
     const oldName = String(body.oldName || "").trim();
     const newName = String(body.newName || "").trim();
     if (!oldName || !newName || oldName === newName) {
       sendJson(res, 400, { ok: false, message: "Old and new department names are required." });
       return;
     }
-    const rows = await db.select("profiles", { eq: { department: oldName } });
+    const allRows = await companyModule.selectRows(db, "profiles", { eq: { department: oldName } });
+    const rows = (allRows || []).filter((row) => companyModule.rowMatchesScope(row, scope));
     for (const row of rows) {
-      await db.update("profiles", { employee_id: row.employee_id }, {
+      await companyModule.updateRows(db, "profiles", profileEq(row), {
         department: newName, updated_at: nowFn().toISOString(), updated_by: actor,
       });
       await appendOp({
         type: "upsert-account",
         account: accountRecordFromProfile({ ...row, department: newName }),
-      }, actor);
+      }, actor, scope);
     }
-    await logActivity(actor, "department-renamed", null, { oldName, newName, users: rows.length });
+    await logActivity(actor, "department-renamed", null, { oldName, newName, users: rows.length }, scope);
     sendJson(res, 200, { ok: true, moved: rows.length, message: oldName + " renamed to " + newName + "." });
   });
+
+
+  // -----------------------------------------------------------------
+  // Companies, applications, support access, audit (Batch B1).
+  // Platform routes (opts.scope === false): they scope themselves —
+  // Super Admin sees companies/applications/support/audit; a Company
+  // Admin sees only their own company and its support requests.
+  // -----------------------------------------------------------------
+  function schemaNotReady(res, what) {
+    sendJson(res, 503, {
+      ok: false,
+      message: what + " is not available yet. Run supabase/zbom-company-foundation.sql in the Supabase SQL editor first.",
+    });
+  }
+
+  async function uniqueCompanySlug(baseName) {
+    const base = companyModule.slugifyCompany(baseName);
+    let slug = base;
+    for (let n = 2; n < 100; n += 1) {
+      const existing = await companyModule.loadCompany(db, { slug });
+      if (!existing) return slug;
+      slug = base + "-" + n;
+    }
+    return base + "-" + Date.now().toString(36);
+  }
+
+  // Create a company + its first Company Admin (temp password shown
+  // once, exactly like panel-created accounts). Used by application
+  // approval and direct Super Admin creation.
+  async function createCompanyWithAdmin(actor, input) {
+    const now = nowFn();
+    const slug = input.slug
+      ? companyModule.slugifyCompany(input.slug)
+      : await uniqueCompanySlug(input.name);
+    if (input.slug) {
+      const clash = await companyModule.loadCompany(db, { slug });
+      if (clash) return { ok: false, status: 400, message: "A company with this slug already exists." };
+    }
+    let company;
+    try {
+      company = await db.insert("companies", {
+        name: input.name,
+        slug,
+        country: input.country || "",
+        status: "active",
+        plan: companyModule.COMPANY_PLANS.includes(input.plan) ? input.plan : "free",
+        created_at: now.toISOString(),
+        updated_at: now.toISOString(),
+        created_by: actor,
+      });
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) return { ok: false, schema: true };
+      throw error;
+    }
+    let adminUser = null;
+    let tempPassword = null;
+    let tempExpiresAt = null;
+    if (input.adminEmail || input.adminName) {
+      const employeeId = normalizeId(input.adminEmail);
+      tempPassword = generateTempPasswordValue();
+      const tempCredential = buildTempCredential(tempPassword, actor, now);
+      tempExpiresAt = tempCredential.expiresAt;
+      const row = {
+        employee_id: employeeId,
+        full_name: input.adminName || employeeId,
+        mobile: input.adminPhone || "",
+        telephone: "",
+        designation: "Company Admin",
+        department: input.adminDepartment || "Administration",
+        company: input.name,
+        role: "company_admin",
+        active: true,
+        valid_until: addMonthsToDate(now, VALIDITY_DEFAULT_MONTHS).toISOString(),
+        request_status: "none",
+        sub_admin_requested: false,
+        requested_department: "",
+        password_set: false,
+        password_credential: null,
+        temp_credential: tempCredential,
+        created_at: now.toISOString(),
+        updated_at: now.toISOString(),
+        updated_by: actor,
+        company_id: company.id,
+        email: employeeId,
+        phone: input.adminPhone || "",
+        country: input.country || "",
+        company_name: input.name,
+      };
+      adminUser = await companyModule.insertRow(db, "profiles", row);
+    }
+    await companyModule.audit(db, {
+      companyId: company.id, actor, action: "company-created",
+      detail: { name: company.name, slug: company.slug, plan: company.plan },
+    });
+    return { ok: true, company, adminUser, tempPassword, tempExpiresAt };
+  }
+
+  const listCompanies = handler("GET", async ({ res, panelActor }) => {
+    let rows;
+    try {
+      rows = await db.select("companies", { order: { column: "created_at", ascending: true } });
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) { schemaNotReady(res, "Companies"); return; }
+      throw error;
+    }
+    let companies = rows || [];
+    if (panelActor.kind === "company_admin") {
+      companies = companies.filter((row) => String(row.id) === String(panelActor.scope.companyId || ""));
+    }
+    // User counts per company (Super Admin platform view; counts
+    // only, never another company's private rows).
+    let profiles = [];
+    try { profiles = await companyModule.selectRows(db, "profiles", { columns: "employee_id,company_id,role,active" }); }
+    catch (error) { profiles = []; }
+    const counts = {};
+    for (const profile of profiles || []) {
+      if (profile.company_id && profile.active !== false) {
+        counts[profile.company_id] = (counts[profile.company_id] || 0) + 1;
+      }
+    }
+    sendJson(res, 200, {
+      ok: true,
+      companies: companies.map((row) => companyModule.companyRowView(row, {
+        userCount: counts[row.id] || 0,
+      })),
+    });
+  }, { scope: false });
+
+  const createCompany = handler("POST", async ({ res, actor, body }) => {
+    const name = String(body.name || "").trim().slice(0, 160);
+    if (!name) {
+      sendJson(res, 400, { ok: false, message: "Company name is required." });
+      return;
+    }
+    const plan = String(body.plan || "free").trim().toLowerCase();
+    if (!companyModule.COMPANY_PLANS.includes(plan)) {
+      sendJson(res, 400, { ok: false, message: "Plan must be one of: " + companyModule.COMPANY_PLANS.join(", ") + "." });
+      return;
+    }
+    const adminEmail = normalizeId(body.adminEmail);
+    if (adminEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(adminEmail)) {
+      sendJson(res, 400, { ok: false, message: "Enter a valid Company Admin email." });
+      return;
+    }
+    const result = await createCompanyWithAdmin(actor, {
+      name,
+      slug: String(body.slug || "").trim(),
+      country: String(body.country || "").trim().slice(0, 80),
+      plan,
+      adminEmail,
+      adminName: String(body.adminName || "").trim().slice(0, 120),
+      adminPhone: String(body.adminPhone || "").trim().slice(0, 40),
+    });
+    if (!result.ok) {
+      if (result.schema) { schemaNotReady(res, "Companies"); return; }
+      sendJson(res, result.status || 400, { ok: false, message: result.message });
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      company: companyModule.companyRowView(result.company),
+      adminUser: result.adminUser ? publicProfile(result.adminUser) : null,
+      tempPassword: result.tempPassword,
+      tempExpiresAt: result.tempExpiresAt,
+      message: result.tempPassword
+        ? "Company created. Give the Company Admin temporary password to the admin — it is shown only once."
+        : "Company created.",
+    });
+  }, { superOnly: true, scope: false });
+
+  // Close / reopen / plan / rename: Super Admin only. Closing a
+  // company blocks its private access server-side (data gate +
+  // panel); Square Fashions cannot be closed from here.
+  const updateCompany = handler("POST", async ({ res, actor, body }) => {
+    const companyId = String(body.companyId || "").trim();
+    const row = companyId ? await companyModule.loadCompany(db, { id: companyId }) : null;
+    if (!row) {
+      sendJson(res, 404, { ok: false, message: "That company was not found." });
+      return;
+    }
+    const patch = { updated_at: nowFn().toISOString() };
+    if (body.status !== undefined) {
+      const status = String(body.status || "").trim().toLowerCase();
+      if (!companyModule.COMPANY_STATUSES.includes(status)) {
+        sendJson(res, 400, { ok: false, message: "Status must be active or closed." });
+        return;
+      }
+      if (status === "closed" && companyModule.isSquareSlug(row.slug)) {
+        sendJson(res, 400, { ok: false, message: "Square Fashions cannot be closed." });
+        return;
+      }
+      patch.status = status;
+    }
+    if (body.plan !== undefined) {
+      const plan = String(body.plan || "").trim().toLowerCase();
+      if (!companyModule.COMPANY_PLANS.includes(plan)) {
+        sendJson(res, 400, { ok: false, message: "Plan must be one of: " + companyModule.COMPANY_PLANS.join(", ") + "." });
+        return;
+      }
+      patch.plan = plan;
+    }
+    if (body.name !== undefined) {
+      const name = String(body.name || "").trim().slice(0, 160);
+      if (!name) { sendJson(res, 400, { ok: false, message: "Company name is required." }); return; }
+      patch.name = name;
+    }
+    if (body.country !== undefined) patch.country = String(body.country || "").trim().slice(0, 80);
+    const [saved] = await db.update("companies", { id: row.id }, patch);
+    const merged = saved || { ...row, ...patch };
+    await companyModule.audit(db, {
+      companyId: row.id, actor,
+      action: patch.status === "closed" ? "company-closed"
+        : patch.status === "active" ? "company-reopened"
+        : patch.plan ? "company-plan-changed" : "company-updated",
+      detail: { slug: row.slug, status: merged.status, plan: merged.plan },
+    });
+    sendJson(res, 200, { ok: true, company: companyModule.companyRowView(merged) });
+  }, { superOnly: true, scope: false });
+
+  // Public application submit: rate-limited, generic errors, no
+  // probing of existing emails/companies.
+  const submitApplication = handler("POST", async ({ req, res, body }) => {
+    const ip = clientIp(req);
+    if (applicationLimiter.isBlocked(ip)) {
+      sendJson(res, 429, { ok: false, message: "Too many applications from this connection. Please try again later." });
+      return;
+    }
+    const validated = companyModule.validateApplicationInput(body);
+    if (!validated.ok) {
+      applicationLimiter.record(ip);
+      sendJson(res, 400, { ok: false, message: validated.message });
+      return;
+    }
+    applicationLimiter.record(ip);
+    const input = validated.input;
+    try {
+      await db.insert("company_applications", {
+        applicant_name: input.applicantName,
+        email: input.email,
+        phone: input.phone,
+        company_name: input.companyName,
+        country: input.country,
+        message: input.message,
+        status: "pending",
+        created_at: nowFn().toISOString(),
+      });
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) { schemaNotReady(res, "Company applications"); return; }
+      throw error;
+    }
+    await companyModule.audit(db, {
+      actor: input.email, action: "company-application-submitted",
+      detail: { companyName: input.companyName, country: input.country },
+    });
+    sendJson(res, 200, {
+      ok: true,
+      message: "Thank you — your company application was received. The Super Admin will review it.",
+    });
+  }, { public: true });
+
+  const listApplications = handler("GET", async ({ res }) => {
+    let rows;
+    try {
+      rows = await db.select("company_applications", {
+        order: { column: "created_at", ascending: false }, limit: 200,
+      });
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) { schemaNotReady(res, "Company applications"); return; }
+      throw error;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      applications: (rows || []).map(companyModule.applicationView),
+    });
+  }, { superOnly: true, scope: false });
+
+  const approveApplication = handler("POST", async ({ res, actor, body }) => {
+    const applicationId = String(body.applicationId || "").trim();
+    let rows = [];
+    try {
+      rows = applicationId
+        ? await db.select("company_applications", { eq: { id: applicationId }, limit: 1 })
+        : [];
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) { schemaNotReady(res, "Company applications"); return; }
+      throw error;
+    }
+    const application = rows[0];
+    if (!application || application.status !== "pending") {
+      sendJson(res, 404, { ok: false, message: "No pending application was found." });
+      return;
+    }
+    const plan = String(body.plan || "free").trim().toLowerCase();
+    if (!companyModule.COMPANY_PLANS.includes(plan)) {
+      sendJson(res, 400, { ok: false, message: "Plan must be one of: " + companyModule.COMPANY_PLANS.join(", ") + "." });
+      return;
+    }
+    const result = await createCompanyWithAdmin(actor, {
+      name: application.company_name,
+      country: application.country,
+      plan,
+      adminEmail: application.email,
+      adminName: application.applicant_name,
+      adminPhone: application.phone,
+    });
+    if (!result.ok) {
+      if (result.schema) { schemaNotReady(res, "Companies"); return; }
+      sendJson(res, result.status || 400, { ok: false, message: result.message });
+      return;
+    }
+    await db.update("company_applications", { id: application.id }, {
+      status: "approved",
+      reviewed_by: actor,
+      reviewed_at: nowFn().toISOString(),
+      company_id: result.company.id,
+    });
+    await companyModule.audit(db, {
+      companyId: result.company.id, actor,
+      action: "company-application-approved",
+      detail: { applicationId: application.id, slug: result.company.slug },
+    });
+    sendJson(res, 200, {
+      ok: true,
+      company: companyModule.companyRowView(result.company),
+      adminUser: result.adminUser ? publicProfile(result.adminUser) : null,
+      tempPassword: result.tempPassword,
+      tempExpiresAt: result.tempExpiresAt,
+      message: "Application approved. Give the Company Admin temporary password to the applicant — it is shown only once.",
+    });
+  }, { superOnly: true, scope: false });
+
+  const rejectApplication = handler("POST", async ({ res, actor, body }) => {
+    const applicationId = String(body.applicationId || "").trim();
+    let rows = [];
+    try {
+      rows = applicationId
+        ? await db.select("company_applications", { eq: { id: applicationId }, limit: 1 })
+        : [];
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) { schemaNotReady(res, "Company applications"); return; }
+      throw error;
+    }
+    const application = rows[0];
+    if (!application || application.status !== "pending") {
+      sendJson(res, 404, { ok: false, message: "No pending application was found." });
+      return;
+    }
+    await db.update("company_applications", { id: application.id }, {
+      status: "rejected",
+      reviewed_by: actor,
+      reviewed_at: nowFn().toISOString(),
+    });
+    await companyModule.audit(db, {
+      actor, action: "company-application-rejected",
+      detail: { applicationId: application.id, companyName: application.company_name },
+    });
+    sendJson(res, 200, { ok: true, message: "Application rejected." });
+  }, { superOnly: true, scope: false });
+
+  // Support access: Super Admin requests, Company Admin consents.
+  const requestSupportAccess = handler("POST", async ({ res, actor, body }) => {
+    const companyId = String(body.companyId || "").trim();
+    const row = companyId ? await companyModule.loadCompany(db, { id: companyId }) : null;
+    if (!row || companyModule.isSquareSlug(row.slug)) {
+      sendJson(res, 404, { ok: false, message: "That company was not found." });
+      return;
+    }
+    const reason = String(body.reason || "").trim().slice(0, 500);
+    if (!reason) {
+      sendJson(res, 400, { ok: false, message: "Give a reason for the support access request." });
+      return;
+    }
+    const durationHours = Math.min(24 * 7, Math.max(1, Number(body.durationHours) || 24));
+    let grant;
+    try {
+      grant = await db.insert("support_access_grants", {
+        company_id: row.id,
+        requested_by: actor,
+        reason,
+        duration_hours: durationHours,
+        status: "pending",
+        created_at: nowFn().toISOString(),
+        updated_at: nowFn().toISOString(),
+      });
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) { schemaNotReady(res, "Support access"); return; }
+      throw error;
+    }
+    await companyModule.audit(db, {
+      companyId: row.id, actor, action: "support-access-requested",
+      detail: { grantId: grant.id, reason, durationHours },
+    });
+    sendJson(res, 200, {
+      ok: true,
+      grant: companyModule.supportGrantView(grant),
+      message: "Support access requested. The Company Admin must approve it before any private data can be viewed.",
+    });
+  }, { superOnly: true, scope: false });
+
+  const listSupportAccess = handler("GET", async ({ res, panelActor }) => {
+    let rows;
+    try {
+      rows = await db.select("support_access_grants", {
+        order: { column: "created_at", ascending: false }, limit: 200,
+      });
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) { schemaNotReady(res, "Support access"); return; }
+      throw error;
+    }
+    let grants = rows || [];
+    if (panelActor.kind === "company_admin") {
+      grants = grants.filter((g) => String(g.company_id) === String(panelActor.scope.companyId || ""));
+    }
+    const now = nowFn();
+    sendJson(res, 200, {
+      ok: true,
+      grants: grants.map((g) => ({
+        ...companyModule.supportGrantView(g),
+        active: companyModule.supportGrantIsActive(g, now),
+      })),
+    });
+  }, { scope: false });
+
+  const respondSupportAccess = handler("POST", async ({ res, actor, panelActor, body }) => {
+    if (panelActor.kind !== "company_admin") {
+      sendJson(res, 403, { ok: false, message: "Only the Company Admin can approve or reject support access for their company." });
+      return;
+    }
+    const grantId = String(body.grantId || "").trim();
+    let rows = [];
+    try {
+      rows = grantId
+        ? await db.select("support_access_grants", { eq: { id: grantId }, limit: 1 })
+        : [];
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) { schemaNotReady(res, "Support access"); return; }
+      throw error;
+    }
+    const grant = rows[0];
+    // Another company's grant is indistinguishable from missing.
+    if (!grant || grant.status !== "pending"
+      || String(grant.company_id) !== String(panelActor.scope.companyId || "")) {
+      sendJson(res, 404, { ok: false, message: "No pending support access request was found." });
+      return;
+    }
+    const approved = body.approved === true;
+    const now = nowFn();
+    const patch = approved
+      ? {
+        status: "approved",
+        approved_by: actor,
+        starts_at: now.toISOString(),
+        expires_at: new Date(now.getTime()
+          + (Number(grant.duration_hours) || 24) * 60 * 60 * 1000).toISOString(),
+        updated_at: now.toISOString(),
+      }
+      : { status: "rejected", approved_by: actor, updated_at: now.toISOString() };
+    const [saved] = await db.update("support_access_grants", { id: grant.id }, patch);
+    await companyModule.audit(db, {
+      companyId: grant.company_id, actor,
+      action: approved ? "support-access-approved" : "support-access-rejected",
+      detail: { grantId: grant.id, expiresAt: patch.expires_at || null },
+    });
+    sendJson(res, 200, {
+      ok: true,
+      grant: companyModule.supportGrantView(saved || { ...grant, ...patch }),
+      message: approved
+        ? "Support access approved for the requested time. It is audit-logged and expires automatically."
+        : "Support access rejected.",
+    });
+  }, { scope: false });
+
+  const revokeSupportAccess = handler("POST", async ({ res, actor, panelActor, body }) => {
+    const grantId = String(body.grantId || "").trim();
+    let rows = [];
+    try {
+      rows = grantId
+        ? await db.select("support_access_grants", { eq: { id: grantId }, limit: 1 })
+        : [];
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) { schemaNotReady(res, "Support access"); return; }
+      throw error;
+    }
+    const grant = rows[0];
+    const ownCompany = grant
+      && String(grant.company_id) === String(panelActor.scope.companyId || "");
+    if (!grant || (panelActor.kind === "company_admin" && !ownCompany)) {
+      sendJson(res, 404, { ok: false, message: "That support access grant was not found." });
+      return;
+    }
+    const [saved] = await db.update("support_access_grants", { id: grant.id }, {
+      status: "revoked",
+      updated_at: nowFn().toISOString(),
+    });
+    await companyModule.audit(db, {
+      companyId: grant.company_id, actor, action: "support-access-revoked",
+      detail: { grantId: grant.id },
+    });
+    sendJson(res, 200, {
+      ok: true,
+      grant: companyModule.supportGrantView(saved || { ...grant, status: "revoked" }),
+      message: "Support access revoked.",
+    });
+  }, { scope: false });
+
+  const auditLog = handler("GET", async ({ res, panelActor }) => {
+    let rows;
+    try {
+      rows = await db.select("audit_log", {
+        order: { column: "created_at", ascending: false }, limit: 500,
+      });
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) { schemaNotReady(res, "Audit log"); return; }
+      throw error;
+    }
+    let entries = rows || [];
+    if (panelActor.kind === "company_admin") {
+      entries = entries.filter((e) => String(e.company_id || "") === String(panelActor.scope.companyId || ""));
+    }
+    sendJson(res, 200, {
+      ok: true,
+      entries: entries.slice(0, 200).map((e) => ({
+        id: e.id,
+        companyId: e.company_id || null,
+        actor: e.actor || "",
+        action: e.action || "",
+        detail: e.detail || {},
+        createdAt: e.created_at || "",
+      })),
+    });
+  }, { scope: false });
 
   return {
     getState,
@@ -1578,29 +2395,41 @@ function createAdminHandlers(deps = {}) {
     exportUpdate,
     exportLog,
     activity,
+    listCompanies,
+    createCompany,
+    updateCompany,
+    submitApplication,
+    listApplications,
+    approveApplication,
+    rejectApplication,
+    requestSupportAccess,
+    listSupportAccess,
+    respondSupportAccess,
+    revokeSupportAccess,
+    auditLog,
     // Website shared masters (1.0.58, api/_masters.cjs). The handler()
     // wrapper enforces Main-Admin auth + body cap; saveMaster receives
     // the already-parsed body. Master sync bridge (1.0.59): sealed
     // export + office import route through the same dispatcher.
-    listMasters: handler("GET", async ({ req, res }) => {
-      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).listMasters(req, res);
+    listMasters: handler("GET", async ({ req, res, scope }) => {
+      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).listMasters(req, res, scope);
     }),
-    saveMaster: (key) => handler("POST", async ({ req, res, actor, body }) => {
-      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).saveMaster(key)(req, res, actor, body);
+    saveMaster: (key) => handler("POST", async ({ req, res, actor, body, scope }) => {
+      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).saveMaster(key)(req, res, actor, body, scope);
     }, mastersModule.MAX_MASTER_BYTES + 65536),
-    exportSealedMaster: (key) => handler("POST", async ({ req, res, actor }) => {
+    exportSealedMaster: (key) => handler("POST", async ({ req, res, actor, scope }) => {
       await mastersModule.createMasterHandlers({
         db, now: nowFn, logActivity, signUpdateFile, signingKeyPem, newFileId,
-      }).exportSealedMaster(key)(req, res, actor);
+      }).exportSealedMaster(key)(req, res, actor, scope);
     }),
-    importMasterDiff: (key) => handler("POST", async ({ req, res, actor, body }) => {
-      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).importMasterDiff(key)(req, res, actor, body);
+    importMasterDiff: (key) => handler("POST", async ({ req, res, actor, body, scope }) => {
+      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).importMasterDiff(key)(req, res, actor, body, scope);
     }, mastersModule.MAX_MASTER_BYTES + 65536),
-    importMasterConfirm: (key) => handler("POST", async ({ req, res, actor, body }) => {
-      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).importMasterConfirm(key)(req, res, actor, body);
+    importMasterConfirm: (key) => handler("POST", async ({ req, res, actor, body, scope }) => {
+      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).importMasterConfirm(key)(req, res, actor, body, scope);
     }, mastersModule.MAX_MASTER_BYTES + 65536),
-    clearMaster: (key) => handler("POST", async ({ req, res, actor }) => {
-      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).clearMaster(key)(req, res, actor);
+    clearMaster: (key) => handler("POST", async ({ req, res, actor, scope }) => {
+      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).clearMaster(key)(req, res, actor, scope);
     }),
   };
 }
@@ -1669,44 +2498,72 @@ function normalizeTempCredential(temp) {
 // mustChangePassword } or { ok:false, status, payload }.
 // ---------------------------------------------------------------------------
 async function verifyProfileCredential(db, employeeId, password, nowFn, logLabel) {
-  let profile = null;
+  let candidates = [];
   try {
-    const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
-    profile = rows[0] || null;
+    // Batch B1: the same Employee ID may exist in more than one
+    // company. Every candidate is tried; the credential match
+    // decides which company the session belongs to. Unknown ID,
+    // inactive, no credential and wrong password stay
+    // indistinguishable (same 401, dummy PBKDF2 for timing).
+    const rows = await companyModule.selectRows(db, "profiles", {
+      eq: { employee_id: employeeId },
+    });
+    candidates = (rows || []).filter((row) => row && row.active !== false
+      && (row.password_credential || row.temp_credential));
   } catch (error) {
     console.log("ZBOM " + logLabel + " lookup failed: " + error.message);
     return { ok: false, status: 503, payload: { ok: false, message: "Online sign-in is not available right now. Please try again.", ...supabaseDiag(error) } };
   }
-  if (!profile || profile.active === false
-    || (!profile.password_credential && !profile.temp_credential)) {
+  if (!candidates.length) {
     hashPassword(password, "00000000000000000000000000000000");
     return { ok: false, status: 401, payload: DESKTOP_LOGIN_FAIL };
   }
-  if (profile.password_credential && auth.verifyPassword(password, profile.password_credential)) {
-    return { ok: true, profile, mustChangePassword: false };
+  for (const profile of candidates) {
+    if (profile.password_credential && auth.verifyPassword(password, profile.password_credential)) {
+      return { ok: true, profile, mustChangePassword: false };
+    }
   }
-  const temp = normalizeTempCredential(profile.temp_credential);
-  if (!temp || !auth.verifyPassword(password, temp)) {
-    return { ok: false, status: 401, payload: DESKTOP_LOGIN_FAIL };
+  for (const profile of candidates) {
+    const temp = normalizeTempCredential(profile.temp_credential);
+    if (!temp || !auth.verifyPassword(password, temp)) continue;
+    if (temp.used) {
+      return { ok: false, status: 401, payload: { ok: false, message: "This temporary password has already been used. Please ask the Main Admin for a new one." } };
+    }
+    if (temp.expiresAt && Date.parse(temp.expiresAt) <= nowFn().getTime()) {
+      return { ok: false, status: 401, payload: { ok: false, message: "This temporary password has expired. Please ask the Main Admin for a new one." } };
+    }
+    const usedTemp = { ...temp, used: true, usedAt: nowFn().toISOString() };
+    try {
+      await companyModule.updateRows(
+        db, "profiles",
+        profile.id ? { id: profile.id } : { employee_id: employeeId },
+        {
+          temp_credential: usedTemp,
+          updated_at: nowFn().toISOString(),
+          updated_by: employeeId,
+        });
+    } catch (error) {
+      console.log("ZBOM " + logLabel + " temp mark-used failed: " + error.message);
+      return { ok: false, status: 503, payload: { ok: false, message: "Online sign-in is not available right now. Please try again.", ...supabaseDiag(error) } };
+    }
+    return { ok: true, profile, mustChangePassword: true };
   }
-  if (temp.used) {
-    return { ok: false, status: 401, payload: { ok: false, message: "This temporary password has already been used. Please ask the Main Admin for a new one." } };
-  }
-  if (temp.expiresAt && Date.parse(temp.expiresAt) <= nowFn().getTime()) {
-    return { ok: false, status: 401, payload: { ok: false, message: "This temporary password has expired. Please ask the Main Admin for a new one." } };
-  }
-  const usedTemp = { ...temp, used: true, usedAt: nowFn().toISOString() };
+  return { ok: false, status: 401, payload: DESKTOP_LOGIN_FAIL };
+}
+
+// Best-effort last_active_at stamp (User Summary, Batch B2). Never
+// blocks sign-in; pre-migration the column does not exist and the
+// schema-tolerant update simply drops it.
+async function touchLastActive(db, profile, nowFn) {
+  if (!db || !profile) return;
   try {
-    await db.update("profiles", { employee_id: employeeId }, {
-      temp_credential: usedTemp,
-      updated_at: nowFn().toISOString(),
-      updated_by: employeeId,
-    });
+    await companyModule.updateRows(
+      db, "profiles",
+      profile.id ? { id: profile.id } : { employee_id: normalizeId(profile.employee_id) },
+      { last_active_at: nowFn().toISOString() });
   } catch (error) {
-    console.log("ZBOM " + logLabel + " temp mark-used failed: " + error.message);
-    return { ok: false, status: 503, payload: { ok: false, message: "Online sign-in is not available right now. Please try again.", ...supabaseDiag(error) } };
+    console.log("ZBOM last-active stamp failed: " + error.message);
   }
-  return { ok: true, profile, mustChangePassword: true };
 }
 
 // Desktop validity view (validityForAccount shape, minus clock-rollback:
@@ -1775,7 +2632,7 @@ function heldGrants(grants, employeeId) {
 // desktop getCurrentAccess + the parity Batch A extras (validity,
 // deniedModules, grants). departments: manage_all_data roles see all
 // departments, everyone else their own (desktop rule).
-function webAccessForProfile(profile, moduleAccess, grants, nowFn) {
+function webAccessForProfile(profile, moduleAccess, grants, nowFn, scope) {
   const role = auth.normalizeRole(profile.role || "standard_user");
   const department = profile.department || "";
   const validity = validityViewFor(profile, nowFn);
@@ -1789,10 +2646,19 @@ function webAccessForProfile(profile, moduleAccess, grants, nowFn) {
     mobile: profile.mobile || "",
     telephone: profile.telephone || "",
     role,
-    departments: auth.permissionsForRole(role).includes("manage_all_data")
-      ? DEPARTMENTS.slice()
-      : (department ? [department] : []),
-    allDepartments: DEPARTMENTS.slice(),
+    // Batch B1: the access object carries the user's company (null
+    // for a free user). Departments: Square manage_all_data roles
+    // see the Square list; another company sees its own department
+    // (its departments master is per-company); free users none.
+    companyInfo: scope ? companyModule.companyView(scope) : null,
+    isCompanyAdmin: role === "company_admin",
+    isFreeUser: role === "free_user",
+    departments: role === "free_user" ? []
+      : auth.permissionsForRole(role).includes("manage_all_data")
+        && (!scope || scope.isSquare)
+        ? DEPARTMENTS.slice()
+        : (department ? [department] : []),
+    allDepartments: (!scope || scope.isSquare) ? DEPARTMENTS.slice() : (department ? [department] : []),
     subAdmins: [],
     permissions: auth.permissionsForRole(role),
     passwordSet: profile.password_set === true,
@@ -1805,14 +2671,21 @@ function webAccessForProfile(profile, moduleAccess, grants, nowFn) {
   };
 }
 
-async function loadAccessRules(db) {
+async function loadAccessRules(db, scope) {
+  const effective = scope || companyModule.squareScope(null);
   const [accessRows, grantRows] = await Promise.all([
-    db.select("module_access", { eq: { id: 1 }, limit: 1 }),
-    db.select("module_grants", { eq: { id: 1 }, limit: 1 }),
+    companyModule.selectRows(db, "module_access", {}),
+    companyModule.selectRows(db, "module_grants", {}),
   ]);
+  // One rule set per company; another company's rules are never
+  // applied here, and a company with no saved rules gets the empty
+  // set (grant modules stay locked, the rest open — Batch D makes
+  // this allow-based).
   return {
-    rules: accessRows[0] || { user_denies: {}, department_denies: {} },
-    grants: grantRows[0] || { grants: {} },
+    rules: (accessRows || []).find((r) => companyModule.rowMatchesScope(r, effective))
+      || { user_denies: {}, department_denies: {} },
+    grants: (grantRows || []).find((r) => companyModule.rowMatchesScope(r, effective))
+      || { grants: {} },
   };
 }
 
@@ -1831,10 +2704,22 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
   const adminUsername = auth.verifyToken(token, config.secret);
   if (adminUsername && adminUsername.toLowerCase() === config.username) {
     const moduleAccess = effectiveModuleAccess(null, null, "31001625", "", true);
+    // Super Admin session scope is Square Fashions. Other
+    // companies' private data is reachable only through the panel
+    // with an approved support-access grant — never through the
+    // regular data endpoints.
+    let scope = companyModule.squareScope(null);
+    if (db) {
+      scope = companyModule.squareScope(await companyModule.loadSquareCompany(db));
+    }
+    const access = auth.adminAccess(config.username);
+    access.company = companyModule.companyView(scope);
     return {
       kind: "main_admin",
       employeeId: "31001625",
-      access: auth.adminAccess(config.username),
+      access,
+      scope,
+      company: companyModule.companyView(scope),
       moduleAccess,
       lockedModules: [],
       validity: { hasAccount: true, valid: true, expired: false, validUntil: "", daysLeft: 0, isMainAdmin: true },
@@ -1843,11 +2728,22 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
   const payload = auth.verifyWebToken(token, config.secret);
   if (!payload) return { kind: "guest" };
   const employeeId = normalizeId(payload.u);
-  const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
-  const profile = rows[0] || null;
+  const rows = await companyModule.selectRows(db, "profiles", {
+    eq: { employee_id: employeeId },
+  });
+  const profile = companyModule.pickProfileCandidate(rows, payload.cid);
   if (!profile || profile.active === false) return { kind: "guest" };
-  const { rules, grants } = await loadAccessRules(db);
-  const moduleAccess = effectiveModuleAccess(rules, grants, employeeId, profile.department, false);
+  const scope = await companyModule.scopeForProfile(db, profile);
+  const { rules, grants } = scope.isFree
+    ? { rules: { user_denies: {}, department_denies: {} }, grants: { grants: {} } }
+    : await loadAccessRules(db, scope);
+  let moduleAccess = effectiveModuleAccess(rules, grants, employeeId, profile.department, false);
+  if (scope.isFree || scope.closed) {
+    // Free users: calculators only. Closed company: no private
+    // module opens. The calculators are not in this map.
+    moduleAccess = Object.fromEntries(
+      MODULE_ACCESS_MODULE_IDS.map((id) => [id, false]));
+  }
   return {
     // Temporary-password token (1.0.66): scoped to password change
     // only. Data gates refuse this kind; /api/state treats it as
@@ -1855,8 +2751,10 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
     kind: payload.mustChangePassword === true ? "must_change_password" : "web_user",
     employeeId,
     profile,
+    scope,
+    company: companyModule.companyView(scope),
     mustChangePassword: payload.mustChangePassword === true,
-    access: webAccessForProfile(profile, moduleAccess, grants, nowFn),
+    access: webAccessForProfile(profile, moduleAccess, grants, nowFn, scope),
     moduleAccess,
     lockedModules: GRANT_LOCKED_MODULE_IDS.filter((id) => moduleAccess[id] === false),
     validity: validityViewFor(profile, nowFn),
@@ -1890,6 +2788,24 @@ function moduleDataGate(session, moduleId, label) {
       payload: {
         ok: false, code: "must-change-password",
         message: "Please set a new password first — a temporary-password sign-in can only change the password.",
+      },
+    };
+  }
+  if (session.scope && session.scope.isFree) {
+    return {
+      status: 403,
+      payload: {
+        ok: false, code: "free-user",
+        message: "Free accounts can use the calculators. Apply for a company workspace to access company data.",
+      },
+    };
+  }
+  if (session.scope && session.scope.closed) {
+    return {
+      status: 403,
+      payload: {
+        ok: false, code: "company-closed",
+        message: "This company workspace is closed. Please contact the Super Admin.",
       },
     };
   }
@@ -1929,11 +2845,12 @@ function createDesktopLoginHandlers(deps = {}) {
   const ipLimiter = deps.ipLimiter || createLoginLimiter({ maxFailures: 10, windowMs: 15 * 60 * 1000 });
   const accountLimiter = deps.accountLimiter || createLoginLimiter({ maxFailures: 10, windowMs: 15 * 60 * 1000 });
 
-  async function logActivity(actor, action, targetEmployeeId, detail) {
+  async function logActivity(actor, action, targetEmployeeId, detail, scope) {
     try {
-      await db.insert("user_activity", {
+      await companyModule.insertRow(db, "user_activity", {
         actor, action, target_employee_id: targetEmployeeId || null,
-        detail: detail || {}, at: nowFn().toISOString(),
+        detail: detail || {}, company_id: scope ? scope.companyId : null,
+        at: nowFn().toISOString(),
       });
     } catch (error) {
       console.log("ZBOM desktop-login activity log failed: " + error.message);
@@ -2012,12 +2929,22 @@ function createDesktopLoginHandlers(deps = {}) {
     }
     const profile = verified.profile;
     const mustChangePassword = verified.mustChangePassword;
+    const scope = await companyModule.scopeForProfile(db, profile);
+    // The office desktop is Square Fashions single-company (B1):
+    // another company's account (or a free account) cannot sign in
+    // to it online — indistinguishable from a wrong password.
+    if (!scope.isSquare) { fail(); return; }
 
-    const token = auth.issueDesktopToken(employeeId, config.secret, { mustChangePassword });
+    const token = auth.issueDesktopToken(employeeId, config.secret, {
+      mustChangePassword,
+      companyId: scope.companyId,
+      companySlug: scope.slug,
+    });
     if (!token) { fail(); return; }
     ipLimiter.recordSuccess(ip);
     accountLimiter.recordSuccess(employeeId);
-    await logActivity(employeeId, "desktop-online-login", employeeId, { mustChangePassword });
+    await touchLastActive(db, profile, nowFn);
+    await logActivity(employeeId, "desktop-online-login", employeeId, { mustChangePassword }, scope);
     sendJson(res, 200, {
       ok: true,
       token,
@@ -2061,8 +2988,8 @@ function createDesktopLoginHandlers(deps = {}) {
     }
     let profile = null;
     try {
-      const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
-      profile = rows[0] || null;
+      const rows = await companyModule.selectRows(db, "profiles", { eq: { employee_id: employeeId } });
+      profile = companyModule.pickProfileCandidate(rows, payload.cid);
     } catch (error) {
       console.log("ZBOM desktop-change-password lookup failed: " + error.message);
       sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again." });
@@ -2081,29 +3008,38 @@ function createDesktopLoginHandlers(deps = {}) {
     }
     const credential = hashPassword(newPassword);
     const nowIso = nowFn().toISOString();
+    const scope = await companyModule.scopeForProfile(db, profile);
     try {
-      await db.update("profiles", { employee_id: employeeId }, {
-        password_credential: credential,
-        password_set: true,
-        temp_credential: null,
-        updated_at: nowIso,
-        updated_by: employeeId,
-      });
+      await companyModule.updateRows(
+        db, "profiles",
+        profile.id ? { id: profile.id } : { employee_id: employeeId },
+        {
+          password_credential: credential,
+          password_set: true,
+          temp_credential: null,
+          updated_at: nowIso,
+          updated_by: employeeId,
+        });
       // Queue the same credential for the office share so the new
       // password also works at the office once the next sealed update
-      // file is applied there (set-password op, Batch 5).
-      await db.insert("pending_ops", {
-        op: { type: "set-password", employeeId, passwordCredential: credential },
-        created_at: nowIso,
-        created_by: employeeId,
-        exported_file_id: null,
-      });
+      // file is applied there (set-password op, Batch 5). Square
+      // scope only — another company's credential never enters the
+      // Square sealed file.
+      if (scope.isSquare) {
+        await companyModule.insertRow(db, "pending_ops", {
+          op: { type: "set-password", employeeId, passwordCredential: credential },
+          created_at: nowIso,
+          created_by: employeeId,
+          exported_file_id: null,
+          company_id: scope.companyId,
+        });
+      }
     } catch (error) {
       console.log("ZBOM desktop-change-password save failed: " + error.message);
       sendJson(res, 503, { ok: false, message: "The new password could not be saved online. Please try again." });
       return;
     }
-    await logActivity(employeeId, "desktop-online-password-changed", employeeId, {});
+    await logActivity(employeeId, "desktop-online-password-changed", employeeId, {}, scope);
     sendJson(res, 200, { ok: true, message: "Password updated. Use the new password for online and office sign-in." });
   };
 
@@ -2133,12 +3069,13 @@ function createWebLoginHandlers(deps = {}) {
   const ipLimiter = deps.ipLimiter || createLoginLimiter({ maxFailures: 10, windowMs: 15 * 60 * 1000 });
   const accountLimiter = deps.accountLimiter || createLoginLimiter({ maxFailures: 10, windowMs: 15 * 60 * 1000 });
 
-  async function logActivity(actor, action, targetEmployeeId, detail) {
+  async function logActivity(actor, action, targetEmployeeId, detail, scope) {
     if (!db) return;
     try {
-      await db.insert("user_activity", {
+      await companyModule.insertRow(db, "user_activity", {
         actor, action, target_employee_id: targetEmployeeId || null,
-        detail: detail || {}, at: nowFn().toISOString(),
+        detail: detail || {}, company_id: scope ? scope.companyId : null,
+        at: nowFn().toISOString(),
       });
     } catch (error) {
       console.log("ZBOM web-login activity log failed: " + error.message);
@@ -2205,31 +3142,39 @@ function createWebLoginHandlers(deps = {}) {
       return;
     }
     const profile = verified.profile;
+    const scope = await companyModule.scopeForProfile(db, profile);
     const token = auth.issueWebToken(employeeId, config.secret, {
       mustChangePassword: verified.mustChangePassword,
+      companyId: scope.companyId,
+      companySlug: scope.slug,
     });
     if (!token) { fail(); return; }
     let rules = { user_denies: {}, department_denies: {} };
     let grants = { grants: {} };
     try {
-      ({ rules, grants } = await loadAccessRules(db));
+      if (!scope.isFree) ({ rules, grants } = await loadAccessRules(db, scope));
     } catch (error) {
       // Sign-in itself succeeded; access rules failing to load must not
       // lock the user out of the sign-in response — /api/state re-reads
       // them and data endpoints fail closed for signed-in users.
       console.log("ZBOM web-login access rules failed: " + error.message);
     }
-    const moduleAccess = effectiveModuleAccess(rules, grants, employeeId, profile.department, false);
+    let moduleAccess = effectiveModuleAccess(rules, grants, employeeId, profile.department, false);
+    if (scope.isFree || scope.closed) {
+      moduleAccess = Object.fromEntries(
+        MODULE_ACCESS_MODULE_IDS.map((id) => [id, false]));
+    }
     ipLimiter.recordSuccess(ip);
     accountLimiter.recordSuccess(employeeId);
+    await touchLastActive(db, profile, nowFn);
     await logActivity(employeeId, "web-online-login", employeeId, {
       mustChangePassword: verified.mustChangePassword,
-    });
+    }, scope);
     sendJson(res, 200, {
       ok: true,
       token,
       mustChangePassword: verified.mustChangePassword,
-      access: webAccessForProfile(profile, moduleAccess, grants, nowFn),
+      access: webAccessForProfile(profile, moduleAccess, grants, nowFn, scope),
       moduleAccess,
       lockedModules: GRANT_LOCKED_MODULE_IDS.filter((id) => moduleAccess[id] === false),
       validity: validityViewFor(profile, nowFn),
@@ -2267,8 +3212,8 @@ function createWebLoginHandlers(deps = {}) {
     const employeeId = normalizeId(payload.u);
     let profile = null;
     try {
-      const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
-      profile = rows[0] || null;
+      const rows = await companyModule.selectRows(db, "profiles", { eq: { employee_id: employeeId } });
+      profile = companyModule.pickProfileCandidate(rows, payload.cid);
     } catch (error) {
       console.log("ZBOM web-change-password lookup failed: " + error.message);
       sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again." });
@@ -2287,32 +3232,44 @@ function createWebLoginHandlers(deps = {}) {
     }
     const credential = hashPassword(newPassword);
     const nowIso = nowFn().toISOString();
+    const scope = await companyModule.scopeForProfile(db, profile);
     try {
-      await db.update("profiles", { employee_id: employeeId }, {
-        password_credential: credential,
-        password_set: true,
-        temp_credential: null,
-        updated_at: nowIso,
-        updated_by: employeeId,
-      });
+      await companyModule.updateRows(
+        db, "profiles",
+        profile.id ? { id: profile.id } : { employee_id: employeeId },
+        {
+          password_credential: credential,
+          password_set: true,
+          temp_credential: null,
+          updated_at: nowIso,
+          updated_by: employeeId,
+        });
       // Same set-password op as desktop change: the new password also
       // works at the office once the next sealed update file applies.
-      await db.insert("pending_ops", {
-        op: { type: "set-password", employeeId, passwordCredential: credential },
-        created_at: nowIso,
-        created_by: employeeId,
-        exported_file_id: null,
-      });
+      // Square scope only (B1 sealed-file company identity).
+      if (scope.isSquare) {
+        await companyModule.insertRow(db, "pending_ops", {
+          op: { type: "set-password", employeeId, passwordCredential: credential },
+          created_at: nowIso,
+          created_by: employeeId,
+          exported_file_id: null,
+          company_id: scope.companyId,
+        });
+      }
     } catch (error) {
       console.log("ZBOM web-change-password save failed: " + error.message);
       sendJson(res, 503, { ok: false, message: "The new password could not be saved online. Please try again." });
       return;
     }
-    await logActivity(employeeId, "web-online-password-changed", employeeId, {});
+    await logActivity(employeeId, "web-online-password-changed", employeeId, {}, scope);
     // Fresh token without the must-change scope, so the session that
     // just changed its password can use the app without signing in
     // again (the old temporary-scoped token stays scoped).
-    const freshToken = auth.issueWebToken(employeeId, config.secret, { mustChangePassword: false });
+    const freshToken = auth.issueWebToken(employeeId, config.secret, {
+      mustChangePassword: false,
+      companyId: scope.companyId,
+      companySlug: scope.slug,
+    });
     sendJson(res, 200, { ok: true, token: freshToken, mustChangePassword: false, message: "Password updated. Use the new password for online and office sign-in." });
   };
 
@@ -2341,8 +3298,8 @@ function createWebLoginHandlers(deps = {}) {
     const employeeId = normalizeId(payload.u);
     let profile = null;
     try {
-      const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
-      profile = rows[0] || null;
+      const rows = await companyModule.selectRows(db, "profiles", { eq: { employee_id: employeeId } });
+      profile = companyModule.pickProfileCandidate(rows, payload.cid);
     } catch (error) {
       console.log("ZBOM web-recovery lookup failed: " + error.message);
       sendJson(res, 503, { ok: false, message: "Account recovery is not available right now. Please try again." });
@@ -2352,15 +3309,22 @@ function createWebLoginHandlers(deps = {}) {
       sendJson(res, 401, { ok: false, message: "Sign in before requesting account recovery." });
       return;
     }
+    if (profile.role === "free_user") {
+      sendJson(res, 400, { ok: false, message: "Free accounts do not need account recovery." });
+      return;
+    }
+    const scope = await companyModule.scopeForProfile(db, profile);
     const validity = validityViewFor(profile, nowFn);
     if (!validity.expired) {
       sendJson(res, 400, { ok: false, message: "Your account is still valid — no recovery is needed." });
       return;
     }
     try {
-      const existing = await db.select("recovery_requests", {
-        eq: { employee_id: employeeId, status: "pending" }, limit: 1,
+      const existingRows = await companyModule.selectRows(db, "recovery_requests", {
+        eq: { employee_id: employeeId, status: "pending" },
       });
+      const existing = (existingRows || [])
+        .filter((row) => companyModule.rowMatchesScope(row, scope));
       if (existing.length) {
         sendJson(res, 200, {
           ok: true, alreadyPending: true,
@@ -2368,18 +3332,19 @@ function createWebLoginHandlers(deps = {}) {
         });
         return;
       }
-      await db.insert("recovery_requests", {
+      await companyModule.insertRow(db, "recovery_requests", {
         employee_id: employeeId,
         requested_at: nowFn().toISOString(),
         status: "pending",
         note: "Requested from the website. Previous validity until " + (validity.validUntil || "unknown") + ".",
+        company_id: scope.companyId,
       });
     } catch (error) {
       console.log("ZBOM web-recovery save failed: " + error.message);
       sendJson(res, 503, { ok: false, message: "Your recovery request could not be sent. Please try again." });
       return;
     }
-    await logActivity(employeeId, "web-recovery-requested", employeeId, {});
+    await logActivity(employeeId, "web-recovery-requested", employeeId, {}, scope);
     sendJson(res, 200, {
       ok: true,
       message: "Your recovery request was sent to the Admin. Your access will return after the Admin renews your account.",
@@ -2448,7 +3413,23 @@ const ADMIN_ROUTE_HANDLERS = {
   "export": "exportUpdate",
   "export-log": "exportLog",
   "activity": "activity",
+  // Batch B1 platform routes. company-applications/apply is the one
+  // public route (rate-limited inside the handler).
+  "companies": "listCompanies",
+  "companies/create": "createCompany",
+  "companies/update": "updateCompany",
+  "company-applications/apply": "submitApplication",
+  "company-applications": "listApplications",
+  "company-applications/approve": "approveApplication",
+  "company-applications/reject": "rejectApplication",
+  "support-access/request": "requestSupportAccess",
+  "support-access": "listSupportAccess",
+  "support-access/respond": "respondSupportAccess",
+  "support-access/revoke": "revokeSupportAccess",
+  "audit-log": "auditLog",
 };
+
+const PUBLIC_ADMIN_ROUTES = new Set(["company-applications/apply"]);
 
 function adminRouteKey(req) {
   let pathname = "";
@@ -2512,7 +3493,14 @@ function hasValidAdminToken(req) {
   const header = String((req.headers && req.headers.authorization) || "");
   const token = header.startsWith("Bearer ") ? header.slice(7) : "";
   const config = auth.loadAdminConfig();
-  return Boolean(token && config.secret && auth.verifyToken(token, config.secret));
+  if (!token || !config.secret) return false;
+  if (auth.verifyToken(token, config.secret)) return true;
+  // Batch B1: a Company Admin's web_user token may enter the panel
+  // dispatcher; the handler re-reads the profile and refuses anyone
+  // who is not a company_admin (401), and every query is scoped to
+  // their company. A temporary-password token never enters.
+  const payload = auth.verifyWebToken(token, config.secret);
+  return Boolean(payload && !payload.mustChangePassword);
 }
 
 // Production entry for api/admin/[...route].js. Auth is checked before
@@ -2532,7 +3520,7 @@ async function dispatchAdmin(req, res) {
     sendJson(res, 404, { ok: false, message: "Not found." });
     return;
   }
-  if (!hasValidAdminToken(req)) {
+  if (!PUBLIC_ADMIN_ROUTES.has(key) && !hasValidAdminToken(req)) {
     sendJson(res, 401, { ok: false, message: "Main Admin sign-in is required." });
     return;
   }
@@ -2584,6 +3572,8 @@ module.exports = {
   resolveWebSession,
   moduleDataGate,
   PANEL_ROLES,
+  loadAccessRules,
+  touchLastActive,
   createAdminDispatcher,
   dispatchAdmin,
   route,

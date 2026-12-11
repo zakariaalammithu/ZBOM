@@ -10,7 +10,8 @@
     { value: "power_user", label: "Power User" },
     { value: "master_user", label: "Master User" },
     { value: "department_head", label: "Department Head" },
-    { value: "admin", label: "Admin" }
+    { value: "admin", label: "Admin" },
+    { value: "company_admin", label: "Company Admin" }
   ];
   function roleLabel(role) {
     var found = PANEL_ROLES.find(function (r) { return r.value === role; });
@@ -20,7 +21,8 @@
 (function () {
   var TOKEN_KEY = "zbom-online-token";
   var state = { users: [], selectedId: "", sync: null, pendingOps: [], departments: [],
-    moduleAccessModules: [], grantModules: [], access: null, grants: null, importState: null };
+    moduleAccessModules: [], grantModules: [], access: null, grants: null, importState: null,
+    actor: null, companies: [] };
 
   function $(id) { return document.getElementById(id); }
   function esc(value) {
@@ -43,6 +45,7 @@
   function showSignIn(message) {
     $("panel").classList.add("hidden");
     $("signInCard").classList.remove("hidden");
+    $("applyCard").classList.remove("hidden");
     $("signOutBtn").classList.add("hidden");
     $("whoAmI").textContent = "";
     var err = $("signInError");
@@ -52,6 +55,7 @@
 
   function showPanel() {
     $("signInCard").classList.add("hidden");
+    $("applyCard").classList.add("hidden");
     $("panel").classList.remove("hidden");
     $("signOutBtn").classList.remove("hidden");
   }
@@ -246,8 +250,23 @@
     $("removeBtn").addEventListener("click", removeSelected);
   }
 
+  function applyActorVisibility() {
+    var isSuper = !state.actor || state.actor.isSuperAdmin;
+    // Square office bridge + platform cards are Super Admin only.
+    ["importCard", "exportCard", "applicationsCard", "createCompanyBox"].forEach(function (id) {
+      var el = $(id);
+      if (el) el.classList.toggle("hidden", !isSuper);
+    });
+    if (state.actor && state.actor.company) {
+      $("whoAmI").textContent = (isSuper ? "Super Admin" : "Company Admin")
+        + " · " + state.actor.company.name;
+    }
+  }
+
   async function refreshAll() {
     var stateData = await apiJson("/api/admin/state");
+    state.actor = stateData.actor || null;
+    applyActorVisibility();
     state.sync = stateData.sync;
     state.pendingOps = stateData.pendingOps || [];
     state.departments = stateData.departments || [];
@@ -261,22 +280,267 @@
     await refreshAccessAndGrants();
     await refreshActivity();
     await refreshMasters();
+    await refreshCompanies();
+    if (!state.actor || state.actor.isSuperAdmin) await refreshApplications();
+    await refreshSupportAccess();
+    await refreshAuditLog();
+  }
+
+  // ---- Companies / applications / support / audit (Batch B1) ----
+  async function refreshCompanies() {
+    var body = $("companiesBody");
+    try {
+      var data = await apiJson("/api/admin/companies");
+      state.companies = data.companies || [];
+      var isSuper = !state.actor || state.actor.isSuperAdmin;
+      body.innerHTML = state.companies.length ? state.companies.map(function (c) {
+        var actions = "";
+        if (isSuper && c.slug !== "square-fashions") {
+          actions = '<button class="small secondary" data-company-plan="' + esc(c.id) + '">Set plan</button> '
+            + (c.status === "closed"
+              ? '<button class="small" data-company-open="' + esc(c.id) + '">Reopen</button>'
+              : '<button class="small danger" data-company-close="' + esc(c.id) + '">Close</button>')
+            + ' <button class="small secondary" data-support-request="' + esc(c.id) + '">Request support access</button>';
+        }
+        return "<tr><td><strong>" + esc(c.name) + "</strong></td><td>" + esc(c.slug)
+          + "</td><td>" + esc(c.country || "—") + "</td><td>"
+          + (c.status === "closed" ? '<span class="pill red">Closed</span>' : '<span class="pill green">Active</span>')
+          + "</td><td>" + esc(c.plan) + "</td><td>" + Number(c.userCount || 0)
+          + "</td><td>" + actions + "</td></tr>";
+      }).join("") : '<tr><td colspan="7" class="muted">No companies yet.</td></tr>';
+      body.querySelectorAll("[data-company-close]").forEach(function (btn) {
+        btn.addEventListener("click", function () { updateCompany(btn.dataset.companyClose, { status: "closed" }); });
+      });
+      body.querySelectorAll("[data-company-open]").forEach(function (btn) {
+        btn.addEventListener("click", function () { updateCompany(btn.dataset.companyOpen, { status: "active" }); });
+      });
+      body.querySelectorAll("[data-company-plan]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var plan = window.prompt("Plan (free, standard, premium, enterprise):", "free");
+          if (plan) updateCompany(btn.dataset.companyPlan, { plan: plan.trim().toLowerCase() });
+        });
+      });
+      body.querySelectorAll("[data-support-request]").forEach(function (btn) {
+        btn.addEventListener("click", function () { requestSupportAccess(btn.dataset.supportRequest); });
+      });
+    } catch (error) {
+      body.innerHTML = '<tr><td colspan="7" class="muted">' + esc(error.message) + "</td></tr>";
+    }
+  }
+
+  async function updateCompany(companyId, patch) {
+    await guard(async function () {
+      await apiJson("/api/admin/companies/update", {
+        method: "POST", body: Object.assign({ companyId: companyId }, patch),
+      });
+      panelMessage("Company updated.", "ok");
+      await refreshAll();
+    });
+  }
+
+  async function createCompany() {
+    await guard(async function () {
+      var data = await apiJson("/api/admin/companies/create", {
+        method: "POST",
+        body: {
+          name: $("newCompanyName").value.trim(),
+          country: $("newCompanyCountry").value.trim(),
+          plan: $("newCompanyPlan").value,
+          adminName: $("newCompanyAdminName").value.trim(),
+          adminEmail: $("newCompanyAdminEmail").value.trim(),
+          adminPhone: $("newCompanyAdminPhone").value.trim(),
+        },
+      });
+      panelMessage(data.message || "Company created.", "ok");
+      if (data.tempPassword) {
+        $("companyTempValue").textContent = data.tempPassword;
+        $("companyTempBox").classList.remove("hidden");
+      }
+      await refreshCompanies();
+    });
+  }
+
+  async function refreshApplications() {
+    var box = $("applicationsList");
+    try {
+      var data = await apiJson("/api/admin/company-applications");
+      var pending = (data.applications || []).filter(function (a) { return a.status === "pending"; });
+      if (!pending.length) {
+        box.innerHTML = '<p class="muted">No pending company applications.</p>';
+        return;
+      }
+      box.innerHTML = pending.map(function (a) {
+        return '<div class="row" style="align-items:center;border-bottom:1px solid var(--line);padding:8px 0">'
+          + "<div><strong>" + esc(a.companyName) + "</strong> (" + esc(a.country) + ")<br>"
+          + '<span class="muted">' + esc(a.applicantName) + " · " + esc(a.email) + " · " + esc(a.phone)
+          + (a.message ? "<br>" + esc(a.message) : "") + "</span></div>"
+          + '<div style="flex:0"><button class="small" data-app-approve="' + esc(a.id) + '">Approve</button> '
+          + '<button class="small secondary" data-app-reject="' + esc(a.id) + '">Reject</button></div></div>';
+      }).join("");
+      box.querySelectorAll("[data-app-approve]").forEach(function (btn) {
+        btn.addEventListener("click", function () { decideApplication(btn.dataset.appApprove, true); });
+      });
+      box.querySelectorAll("[data-app-reject]").forEach(function (btn) {
+        btn.addEventListener("click", function () { decideApplication(btn.dataset.appReject, false); });
+      });
+    } catch (error) {
+      box.innerHTML = '<p class="muted">' + esc(error.message) + "</p>";
+    }
+  }
+
+  async function decideApplication(applicationId, approved) {
+    await guard(async function () {
+      var data = await apiJson(
+        "/api/admin/company-applications/" + (approved ? "approve" : "reject"),
+        { method: "POST", body: { applicationId: applicationId } });
+      panelMessage(data.message || "Done.", "ok");
+      if (data.tempPassword) {
+        $("companyTempValue").textContent = data.tempPassword;
+        $("companyTempBox").classList.remove("hidden");
+        $("companiesCard").scrollIntoView({ behavior: "smooth" });
+      }
+      await refreshAll();
+    });
+  }
+
+  async function requestSupportAccess(companyId) {
+    var reason = window.prompt("Reason for support access (the Company Admin will see this):", "");
+    if (!reason) return;
+    var hours = window.prompt("Hours of access after approval (1-168):", "24");
+    await guard(async function () {
+      var data = await apiJson("/api/admin/support-access/request", {
+        method: "POST",
+        body: { companyId: companyId, reason: reason, durationHours: Number(hours) || 24 },
+      });
+      panelMessage(data.message || "Support access requested.", "ok");
+      await refreshSupportAccess();
+    });
+  }
+
+  async function refreshSupportAccess() {
+    var box = $("supportList");
+    try {
+      var data = await apiJson("/api/admin/support-access");
+      var grants = data.grants || [];
+      if (!grants.length) {
+        box.innerHTML = '<p class="muted">No support access requests.</p>';
+        return;
+      }
+      var isSuper = !state.actor || state.actor.isSuperAdmin;
+      box.innerHTML = grants.slice(0, 50).map(function (g) {
+        var company = state.companies.find(function (c) { return c.id === g.companyId; });
+        var actions = "";
+        if (!isSuper && g.status === "pending") {
+          actions = '<button class="small" data-support-approve="' + esc(g.id) + '">Approve</button> '
+            + '<button class="small secondary" data-support-reject="' + esc(g.id) + '">Reject</button>';
+        }
+        if (g.active) {
+          actions += ' <button class="small danger" data-support-revoke="' + esc(g.id) + '">Revoke</button>';
+        }
+        return '<div class="row" style="align-items:center;border-bottom:1px solid var(--line);padding:8px 0">'
+          + "<div><strong>" + esc(company ? company.name : "Company") + "</strong> "
+          + '<span class="pill ' + (g.active ? "green" : g.status === "pending" ? "amber" : "grey") + '">'
+          + esc(g.active ? "active" : g.status) + "</span><br>"
+          + '<span class="muted">' + esc(g.reason || "")
+          + (g.expiresAt ? " · expires " + esc(fmtDate(g.expiresAt)) : "")
+          + "</span></div>"
+          + '<div style="flex:0">' + actions + "</div></div>";
+      }).join("");
+      box.querySelectorAll("[data-support-approve]").forEach(function (btn) {
+        btn.addEventListener("click", function () { respondSupportAccess(btn.dataset.supportApprove, true); });
+      });
+      box.querySelectorAll("[data-support-reject]").forEach(function (btn) {
+        btn.addEventListener("click", function () { respondSupportAccess(btn.dataset.supportReject, false); });
+      });
+      box.querySelectorAll("[data-support-revoke]").forEach(function (btn) {
+        btn.addEventListener("click", function () { revokeSupportAccess(btn.dataset.supportRevoke); });
+      });
+    } catch (error) {
+      box.innerHTML = '<p class="muted">' + esc(error.message) + "</p>";
+    }
+  }
+
+  async function respondSupportAccess(grantId, approved) {
+    await guard(async function () {
+      var data = await apiJson("/api/admin/support-access/respond", {
+        method: "POST", body: { grantId: grantId, approved: approved },
+      });
+      panelMessage(data.message || "Done.", "ok");
+      await refreshSupportAccess();
+      await refreshAuditLog();
+    });
+  }
+
+  async function revokeSupportAccess(grantId) {
+    await guard(async function () {
+      var data = await apiJson("/api/admin/support-access/revoke", {
+        method: "POST", body: { grantId: grantId },
+      });
+      panelMessage(data.message || "Support access revoked.", "ok");
+      await refreshSupportAccess();
+      await refreshAuditLog();
+    });
+  }
+
+  async function refreshAuditLog() {
+    var box = $("auditList");
+    try {
+      var data = await apiJson("/api/admin/audit-log");
+      var entries = data.entries || [];
+      box.innerHTML = entries.length ? entries.slice(0, 50).map(function (e) {
+        return '<div style="border-bottom:1px solid var(--line);padding:6px 0">'
+          + "<strong>" + esc(e.action) + "</strong> "
+          + '<span class="muted">' + esc(e.actor || "") + " · " + esc(fmtDate(e.createdAt)) + "</span></div>";
+      }).join("") : '<p class="muted">No audit entries yet.</p>';
+    } catch (error) {
+      box.innerHTML = '<p class="muted">' + esc(error.message) + "</p>";
+    }
+  }
+
+  async function submitApplication() {
+    var result = $("applyResult");
+    result.classList.add("hidden");
+    try {
+      var res = await fetch("/api/admin/company-applications/apply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          applicantName: $("applyName").value.trim(),
+          email: $("applyEmail").value.trim(),
+          phone: $("applyPhone").value.trim(),
+          companyName: $("applyCompany").value.trim(),
+          country: $("applyCountry").value.trim(),
+          message: $("applyMessage").value.trim(),
+        }),
+      });
+      var data = await res.json().catch(function () { return {}; });
+      result.textContent = data.message || "Please complete the application.";
+      result.className = "banner " + (data.ok ? "ok" : "err");
+    } catch (error) {
+      result.textContent = "Could not reach the server. Check your connection and try again.";
+      result.className = "banner err";
+    }
   }
 
   async function refreshMasters() {
     var body = $("mastersBody");
     try {
       var data = await apiJson("/api/admin/masters");
+      var isSuper = !state.actor || state.actor.isSuperAdmin;
       var rows = (data.masters || []).map(function (m) {
         return "<tr><td>" + esc(m.label) + "</td><td>"
-          + (m.uploaded ? '<span class="pill green">Uploaded</span>' : '<span class="pill grey">Bundled data</span>')
+          + (m.uploaded ? '<span class="pill green">Uploaded</span>'
+            : '<span class="pill grey">' + (isSuper ? "Bundled data" : "Not uploaded") + "</span>")
           + "</td><td>" + Number(m.rowCount || 0).toLocaleString() + "</td><td>" + esc(m.sourceFilename || "—")
           + "</td><td>" + fmtDate(m.updatedAt) + "</td>"
-          + (["manpower", "machineProfile", "sapAssistant", "diaWiseSummary"].indexOf(m.key) >= 0
+          + (isSuper && ["manpower", "machineProfile", "sapAssistant", "diaWiseSummary"].indexOf(m.key) >= 0
             ? '<td><button class="secondary master-export" data-master="' + esc(m.key) + '"'
               + (m.uploaded ? "" : " disabled") + '>Export sealed update</button> '
               + '<button class="secondary master-import" data-master="' + esc(m.key) + '">Import office file</button></td></tr>'
-            : '<td class="muted">Website master — upload from the website Administration / module page.</td></tr>');
+            : '<td class="muted">' + (isSuper
+              ? "Website master — upload from the website Administration / module page."
+              : "Upload from the website Administration / module page. The sealed office bridge is Square Fashions only.")
+              + "</td></tr>");
       });
       if (data.fabricMasterNote) {
         rows.push('<tr><td colspan="6" class="muted">' + esc(data.fabricMasterNote) + "</td></tr>");
@@ -798,12 +1062,23 @@
     var err = $("signInError");
     err.classList.add("hidden");
     try {
-      var res = await fetch("/api/login", {
+      // Web login handles the Main Admin (env credential) and a
+      // Company Admin profile; the panel then scopes itself by the
+      // actor the server reports.
+      var res = await fetch("/api/web-login", {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: JSON.stringify({ username: email, password: password }),
+        body: JSON.stringify({ employeeId: email, password: password }),
       });
       var data = await res.json().catch(function () { return {}; });
+      if ((!res.ok || !data.ok || !data.token) && email.indexOf("@") >= 0) {
+        res = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ username: email, password: password }),
+        });
+        data = await res.json().catch(function () { return {}; });
+      }
       if (!res.ok || !data.ok || !data.token) {
         err.textContent = data.message || "Incorrect username or password.";
         err.classList.remove("hidden");
@@ -839,6 +1114,8 @@
   $("accessLoadBtn").addEventListener("click", function () { renderAccessModules(currentAccessDenies()); });
   $("accessSaveBtn").addEventListener("click", saveModuleAccess);
   $("grantsSaveBtn").addEventListener("click", saveGrants);
+  $("applyBtn").addEventListener("click", submitApplication);
+  $("createCompanyBtn").addEventListener("click", createCompany);
 
   // Existing session (shared with the main app) goes straight in.
   if (getToken()) {

@@ -41,6 +41,7 @@
 
 const crypto = require("node:crypto");
 const auth = require("./_auth.cjs");
+const companyModule = require("./_company.cjs");
 
 const MAIN_ADMIN_ID = "31001625";
 const MESSAGE_MAX_CHARS = 2000;
@@ -110,19 +111,35 @@ async function resolveMessageSession(db, req) {
   if (!token || !config.secret) return null;
   const adminUsername = auth.verifyToken(token, config.secret);
   if (adminUsername && adminUsername.toLowerCase() === config.username) {
-    return { employeeId: MAIN_ADMIN_ID, fullName: "Zakaria Alam Mithu", isMainAdmin: true };
+    return {
+      employeeId: MAIN_ADMIN_ID, fullName: "Zakaria Alam Mithu", isMainAdmin: true,
+      scope: companyModule.squareScope(
+        db ? await companyModule.loadSquareCompany(db) : null),
+      role: "main_admin",
+    };
   }
   const payload = auth.verifyWebToken(token, config.secret);
   // Temporary-password token: password change only (1.0.66).
   if (!payload || payload.mustChangePassword) return null;
   const employeeId = normalizeId(payload.u);
-  const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
-  const profile = rows[0] || null;
+  const rows = await companyModule.selectRows(db, "profiles", {
+    eq: { employee_id: employeeId },
+  });
+  const profile = companyModule.pickProfileCandidate(rows, payload.cid);
   if (!profile || profile.active === false) return null;
+  // Batch B1: Messages are company-internal. The session carries
+  // the caller's company scope; the directory and every
+  // conversation lookup are filtered by it. The Main Admin stays
+  // reachable from every company (and free users can message only
+  // the Main Admin); full friend/block rules are Batch C.
+  const scope = await companyModule.scopeForProfile(db, profile);
   return {
     employeeId,
     fullName: profile.full_name || employeeId,
     isMainAdmin: employeeId === MAIN_ADMIN_ID,
+    scope,
+    role: profile.role || "standard_user",
+    profile,
   };
 }
 
@@ -139,13 +156,19 @@ function mainAdminDirectoryEntry() {
 // Main Admin + every active profile (desktop listChatUsersFromRegistry
 // mirror). A profile row for the Main Admin id never duplicates the
 // Main Admin entry.
-async function loadDirectory(db) {
-  const rows = await db.select("profiles", {
-    columns: "employee_id,full_name,department,designation,role,active",
+async function loadDirectory(db, scope) {
+  const rows = await companyModule.selectRows(db, "profiles", {
+    columns: "employee_id,full_name,department,designation,role,active,company_id",
   });
   const users = [mainAdminDirectoryEntry()];
+  // Free users see only the Main Admin. A company user sees their
+  // own company plus the Main Admin. The Main Admin (Square scope)
+  // sees Square users; other companies reach the Main Admin from
+  // their side, and the conversation then belongs to their company.
+  if (scope && scope.isFree) return users;
   for (const row of rows || []) {
     if (row.active === false) continue;
+    if (scope && !companyModule.rowMatchesScope(row, scope)) continue;
     const employeeId = normalizeId(row.employee_id);
     if (!employeeId || employeeId === MAIN_ADMIN_ID) continue;
     users.push({
@@ -208,9 +231,27 @@ function createMessageHandlers(deps = {}) {
   const db = deps.db;
   const nowFn = deps.now || (() => new Date());
 
-  async function directoryMap() {
-    const users = await loadDirectory(db);
+  async function directoryMap(session) {
+    const users = await loadDirectory(db, session && session.scope);
     return { users, byId: new Map(users.map((u) => [u.employeeId, u])) };
+  }
+
+  // Company a conversation belongs to: the non-Main-Admin side's
+  // company. Square user <-> Main Admin is Square; another
+  // company's user <-> Main Admin belongs to that company, so the
+  // Main Admin reads it as a participant, not via support access.
+  function conversationScope(session, peerId) {
+    if (session.isMainAdmin && peerId && peerId !== MAIN_ADMIN_ID) {
+      // Resolved by the caller from the peer profile when needed;
+      // default Square keeps pre-B1 behaviour.
+      return session.scope || companyModule.squareScope(null);
+    }
+    return session.scope || companyModule.squareScope(null);
+  }
+  function convMatchesSession(conv, session) {
+    if (!conv) return false;
+    if (session.isMainAdmin) return true; // participant check still applies
+    return companyModule.rowMatchesScope(conv, session.scope);
   }
 
   function peerFallback(employeeId) {
@@ -298,8 +339,14 @@ function createMessageHandlers(deps = {}) {
     const readIds = new Set((mine || []).map((r) => r.message_id));
     const unread = others.filter((r) => !readIds.has(r.id));
     const at = nowFn().toISOString();
+    const convRows = await companyModule.selectRows(db, "msg_conversations", {
+      eq: { id: conversationId }, limit: 1,
+    });
+    const companyId = (convRows[0] && convRows[0].company_id) || null;
     for (const r of unread) {
-      await db.insert("msg_reads", { message_id: r.id, employee_id: me, read_at: at });
+      await companyModule.insertRow(db, "msg_reads", {
+        message_id: r.id, employee_id: me, read_at: at, company_id: companyId,
+      });
     }
     return unread.length;
   }
@@ -331,28 +378,59 @@ function createMessageHandlers(deps = {}) {
     return { row: last, attachments: atts || [], count: (all || []).length };
   }
 
-  async function findDirect(me, peerId) {
+  async function findDirect(session, peerId) {
+    const me = session.employeeId;
     const key = pairKey(me, peerId);
-    const rows = await db.select("msg_conversations", { eq: { pair_key: key }, limit: 1 });
-    return rows[0] || null;
+    const rows = await companyModule.selectRows(db, "msg_conversations", {
+      eq: { pair_key: key },
+    });
+    const list = (rows || []).filter((conv) => convMatchesSession(conv, session));
+    if (!list.length) return null;
+    if (list.length === 1) return list[0];
+    // Same pair in two companies (e.g. Main Admin + an Employee ID
+    // that exists twice): prefer the caller's own company scope.
+    return list.find((conv) => companyModule.rowMatchesScope(conv, session.scope))
+      || list[0];
   }
 
-  async function ensureDirect(me, peerId) {
-    const existing = await findDirect(me, peerId);
+  async function ensureDirect(session, peerId) {
+    const me = session.employeeId;
+    const existing = await findDirect(session, peerId);
     if (existing) return existing;
     const at = nowFn().toISOString();
-    const conv = await db.insert("msg_conversations", {
+    let scope = conversationScope(session, peerId);
+    if (session.isMainAdmin && peerId !== MAIN_ADMIN_ID) {
+      // A conversation the Main Admin starts with another company's
+      // user belongs to that user's company.
+      const peerRows = await companyModule.selectRows(db, "profiles", {
+        eq: { employee_id: peerId },
+      });
+      const peer = (peerRows || []).find((r) => r.active !== false);
+      if (peer) scope = await companyModule.scopeForProfile(db, peer);
+    }
+    const conv = await companyModule.insertRow(db, "msg_conversations", {
       id: newId("udm"), kind: "direct", name: "", pair_key: pairKey(me, peerId),
       created_by: me, created_at: at, updated_at: at,
+      company_id: scope.isFree ? null : scope.companyId,
     });
-    await db.insert("msg_members", { conversation_id: conv.id, employee_id: me, joined_at: at });
-    await db.insert("msg_members", { conversation_id: conv.id, employee_id: peerId, joined_at: at });
+    await companyModule.insertRow(db, "msg_members", {
+      conversation_id: conv.id, employee_id: me, joined_at: at,
+      company_id: conv.company_id || null,
+    });
+    await companyModule.insertRow(db, "msg_members", {
+      conversation_id: conv.id, employee_id: peerId, joined_at: at,
+      company_id: conv.company_id || null,
+    });
     return conv;
   }
 
   async function insertMessage(conversationId, session, text, attachments, kind = "user") {
     const at = nowFn().toISOString();
-    const row = await db.insert("msg_messages", {
+    const convRows = await companyModule.selectRows(db, "msg_conversations", {
+      eq: { id: conversationId }, limit: 1,
+    });
+    const companyId = (convRows[0] && convRows[0].company_id) || null;
+    const row = await companyModule.insertRow(db, "msg_messages", {
       id: newId("umsg"),
       conversation_id: conversationId,
       sender_id: kind === "system" ? "system" : session.employeeId,
@@ -360,9 +438,10 @@ function createMessageHandlers(deps = {}) {
       kind,
       body: text,
       created_at: at,
+      company_id: companyId,
     });
     for (const file of attachments || []) {
-      await db.insert("msg_attachments", {
+      await companyModule.insertRow(db, "msg_attachments", {
         id: newId("att"),
         message_id: row.id,
         conversation_id: conversationId,
@@ -371,11 +450,13 @@ function createMessageHandlers(deps = {}) {
         size_bytes: file.size,
         data_base64: file.data,
         created_at: at,
+        company_id: companyId,
       });
     }
     if (kind !== "system") {
-      await db.insert("msg_reads", {
+      await companyModule.insertRow(db, "msg_reads", {
         message_id: row.id, employee_id: session.employeeId, read_at: at,
+        company_id: companyId,
       });
     }
     await db.update("msg_conversations", { id: conversationId }, { updated_at: at });
@@ -417,9 +498,12 @@ function createMessageHandlers(deps = {}) {
   async function memberGroup(session, groupId) {
     const id = String(groupId || "").trim().toLowerCase();
     if (!id) return null;
-    const rows = await db.select("msg_conversations", { eq: { id }, limit: 1 });
+    const rows = await companyModule.selectRows(db, "msg_conversations", { eq: { id }, limit: 1 });
     const conv = rows[0] || null;
     if (!conv || conv.kind !== "group") return null;
+    // Another company's group is indistinguishable from missing,
+    // even if the caller somehow knows its ID.
+    if (!convMatchesSession(conv, session)) return null;
     const memberIds = await membersOf(conv.id);
     if (!memberIds.includes(session.employeeId)) return null;
     return { conv, memberIds };
@@ -431,15 +515,15 @@ function createMessageHandlers(deps = {}) {
 
   const handlers = {
     async directory(session) {
-      const { users } = await directoryMap();
+      const { users } = await directoryMap(session);
       return { status: 200, payload: { ok: true, users: users.filter((u) => u.employeeId !== session.employeeId) } };
     },
 
     async conversations(session) {
       const me = session.employeeId;
-      const { byId } = await directoryMap();
+      const { byId } = await directoryMap(session);
       const convs = (await conversationsByIds(await myConversationIds(me)))
-        .filter((c) => c.kind === "direct");
+        .filter((c) => c.kind === "direct" && convMatchesSession(c, session));
       const myReadIds = await myReadIdSet(me);
       const out = [];
       for (const conv of convs) {
@@ -467,10 +551,17 @@ function createMessageHandlers(deps = {}) {
       const peerId = normalizeId(body && body.with);
       if (!peerId) return { status: 400, payload: { ok: false, message: "Choose a user to message." } };
       if (peerId === me) return { status: 400, payload: { ok: false, message: "You cannot message yourself." } };
-      const { byId } = await directoryMap();
-      const peer = byId.get(peerId);
+      const { byId } = await directoryMap(session);
+      let peer = byId.get(peerId);
+      const conv = await findDirect(session, peerId);
+      if (!peer && conv) {
+        // Existing conversation (e.g. another company's user wrote
+        // to the Main Admin): the participant may open/reply even
+        // though that user is not in their directory.
+        const memberIds = await membersOf(conv.id);
+        if (memberIds.includes(me)) peer = peerFallback(peerId);
+      }
       if (!peer) return { status: 404, payload: { ok: false, message: "That user was not found." } };
-      const conv = await findDirect(me, peerId);
       if (!conv) {
         return { status: 200, payload: { ok: true, peer, conversation: { key: pairKey(me, peerId), participants: [me, peerId].sort(), messages: [] } } };
       }
@@ -491,9 +582,15 @@ function createMessageHandlers(deps = {}) {
       if (text.length > MESSAGE_MAX_CHARS) return { status: 400, payload: { ok: false, message: "Please keep the message under 2000 characters." } };
       if (!to) return { status: 400, payload: { ok: false, message: "Choose a user to message." } };
       if (to === me) return { status: 400, payload: { ok: false, message: "You cannot message yourself." } };
-      const { byId } = await directoryMap();
-      if (!byId.has(to)) return { status: 404, payload: { ok: false, message: "That user was not found." } };
-      const conv = await ensureDirect(me, to);
+      const { byId } = await directoryMap(session);
+      if (!byId.has(to)) {
+        const existing = await findDirect(session, to);
+        const memberIds = existing ? await membersOf(existing.id) : [];
+        if (!existing || !memberIds.includes(me)) {
+          return { status: 404, payload: { ok: false, message: "That user was not found." } };
+        }
+      }
+      const conv = await ensureDirect(session, to);
       await insertMessage(conv.id, session, text, attachments);
       const { messages, hasMore } = await threadMessages(conv.id, body);
       return { status: 200, payload: { ok: true, conversation: { key: pairKey(me, to), participants: [me, to].sort(), messages }, hasMore, message: "Message sent." } };
@@ -503,7 +600,7 @@ function createMessageHandlers(deps = {}) {
       const me = session.employeeId;
       const peerId = normalizeId(body && body.with);
       if (!peerId || peerId === me) return { status: 400, payload: { ok: false, message: "Choose a user to message." } };
-      const conv = await findDirect(me, peerId);
+      const conv = await findDirect(session, peerId);
       if (!conv) return { status: 200, payload: { ok: true, unread: 0 } };
       await markThreadRead(conv.id, me);
       const unread = await unreadCount(conv.id, me, await myReadIdSet(me));
@@ -512,9 +609,9 @@ function createMessageHandlers(deps = {}) {
 
     async groups(session) {
       const me = session.employeeId;
-      const { byId } = await directoryMap();
+      const { byId } = await directoryMap(session);
       const convs = (await conversationsByIds(await myConversationIds(me)))
-        .filter((c) => c.kind === "group");
+        .filter((c) => c.kind === "group" && convMatchesSession(c, session));
       const myReadIds = await myReadIdSet(me);
       const out = [];
       for (const conv of convs) out.push(await groupSummary(conv, byId, me, myReadIds));
@@ -526,7 +623,7 @@ function createMessageHandlers(deps = {}) {
       const found = await memberGroup(session, body && body.id);
       if (!found) return { status: 404, payload: { ok: false, message: "That group was not found." } };
       await markThreadRead(found.conv.id, session.employeeId);
-      const { byId } = await directoryMap();
+      const { byId } = await directoryMap(session);
       const summary = await groupSummary(found.conv, byId, session.employeeId, await myReadIdSet(session.employeeId));
       const { messages, hasMore } = await threadMessages(found.conv.id, body);
       return { status: 200, payload: { ok: true, group: { ...summary, messages }, hasMore } };
@@ -540,17 +637,22 @@ function createMessageHandlers(deps = {}) {
       const memberIds = [...new Set(((body && body.members) || []).map(normalizeId).filter(Boolean))]
         .filter((m) => m !== me);
       if (!memberIds.length) return { status: 400, payload: { ok: false, message: "Choose at least one other member." } };
-      const { byId } = await directoryMap();
+      const { byId } = await directoryMap(session);
       if (memberIds.some((m) => !byId.has(m))) {
         return { status: 404, payload: { ok: false, message: "That user was not found." } };
       }
       const at = nowFn().toISOString();
-      const conv = await db.insert("msg_conversations", {
+      const scope = session.scope || companyModule.squareScope(null);
+      const conv = await companyModule.insertRow(db, "msg_conversations", {
         id: newId("ugrp"), kind: "group", name, pair_key: null,
         created_by: me, created_at: at, updated_at: at,
+        company_id: scope.isFree ? null : scope.companyId,
       });
       for (const memberId of [me, ...memberIds].sort()) {
-        await db.insert("msg_members", { conversation_id: conv.id, employee_id: memberId, joined_at: at });
+        await companyModule.insertRow(db, "msg_members", {
+          conversation_id: conv.id, employee_id: memberId, joined_at: at,
+          company_id: conv.company_id || null,
+        });
       }
       await insertMessage(conv.id, systemSession(session),
         `${session.fullName || me} created the group`, [], "system");
@@ -572,7 +674,7 @@ function createMessageHandlers(deps = {}) {
       const found = await memberGroup(session, body.groupId);
       if (!found) return { status: 404, payload: { ok: false, message: "That group was not found." } };
       await insertMessage(found.conv.id, session, text, attachments);
-      const { byId } = await directoryMap();
+      const { byId } = await directoryMap(session);
       const summary = await groupSummary(found.conv, byId, session.employeeId, await myReadIdSet(session.employeeId));
       const { messages, hasMore } = await threadMessages(found.conv.id, body);
       return { status: 200, payload: { ok: true, group: { ...summary, messages }, hasMore, message: "Message sent." } };
@@ -594,7 +696,7 @@ function createMessageHandlers(deps = {}) {
       const memberIds = [...new Set(((body && body.members) || []).map(normalizeId).filter(Boolean))]
         .filter((m) => m !== me);
       if (!memberIds.length) return { status: 400, payload: { ok: false, message: "Choose at least one user to add." } };
-      const { byId } = await directoryMap();
+      const { byId } = await directoryMap(session);
       if (memberIds.some((m) => !byId.has(m))) {
         return { status: 404, payload: { ok: false, message: "That user was not found." } };
       }
@@ -607,7 +709,10 @@ function createMessageHandlers(deps = {}) {
       if (!added.length) return { status: 400, payload: { ok: false, message: "Those users are already members." } };
       const at = nowFn().toISOString();
       for (const memberId of added) {
-        await db.insert("msg_members", { conversation_id: found.conv.id, employee_id: memberId, joined_at: at });
+        await companyModule.insertRow(db, "msg_members", {
+          conversation_id: found.conv.id, employee_id: memberId, joined_at: at,
+          company_id: found.conv.company_id || null,
+        });
       }
       const names = added.map((m) => (byId.get(m) || {}).fullName || m).join(", ");
       await insertMessage(found.conv.id, systemSession(session),
@@ -630,7 +735,7 @@ function createMessageHandlers(deps = {}) {
       if (!found.memberIds.includes(target)) {
         return { status: 400, payload: { ok: false, message: "That user is not a member." } };
       }
-      const { byId } = await directoryMap();
+      const { byId } = await directoryMap(session);
       const targetName = (byId.get(target) || {}).fullName || target;
       await db.remove("msg_members", { conversation_id: found.conv.id, employee_id: target });
       await insertMessage(found.conv.id, systemSession(session),
@@ -657,7 +762,7 @@ function createMessageHandlers(deps = {}) {
         if (!found) return unavailable;
         conv = found.conv;
       } else {
-        conv = await findDirect(me, withValue);
+        conv = await findDirect(session, withValue);
         if (!conv) return unavailable;
         const memberIds = await membersOf(conv.id);
         if (!memberIds.includes(me)) return unavailable;

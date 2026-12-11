@@ -62,14 +62,31 @@
   <main>
     <!-- Sign in -->
     <section id="signInCard" class="card">
-      <h2>Main Admin Sign In</h2>
-      <p class="muted">Sign in with the Main Admin email and password. The session lasts 30 minutes. Do not leave this panel signed in on a shared computer.</p>
-      <label for="loginEmail">Email</label>
-      <input id="loginEmail" type="email" autocomplete="username" placeholder="mithusquare@gmail.com">
+      <h2>Admin Sign In</h2>
+      <p class="muted">Super Admin: sign in with the Main Admin email and password. Company Admin: sign in with your Employee ID (or email) and password — you will see only your own company. The session lasts 30 minutes. Do not leave this panel signed in on a shared computer.</p>
+      <label for="loginEmail">Email or Employee ID</label>
+      <input id="loginEmail" type="text" autocomplete="username" placeholder="mithusquare@gmail.com">
       <label for="loginPassword">Password</label>
       <input id="loginPassword" type="password" autocomplete="current-password">
       <div id="signInError" class="banner err hidden" style="margin-top:14px"></div>
       <button id="signInBtn" style="margin-top:16px;width:100%">Sign In</button>
+    </section>
+
+    <!-- Public company application (Batch B1) -->
+    <section id="applyCard" class="card" style="max-width:640px;margin:24px auto">
+      <h2>Apply for a Company Workspace</h2>
+      <p class="muted">Your company gets its own private workspace after Super Admin approval. Your data is visible only to your company.</p>
+      <div class="grid">
+        <div><label for="applyName">Your full name *</label><input id="applyName"></div>
+        <div><label for="applyEmail">Email *</label><input id="applyEmail" type="email"></div>
+        <div><label for="applyPhone">Phone *</label><input id="applyPhone"></div>
+        <div><label for="applyCompany">Company name *</label><input id="applyCompany"></div>
+        <div><label for="applyCountry">Country *</label><input id="applyCountry"></div>
+      </div>
+      <label for="applyMessage">Message</label>
+      <textarea id="applyMessage" rows="3"></textarea>
+      <div id="applyResult" class="banner hidden" style="margin-top:14px"></div>
+      <button id="applyBtn" style="margin-top:16px">Submit Application</button>
     </section>
 
     <!-- Panel -->
@@ -115,7 +132,7 @@
           <div><label for="addDepartment">Department *</label><select id="addDepartment"></select></div>
           <div><label for="addCompany">Company *</label><input id="addCompany" value="SFL"></div>
           <div><label for="addRole">Role</label>
-            <select id="addRole"><option value="standard_user">Standard User</option><option value="power_user">Power User</option><option value="master_user">Master User</option><option value="department_head">Department Head</option><option value="admin">Admin</option></select></div>
+            <select id="addRole"><option value="standard_user">Standard User</option><option value="power_user">Power User</option><option value="master_user">Master User</option><option value="department_head">Department Head</option><option value="admin">Admin</option><option value="company_admin">Company Admin</option></select></div>
         </div>
         <button id="addUserBtn" style="margin-top:16px">Create Account</button>
         <div id="tempPasswordBox" class="hidden" style="margin-top:16px">
@@ -149,7 +166,7 @@
         <div id="importDiffBox" class="hidden" style="margin-top:14px"></div>
       </section>
 
-      <section class="card">
+      <section class="card" id="exportCard">
         <h2>Export Center</h2>
         <p class="muted" id="exportBaseInfo"></p>
         <div id="pendingOpsBox"><p class="muted">Loading pending changes…</p></div>
@@ -188,6 +205,50 @@
         <p class="muted">Employee IDs allowed to use each restricted module (comma-separated). Manpower salary is visible to the Main Admin only (desktop) and is never online. Saving replaces the whole grants map.</p>
         <div id="grantsList"></div>
         <button id="grantsSaveBtn" style="margin-top:14px">Save Grants</button>
+      </section>
+
+      <section class="card" id="companiesCard">
+        <h2>Companies</h2>
+        <p class="muted" id="companiesNote">Square Fashions is Company #1. The Super Admin creates/closes companies and sets the plan. Another company's private data is visible only with an approved support-access grant.</p>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>Company</th><th>Slug</th><th>Country</th><th>Status</th><th>Plan</th><th>Users</th><th>Actions</th></tr></thead>
+            <tbody id="companiesBody"><tr><td colspan="7" class="muted">Loading…</td></tr></tbody>
+          </table>
+        </div>
+        <div id="createCompanyBox">
+          <h2 style="margin-top:22px">Create Company</h2>
+          <div class="grid">
+            <div><label for="newCompanyName">Company name *</label><input id="newCompanyName"></div>
+            <div><label for="newCompanyCountry">Country</label><input id="newCompanyCountry"></div>
+            <div><label for="newCompanyPlan">Plan</label>
+              <select id="newCompanyPlan"><option value="free">Free</option><option value="standard">Standard</option><option value="premium">Premium</option><option value="enterprise">Enterprise</option></select></div>
+            <div><label for="newCompanyAdminName">Company Admin name</label><input id="newCompanyAdminName"></div>
+            <div><label for="newCompanyAdminEmail">Company Admin email</label><input id="newCompanyAdminEmail" type="email"></div>
+            <div><label for="newCompanyAdminPhone">Company Admin phone</label><input id="newCompanyAdminPhone"></div>
+          </div>
+          <button id="createCompanyBtn" style="margin-top:16px">Create Company</button>
+          <div id="companyTempBox" class="hidden" style="margin-top:16px">
+            <p class="muted">Company Admin temporary password — shown only once:</p>
+            <div class="temp-password" id="companyTempValue"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" id="applicationsCard">
+        <h2>Company Applications</h2>
+        <div id="applicationsList"><p class="muted">Loading…</p></div>
+      </section>
+
+      <section class="card" id="supportCard">
+        <h2>Support Access</h2>
+        <p class="muted">The Super Admin cannot see another company's private data without the Company Admin's approval. Approved access is time-boxed, expires automatically and is audit-logged.</p>
+        <div id="supportList"><p class="muted">Loading…</p></div>
+      </section>
+
+      <section class="card" id="auditCard">
+        <h2>Audit Log</h2>
+        <div id="auditList"><p class="muted">Loading…</p></div>
       </section>
 
       <section class="card">

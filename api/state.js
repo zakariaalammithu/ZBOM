@@ -135,6 +135,7 @@ module.exports = async (req, res) => {
   let moduleAccess = {};
   let lockedModules = [];
   let validity = null;
+  let sessionScope = null;
   const header = String((req.headers && req.headers.authorization) || "");
   const match = /^Bearer\s+(.+)$/.exec(header);
   if (match) {
@@ -143,6 +144,7 @@ module.exports = async (req, res) => {
     if (username && username.toLowerCase() === config.username) {
       authenticated = true;
       access = auth.adminAccess(config.username);
+      sessionScope = { isSquare: true, isFree: false };
       moduleAccess = adminCore.effectiveModuleAccess(null, null, "31001625", "", true);
       validity = { hasAccount: true, valid: true, expired: false, validUntil: "", daysLeft: 0, isMainAdmin: true };
     } else if (config.secret && auth.verifyWebToken(match[1].trim(), config.secret)) {
@@ -154,6 +156,7 @@ module.exports = async (req, res) => {
           moduleAccess = session.moduleAccess;
           lockedModules = session.lockedModules;
           validity = session.validity;
+          sessionScope = session.scope || null;
         }
       } catch (error) {
         console.log("ZBOM state web session failed: " + error.message);
@@ -161,7 +164,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.66",
+    appVersion: "1.0.67",
     phase: 1,
     online: true,
     config: { autoUpdate: false },
@@ -173,7 +176,9 @@ module.exports = async (req, res) => {
       zSummary: [],
       zSummaryMeta: null,
       finishType: [],
-      sources: authenticated ? {
+      // The bundled Fabric index is Square Fashions data; another
+      // company (or a free user) never sees its source metadata.
+      sources: authenticated && sessionScope && sessionScope.isSquare ? {
         materials: {
           filename: "Fabric Material code-.xlsx",
           sheet: "Mastar file",
@@ -187,14 +192,16 @@ module.exports = async (req, res) => {
     moduleAccess,
     lockedModules,
     validity,
-    departments: authenticated ? DEPARTMENTS : [],
+    departments: !authenticated ? []
+      : sessionScope && sessionScope.isSquare ? DEPARTMENTS
+      : (access.departments || []),
     departmentStatuses: {},
     departmentFiles: [],
     usageAnalytics: [],
     authenticated,
     profileImageDataUrl: "",
     codeRequirementPreview: { rows: [], file: "", sheetName: "" },
-    materialsSource: authenticated ? {
+    materialsSource: authenticated && sessionScope && sessionScope.isSquare ? {
       file: "Fabric Material code-.xlsx",
       sheet: "Mastar file",
       rows: 103710,

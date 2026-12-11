@@ -32,6 +32,29 @@ const UPDATE_FILENAME_RE = /^ZBOM-(User|Master)-Update-.*\.json$/i;
 // Batch A — keep in sync with api/_admin.cjs PANEL_ROLES).
 const PANEL_ROLES = ["standard_user", "power_user", "master_user", "department_head", "admin"];
 const TEMP_PASSWORD_HOURS = 24;
+// Batch B1 (1.0.67): the office desktop is Square Fashions
+// single-company. Sealed files carry their company identity inside
+// the signed payload; a file naming another company is rejected
+// before anything applies. A legacy sealed file with NO company
+// identity (exported before 1.0.67) is still accepted during the
+// transition — the seal is unchanged — and the apply is audit-
+// logged as legacy by main.cjs.
+const DESKTOP_COMPANY = { id: null, name: "Square Fashions", slug: "square-fashions" };
+
+function checkCompanyIdentity(file) {
+  const company = file && file.company;
+  if (!company || typeof company !== "object" || !String(company.slug || "").trim()) {
+    return { ok: true, legacyCompany: true };
+  }
+  if (String(company.slug).trim().toLowerCase() !== DESKTOP_COMPANY.slug) {
+    return {
+      ok: false,
+      message: "This update file belongs to another company and was not applied. "
+        + "This computer is bound to Square Fashions.",
+    };
+  }
+  return { ok: true, legacyCompany: false };
+}
 
 // Account fields an upsert-account op may set / a reverse export may
 // carry. passwordCredential and tempPasswordCredential are NEVER in
@@ -75,7 +98,9 @@ function validateUpdateFileShape(file) {
   if (file.version !== 1) return { ok: false, message: `Unsupported update file version: ${file.version}.` };
   if (!String(file.fileId || "").trim()) return { ok: false, message: "The update file has no file ID." };
   if (!Array.isArray(file.ops)) return { ok: false, message: "The update file has no operations list." };
-  return { ok: true };
+  const companyCheck = checkCompanyIdentity(file);
+  if (!companyCheck.ok) return companyCheck;
+  return { ok: true, legacyCompany: companyCheck.legacyCompany };
 }
 
 function publicAccount(account) {
@@ -483,6 +508,7 @@ function buildReverseState({ registry, moduleAccess, moduleGrants, recoveryReque
   return {
     format: STATE_FORMAT,
     version: 1,
+    company: { ...DESKTOP_COMPANY },
     exportedAt: now.toISOString(),
     exportedBy: String(exportedBy || ""),
     registryFingerprint: registryFingerprint(registry),
@@ -567,7 +593,11 @@ function validateMasterUpdateFileShape(file) {
   if (!masterRowCount(file.master, file.payload)) {
     return { ok: false, message: "The master update file has no rows — refusing to apply an empty master." };
   }
-  return { ok: true };
+  const companyCheck = checkCompanyIdentity(file);
+  if (!companyCheck.ok) {
+    return { ok: false, message: companyCheck.message.replace("update file", "master update file") };
+  }
+  return { ok: true, legacyCompany: companyCheck.legacyCompany };
 }
 
 // Office -> panel export: current office master data for the panel to
@@ -577,6 +607,7 @@ function buildMasterStateExport({ master, payload, sourceFilename, exportedBy, n
   return {
     format: MASTER_STATE_FORMAT,
     version: 1,
+    company: { ...DESKTOP_COMPANY },
     master,
     exportedAt: now.toISOString(),
     exportedBy: String(exportedBy || ""),
@@ -592,6 +623,8 @@ function masterStateFilename(master, now = new Date()) {
 }
 
 module.exports = {
+  DESKTOP_COMPANY,
+  checkCompanyIdentity,
   UPDATE_FORMAT,
   STATE_FORMAT,
   MASTER_UPDATE_FORMAT,

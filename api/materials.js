@@ -45,6 +45,7 @@ const zlib = require("node:zlib");
 const path = require("node:path");
 const auth = require("./_auth.cjs");
 const adminCore = require("./_admin.cjs");
+const companyModule = require("./_company.cjs");
 
 const INDEX_DIR = path.join(__dirname, "materials-data");
 const CHUNK_FILE = /^materials-index-(\d+)\.json$/;
@@ -98,34 +99,54 @@ let cache = null; // { columns, rows, searchValues, generatedAt, sourceRows, chu
 // per instance) and served instead of the bundled index; any failure
 // (no upload, Supabase unreachable, bad payload) falls back to the
 // bundled index — search never breaks because of the upload path.
-let uploadedCache = null; // { index, checkedAt }
-async function loadUploadedIndex() {
+// Batch B1: the uploaded Fabric Master is per-company. The cache is
+// keyed by company so one company's index can never be served to
+// another. The bundled index is Square Fashions data and is only
+// ever a fallback for the Square scope.
+const uploadedCacheByCompany = new Map(); // companyKey -> { index, checkedAt }
+async function loadUploadedIndex(scope) {
+  const effective = scope || companyModule.squareScope(null);
+  const cacheKey = effective.companyId || (effective.isSquare ? "square-legacy" : "none");
   const now = Date.now();
-  if (uploadedCache && now - uploadedCache.checkedAt < 5000) return uploadedCache.index;
+  const cached = uploadedCacheByCompany.get(cacheKey);
+  if (cached && now - cached.checkedAt < 5000) return cached.index;
   let index = null;
   try {
     const db = adminCore.createSupabaseDb();
-    const rows = await db.select("masters", { eq: { key: "fabricMaster" }, limit: 1 });
-    const payload = rows[0] && rows[0].payload;
+    // Main Admin arrives with the legacy Square scope (no company
+    // id); after the B1 migration the uploaded Square Fabric Master
+    // carries the Square UUID, so resolve it before matching.
+    // Best-effort: pre-migration this returns null and the legacy
+    // scope (null company_id rows) applies.
+    let matchScope = effective;
+    if (effective.isSquare && !effective.companyId) {
+      const square = await companyModule.loadSquareCompany(db);
+      if (square) matchScope = companyModule.squareScope(square);
+    }
+    const rows = await companyModule.selectRows(db, "masters", {
+      eq: { key: "fabricMaster" },
+    });
+    const row = (rows || []).find((r) => companyModule.rowMatchesScope(r, matchScope)) || null;
+    const payload = row && row.payload;
     if (payload && typeof payload.gzipB64 === "string" && payload.gzipB64) {
       const parsed = JSON.parse(zlib.gunzipSync(Buffer.from(payload.gzipB64, "base64")).toString("utf8"));
       if (Array.isArray(parsed.columns) && Array.isArray(parsed.rows) && parsed.rows.length) {
         index = {
           columns: parsed.columns,
           rows: parsed.rows,
-          generatedAt: rows[0].updated_at || parsed.generatedAt || null,
+          generatedAt: row.updated_at || parsed.generatedAt || null,
           sourceRows: parsed.rows.length,
           chunksLoaded: 1,
           uploaded: true,
-          sourceFile: rows[0].source_filename || "Fabric Material code-.xlsx",
+          sourceFile: row.source_filename || "Fabric Material code-.xlsx",
           searchValues: parsed.rows.map((row) => row.map((value) => normalizedSearchText(value))),
         };
       }
     }
   } catch (error) {
-    index = null; // bundled fallback below
+    index = null; // Square bundled fallback below; other companies get empty
   }
-  uploadedCache = { index, checkedAt: now };
+  uploadedCacheByCompany.set(cacheKey, { index, checkedAt: now });
   return index;
 }
 
@@ -231,6 +252,7 @@ module.exports = async (req, res) => {
   const adminUsername = bearer && config.secret
     ? auth.verifyToken(bearer, config.secret) : null;
   const isMainAdmin = Boolean(adminUsername);
+  let sessionScope = companyModule.squareScope(null);
   if (!isMainAdmin) {
     if (!bearer || !config.secret || !auth.verifyWebToken(bearer, config.secret)) {
       const gate = adminCore.moduleDataGate({ kind: "guest" }, "materials", "Fabric Material Code");
@@ -247,8 +269,19 @@ module.exports = async (req, res) => {
     }
     const gate = adminCore.moduleDataGate(session, "materials", "Fabric Material Code");
     if (gate) { sendJson(res, gate.status, gate.payload); return; }
+    sessionScope = session.scope || sessionScope;
   }
-  let index = await loadUploadedIndex();
+  let index = await loadUploadedIndex(sessionScope);
+  if (!index && !sessionScope.isSquare) {
+    // Another company with no uploaded Fabric Master: empty, never
+    // the Square bundled index.
+    sendJson(res, 404, {
+      ok: false, code: "not-uploaded",
+      message: "No Fabric Master has been uploaded for your company yet.",
+      q: "", total: 0, returned: 0, columns: [], rows: [],
+    });
+    return;
+  }
   try {
     if (!index) index = loadIndex();
   } catch (error) {

@@ -2065,6 +2065,13 @@ async function applyUserUpdateFile(buffer, source) {
   }
   const shape = userUpdate.validateUpdateFileShape(file);
   if (!shape.ok) return reject(shape.message, String(file?.fileId || ""));
+  if (shape.legacyCompany) {
+    // Pre-1.0.67 sealed file without company identity: accepted
+    // during the B1 transition, audit-logged (seal still verified
+    // below before anything applies).
+    await auditUserUpdate(config, "user-update-legacy-company",
+      `Legacy user update file ${file.fileId} has no company identity and was accepted for Square Fashions during the transition. Source: ${source}, PC: ${pc}.`);
+  }
 
   const { pem, source: keySource } = await resolveUpdatePublicKey(config);
   userUpdateState.publicKeySource = keySource;
@@ -2260,6 +2267,10 @@ async function applyMasterUpdateFile(buffer, source) {
   }
   const shape = userUpdate.validateMasterUpdateFileShape(file);
   if (!shape.ok) return reject(shape.message, String(file?.fileId || ""));
+  if (shape.legacyCompany) {
+    await auditUserUpdate(config, "master-update-legacy-company",
+      `Legacy master update file ${file.fileId} has no company identity and was accepted for Square Fashions during the transition. Source: ${source}, PC: ${pc}.`);
+  }
   const label = MASTER_BRIDGE_LABELS[file.master] || file.master;
 
   const { pem, source: keySource } = await resolveUpdatePublicKey(config);

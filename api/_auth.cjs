@@ -55,7 +55,10 @@ const MAIN_ADMIN_PERMISSIONS = [
 // normalizeRole), mirrored for the web session (1.0.60). "user" and
 // "sub_admin" are legacy desktop names; sub-admin is not a role —
 // approval flips standard_user to power_user (see api/_admin.cjs).
-const ROLES = ["guest", "standard_user", "power_user", "master_user", "department_head", "admin"];
+// Batch B1 (1.0.67): company_admin manages only their own company
+// (server-side company scoping in api/_company.cjs); free_user has
+// no company and gets the public calculators only.
+const ROLES = ["guest", "standard_user", "power_user", "master_user", "department_head", "admin", "company_admin", "free_user"];
 const ROLE_PERMISSIONS = {
   guest: ["view"],
   standard_user: ["view", "export"],
@@ -63,6 +66,13 @@ const ROLE_PERMISSIONS = {
   master_user: ["view", "export", "upload", "import", "manage_all_data"],
   department_head: ["view", "export", "upload", "import", "manage_own_data", "approve", "review", "department_control"],
   admin: ["view", "export", "upload", "import", "manage_all_data", "approve", "review", "department_control", "user_management", "system_control"],
+  // Company Admin: admin-level inside their own company only. The
+  // permission list matches admin; the company scope (enforced on
+  // every API query) is what limits it.
+  company_admin: ["view", "export", "upload", "import", "manage_all_data", "approve", "review", "department_control", "user_management", "system_control"],
+  // Free user: calculators only. "view" here never opens company
+  // data — moduleDataGate refuses every private module for free_user.
+  free_user: ["view"],
   main_admin: MAIN_ADMIN_PERMISSIONS,
 };
 
@@ -91,6 +101,11 @@ function adminAccess(username) {
     subAdmins: [],
     permissions: MAIN_ADMIN_PERMISSIONS.slice(),
     passwordSet: true,
+    // Batch B1: the env Main Admin is the platform Super Admin and
+    // the Square Fashions (Company #1) admin. Other companies'
+    // private data needs a support-access grant (api/_company.cjs).
+    isSuperAdmin: true,
+    company: { id: null, name: "Square Fashions", slug: "square-fashions", status: "active", plan: "free" },
   };
 }
 
@@ -164,6 +179,12 @@ function issueScopedToken(employeeId, secret, role, opts = {}) {
     u: String(employeeId || "").trim().toLowerCase(),
     role,
     mustChangePassword: opts.mustChangePassword === true,
+    // Batch B1: company claim, so an Employee ID that exists in two
+    // companies resolves to the right profile. The claim is only a
+    // selector — the server re-reads the profile and its company on
+    // every request and never trusts a client-sent company_id.
+    cid: opts.companyId || null,
+    cslug: opts.companySlug || null,
     exp: Date.now() + SESSION_TTL_MS,
   };
   const payloadPart = base64urlEncode(JSON.stringify(payload));

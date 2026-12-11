@@ -14,6 +14,7 @@
 "use strict";
 
 const auth = require("./_auth.cjs");
+const companyModule = require("./_company.cjs");
 
 const MAX_MASTER_BYTES = 3.8 * 1024 * 1024; // under Vercel's ~4.5 MB body limit
 
@@ -164,6 +165,7 @@ function masterView(row) {
   if (!row) return null;
   return {
     key: row.key,
+    companyId: row.company_id || null,
     label: MASTER_DEFS[row.key] ? MASTER_DEFS[row.key].label : row.key,
     rowCount: row.row_count,
     sourceFilename: row.source_filename || "",
@@ -213,18 +215,50 @@ function createMasterHandlers(deps = {}) {
   const signingKeyPem = deps.signingKeyPem || (() => "");
   const newFileId = deps.newFileId || (() => "master-" + Date.now().toString(36));
 
+  // Batch B1 company scoping. Panel handlers pass the resolved
+  // scope; direct/unit calls default to the legacy Square scope.
+  // A master row belongs to exactly one company: another company's
+  // row is invisible (404 / not-uploaded), never served as a
+  // fallback. The bundled Square seed fallback is client-side and
+  // the seed endpoint is Square-only, so a new company starts with
+  // its own empty masters.
+  function effectiveScope(scope) {
+    return scope || companyModule.squareScope(null);
+  }
+  async function findMasterRow(key, scope) {
+    const rows = await companyModule.selectRows(db, "masters", { eq: { key } });
+    return (rows || []).find((row) => companyModule.rowMatchesScope(row, effectiveScope(scope))) || null;
+  }
+  async function saveMasterRow(key, scope, fields) {
+    const effective = effectiveScope(scope);
+    const existing = await findMasterRow(key, effective);
+    const row = { key, ...fields, company_id: effective.companyId };
+    if (existing) {
+      const eq = existing.company_id
+        ? { key, company_id: existing.company_id }
+        : { key };
+      const opts = existing.company_id ? undefined : { isNull: ["company_id"] };
+      const updated = await companyModule.updateRows(db, "masters", eq, row, opts);
+      return (updated && updated[0]) || { ...existing, ...row };
+    }
+    return companyModule.insertRow(db, "masters", row);
+  }
+
   // GET /api/admin/masters — status of every master (no payloads).
-  const listMasters = async (req, res) => {
+  const listMasters = async (req, res, scope) => {
     if (req.method !== "GET") { res.writeHead(405, { Allow: "GET" }); res.end("Method Not Allowed"); return; }
     let rows = [];
     try {
-      rows = await db.select("masters", {});
+      rows = await companyModule.selectRows(db, "masters", {});
     } catch (error) {
       sendJson(res, 503, { ok: false, message: "Master storage is not available yet. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor first.", ...supabaseDiag(error) });
       return;
     }
+    const effective = effectiveScope(scope);
     const byKey = {};
-    for (const row of rows) byKey[row.key] = row;
+    for (const row of rows || []) {
+      if (companyModule.rowMatchesScope(row, effective)) byKey[row.key] = row;
+    }
     sendJson(res, 200, {
       ok: true,
       masters: Object.keys(MASTER_DEFS).map((key) => ({
@@ -234,13 +268,16 @@ function createMasterHandlers(deps = {}) {
         uploaded: Boolean(byKey[key]),
         ...(byKey[key] ? masterView(byKey[key]) : { rowCount: 0, sourceFilename: "", updatedAt: null, updatedBy: "" }),
       })),
-      fabricMasterNote: "Fabric Master uploads are gzipped in the browser (~2.1 MB for the current index) and served by /api/materials; the bundled index is the fallback.",
+      company: companyModule.companyView(effective),
+      fabricMasterNote: effective.isSquare
+        ? "Fabric Master uploads are gzipped in the browser (~2.1 MB for the current index) and served by /api/materials; the bundled index is the fallback."
+        : "Fabric Master uploads are gzipped in the browser and served by /api/materials for your company only. There is no bundled fallback for other companies.",
     });
   };
 
   // POST /api/admin/masters/<key> { payload, sourceFilename }
   // Auth is enforced by dispatchAdmin before this runs.
-  const saveMaster = (key) => async (req, res, actor, parsedBody) => {
+  const saveMaster = (key) => async (req, res, actor, parsedBody, scope) => {
     if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
     let body = parsedBody || null;
     if (!body) {
@@ -256,20 +293,19 @@ function createMasterHandlers(deps = {}) {
     const nowIso = nowFn().toISOString();
     let saved;
     try {
-      saved = await db.upsert("masters", {
-        key,
+      saved = await saveMasterRow(key, scope, {
         payload: checked.payload,
         row_count: checked.rowCount,
         source_filename: String(body.sourceFilename || "").slice(0, 300),
         updated_at: nowIso,
         updated_by: actor || "",
-      }, "key");
+      });
     } catch (error) {
       console.log("ZBOM master save failed: " + error.message);
       sendJson(res, 503, { ok: false, message: "Master could not be saved. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor if you have not yet, then try again.", ...supabaseDiag(error) });
       return;
     }
-    await logActivity(actor || "", "master-upload", null, { key, rowCount: checked.rowCount, sourceFilename: String(body.sourceFilename || "") });
+    await logActivity(actor || "", "master-upload", null, { key, rowCount: checked.rowCount, sourceFilename: String(body.sourceFilename || "") }, effectiveScope(scope));
     sendJson(res, 200, { ok: true, master: masterView(saved || { key, row_count: checked.rowCount, source_filename: body.sourceFilename || "", updated_at: nowIso, updated_by: actor || "" }) });
   };
 
@@ -287,7 +323,9 @@ function createMasterHandlers(deps = {}) {
       sendJson(res, 403, { ok: false, message: "Fabric Master is searched through /api/materials — the full index is not downloadable." });
       return;
     }
-    let session = hasAdminToken(req) ? { kind: "main_admin" } : { kind: "guest" };
+    let session = hasAdminToken(req)
+      ? { kind: "main_admin", scope: companyModule.squareScope(null) }
+      : { kind: "guest" };
     if (resolveSession && session.kind === "guest") {
       try {
         session = await resolveSession(req);
@@ -323,14 +361,25 @@ function createMasterHandlers(deps = {}) {
       sendJson(res, 401, { ok: false, message: "Main Admin sign-in is required." });
       return;
     }
-    let rows;
+    let row;
     try {
-      rows = await db.select("masters", { eq: { key }, limit: 1 });
+      // Main Admin session scope is Square. The admin-token shortcut
+      // starts from the legacy Square scope (no company id), so load
+      // the Square company row first — after the B1 migration the
+      // uploaded Square master carries the Square UUID and would not
+      // match the legacy scope. Best-effort: pre-migration the lookup
+      // returns null and the legacy scope applies. Another company's
+      // master is never returned here.
+      if (session.kind === "main_admin" && db
+        && session.scope && session.scope.isSquare && !session.scope.companyId) {
+        const square = await companyModule.loadSquareCompany(db);
+        if (square) session = { ...session, scope: companyModule.squareScope(square) };
+      }
+      row = await findMasterRow(key, session.scope);
     } catch (error) {
       sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(error) });
       return;
     }
-    const row = rows[0] || null;
     if (!row) { sendJson(res, 404, { ok: false, code: "not-uploaded", message: "No uploaded master yet." }); return; }
     // Defence in depth: never serve salary keys even if a row predates
     // the strip rule.
@@ -346,7 +395,13 @@ function createMasterHandlers(deps = {}) {
   // POST /api/admin/masters/<key>/export-sealed
   // -----------------------------------------------------------------
   const BRIDGE_KEYS = ["manpower", "machineProfile", "sapAssistant", "diaWiseSummary"];
-  const exportSealedMaster = (key) => async (req, res, actor) => {
+  const exportSealedMaster = (key) => async (req, res, actor, scope) => {
+    const effective = effectiveScope(scope);
+    if (!effective.isSquare) {
+      // The sealed office bridge is Square Fashions desktop only.
+      sendJson(res, 409, { ok: false, message: "The sealed office bridge covers Square Fashions only. Your company masters stay on the website." });
+      return;
+    }
     if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
     if (!BRIDGE_KEYS.includes(key)) {
       // The office desktop watcher applies sealed files for the four
@@ -359,14 +414,13 @@ function createMasterHandlers(deps = {}) {
       sendJson(res, 503, { ok: false, message: "Update signing is not configured yet (ZBOM_UPDATE_SIGNING_PRIVATE_KEY).", ...supabaseDiag(null) });
       return;
     }
-    let rows;
+    let row;
     try {
-      rows = await db.select("masters", { eq: { key }, limit: 1 });
+      row = await findMasterRow(key, effective);
     } catch (error) {
       sendJson(res, 503, { ok: false, message: "Master storage is not available yet. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor first.", ...supabaseDiag(error) });
       return;
     }
-    const row = rows[0] || null;
     if (!row) {
       sendJson(res, 409, { ok: false, message: "No " + MASTER_DEFS[key].label + " master has been uploaded to the website yet — upload it first, then export the sealed file for the office." });
       return;
@@ -383,6 +437,13 @@ function createMasterHandlers(deps = {}) {
       fileId,
       createdAt: now.toISOString(),
       createdBy: actor || "",
+      // Batch B1: company identity inside the signed payload; the
+      // Square desktop rejects another company's sealed master.
+      company: {
+        id: effective.companyId,
+        name: effective.name,
+        slug: effective.slug,
+      },
       master: key,
       label: MASTER_DEFS[key].label,
       source: {
@@ -405,7 +466,7 @@ function createMasterHandlers(deps = {}) {
     // applied-log (carried back in the user state export) marks it
     // applied, exactly like a user update file.
     try {
-      await db.insert("update_files", {
+      await companyModule.insertRow(db, "update_files", {
         file_id: fileId,
         created_at: now.toISOString(),
         created_by: actor || "",
@@ -414,9 +475,10 @@ function createMasterHandlers(deps = {}) {
         status: "exported",
         applied_at: null,
         applied_by_pc: null,
+        company_id: effective.companyId,
       });
     } catch (error) { /* log row is best-effort; the file is the deliverable */ }
-    await logActivity(actor || "", "master-export-sealed", null, { key, fileId, rowCount: checked.rowCount });
+    await logActivity(actor || "", "master-export-sealed", null, { key, fileId, rowCount: checked.rowCount }, effective);
     const p = (n) => String(n).padStart(2, "0");
     const filename = "ZBOM-Master-Update-" + key + "-" + now.getFullYear() + "-" + p(now.getMonth() + 1) + "-" + p(now.getDate()) + "-" + p(now.getHours()) + p(now.getMinutes()) + ".json";
     const body = JSON.stringify(signed, null, 2);
@@ -443,6 +505,13 @@ function createMasterHandlers(deps = {}) {
     if (state.format !== "zbom-master-state" || state.version !== 1) {
       return { ok: false, status: 400, message: "This is not a ZBOM master state file." };
     }
+    // Batch B1: an office master state file naming another company
+    // is refused; a legacy file without company identity is
+    // accepted during the transition (Square desktop only).
+    if (state.company && typeof state.company === "object"
+      && state.company.slug && !companyModule.isSquareSlug(state.company.slug)) {
+      return { ok: false, status: 400, message: "This master state file belongs to another company and cannot be imported into Square Fashions." };
+    }
     if (state.master !== key) {
       return { ok: false, status: 400, message: "This file is for " + (MASTER_DEFS[state.master] ? MASTER_DEFS[state.master].label : state.master || "another master") + ", not " + MASTER_DEFS[key].label + "." };
     }
@@ -458,16 +527,15 @@ function createMasterHandlers(deps = {}) {
     };
   }
 
-  async function masterImportDiff(key, state) {
+  async function masterImportDiff(key, state, scope) {
     const checked = validateMasterStateFile(key, state);
     if (!checked.ok) return checked;
-    let rows;
+    let row;
     try {
-      rows = await db.select("masters", { eq: { key }, limit: 1 });
+      row = await findMasterRow(key, scope);
     } catch (error) {
       return { ok: false, status: 503, message: "Master storage is not available yet. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor first.", ...supabaseDiag(error) };
     }
-    const row = rows[0] || null;
     const currentUpdatedAt = row ? (row.updated_at || null) : null;
     const stale = Boolean(row && checked.exportedAt && currentUpdatedAt
       && Date.parse(checked.exportedAt) < Date.parse(currentUpdatedAt));
@@ -500,37 +568,44 @@ function createMasterHandlers(deps = {}) {
   }
 
   // POST /api/admin/masters/<key>/import-diff { state }
-  const importMasterDiff = (key) => async (req, res, actor, parsedBody) => {
+  const importMasterDiff = (key) => async (req, res, actor, parsedBody, scope) => {
+    if (!effectiveScope(scope).isSquare) {
+      sendJson(res, 409, { ok: false, message: "Office master state import covers Square Fashions only." });
+      return;
+    }
     if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
     if (!BRIDGE_KEYS.includes(key)) {
       sendJson(res, 409, { ok: false, message: MASTER_DEFS[key].label + " is a website master — office state import covers the four bridge masters only." });
       return;
     }
-    const result = await masterImportDiff(key, parsedBody && parsedBody.state);
+    const result = await masterImportDiff(key, parsedBody && parsedBody.state, scope);
     if (!result.ok) { sendJson(res, result.status, { ok: false, message: result.message, ...(result.status === 503 ? supabaseDiag(result) : {}) }); return; }
     sendJson(res, 200, { ok: true, diff: result.diff });
   };
 
   // POST /api/admin/masters/<key>/import-confirm { state, confirm:true }
-  const importMasterConfirm = (key) => async (req, res, actor, parsedBody) => {
+  const importMasterConfirm = (key) => async (req, res, actor, parsedBody, scope) => {
+    if (!effectiveScope(scope).isSquare) {
+      sendJson(res, 409, { ok: false, message: "Office master state import covers Square Fashions only." });
+      return;
+    }
     if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
     if (!parsedBody || parsedBody.confirm !== true) {
       sendJson(res, 400, { ok: false, message: "Review the changes and confirm the import first." });
       return;
     }
-    const result = await masterImportDiff(key, parsedBody.state);
+    const result = await masterImportDiff(key, parsedBody.state, scope);
     if (!result.ok) { sendJson(res, result.status, { ok: false, message: result.message, ...(result.status === 503 ? supabaseDiag(result) : {}) }); return; }
     const nowIso = nowFn().toISOString();
     let saved;
     try {
-      saved = await db.upsert("masters", {
-        key,
+      saved = await saveMasterRow(key, scope, {
         payload: result.checked.payload,
         row_count: result.checked.rowCount,
         source_filename: result.checked.sourceFilename || "Office master state import",
         updated_at: nowIso,
         updated_by: actor || "",
-      }, "key");
+      });
     } catch (error) {
       console.log("ZBOM master import failed: " + error.message);
       sendJson(res, 503, { ok: false, message: "Master could not be saved. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor if you have not yet, then try again.", ...supabaseDiag(error) });
@@ -539,7 +614,7 @@ function createMasterHandlers(deps = {}) {
     await logActivity(actor || "", "master-import-office", null, {
       key, rowCount: result.checked.rowCount,
       exportedAt: result.checked.exportedAt, stale: result.diff.stale,
-    });
+    }, effectiveScope(scope));
     sendJson(res, 200, {
       ok: true,
       diff: result.diff,
@@ -550,16 +625,29 @@ function createMasterHandlers(deps = {}) {
 
   // POST /api/admin/masters/<key>/clear — desktop Clear: remove the
   // uploaded master so the bundled seed / fallback applies again.
-  const clearMaster = (key) => async (req, res, actor) => {
+  const clearMaster = (key) => async (req, res, actor, scope) => {
     if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
+    const effective = effectiveScope(scope);
     try {
-      await db.remove("masters", { key });
+      const existing = await findMasterRow(key, effective);
+      if (existing) {
+        const eq = existing.company_id
+          ? { key, company_id: existing.company_id }
+          : { key };
+        await companyModule.removeRows(db, "masters", eq,
+          existing.company_id ? undefined : { isNull: ["company_id"] });
+      }
     } catch (error) {
       sendJson(res, 503, { ok: false, message: "Master could not be cleared right now.", ...supabaseDiag(error) });
       return;
     }
-    await logActivity(actor || "", "master-clear", null, { key });
-    sendJson(res, 200, { ok: true, message: MASTER_DEFS[key].label + " cleared — the built-in data applies again." });
+    await logActivity(actor || "", "master-clear", null, { key }, effective);
+    sendJson(res, 200, {
+      ok: true,
+      message: effective.isSquare
+        ? MASTER_DEFS[key].label + " cleared — the built-in data applies again."
+        : MASTER_DEFS[key].label + " cleared for your company.",
+    });
   };
 
   return { listMasters, saveMaster, getMaster, exportSealedMaster, importMasterDiff, importMasterConfirm, clearMaster };

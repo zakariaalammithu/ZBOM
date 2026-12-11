@@ -55,6 +55,7 @@
 
 const crypto = require("node:crypto");
 const auth = require("./_auth.cjs");
+const companyModule = require("./_company.cjs");
 
 const MAIN_ADMIN_ID = "31001625";
 const REVIEW_STARS = [4, 5];
@@ -122,7 +123,12 @@ async function resolveParitySession(db, req) {
   if (!token || !config.secret) return { kind: "guest", employeeId: "", fullName: "" };
   const adminUsername = auth.verifyToken(token, config.secret);
   if (adminUsername && adminUsername.toLowerCase() === config.username) {
-    return { kind: "main_admin", employeeId: MAIN_ADMIN_ID, fullName: "Zakaria Alam Mithu" };
+    return {
+      kind: "main_admin", employeeId: MAIN_ADMIN_ID, fullName: "Zakaria Alam Mithu",
+      scope: companyModule.squareScope(
+        db ? await companyModule.loadSquareCompany(db) : null),
+      role: "main_admin",
+    };
   }
   const payload = auth.verifyWebToken(token, config.secret);
   // Temporary-password token: password change only (1.0.66) — here it
@@ -136,14 +142,18 @@ async function resolveParitySession(db, req) {
     error.upstreamCode = null;
     throw error;
   }
-  const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
-  const profile = rows[0] || null;
+  const rows = await companyModule.selectRows(db, "profiles", {
+    eq: { employee_id: employeeId },
+  });
+  const profile = companyModule.pickProfileCandidate(rows, payload.cid);
   if (!profile || profile.active === false) return { kind: "guest", employeeId: "", fullName: "" };
   return {
     kind: "web_user",
     employeeId,
     fullName: profile.full_name || employeeId,
     profile,
+    role: profile.role || "standard_user",
+    scope: await companyModule.scopeForProfile(db, profile),
   };
 }
 
@@ -177,6 +187,7 @@ function reviewView(row) {
   return {
     id: row.id,
     userId: row.user_id,
+    companyId: row.company_id || null,
     userName: row.user_name || "",
     stars: Number(row.stars) || 0,
     comment: row.comment || "",
@@ -232,8 +243,11 @@ function createReviewHandlers(deps = {}) {
       const isMainAdmin = session.kind === "main_admin";
       const userId = normalizeId(session.employeeId);
       const visible = reviews.filter((r) => !r.hidden && !r.removed);
+      const scope = session.scope || companyModule.squareScope(null);
       const own = userId
-        ? reviews.find((r) => normalizeId(r.userId) === userId && !r.removed) || null
+        ? reviews.find((r) => normalizeId(r.userId) === userId && !r.removed
+          && (scope.isFree ? !r.companyId
+            : companyModule.rowMatchesScope({ company_id: r.companyId }, scope))) || null
         : null;
       return {
         status: 200,
@@ -265,9 +279,16 @@ function createReviewHandlers(deps = {}) {
       }
       const userId = normalizeId(session.employeeId);
       const now = nowFn().toISOString();
-      const existing = (await db.select("reviews", { eq: { user_id: userId } }) || [])
-        .map(reviewView)
-        .find((r) => !r.removed);
+      // One active review per (company, user): the same Employee ID
+      // in another company has its own review. Reviews stay public
+      // without any company name (publicReviewView).
+      const scope = session.scope || companyModule.squareScope(null);
+      const existingRows = (await companyModule.selectRows(db, "reviews", {
+        eq: { user_id: userId },
+      }) || []).filter((row) => scope.isFree
+        ? !row.company_id
+        : companyModule.rowMatchesScope(row, scope));
+      const existing = existingRows.map(reviewView).find((r) => !r.removed);
       let review;
       if (existing) {
         // One active review per user: submitting again updates it.
@@ -282,6 +303,7 @@ function createReviewHandlers(deps = {}) {
         const row = {
           id: `rev-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
           user_id: userId,
+          company_id: scope.isFree ? null : scope.companyId,
           user_name: session.fullName || "",
           stars,
           comment,
@@ -291,7 +313,7 @@ function createReviewHandlers(deps = {}) {
           created_at: now,
           updated_at: now,
         };
-        const inserted = await db.insert("reviews", row);
+        const inserted = await companyModule.insertRow(db, "reviews", row);
         review = reviewView(inserted || row);
       }
       const reviews = await loadAll();
@@ -367,10 +389,12 @@ function createActivityHandlers(deps = {}) {
   const adminCore = deps.adminCore || require("./_admin.cjs");
 
   async function insertActivity(session, entry) {
-    await db.insert("user_activity", {
+    await companyModule.insertRow(db, "user_activity", {
       actor: normalizeId(session.employeeId),
       action: entry.action,
       target_employee_id: normalizeId(session.employeeId) || null,
+      company_id: session.scope && !session.scope.isFree
+        ? session.scope.companyId : null,
       detail: {
         byName: session.fullName || "",
         module: entry.module || "",
@@ -384,12 +408,16 @@ function createActivityHandlers(deps = {}) {
     });
     // Prune to the desktop cap (best effort, like the panel logger).
     try {
-      const old = await db.select("user_activity", {
+      const old = await companyModule.selectRows(db, "user_activity", {
         order: { column: "at", ascending: false },
         limit: 500,
         offset: ACTIVITY_KEEP,
       });
-      for (const row of old || []) await db.remove("user_activity", { id: row.id });
+      for (const row of old || []) {
+        if (!session.scope || companyModule.rowMatchesScope(row, session.scope)) {
+          await db.remove("user_activity", { id: row.id });
+        }
+      }
     } catch (error) { /* pruning must never fail the record */ }
   }
 
@@ -514,26 +542,40 @@ function createActivityHandlers(deps = {}) {
   // user_activity. Main Admin only (checked by the dispatcher before
   // the database is touched, and again here).
   async function userActivity(session, body) {
-    if (session.kind !== "main_admin") {
+    const isCompanyAdmin = session.kind === "web_user"
+      && session.role === "company_admin" && session.scope && !session.scope.isFree;
+    if (session.kind !== "main_admin" && !isCompanyAdmin) {
       return { status: session.kind === "guest" ? 401 : 403, payload: { ok: false, message: "Only the Main Admin can view user activity." } };
     }
-    const [profileRows, accessRows, grantRows, activityRows] = await Promise.all([
-      db.select("profiles", {
-        columns: "employee_id,full_name,department,designation,role,active,created_at",
+    if (isCompanyAdmin && session.scope.closed) {
+      return { status: 403, payload: { ok: false, code: "company-closed", message: "This company workspace is closed. Please contact the Super Admin." } };
+    }
+    // Main Admin scope is Square Fashions; a Company Admin sees
+    // only their own company's users and activity (B1).
+    const scope = session.scope || companyModule.squareScope(null);
+    const [allProfileRows, accessRows, grantRows, allActivityRows] = await Promise.all([
+      companyModule.selectRows(db, "profiles", {
+        columns: "employee_id,full_name,department,designation,role,active,created_at,company_id",
       }),
-      db.select("module_access", { eq: { id: 1 }, limit: 1 }),
-      db.select("module_grants", { eq: { id: 1 }, limit: 1 }),
-      db.select("user_activity", {
+      companyModule.selectRows(db, "module_access", {}),
+      companyModule.selectRows(db, "module_grants", {}),
+      companyModule.selectRows(db, "user_activity", {
         order: { column: "at", ascending: false },
         limit: ACTIVITY_KEEP,
       }),
     ]);
-    const rules = (accessRows && accessRows[0]) || { user_denies: {}, department_denies: {} };
-    const grants = (grantRows && grantRows[0]) || { grants: {} };
-    const activity = (activityRows || []).map(activityEvent);
+    const profileRows = (allProfileRows || [])
+      .filter((row) => companyModule.rowMatchesScope(row, scope));
+    const rules = (accessRows || []).find((r) => companyModule.rowMatchesScope(r, scope))
+      || { user_denies: {}, department_denies: {} };
+    const grants = (grantRows || []).find((r) => companyModule.rowMatchesScope(r, scope))
+      || { grants: {} };
+    const activityRows = (allActivityRows || [])
+      .filter((row) => companyModule.rowMatchesScope(row, scope));
+    const activity = activityRows.map(activityEvent);
     const selectedId = normalizeId(body && body.employeeId);
 
-    const profiles = [{
+    const profiles = scope.isSquare ? [{
       employeeId: MAIN_ADMIN_ID,
       username: MAIN_ADMIN_ID,
       fullName: "Zakaria Alam Mithu",
@@ -545,7 +587,7 @@ function createActivityHandlers(deps = {}) {
       filePermissions: [],
       departments: auth.DEPARTMENTS.slice(),
       matchIds: [MAIN_ADMIN_ID, "zakaria", "zakaria-sflfu"],
-    }];
+    }] : [];
     for (const row of profileRows || []) {
       const employeeId = normalizeId(row.employee_id);
       if (!employeeId || employeeId === MAIN_ADMIN_ID) continue;
@@ -658,7 +700,8 @@ async function dispatchParity(req, res, kind, routeName, deps = {}) {
     sendJson(res, 403, { ok: false, message: "Only the Main Admin can moderate reviews." });
     return;
   }
-  if (kind === "activity" && routeName === "user-activity" && !isMainAdminToken(req)) {
+  if (kind === "activity" && routeName === "user-activity"
+    && !isMainAdminToken(req) && !hasValidSessionToken(req)) {
     sendJson(res, 403, { ok: false, message: "Only the Main Admin can view user activity." });
     return;
   }

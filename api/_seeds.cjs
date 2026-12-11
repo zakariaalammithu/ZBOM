@@ -96,6 +96,15 @@ async function serveSeed(req, res, name, deps = {}) {
     });
     return;
   }
+  // Batch B1: the bundled seeds are Square Fashions data. Another
+  // company's user (or a free user) gets the same 404 as a missing
+  // seed — their company starts with its own empty masters, never
+  // Square's seed fallback.
+  if (session.kind !== "main_admin"
+    && !(session.scope && session.scope.isSquare)) {
+    sendJson(res, 404, { ok: false, code: "not-uploaded", message: "No uploaded master yet." });
+    return;
+  }
   if (deps.moduleDataGate) {
     const gate = deps.moduleDataGate(session, def.moduleId, def.label);
     if (gate) { sendJson(res, gate.status, gate.payload); return; }
