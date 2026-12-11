@@ -113,6 +113,7 @@ const state = {
   machineProfileCalc: { inputs: null, result: null, excluded: {} },
   pendingDepartmentUpload: null,
   moduleAccess: {},
+  modulePermissions: null,
   moduleAccessRules: null,
   moduleAccessAudit: [],
   lockedModules: [],
@@ -9075,6 +9076,138 @@ function renderModuleAccessAudit() {
 }
 
 // ---------------------------------------------------------------------------
+
+
+const PERMISSION_BUTTON_MAP = [
+  ["#downloadManpowerMaster", "manpower", "download"],
+  ["#uploadManpowerFile", "manpower", "upload"],
+  ["#downloadMachineProfileMaster", "machineProfile", "download"],
+  ["#uploadMachineProfileFile", "machineProfile", "upload"],
+  ["#downloadSapAssistantMaster", "sapAssistant", "download"],
+  ["#uploadSapAssistantFile", "sapAssistant", "upload"],
+  ["#uploadZSummaryBtn", "diaWiseSummary", "upload"],
+  ["#uploadCharacteristicsMaster", "characteristicsUpload", "upload"],
+  ["#uploadRoutingMaster", "routingUploadFormat", "upload"],
+  ["#uploadZkngMaster", "zkngMaterialUpload", "upload"],
+  ["#uploadYarnMaster", "lsmwBomUpload", "upload"],
+];
+function applyPermissionUi() {
+  const matrix = state.modulePermissions;
+  if (!matrix) return;
+  for (const [selector, moduleId, action] of PERMISSION_BUTTON_MAP) {
+    const el = $(selector);
+    if (!el) continue;
+    const allowed = Boolean(matrix[moduleId] && matrix[moduleId][action]);
+    el.disabled = !allowed;
+    el.title = allowed ? "" : "You do not have " + action + " permission for this module. Please contact the Admin.";
+    el.classList.toggle("permission-disabled", !allowed);
+  }
+}
+// --- Allow-based Permissions panel (Batch D, 1.0.71) ---
+let permissionsPanelState = { modules: [], actions: [], explicit: null, effective: null };
+function renderPermissionsMatrix() {
+  const box = $("#permissionsMatrix");
+  if (!box || !permissionsPanelState.modules.length) return;
+  const head = "<tr><th>Module</th>" + permissionsPanelState.actions.map((a) =>
+    "<th>" + escapeHtml(a.charAt(0).toUpperCase() + a.slice(1)) + "</th>").join("")
+    + "<th>Effective now</th></tr>";
+  const rows = permissionsPanelState.modules.map((mod) => {
+    const cells = permissionsPanelState.actions.map((action) => {
+      const val = permissionsPanelState.explicit?.[mod.id]?.[action] || "inherit";
+      return '<td><select data-perm-module="' + escapeHtml(mod.id)
+        + '" data-perm-action="' + escapeHtml(action) + '">'
+        + ["inherit", "allow", "deny"].map((v) =>
+          '<option value="' + v + '"' + (v === val ? " selected" : "") + ">"
+          + (v === "inherit" ? "Inherit" : v === "allow" ? "Allow" : "Deny")
+          + "</option>").join("") + "</select></td>";
+    }).join("");
+    const eff = permissionsPanelState.effective?.[mod.id]
+      ? permissionsPanelState.actions.filter((a) =>
+          permissionsPanelState.effective[mod.id][a]).join(", ") || "none"
+      : "—";
+    return "<tr><td>" + escapeHtml(mod.label) + "</td>" + cells
+      + "<td>" + escapeHtml(eff) + "</td></tr>";
+  }).join("");
+  box.innerHTML = '<table class="department-file-table"><thead>' + head
+    + "</thead><tbody>" + rows + "</tbody></table>";
+}
+function readPermissionsMatrix() {
+  const matrix = {};
+  document.querySelectorAll("[data-perm-module]").forEach((sel) => {
+    if (sel.value === "inherit") return;
+    if (!matrix[sel.dataset.permModule]) matrix[sel.dataset.permModule] = {};
+    matrix[sel.dataset.permModule][sel.dataset.permAction] = sel.value;
+  });
+  return matrix;
+}
+async function loadPermissionsPanel() {
+  const employeeId = ($("#permissionsEmployeeId")?.value || "").trim().toLowerCase();
+  const note = $("#permissionsNote");
+  if (!employeeId) { if (note) note.textContent = "Write the Employee ID first."; return; }
+  if (typeof window.erp?.getPermissions !== "function") {
+    if (note) note.textContent = "Permissions are managed in the Admin Panel.";
+    return;
+  }
+  const result = await window.erp.getPermissions({ employeeId });
+  if (!result || !result.ok) {
+    if (note) note.textContent = (result && result.message) || "Could not load permissions.";
+    return;
+  }
+  permissionsPanelState = {
+    modules: result.modules || [], actions: result.actions || [],
+    explicit: result.explicit || {}, effective: result.effective || null,
+  };
+  if (note) note.textContent = result.note || "";
+  renderPermissionsMatrix();
+}
+async function previewPermissionsPanel() {
+  const employeeId = ($("#permissionsEmployeeId")?.value || "").trim().toLowerCase();
+  const box = $("#permissionsPreview");
+  if (typeof window.erp?.previewPermissions !== "function") {
+    if (box) box.textContent = "Preview is available in the Admin Panel (Permissions card). Save shows the effective change here.";
+    return;
+  }
+  const result = await window.erp.previewPermissions({
+    employeeId, matrix: readPermissionsMatrix(),
+  });
+  if (!result || !result.ok) {
+    if (box) box.textContent = (result && result.message) || "Preview failed.";
+    return;
+  }
+  permissionsPanelState.effective = result.effective;
+  const chosen = readPermissionsMatrix();
+  permissionsPanelState.explicit = {};
+  for (const mod of permissionsPanelState.modules) {
+    permissionsPanelState.explicit[mod.id] = {};
+    for (const a of permissionsPanelState.actions) {
+      permissionsPanelState.explicit[mod.id][a] = chosen[mod.id]?.[a] || "inherit";
+    }
+  }
+  renderPermissionsMatrix();
+  const diff = result.diff || { gained: [], lost: [] };
+  if (box) {
+    box.innerHTML = "<strong>Preview:</strong> "
+      + escapeHtml(diff.gained.map((i) => "Gains " + i.moduleLabel + " " + i.action)
+        .concat(diff.lost.map((i) => "Loses " + i.moduleLabel + " " + i.action))
+        .join("; ") || "No effective change.");
+  }
+}
+async function savePermissionsPanel() {
+  const employeeId = ($("#permissionsEmployeeId")?.value || "").trim().toLowerCase();
+  const note = $("#permissionsNote");
+  if (typeof window.erp?.setPermissions !== "function") return;
+  const result = await window.erp.setPermissions({
+    employeeId, matrix: readPermissionsMatrix(),
+  });
+  if (note) note.textContent = (result && result.message) || "Permissions saved.";
+  if (result && result.ok) await loadPermissionsPanel();
+}
+document.addEventListener("click", (event) => {
+  if (event.target?.id === "permissionsLoadBtn") loadPermissionsPanel();
+  if (event.target?.id === "permissionsPreviewBtn") previewPermissionsPanel();
+  if (event.target?.id === "permissionsSaveBtn") savePermissionsPanel();
+});
+
 // Restricted Module Access (Admin only): Fabric Material Code and Dia Wise
 // Summary are locked for everyone by default. The Main Admin grants one
 // user access to one module at a time; the two grants are independent.
@@ -9488,6 +9621,8 @@ async function refreshAccess() {
   state.usageAnalytics = latest.usageAnalytics || [];
   state.authenticated = latest.authenticated;
   state.moduleAccess = latest.moduleAccess || state.moduleAccess || {};
+  state.modulePermissions = latest.modulePermissions || state.modulePermissions;
+  applyPermissionUi();
   state.lockedModules = Array.isArray(latest.lockedModules) ? latest.lockedModules : (state.lockedModules || []);
   if (latest.profileImageDataUrl !== undefined) {
     state.profileImagesByUser[state.access.username] = latest.profileImageDataUrl || "";
@@ -9684,6 +9819,8 @@ async function initialize() {
     if (state.access?.username) state.profileImagesByUser[state.access.username] = state.profileImageDataUrl;
     state.codeRequirementPreview = initial.codeRequirementPreview || state.codeRequirementPreview;
     state.moduleAccess = initial.moduleAccess || state.moduleAccess || {};
+    state.modulePermissions = initial.modulePermissions || state.modulePermissions;
+    applyPermissionUi();
     state.lockedModules = Array.isArray(initial.lockedModules) ? initial.lockedModules : (state.lockedModules || []);
     if ($("#currentAppVersion")) $("#currentAppVersion").textContent = `Current version ${initial.appVersion || "1.0.0"}`;
     if ($("#settingsCurrentVersion")) $("#settingsCurrentVersion").textContent = `Current version ${initial.appVersion || "1.0.0"}`;

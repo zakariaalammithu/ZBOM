@@ -29,6 +29,7 @@ const crypto = require("node:crypto");
 const auth = require("./_auth.cjs");
 const mastersModule = require("./_masters.cjs");
 const companyModule = require("./_company.cjs");
+const permissionsModule = require("./_permissions.cjs");
 
 // ---------------------------------------------------------------------------
 // Constants mirrored from desktop-client/main.cjs (keep in sync by hand;
@@ -620,6 +621,41 @@ function validateReverseState(raw) {
     const cleanIds = [...new Set(ids.map(normalizeId).filter(Boolean))].sort();
     if (cleanIds.length) grants[moduleId] = cleanIds;
   }
+  // Batch D: optional explicit permissions from the office
+  // permissions.json. Absent in older state files (accepted).
+  let permissions = { users: {}, departments: {}, companySettings: {} };
+  if (raw.permissions !== undefined) {
+    if (!isPlainObject(raw.permissions)) return bad("The state file has invalid permissions.");
+    const cleanRows = (rows) => {
+      if (!Array.isArray(rows)) return null;
+      const out = [];
+      for (const row of rows) {
+        if (!isPlainObject(row)) return null;
+        const validated = permissionsModule.validateMatrixInput({
+          [String(row.module_id || "")]: { [String(row.action || "")]: row.effect },
+        });
+        if (!validated.ok || validated.rows.length !== 1) return null;
+        out.push(validated.rows[0]);
+      }
+      return out;
+    };
+    for (const [id, rows] of Object.entries(raw.permissions.users || {})) {
+      const clean = cleanRows(rows);
+      if (!clean) return bad("The state file has invalid user permissions.");
+      if (clean.length) permissions.users[normalizeId(id)] = clean;
+    }
+    for (const [name, rows] of Object.entries(raw.permissions.departments || {})) {
+      const clean = cleanRows(rows);
+      if (!clean) return bad("The state file has invalid department permissions.");
+      if (clean.length) permissions.departments[String(name)] = clean;
+    }
+    for (const [moduleId, enabled] of Object.entries(raw.permissions.companySettings || {})) {
+      if (!permissionsModule.MODULE_BY_ID[moduleId]) {
+        return bad("The state file has an unknown company module setting: " + moduleId);
+      }
+      permissions.companySettings[moduleId] = enabled !== false;
+    }
+  }
   const recoveryRequests = [];
   for (const entry of Array.isArray(raw.recoveryRequests) ? raw.recoveryRequests : []) {
     if (!isPlainObject(entry) || !String(entry.id || "").trim() || !normalizeId(entry.employeeId)) {
@@ -661,6 +697,7 @@ function validateReverseState(raw) {
     accounts,
     moduleAccess: { userDenies: userDenies.value, departmentDenies: departmentDenies.value },
     moduleGrants: { grants },
+    permissions,
     recoveryRequests,
     appliedLog,
   };
@@ -1074,6 +1111,8 @@ function createAdminHandlers(deps = {}) {
       departments: DEPARTMENTS,
       moduleAccessModules: MODULE_ACCESS_MODULE_IDS,
       grantModules: GRANT_MODULE_IDS,
+      permissionModules: permissionsModule.PERMISSION_MODULES,
+      permissionActions: permissionsModule.PERMISSION_ACTIONS,
       panelRoles: PANEL_ROLES,
     });
   });
@@ -1323,7 +1362,7 @@ function createAdminHandlers(deps = {}) {
     });
   });
 
-  const setModuleGrants = handler("POST", async ({ res, actor, body, scope }) => {
+  const setModuleGrants = handler("POST", async ({ res, actor, panelActor, body, scope }) => {
     // Grants map shape is {moduleId: [employeeId…]} — keys are module
     // ids (camelCase, exact), values are employee ids (lowercased).
     if (!body.grants || typeof body.grants !== "object" || Array.isArray(body.grants)) {
@@ -1345,6 +1384,17 @@ function createAdminHandlers(deps = {}) {
       if (cleanIds.length) clean[moduleId] = cleanIds;
     }
     const current = await getSingleRowScoped("module_grants", scope, { grants: {}, synced_grants: {} });
+    // Dia Wise strict (Batch D): in Square only the Main Admin
+    // grants Dia; a Company Admin grants Dia only in their own
+    // (non-Square) company. Removing Dia access stays allowed.
+    if (scope.isSquare && panelActor.kind !== "super_admin") {
+      const before = new Set(((current.grants || {}).diaWiseSummary || []).map(normalizeId));
+      const added = (clean.diaWiseSummary || []).filter((id) => !before.has(id));
+      if (added.length) {
+        sendJson(res, 403, { ok: false, message: "Dia Wise Summary access in Square Fashions is given by the Main Admin only." });
+        return;
+      }
+    }
     const now = nowFn();
     await saveSingleRowScoped("module_grants", scope, {
       grants: clean,
@@ -1359,6 +1409,348 @@ function createAdminHandlers(deps = {}) {
     }, actor, scope);
     await logActivity(actor, "module-grants-changed", null, {}, scope);
     sendJson(res, 200, { ok: true, grants: clean });
+  });
+
+  // ---- Allow-based permissions (Batch D, 1.0.71) ----
+  // Company Admin manages only their own company (handler scope);
+  // Super Admin manages Square (+ another company only through an
+  // approved support-access scope). Cross-company targets answer
+  // the same 404 as missing. Salary can never be a permission.
+  // Dia Wise: Square grants are Main-Admin-only; another company's
+  // Company Admin grants Dia inside their own company.
+  async function permissionStateOr503(res, scope) {
+    const state = await permissionsModule.loadPermissionState(db, scope);
+    if (!state.available) {
+      sendJson(res, 503, {
+        ok: false, code: "permissions-schema-missing",
+        message: permissionsModule.PRE_SQL_MESSAGE,
+      });
+      return null;
+    }
+    return state;
+  }
+  function diaGrantGuard(res, panelActor, scope, rows) {
+    const grantsDia = (rows || []).some((r) =>
+      r.module_id === "diaWiseSummary" && r.effect === "allow");
+    if (grantsDia && scope.isSquare && panelActor.kind !== "super_admin") {
+      sendJson(res, 403, {
+        ok: false,
+        message: "Dia Wise Summary access in Square Fashions is given by the Main Admin only.",
+      });
+      return false;
+    }
+    return true;
+  }
+  async function replacePermissionRows(table, scope, existingRows, newRows) {
+    for (const row of existingRows || []) {
+      if (row.id) await db.remove(table, { id: row.id });
+    }
+    const saved = [];
+    for (const row of newRows) {
+      saved.push(await companyModule.insertRow(db, table, {
+        ...row, company_id: scope.companyId,
+      }));
+    }
+    return saved;
+  }
+  // Keep legacy deny/grant stores in step with explicit view
+  // allow/deny edits, so the desktop (sealed ops) and any pre-D
+  // reader see the same access. Returns ops queued.
+  async function syncLegacyFromMatrix(actor, scope, kind, key, rows) {
+    const viewRows = (rows || []).filter((r) => r.action === "view");
+    if (!viewRows.length) return;
+    if (kind === "user") {
+      const accessRow = await getSingleRowScoped("module_access", scope,
+        { user_denies: {}, department_denies: {}, synced_user_denies: {}, synced_department_denies: {} });
+      const grantsRow = await getSingleRowScoped("module_grants", scope,
+        { grants: {}, synced_grants: {} });
+      const userDenies = structuredClone(accessRow.user_denies || {});
+      const grants = stripLegacySalaryGrants(structuredClone(grantsRow.grants || {}));
+      let accessChanged = false;
+      let grantsChanged = false;
+      for (const r of viewRows) {
+        if (permissionsModule.GRANT_LOCKED_MODULE_IDS.includes(r.module_id)) {
+          const list = new Set((grants[r.module_id] || []).map(normalizeId));
+          if (r.effect === "allow" && !list.has(key)) { list.add(key); grantsChanged = true; }
+          if (r.effect === "deny" && list.has(key)) { list.delete(key); grantsChanged = true; }
+          if (list.size) grants[r.module_id] = [...list]; else delete grants[r.module_id];
+        } else {
+          const list = new Set(userDenies[key] || []);
+          if (r.effect === "deny" && !list.has(r.module_id)) { list.add(r.module_id); accessChanged = true; }
+          if (r.effect === "allow" && list.has(r.module_id)) { list.delete(r.module_id); accessChanged = true; }
+          if (list.size) userDenies[key] = [...list]; else delete userDenies[key];
+        }
+      }
+      const nowIso = nowFn().toISOString();
+      if (accessChanged) {
+        await saveSingleRowScoped("module_access", scope, {
+          user_denies: userDenies,
+          department_denies: accessRow.department_denies || {},
+          synced_user_denies: accessRow.synced_user_denies || {},
+          synced_department_denies: accessRow.synced_department_denies || {},
+          updated_at: nowIso, updated_by: actor,
+        });
+        await appendOp({
+          type: "set-module-access", userDenies,
+          departmentDenies: accessRow.department_denies || {},
+          baseUserDenies: accessRow.synced_user_denies || {},
+          baseDepartmentDenies: accessRow.synced_department_denies || {},
+        }, actor, scope);
+      }
+      if (grantsChanged) {
+        await saveSingleRowScoped("module_grants", scope, {
+          grants, synced_grants: grantsRow.synced_grants || {},
+          updated_at: nowIso, updated_by: actor,
+        });
+        await appendOp({
+          type: "set-module-grants", grants,
+          baseGrants: grantsRow.synced_grants || {},
+        }, actor, scope);
+      }
+    } else if (kind === "department") {
+      const slug = permissionsModule.departmentSlug(key);
+      const accessRow = await getSingleRowScoped("module_access", scope,
+        { user_denies: {}, department_denies: {}, synced_user_denies: {}, synced_department_denies: {} });
+      const departmentDenies = structuredClone(accessRow.department_denies || {});
+      const list = new Set(departmentDenies[slug] || []);
+      let changed = false;
+      for (const r of viewRows) {
+        if (permissionsModule.GRANT_LOCKED_MODULE_IDS.includes(r.module_id)) continue;
+        if (r.effect === "deny" && !list.has(r.module_id)) { list.add(r.module_id); changed = true; }
+        if (r.effect === "allow" && list.has(r.module_id)) { list.delete(r.module_id); changed = true; }
+      }
+      if (!changed) return;
+      if (list.size) departmentDenies[slug] = [...list]; else delete departmentDenies[slug];
+      await saveSingleRowScoped("module_access", scope, {
+        user_denies: accessRow.user_denies || {},
+        department_denies: departmentDenies,
+        synced_user_denies: accessRow.synced_user_denies || {},
+        synced_department_denies: accessRow.synced_department_denies || {},
+        updated_at: nowFn().toISOString(), updated_by: actor,
+      });
+      await appendOp({
+        type: "set-module-access",
+        userDenies: accessRow.user_denies || {}, departmentDenies,
+        baseUserDenies: accessRow.synced_user_denies || {},
+        baseDepartmentDenies: accessRow.synced_department_denies || {},
+      }, actor, scope);
+    }
+  }
+  async function effectiveForProfile(scope, profile, state, userRowsOverride) {
+    const { rules, grants } = await loadAccessRules(db, scope);
+    return permissionsModule.effectivePermissions({
+      role: auth.normalizeRole(profile.role || "standard_user"),
+      employeeId: profile.employee_id,
+      departments: profile.department ? [profile.department] : [],
+      closed: Boolean(scope.closed),
+      userRows: userRowsOverride || state.userRows,
+      departmentRows: state.departmentRows,
+      companySettings: state.companySettings,
+      legacy: {
+        userDenies: rules.user_denies || {},
+        departmentDenies: rules.department_denies || {},
+        grants: grants.grants || {},
+      },
+    });
+  }
+  function permissionCatalog() {
+    return {
+      modules: permissionsModule.PERMISSION_MODULES,
+      actions: permissionsModule.PERMISSION_ACTIONS,
+      actionLabels: permissionsModule.ACTION_LABELS,
+    };
+  }
+
+  const getPermissions = handler("GET", async ({ req, res, scope }) => {
+    const url = new URL(req.url, "http://localhost");
+    const employeeId = normalizeId(url.searchParams.get("employeeId"));
+    const profile = employeeId ? await getProfile(employeeId, scope) : null;
+    if (!profile) {
+      sendJson(res, 404, { ok: false, message: "No account was found for this Employee ID." });
+      return;
+    }
+    const state = await permissionStateOr503(res, scope);
+    if (!state) return;
+    const explicit = state.userRows.filter((r) => normalizeId(r.employee_id) === employeeId);
+    sendJson(res, 200, {
+      ok: true,
+      user: publicProfile(profile),
+      ...permissionCatalog(),
+      explicit: permissionsModule.rowsToMatrix(explicit),
+      effective: await effectiveForProfile(scope, profile, state),
+      roleDefaults: permissionsModule.roleDefaultActions(profile.role),
+      note: "Fabric Material Code and Dia Wise Summary open only with an explicit per-user Allow. Salary is Main-Admin-only (desktop) and is never a permission.",
+    });
+  });
+
+  async function validateUserMatrix(res, panelActor, scope, body) {
+    const employeeId = normalizeId(body.employeeId);
+    if (isMainAdminId(employeeId)) {
+      sendJson(res, 400, { ok: false, message: "The Main Admin always has full access; permissions cannot be set for the Main Admin." });
+      return null;
+    }
+    const profile = employeeId ? await getProfile(employeeId, scope) : null;
+    if (!profile) {
+      sendJson(res, 404, { ok: false, message: "No account was found for this Employee ID." });
+      return null;
+    }
+    const validated = permissionsModule.validateMatrixInput(body.matrix);
+    if (!validated.ok) { sendJson(res, 400, { ok: false, message: validated.message }); return null; }
+    if (!diaGrantGuard(res, panelActor, scope, validated.rows)) return null;
+    return { employeeId, profile, rows: validated.rows };
+  }
+
+  const previewPermissions = handler("POST", async ({ res, panelActor, scope, body }) => {
+    const checked = await validateUserMatrix(res, panelActor, scope, body);
+    if (!checked) return;
+    const state = await permissionStateOr503(res, scope);
+    if (!state) return;
+    const before = await effectiveForProfile(scope, checked.profile, state);
+    const proposedRows = state.userRows
+      .filter((r) => normalizeId(r.employee_id) !== checked.employeeId)
+      .concat(checked.rows.map((r) => ({ ...r, employee_id: checked.employeeId })));
+    const after = await effectiveForProfile(scope, checked.profile, state, proposedRows);
+    sendJson(res, 200, {
+      ok: true, employeeId: checked.employeeId,
+      effective: after, diff: permissionsModule.diffMatrices(before, after),
+    });
+  });
+
+  const setPermissions = handler("POST", async ({ res, actor, panelActor, scope, body }) => {
+    const checked = await validateUserMatrix(res, panelActor, scope, body);
+    if (!checked) return;
+    const state = await permissionStateOr503(res, scope);
+    if (!state) return;
+    const before = await effectiveForProfile(scope, checked.profile, state);
+    const nowIso = nowFn().toISOString();
+    const existing = state.userRows.filter((r) => normalizeId(r.employee_id) === checked.employeeId);
+    await replacePermissionRows("user_permissions", scope, existing,
+      checked.rows.map((r) => ({
+        employee_id: checked.employeeId, ...r,
+        updated_at: nowIso, updated_by: actor,
+      })));
+    await syncLegacyFromMatrix(actor, scope, "user", checked.employeeId, checked.rows);
+    // Sealed-file sync to the Square desktop (permissions.json).
+    await appendOp({
+      type: "set-permissions", employeeId: checked.employeeId,
+      rows: checked.rows,
+    }, actor, scope);
+    const fresh = await permissionsModule.loadPermissionState(db, scope);
+    const after = await effectiveForProfile(scope, checked.profile, fresh);
+    const diff = permissionsModule.diffMatrices(before, after);
+    await logActivity(actor, "permissions-changed", checked.employeeId, {
+      rows: checked.rows, gained: diff.gained, lost: diff.lost,
+    }, scope);
+    await companyModule.audit(db, {
+      companyId: scope.companyId, actor, action: "permissions-changed",
+      detail: { employeeId: checked.employeeId, gained: diff.gained.length, lost: diff.lost.length },
+    }).catch(() => {});
+    sendJson(res, 200, {
+      ok: true, employeeId: checked.employeeId,
+      explicit: permissionsModule.rowsToMatrix(checked.rows),
+      effective: after, diff,
+      message: scope.isSquare
+        ? "Permissions saved. Export the update file to apply them in the office."
+        : "Permissions saved for your company.",
+    });
+  });
+
+  const getDepartmentPermissions = handler("GET", async ({ req, res, scope }) => {
+    const url = new URL(req.url, "http://localhost");
+    const department = String(url.searchParams.get("department") || "").trim();
+    if (!department) {
+      sendJson(res, 400, { ok: false, message: "Department is required." });
+      return;
+    }
+    const state = await permissionStateOr503(res, scope);
+    if (!state) return;
+    const slug = permissionsModule.departmentSlug(department);
+    const explicit = state.departmentRows.filter((r) =>
+      permissionsModule.departmentSlug(r.department) === slug);
+    sendJson(res, 200, {
+      ok: true, department, ...permissionCatalog(),
+      explicit: permissionsModule.rowsToMatrix(explicit),
+      note: "Department defaults apply to every user in the department unless a user permission overrides them. Fabric Material Code and Dia Wise Summary cannot be granted by department — per-user Allow only.",
+    });
+  });
+
+  const setDepartmentPermissions = handler("POST", async ({ res, actor, panelActor, scope, body }) => {
+    const department = String(body.department || "").trim();
+    if (!department) {
+      sendJson(res, 400, { ok: false, message: "Department is required." });
+      return;
+    }
+    const validated = permissionsModule.validateMatrixInput(body.matrix);
+    if (!validated.ok) { sendJson(res, 400, { ok: false, message: validated.message }); return; }
+    if (validated.rows.some((r) =>
+      permissionsModule.GRANT_LOCKED_MODULE_IDS.includes(r.module_id) && r.effect === "allow")) {
+      sendJson(res, 400, {
+        ok: false,
+        message: "Fabric Material Code and Dia Wise Summary are granted per user only, never by department.",
+      });
+      return;
+    }
+    const state = await permissionStateOr503(res, scope);
+    if (!state) return;
+    const slug = permissionsModule.departmentSlug(department);
+    const nowIso = nowFn().toISOString();
+    const existing = state.departmentRows.filter((r) =>
+      permissionsModule.departmentSlug(r.department) === slug);
+    await replacePermissionRows("department_permissions", scope, existing,
+      validated.rows.map((r) => ({
+        department, ...r, updated_at: nowIso, updated_by: actor,
+      })));
+    await syncLegacyFromMatrix(actor, scope, "department", department, validated.rows);
+    await appendOp({
+      type: "set-department-permissions", department, rows: validated.rows,
+    }, actor, scope);
+    await logActivity(actor, "department-permissions-changed", null, {
+      department, rows: validated.rows,
+    }, scope);
+    sendJson(res, 200, {
+      ok: true, department,
+      explicit: permissionsModule.rowsToMatrix(validated.rows),
+      message: scope.isSquare
+        ? "Department permissions saved. Export the update file to apply them in the office."
+        : "Department permissions saved for your company.",
+    });
+  });
+
+  const getCompanyModules = handler("GET", async ({ res, scope }) => {
+    const state = await permissionStateOr503(res, scope);
+    if (!state) return;
+    const settings = {};
+    for (const mod of permissionsModule.PERMISSION_MODULES) settings[mod.id] = true;
+    for (const row of state.companySettings) settings[row.module_id] = row.enabled !== false;
+    sendJson(res, 200, { ok: true, ...permissionCatalog(), settings });
+  });
+
+  const setCompanyModules = handler("POST", async ({ res, actor, scope, body }) => {
+    const input = body.settings;
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      sendJson(res, 400, { ok: false, message: "Settings must be an object." });
+      return;
+    }
+    const rows = [];
+    for (const [moduleId, enabled] of Object.entries(input)) {
+      if (permissionsModule.isSalaryModuleId(moduleId)) {
+        sendJson(res, 400, { ok: false, message: "Salary is Main-Admin-only (desktop) and is never a company module setting." });
+        return;
+      }
+      if (!permissionsModule.MODULE_BY_ID[moduleId]) {
+        sendJson(res, 400, { ok: false, message: "Unknown module: " + moduleId });
+        return;
+      }
+      rows.push({ module_id: moduleId, enabled: enabled === true });
+    }
+    const state = await permissionStateOr503(res, scope);
+    if (!state) return;
+    const nowIso = nowFn().toISOString();
+    await replacePermissionRows("company_module_settings", scope, state.companySettings,
+      rows.map((r) => ({ ...r, updated_at: nowIso, updated_by: actor })));
+    await appendOp({ type: "set-company-modules", settings: Object.fromEntries(rows.map((r) => [r.module_id, r.enabled])) }, actor, scope);
+    await logActivity(actor, "company-modules-changed", null, { settings: input }, scope);
+    sendJson(res, 200, { ok: true, settings: Object.fromEntries(rows.map((r) => [r.module_id, r.enabled])) });
   });
 
   const listRecoveryRequests = handler("GET", async ({ res, scope }) => {
@@ -1590,6 +1982,29 @@ function createAdminHandlers(deps = {}) {
       updated_at: nowIso,
       updated_by: actor,
     });
+
+    // Batch D permissions: office explicit rows become the panel
+    // rows when the tables exist and no panel permission change is
+    // still waiting for export (pending panel change wins).
+    try {
+      const permState = await permissionsModule.loadPermissionState(db, scope);
+      const pendingPerm = (ctx.ops || []).some((row) =>
+        ["set-permissions", "set-department-permissions", "set-company-modules"]
+          .includes(row.op && row.op.type));
+      if (permState.available && !pendingPerm && state.permissions) {
+        await replacePermissionRows("user_permissions", scope, permState.userRows,
+          Object.entries(state.permissions.users || {}).flatMap(([employeeId, rows]) =>
+            rows.map((r) => ({ employee_id: employeeId, ...r, updated_at: nowIso, updated_by: actor }))));
+        await replacePermissionRows("department_permissions", scope, permState.departmentRows,
+          Object.entries(state.permissions.departments || {}).flatMap(([department, rows]) =>
+            rows.map((r) => ({ department, ...r, updated_at: nowIso, updated_by: actor }))));
+        await replacePermissionRows("company_module_settings", scope, permState.companySettings,
+          Object.entries(state.permissions.companySettings || {}).map(([module_id, enabled]) =>
+            ({ module_id, enabled, updated_at: nowIso, updated_by: actor })));
+      }
+    } catch (error) {
+      console.log("ZBOM import permissions failed: " + error.message);
+    }
 
     // Recovery: office pending set becomes the panel pending set.
     const fileRecoveryIds = new Set(state.recoveryRequests.map((r) => r.id));
@@ -2480,6 +2895,19 @@ function createAdminHandlers(deps = {}) {
     });
   }, { scope: false });
 
+  async function panelMasterGate(res, panelActor, scope, masterKey, action) {
+    if (panelActor.kind === "super_admin") return true;
+    const moduleId = mastersModule.MASTER_MODULE_IDS[masterKey] || "administration";
+    const { rules, grants } = await loadAccessRules(db, scope);
+    const perm = await permissionsForProfile(db, scope, panelActor.profile, rules, grants);
+    if (permissionsModule.can(perm.matrix, moduleId, action)) return true;
+    sendJson(res, 403, {
+      ok: false, code: "module-denied",
+      message: "You do not have " + action + " permission for this module. Please contact the Admin.",
+    });
+    return false;
+  }
+
   return {
     getState,
     listUsers,
@@ -2492,6 +2920,13 @@ function createAdminHandlers(deps = {}) {
     setModuleAccess,
     getModuleGrants,
     setModuleGrants,
+    getPermissions,
+    setPermissions,
+    previewPermissions,
+    getDepartmentPermissions,
+    setDepartmentPermissions,
+    getCompanyModules,
+    setCompanyModules,
     listRecoveryRequests,
     respondRecovery,
     resetPassword,
@@ -2519,13 +2954,18 @@ function createAdminHandlers(deps = {}) {
     // wrapper enforces Main-Admin auth + body cap; saveMaster receives
     // the already-parsed body. Master sync bridge (1.0.59): sealed
     // export + office import route through the same dispatcher.
+    // Batch D: panel master actions check the actor's allow-based
+    // permission for that module+action (Super Admin bypasses;
+    // Company Admin needs e.g. Dia upload Allow, granted per user).
     listMasters: handler("GET", async ({ req, res, scope }) => {
       await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).listMasters(req, res, scope);
     }),
-    saveMaster: (key) => handler("POST", async ({ req, res, actor, body, scope }) => {
+    saveMaster: (key) => handler("POST", async ({ req, res, actor, panelActor, body, scope }) => {
+      if (!await panelMasterGate(res, panelActor, scope, key, "upload")) return;
       await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).saveMaster(key)(req, res, actor, body, scope);
     }, mastersModule.MAX_MASTER_BYTES + 65536),
-    exportSealedMaster: (key) => handler("POST", async ({ req, res, actor, scope }) => {
+    exportSealedMaster: (key) => handler("POST", async ({ req, res, actor, panelActor, scope }) => {
+      if (!await panelMasterGate(res, panelActor, scope, key, "download")) return;
       await mastersModule.createMasterHandlers({
         db, now: nowFn, logActivity, signUpdateFile, signingKeyPem, newFileId,
       }).exportSealedMaster(key)(req, res, actor, scope);
@@ -2533,10 +2973,12 @@ function createAdminHandlers(deps = {}) {
     importMasterDiff: (key) => handler("POST", async ({ req, res, actor, body, scope }) => {
       await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).importMasterDiff(key)(req, res, actor, body, scope);
     }, mastersModule.MAX_MASTER_BYTES + 65536),
-    importMasterConfirm: (key) => handler("POST", async ({ req, res, actor, body, scope }) => {
+    importMasterConfirm: (key) => handler("POST", async ({ req, res, actor, panelActor, body, scope }) => {
+      if (!await panelMasterGate(res, panelActor, scope, key, "upload")) return;
       await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).importMasterConfirm(key)(req, res, actor, body, scope);
     }, mastersModule.MAX_MASTER_BYTES + 65536),
-    clearMaster: (key) => handler("POST", async ({ req, res, actor, scope }) => {
+    clearMaster: (key) => handler("POST", async ({ req, res, actor, panelActor, scope }) => {
+      if (!await panelMasterGate(res, panelActor, scope, key, "delete")) return;
       await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).clearMaster(key)(req, res, actor, scope);
     }),
   };
@@ -2751,7 +3193,7 @@ function heldGrants(grants, employeeId) {
 // desktop getCurrentAccess + the parity Batch A extras (validity,
 // deniedModules, grants). departments: manage_all_data roles see all
 // departments, everyone else their own (desktop rule).
-function webAccessForProfile(profile, moduleAccess, grants, nowFn, scope) {
+function webAccessForProfile(profile, moduleAccess, grants, nowFn, scope, modulePermissions) {
   const role = auth.normalizeRole(profile.role || "standard_user");
   const department = profile.department || "";
   const validity = validityViewFor(profile, nowFn);
@@ -2784,6 +3226,10 @@ function webAccessForProfile(profile, moduleAccess, grants, nowFn, scope) {
     allDepartments: (!scope || scope.isSquare) ? DEPARTMENTS.slice() : (department ? [department] : []),
     subAdmins: [],
     permissions: auth.permissionsForRole(role),
+    // Batch D: effective allow-based matrix (module x action) for
+    // UI hide/disable. Server gates re-check every action; this
+    // copy is display-only. Salary is never in the matrix.
+    modulePermissions: modulePermissions || null,
     passwordSet: profile.password_set === true,
     validUntil: validity.validUntil,
     validity,
@@ -2812,6 +3258,40 @@ async function loadAccessRules(db, scope) {
   };
 }
 
+// Batch D: effective allow-based matrix for a profile. Legacy
+// deny/grant state is folded in by the engine (migration mapping in
+// api/_permissions.cjs), so pre-SQL (available:false, no rows) the
+// matrix reproduces exactly the pre-D access.
+async function permissionsForProfile(db, scope, profile, rules, grants) {
+  const state = scope && scope.isFree
+    ? { available: false, userRows: [], departmentRows: [], companySettings: [] }
+    : await permissionsModule.loadPermissionState(db, scope);
+  const matrix = permissionsModule.effectivePermissions({
+    role: auth.normalizeRole(profile.role || "standard_user"),
+    employeeId: profile.employee_id,
+    departments: profile.department ? [profile.department] : [],
+    closed: Boolean(scope && scope.closed),
+    isFree: Boolean(scope && scope.isFree),
+    userRows: state.userRows,
+    departmentRows: state.departmentRows,
+    companySettings: state.companySettings,
+    legacy: {
+      userDenies: (rules && rules.user_denies) || {},
+      departmentDenies: (rules && rules.department_denies) || {},
+      grants: (grants && grants.grants) || {},
+    },
+  });
+  return { matrix, available: state.available };
+}
+function moduleAccessFromPermissions(matrix) {
+  return Object.fromEntries(MODULE_ACCESS_MODULE_IDS.map((id) => [
+    id, permissionsModule.can(matrix, id, "view"),
+  ]));
+}
+function mainAdminPermissions() {
+  return permissionsModule.effectivePermissions({ isMainAdmin: true });
+}
+
 // Resolve the caller's web session for data endpoints (state, masters,
 // materials). Kinds: "main_admin" (env token), "web_user" (profile
 // token, profile re-read so removal/role/deny changes apply at once),
@@ -2837,6 +3317,7 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
     }
     const access = auth.adminAccess(config.username);
     access.company = companyModule.companyView(scope);
+    access.modulePermissions = mainAdminPermissions();
     return {
       kind: "main_admin",
       employeeId: "31001625",
@@ -2844,6 +3325,7 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
       scope,
       company: companyModule.companyView(scope),
       moduleAccess,
+      modulePermissions: access.modulePermissions,
       lockedModules: [],
       validity: { hasAccount: true, valid: true, expired: false, validUntil: "", daysLeft: 0, isMainAdmin: true },
     };
@@ -2860,7 +3342,9 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
   const { rules, grants } = scope.isFree
     ? { rules: { user_denies: {}, department_denies: {} }, grants: { grants: {} } }
     : await loadAccessRules(db, scope);
-  let moduleAccess = effectiveModuleAccess(rules, grants, employeeId, profile.department, false);
+  const perm = await permissionsForProfile(db, scope, profile, rules, grants);
+  const modulePermissions = perm.matrix;
+  let moduleAccess = moduleAccessFromPermissions(modulePermissions);
   if (scope.isFree) {
     // Free users (Batch B2): the public calculators stay open
     // permanently; every private module is closed (moduleDataGate
@@ -2889,8 +3373,10 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
     scope,
     company: companyModule.companyView(scope),
     mustChangePassword: payload.mustChangePassword === true,
-    access: webAccessForProfile(profile, moduleAccess, grants, nowFn, scope),
+    access: webAccessForProfile(profile, moduleAccess, grants, nowFn, scope, modulePermissions),
     moduleAccess,
+    modulePermissions,
+    permissionsAvailable: perm.available,
     lockedModules: GRANT_LOCKED_MODULE_IDS.filter((id) => moduleAccess[id] === false),
     validity: validityViewFor(profile, nowFn),
   };
@@ -2906,7 +3392,7 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
 // modules need a grant, denied modules are withheld. Main Admin is
 // never gated. Salary has no web gate because salary is never
 // online for anyone, Main Admin included.
-function moduleDataGate(session, moduleId, label) {
+function moduleDataGate(session, moduleId, label, action = "view") {
   if (session && session.kind === "main_admin") return null;
   if (!session || session.kind === "guest") {
     return {
@@ -2953,7 +3439,16 @@ function moduleDataGate(session, moduleId, label) {
       },
     };
   }
-  if (session.moduleAccess && session.moduleAccess[moduleId] === false) {
+  // Batch D: the allow-based matrix decides per action. Sessions
+  // built without a matrix (legacy/unit shapes) fall back to the
+  // view map for view, and deny other actions only when view is
+  // denied — role gates elsewhere still apply.
+  const matrix = session.modulePermissions
+    || (session.access && session.access.modulePermissions) || null;
+  const denied = matrix
+    ? !permissionsModule.can(matrix, moduleId, action)
+    : Boolean(session.moduleAccess && session.moduleAccess[moduleId] === false);
+  if (denied) {
     if (GRANT_LOCKED_MODULE_IDS.includes(moduleId)) {
       return {
         status: 403,
@@ -2967,7 +3462,9 @@ function moduleDataGate(session, moduleId, label) {
       status: 403,
       payload: {
         ok: false, code: "module-denied",
-        message: "Access to " + (label || moduleId) + " is disabled by the Admin.",
+        message: action === "view"
+          ? "Access to " + (label || moduleId) + " is disabled by the Admin."
+          : "You do not have " + action + " permission for " + (label || moduleId) + ". Please contact the Admin.",
       },
     };
   }
@@ -3365,8 +3862,9 @@ function createWebLoginHandlers(deps = {}) {
         ok: true,
         token,
         mustChangePassword: false,
-        access: auth.adminAccess(config.username),
+        access: { ...auth.adminAccess(config.username), modulePermissions: mainAdminPermissions() },
         moduleAccess,
+        modulePermissions: mainAdminPermissions(),
         lockedModules: [],
         validity: { hasAccount: true, valid: true, expired: false, validUntil: "", daysLeft: 0, isMainAdmin: true },
         message: "Signed in as Main Admin.",
@@ -3399,7 +3897,15 @@ function createWebLoginHandlers(deps = {}) {
       // them and data endpoints fail closed for signed-in users.
       console.log("ZBOM web-login access rules failed: " + error.message);
     }
-    let moduleAccess = effectiveModuleAccess(rules, grants, employeeId, profile.department, false);
+    let modulePermissions = null;
+    try {
+      modulePermissions = (await permissionsForProfile(db, scope, profile, rules, grants)).matrix;
+    } catch (error) {
+      console.log("ZBOM web-login permissions failed: " + error.message);
+    }
+    let moduleAccess = modulePermissions
+      ? moduleAccessFromPermissions(modulePermissions)
+      : effectiveModuleAccess(rules, grants, employeeId, profile.department, false);
     if (scope.isFree) {
       moduleAccess = calculatorOnlyModuleAccess();
     } else if (scope.closed) {
@@ -3416,8 +3922,9 @@ function createWebLoginHandlers(deps = {}) {
       ok: true,
       token,
       mustChangePassword: verified.mustChangePassword,
-      access: webAccessForProfile(profile, moduleAccess, grants, nowFn, scope),
+      access: webAccessForProfile(profile, moduleAccess, grants, nowFn, scope, modulePermissions),
       moduleAccess,
+      modulePermissions,
       lockedModules: GRANT_LOCKED_MODULE_IDS.filter((id) => moduleAccess[id] === false),
       validity: validityViewFor(profile, nowFn),
       message: "Signed in successfully.",
@@ -3713,7 +4220,8 @@ function createWebLoginHandlers(deps = {}) {
       token,
       mustChangePassword: false,
       username: input.email,
-      access: webAccessForProfile(profile, moduleAccess, { grants: {} }, nowFn, scope),
+      access: webAccessForProfile(profile, moduleAccess, { grants: {} }, nowFn, scope,
+        permissionsModule.effectivePermissions({ role: "free_user", isFree: true })),
       moduleAccess,
       lockedModules: GRANT_LOCKED_MODULE_IDS.slice(),
       validity: validityViewFor(profile, nowFn),
@@ -3881,6 +4389,16 @@ function resolveAdminHandler(handlers, key, method) {
   if (key === "module-grants") {
     return method === "GET" ? handlers.getModuleGrants : handlers.setModuleGrants;
   }
+  if (key === "permissions") {
+    return method === "GET" ? handlers.getPermissions : handlers.setPermissions;
+  }
+  if (key === "permissions/preview") return handlers.previewPermissions;
+  if (key === "department-permissions") {
+    return method === "GET" ? handlers.getDepartmentPermissions : handlers.setDepartmentPermissions;
+  }
+  if (key === "company-modules") {
+    return method === "GET" ? handlers.getCompanyModules : handlers.setCompanyModules;
+  }
   const name = ADMIN_ROUTE_HANDLERS[key];
   return name ? handlers[name] : null;
 }
@@ -3919,6 +4437,8 @@ async function dispatchAdmin(req, res) {
     ? key.slice("masters/".length).split("/")
     : null;
   const known = key === "module-access" || key === "module-grants" || key === "masters"
+    || key === "permissions" || key === "permissions/preview"
+    || key === "department-permissions" || key === "company-modules"
     || Boolean(masterRoute && mastersModule.MASTER_DEFS[masterRoute[0]]
       && (!masterRoute[1] || ["export-sealed", "import-diff", "import-confirm", "clear"].includes(masterRoute[1]))
       && masterRoute.length <= 2)
@@ -3975,6 +4495,9 @@ module.exports = {
   verifyProfileCredential,
   validityViewFor,
   effectiveModuleAccess,
+  permissionsForProfile,
+  moduleAccessFromPermissions,
+  mainAdminPermissions,
   webAccessForProfile,
   resolveWebSession,
   moduleDataGate,

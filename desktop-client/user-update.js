@@ -169,6 +169,57 @@ function normalizeGrantsMap(map) {
 
 const sameCanonical = (a, b) => canonicalJson(a) === canonicalJson(b);
 
+// Allow-based permissions (Batch D, 1.0.71): sealed ops carry
+// explicit rows only. Salary can never be a permission module.
+const PERMISSION_MODULE_IDS = [
+  "materials", "finishType", "codeRequirement", "zkngMaterialUpload",
+  "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload",
+  "sapAssistant", "summary", "diaWiseSummary", "manpower",
+  "machineProfile", "productionCalculation", "ydStripeCalculator",
+  "fleeceCalculation", "departmentFiles", "administration",
+];
+const PERMISSION_ACTIONS = ["view", "upload", "download", "edit", "delete", "manage"];
+function normalizePermissionRows(rows) {
+  if (!Array.isArray(rows)) return null;
+  const clean = [];
+  for (const row of rows) {
+    if (!isPlainObject(row)) return null;
+    const moduleId = String(row.module_id || row.moduleId || "");
+    const action = String(row.action || "");
+    const effect = String(row.effect || "");
+    if (/salar|sellary/i.test(moduleId)) return null;
+    if (!PERMISSION_MODULE_IDS.includes(moduleId)) return null;
+    if (!PERMISSION_ACTIONS.includes(action)) return null;
+    if (effect !== "allow" && effect !== "deny") return null;
+    clean.push({ module_id: moduleId, action, effect });
+  }
+  return clean;
+}
+function normalizePermissionsState(raw) {
+  const state = { users: {}, departments: {}, companySettings: {} };
+  if (!isPlainObject(raw)) return state;
+  if (isPlainObject(raw.users)) {
+    for (const [id, rows] of Object.entries(raw.users)) {
+      const clean = normalizePermissionRows(rows);
+      if (clean && clean.length) state.users[normId(id)] = clean;
+    }
+  }
+  if (isPlainObject(raw.departments)) {
+    for (const [name, rows] of Object.entries(raw.departments)) {
+      const clean = normalizePermissionRows(rows);
+      if (clean && clean.length) state.departments[String(name)] = clean;
+    }
+  }
+  if (isPlainObject(raw.companySettings)) {
+    for (const [moduleId, enabled] of Object.entries(raw.companySettings)) {
+      if (PERMISSION_MODULE_IDS.includes(moduleId)) {
+        state.companySettings[moduleId] = enabled !== false;
+      }
+    }
+  }
+  return state;
+}
+
 function validTempCredential(temp) {
   return isPlainObject(temp)
     && /^[0-9a-f]+$/i.test(String(temp.salt || ""))
@@ -193,6 +244,7 @@ function applyOps(inputState, ops, opts = {}) {
     registry: clone(inputState.registry) || { departments: [], subAdmins: [] },
     moduleAccess: clone(inputState.moduleAccess) || { userDenies: {}, departmentDenies: {} },
     moduleGrants: clone(inputState.moduleGrants) || { grants: {} },
+    permissions: normalizePermissionsState(inputState.permissions),
     recoveryRequests: clone(inputState.recoveryRequests) || [],
   };
   state.registry.subAdmins ||= [];
@@ -207,13 +259,13 @@ function applyOps(inputState, ops, opts = {}) {
 
   const summary = {
     added: 0, updated: 0, removed: 0, renewed: 0, roleChanged: 0, passwordResets: 0, passwordsSet: 0,
-    moduleAccessUpdated: false, moduleGrantsUpdated: false,
+    moduleAccessUpdated: false, moduleGrantsUpdated: false, permissionsUpdated: false,
     recoveryApproved: 0, recoveryRejected: 0,
     baseMismatch, keptOfficeAccountIds: [],
   };
   const skipped = [];
   const removedIds = [];
-  const changed = { registry: false, moduleAccess: false, moduleGrants: false, recovery: false };
+  const changed = { registry: false, moduleAccess: false, moduleGrants: false, permissions: false, recovery: false };
   const targetedIds = new Set();
 
   const findAccount = (id) => state.registry.subAdmins.find(
@@ -439,6 +491,44 @@ function applyOps(inputState, ops, opts = {}) {
         changed.moduleGrants = true;
         break;
       }
+      case "set-permissions": {
+        const id = requireTargetId(op);
+        const rows = normalizePermissionRows(op.rows);
+        if (!rows) fail(`set-permissions for ${id} has invalid permission rows.`);
+        if (rows.length) state.permissions.users[id] = rows;
+        else delete state.permissions.users[id];
+        summary.permissionsUpdated = true;
+        changed.permissions = true;
+        break;
+      }
+      case "set-department-permissions": {
+        const department = String(op.department || "").trim();
+        if (!department) fail("set-department-permissions has no department.");
+        const rows = normalizePermissionRows(op.rows);
+        if (!rows) fail("set-department-permissions has invalid permission rows.");
+        if (rows.some((r) => ["materials", "diaWiseSummary"].includes(r.module_id) && r.effect === "allow")) {
+          fail("Department permissions cannot grant Fabric Material Code or Dia Wise Summary.");
+        }
+        if (rows.length) state.permissions.departments[department] = rows;
+        else delete state.permissions.departments[department];
+        summary.permissionsUpdated = true;
+        changed.permissions = true;
+        break;
+      }
+      case "set-company-modules": {
+        if (!isPlainObject(op.settings)) fail("set-company-modules has invalid settings.");
+        const next = {};
+        for (const [moduleId, enabled] of Object.entries(op.settings)) {
+          if (/salar|sellary/i.test(moduleId) || !PERMISSION_MODULE_IDS.includes(moduleId)) {
+            fail(`set-company-modules contains unknown module: ${moduleId}.`);
+          }
+          next[moduleId] = enabled === true;
+        }
+        state.permissions.companySettings = next;
+        summary.permissionsUpdated = true;
+        changed.permissions = true;
+        break;
+      }
       case "respond-recovery": {
         const id = requireTargetId(op);
         const requestId = String(op.requestId || "").trim();
@@ -504,7 +594,7 @@ function applyOps(inputState, ops, opts = {}) {
 
 // Reverse export (plan §8): current office user state for the panel to
 // import. Public records only — NO password hashes, NO temp credentials.
-function buildReverseState({ registry, moduleAccess, moduleGrants, recoveryRequests, appliedLog, exportedBy, now = new Date() }) {
+function buildReverseState({ registry, moduleAccess, moduleGrants, permissions, recoveryRequests, appliedLog, exportedBy, now = new Date() }) {
   return {
     format: STATE_FORMAT,
     version: 1,
@@ -521,6 +611,7 @@ function buildReverseState({ registry, moduleAccess, moduleGrants, recoveryReque
       departmentDenies: normalizeRuleMap(moduleAccess?.departmentDenies),
     },
     moduleGrants: { grants: normalizeGrantsMap(moduleGrants?.grants) },
+    permissions: normalizePermissionsState(permissions),
     recoveryRequests: (Array.isArray(recoveryRequests) ? recoveryRequests : [])
       .filter((r) => r && r.status === "pending")
       .map((r) => ({
@@ -646,6 +737,10 @@ module.exports = {
   registryFingerprint,
   normalizeRuleMap,
   normalizeGrantsMap,
+  PERMISSION_MODULE_IDS,
+  PERMISSION_ACTIONS,
+  normalizePermissionRows,
+  normalizePermissionsState,
   applyOps,
   buildReverseState,
   stateFilename,

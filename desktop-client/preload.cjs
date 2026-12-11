@@ -41,6 +41,8 @@ contextBridge.exposeInMainWorld("erp", {
   onDownloadBlockedTrial: (cb) => ipcRenderer.on("zbom:download-blocked-trial", (_e, data) => cb(data)),
   getModuleAccess: () => ipcRenderer.invoke("erp:get-module-access"),
   getModuleGrants: () => ipcRenderer.invoke("erp:get-module-grants"),
+  getPermissions: (payload) => ipcRenderer.invoke("erp:get-permissions", payload),
+  setPermissions: (payload) => ipcRenderer.invoke("erp:set-permissions", payload),
   getUserUpdateStatus: () => ipcRenderer.invoke("erp:get-user-update-status"),
   setUserUpdateWatcher: (payload) => ipcRenderer.invoke("erp:set-user-update-watcher", payload),
   importUserUpdateFile: () => ipcRenderer.invoke("erp:import-user-update-file"),

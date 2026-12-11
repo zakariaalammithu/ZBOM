@@ -133,6 +133,7 @@ module.exports = async (req, res) => {
   let authenticated = false;
   let access = GUEST_ACCESS;
   let moduleAccess = {};
+  let modulePermissions = null;
   let lockedModules = [];
   let validity = null;
   let sessionScope = null;
@@ -146,6 +147,8 @@ module.exports = async (req, res) => {
       access = auth.adminAccess(config.username);
       sessionScope = { isSquare: true, isFree: false };
       moduleAccess = adminCore.effectiveModuleAccess(null, null, "31001625", "", true);
+      modulePermissions = adminCore.mainAdminPermissions();
+      access.modulePermissions = modulePermissions;
       validity = { hasAccount: true, valid: true, expired: false, validUntil: "", daysLeft: 0, isMainAdmin: true };
     } else if (config.secret && auth.verifyWebToken(match[1].trim(), config.secret)) {
       try {
@@ -154,6 +157,7 @@ module.exports = async (req, res) => {
           authenticated = true;
           access = session.access;
           moduleAccess = session.moduleAccess;
+          modulePermissions = session.modulePermissions || null;
           lockedModules = session.lockedModules;
           validity = session.validity;
           sessionScope = session.scope || null;
@@ -164,7 +168,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.70",
+    appVersion: "1.0.71",
     phase: 1,
     online: true,
     config: { autoUpdate: false },
@@ -190,6 +194,7 @@ module.exports = async (req, res) => {
     access,
     publicModules: ["calculator", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"],
     moduleAccess,
+    modulePermissions,
     lockedModules,
     validity,
     departments: !authenticated ? []

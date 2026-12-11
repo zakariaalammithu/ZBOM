@@ -1119,6 +1119,137 @@
     });
   }
 
+  // ---- Allow-based permissions matrix (Batch D, 1.0.71) ----
+  // Tri-state per cell: Inherit (role/department decides) / Allow /
+  // Deny. Effective access is shown beside each module; Preview
+  // shows gained/lost before saving. Salary is never listed.
+  var permState = { mode: "user", modules: [], actions: [], explicit: null, effective: null };
+  function permKey() { return $("permKey").value.trim(); }
+  function renderPermMatrix() {
+    var box = $("permMatrix");
+    if (!permState.modules.length) { box.innerHTML = ""; return; }
+    var head = "<tr><th>Module</th>" + permState.actions.map(function (a) {
+      return "<th>" + esc(a.charAt(0).toUpperCase() + a.slice(1)) + "</th>";
+    }).join("") + "<th>Effective now</th></tr>";
+    var rows = permState.modules.map(function (mod) {
+      var cells = permState.actions.map(function (action) {
+        var val = (permState.explicit && permState.explicit[mod.id]
+          && permState.explicit[mod.id][action]) || "inherit";
+        return '<td><select data-perm-module="' + esc(mod.id) + '" data-perm-action="'
+          + esc(action) + '" style="width:auto">'
+          + ["inherit", "allow", "deny"].map(function (v) {
+            return '<option value="' + v + '"' + (v === val ? " selected" : "") + ">"
+              + (v === "inherit" ? "Inherit" : v === "allow" ? "Allow" : "Deny") + "</option>";
+          }).join("") + "</select></td>";
+      }).join("");
+      var eff = permState.effective && permState.effective[mod.id]
+        ? permState.actions.filter(function (a) {
+            return permState.effective[mod.id][a];
+          }).join(", ") || "none"
+        : "—";
+      return "<tr><td>" + esc(mod.label)
+        + (mod.grantLocked ? ' <span class="pill amber">grant only</span>' : "")
+        + "</td>" + cells + '<td class="muted">' + esc(eff) + "</td></tr>";
+    }).join("");
+    box.innerHTML = '<div style="overflow-x:auto"><table><thead>' + head
+      + "</thead><tbody>" + rows + "</tbody></table></div>";
+  }
+  function readPermMatrix() {
+    var matrix = {};
+    document.querySelectorAll("[data-perm-module]").forEach(function (sel) {
+      if (sel.value === "inherit") return;
+      if (!matrix[sel.dataset.permModule]) matrix[sel.dataset.permModule] = {};
+      matrix[sel.dataset.permModule][sel.dataset.permAction] = sel.value;
+    });
+    return matrix;
+  }
+  function renderPermDiff(diff) {
+    var box = $("permPreview");
+    if (!diff) { box.innerHTML = ""; return; }
+    function line(item, sign) {
+      return "<li>" + sign + " " + esc(item.moduleLabel) + " — " + esc(item.action) + "</li>";
+    }
+    box.innerHTML = "<strong>Preview of effective access change</strong>"
+      + (diff.gained.length || diff.lost.length
+        ? "<ul>" + diff.gained.map(function (i) { return line(i, "Gains"); }).join("")
+          + diff.lost.map(function (i) { return line(i, "Loses"); }).join("") + "</ul>"
+        : '<p class="muted">No effective change.</p>');
+  }
+  async function loadPermissions() {
+    permState.mode = $("permMode").value;
+    var key = permKey();
+    if (permState.mode === "company") {
+      var data = await apiJson("/api/admin/company-modules");
+      permState.modules = data.modules; permState.actions = data.actions;
+      permState.explicit = {};
+      permState.modules.forEach(function (mod) {
+        permState.explicit[mod.id] = { view: data.settings[mod.id] ? "allow" : "deny" };
+      });
+      permState.effective = null;
+      $("permNote").textContent = "Company module switches: Allow = module enabled for the whole company, Deny = closed for everyone except the Main Admin. Only the View column is used here.";
+      renderPermMatrix(); renderPermDiff(null);
+      return;
+    }
+    if (!key) { panelMessage(permState.mode === "user" ? "Write the Employee ID first." : "Write the department name first.", "err"); return; }
+    var path = permState.mode === "user"
+      ? "/api/admin/permissions?employeeId=" + encodeURIComponent(key.toLowerCase())
+      : "/api/admin/department-permissions?department=" + encodeURIComponent(key);
+    var result = await apiJson(path);
+    permState.modules = result.modules; permState.actions = result.actions;
+    permState.explicit = result.explicit;
+    permState.effective = result.effective || null;
+    $("permNote").textContent = result.note || "";
+    renderPermMatrix(); renderPermDiff(null);
+  }
+  async function previewPermissions() {
+    if (permState.mode !== "user") {
+      panelMessage("Preview is available for one user. Load a user first.", "err");
+      return;
+    }
+    var data = await apiJson("/api/admin/permissions/preview", {
+      method: "POST",
+      body: { employeeId: permKey().toLowerCase(), matrix: readPermMatrix() },
+    });
+    permState.effective = data.effective;
+    // Keep the admin's current selections across the re-render.
+    var chosen = readPermMatrix();
+    permState.explicit = {};
+    permState.modules.forEach(function (mod) {
+      permState.explicit[mod.id] = {};
+      permState.actions.forEach(function (a) {
+        permState.explicit[mod.id][a] =
+          (chosen[mod.id] && chosen[mod.id][a]) || "inherit";
+      });
+    });
+    renderPermMatrix(); renderPermDiff(data.diff);
+  }
+  async function savePermissions() {
+    var matrix = readPermMatrix();
+    var data;
+    if (permState.mode === "company") {
+      var settings = {};
+      permState.modules.forEach(function (mod) {
+        settings[mod.id] = !(matrix[mod.id] && matrix[mod.id].view === "deny");
+      });
+      data = await apiJson("/api/admin/company-modules", { method: "POST", body: { settings: settings } });
+      panelMessage("Company module switches saved.", "ok");
+    } else if (permState.mode === "department") {
+      data = await apiJson("/api/admin/department-permissions", {
+        method: "POST", body: { department: permKey(), matrix: matrix },
+      });
+      panelMessage(data.message || "Department permissions saved.", "ok");
+    } else {
+      data = await apiJson("/api/admin/permissions", {
+        method: "POST", body: { employeeId: permKey().toLowerCase(), matrix: matrix },
+      });
+      permState.effective = data.effective;
+      renderPermDiff(data.diff);
+      panelMessage(data.message || "Permissions saved.", "ok");
+    }
+    await refreshAll();
+    await loadPermissions().catch(function () {});
+  }
+
   async function signIn() {
     var email = $("loginEmail").value.trim();
     var password = $("loginPassword").value;
@@ -1177,6 +1308,9 @@
   $("accessLoadBtn").addEventListener("click", function () { renderAccessModules(currentAccessDenies()); });
   $("accessSaveBtn").addEventListener("click", saveModuleAccess);
   $("grantsSaveBtn").addEventListener("click", saveGrants);
+  $("permLoadBtn").addEventListener("click", function () { guard(loadPermissions); });
+  $("permPreviewBtn").addEventListener("click", function () { guard(previewPermissions); });
+  $("permSaveBtn").addEventListener("click", function () { guard(savePermissions); });
   $("applyBtn").addEventListener("click", submitApplication);
   $("userSummaryBtn").addEventListener("click", refreshUserSummary);
   $("createCompanyBtn").addEventListener("click", createCompany);

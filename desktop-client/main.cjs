@@ -1678,39 +1678,18 @@ function effectiveModuleAccess(rules, username, departments, isMainAdmin, grants
   return map;
 }
 async function effectiveModuleAccessForAccess(access) {
-  // Guest (1.0.66): only the public calculators are enabled; every
-  // private module reports false so nav, changeView and the snapshot
-  // sanitizer all agree. A temporary-password session is the same
-  // until the password is changed.
-  if (access.role === "guest" || access.mustChangePassword) {
-    const map = {};
-    for (const mod of MODULE_ACCESS_MODULES) {
-      map[mod.id] = PUBLIC_GUEST_MODULE_IDS.has(mod.id);
-    }
-    return map;
+  // Batch D: view column of the allow-based matrix (guest/free
+  // calculators-only and grant-locked strictness live in the
+  // engine; legacy deny/grant state is folded in).
+  const matrix = await effectivePermissionsForAccess(access);
+  const map = {};
+  for (const mod of MODULE_ACCESS_MODULES) {
+    map[mod.id] = Boolean(matrix[mod.id] && matrix[mod.id].view);
   }
-  const config = await getConfig();
-  const rules = await loadModuleAccess(config);
-  const grants = await loadModuleGrants(config);
-  const key = String(access.employeeId || access.username || "").trim().toLowerCase();
-  return effectiveModuleAccess(rules, key, access.departments, access.role === "main_admin", grants);
+  return map;
 }
-async function moduleAccessDenied(event, moduleId) {
-  const access = await accessForEvent(event);
-  if (access.mustChangePassword) {
-    return { ok: false, code: "must-change-password", message: "Please set a new password first — a temporary-password sign-in can only change the password." };
-  }
-  if (access.role === "guest" && !PUBLIC_GUEST_MODULE_IDS.has(moduleId)) {
-    const label = (MODULE_ACCESS_MODULES.find((m) => m.id === moduleId) || {}).label || moduleId;
-    return { ok: false, code: "sign-in-required", message: `Sign in to access ${label}.` };
-  }
-  if (access.role === "main_admin") return null;
-  const config = await getConfig();
-  const rules = await loadModuleAccess(config);
-  const key = String(access.employeeId || access.username || "").trim().toLowerCase();
-  if (!isModuleDeniedFor(rules, key, access.departments, moduleId)) return null;
-  const label = (MODULE_ACCESS_MODULES.find((m) => m.id === moduleId) || {}).label || moduleId;
-  return { ok: false, message: `Access to ${label} is disabled by the Admin.` };
+async function moduleAccessDenied(event, moduleId, action = "view") {
+  return permissionDenied(event, moduleId, action);
 }
 
 // ---------------------------------------------------------------------------
@@ -1827,6 +1806,198 @@ async function moduleGrantDenied(event, moduleId) {
   if (isModuleGrantedFor(store, key, moduleId)) return null;
   const label = (GRANT_MODULES.find((m) => m.id === moduleId) || {}).label || moduleId;
   return { ok: false, message: `Access to ${label} is locked. Please ask the Main Admin for access.` };
+}
+
+
+// ---------------------------------------------------------------------------
+// Allow-based permissions (Batch D, 1.0.71) — desktop mirror of
+// api/_permissions.cjs. Explicit rows live on the LAN share in
+// ZBOM-Admin/permissions.json { users:{id:rows}, departments:{name:rows},
+// companySettings:{moduleId:bool} } with a local cache fallback.
+// Role defaults reproduce pre-D access; legacy deny rules are
+// explicit deny overrides and legacy Fabric/Dia grants explicit
+// user allows, so nobody loses access. Grant-locked modules open
+// only with a per-user Allow (or Main Admin). Salary is never a
+// permission (Main-Admin-only, 1.0.66). Panel changes arrive via
+// sealed ops (set-permissions / set-department-permissions /
+// set-company-modules in user-update.js).
+// ---------------------------------------------------------------------------
+const PERMISSION_ACTIONS = ["view", "upload", "download", "edit", "delete", "manage"];
+const PERMISSION_MODULES = [
+  ...MODULE_ACCESS_MODULES.map((m) => ({
+    ...m,
+    grantLocked: GRANT_MODULE_IDS.has(m.id),
+    calculator: PUBLIC_GUEST_MODULE_IDS.has(m.id),
+  })),
+  { id: "departmentFiles", label: "Department Files" },
+  { id: "administration", label: "Administration" },
+];
+function permissionsFile(sharePath) {
+  return path.join(sharePath, "ZBOM-Admin", "permissions.json");
+}
+function emptyPermissions() {
+  return { version: 1, updatedAt: "", updatedBy: "", users: {}, departments: {}, companySettings: {} };
+}
+function normalizePermissions(raw) {
+  const clean = userUpdate.normalizePermissionsState(raw || {});
+  const store = emptyPermissions();
+  store.users = clean.users;
+  store.departments = clean.departments;
+  store.companySettings = clean.companySettings;
+  if (raw && typeof raw.updatedAt === "string") store.updatedAt = raw.updatedAt;
+  if (raw && typeof raw.updatedBy === "string") store.updatedBy = raw.updatedBy;
+  return store;
+}
+let cachedPermissions = null;
+let cachedPermissionsTime = 0;
+async function loadPermissions(config, force = false) {
+  const now = Date.now();
+  if (!force && cachedPermissions && now - cachedPermissionsTime < 30000) return cachedPermissions;
+  let store = normalizePermissions(await readJson(userFile("permissions-cache.json"), emptyPermissions()));
+  cachedPermissions = store;
+  cachedPermissionsTime = now;
+  const sharedPath = config?.sharePath ? permissionsFile(config.sharePath) : null;
+  if (sharedPath) {
+    try {
+      const data = await Promise.race([
+        fsp.readFile(sharedPath, "utf8"),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500)),
+      ]);
+      store = normalizePermissions(JSON.parse(data));
+      cachedPermissions = store;
+      cachedPermissionsTime = Date.now();
+      writeJsonAtomic(userFile("permissions-cache.json"), store).catch(() => {});
+    } catch {}
+  }
+  return store;
+}
+async function savePermissions(config, store, opts = {}) {
+  store.updatedAt = new Date().toISOString();
+  const shareReachable = await Promise.race([
+    fsp.stat(config.sharePath).then(() => true).catch(() => false),
+    new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+  ]);
+  if (!shareReachable) {
+    throw new Error("The office network is not reachable. Please connect to the office network and try again.");
+  }
+  await backupSharedFile(config, "permissions.json");
+  const scopeKeys = (s) => [
+    ...Object.keys(s.users || {}).map((k) => "user:" + k),
+    ...Object.keys(s.departments || {}).map((k) => "dept:" + k),
+  ];
+  await guardSharedRulesSave(
+    config, "permissions.json",
+    (fresh) => scopeKeys(normalizePermissions(fresh)),
+    scopeKeys(store),
+    opts.removedScopeKeys || [],
+  );
+  try {
+    await writeJsonAtomic(permissionsFile(config.sharePath), store);
+  } catch (error) {
+    throw new Error("Could not save permissions: the office network folder could not be written. Please check that this computer has write permission on the office network.");
+  }
+  await writeJsonAtomic(userFile("permissions-cache.json"), store);
+  cachedPermissions = store;
+  cachedPermissionsTime = Date.now();
+  return { ok: true };
+}
+function permissionRoleDefaults(role) {
+  const base = {
+    standard_user: ["view", "download"],
+    power_user: ["view", "download", "upload", "edit"],
+    department_head: ["view", "download", "upload", "edit"],
+    master_user: ["view", "download", "upload", "edit", "delete"],
+    admin: PERMISSION_ACTIONS.slice(),
+    company_admin: PERMISSION_ACTIONS.slice(),
+  }[role] || ["view", "download"];
+  const out = {};
+  for (const mod of PERMISSION_MODULES) {
+    if (mod.calculator) out[mod.id] = ["view", "download"];
+    else if (mod.grantLocked) out[mod.id] = [];
+    else if (mod.id === "administration") {
+      out[mod.id] = (role === "admin" || role === "company_admin")
+        ? PERMISSION_ACTIONS.slice()
+        : role === "department_head" ? ["view"] : [];
+    } else out[mod.id] = base.slice();
+  }
+  return out;
+}
+// Effective matrix for an access object. Pure given the stores, so
+// tests can spot-check precedence without Electron.
+function effectivePermissionsFor(access, rules, grants, store) {
+  const matrix = {};
+  const role = normalizeRole(access.role || "standard_user");
+  if (role === "main_admin") {
+    for (const mod of PERMISSION_MODULES) {
+      matrix[mod.id] = Object.fromEntries(PERMISSION_ACTIONS.map((a) => [a, true]));
+    }
+    return matrix;
+  }
+  const key = String(access.employeeId || access.username || "").trim().toLowerCase();
+  const departments = access.departments || [];
+  const defaults = permissionRoleDefaults(role);
+  const userRows = (store && store.users && store.users[key]) || [];
+  const userMap = new Map(userRows.map((r) => [r.module_id + "|" + r.action, r.effect]));
+  const deptMaps = departments.map((dept) => {
+    const rows = (store && store.departments
+      && (store.departments[dept]
+        || Object.entries(store.departments).find(([name]) =>
+          departmentSlug(name) === departmentSlug(dept))?.[1])) || [];
+    return new Map(rows.map((r) => [r.module_id + "|" + r.action, r.effect]));
+  });
+  const grantActions = ["view", "download",
+    ...((defaults.manpower || []).includes("upload") ? ["upload", "edit"] : []),
+    ...((defaults.manpower || []).includes("delete") ? ["delete"] : [])];
+  for (const mod of PERMISSION_MODULES) {
+    matrix[mod.id] = {};
+    const companyDisabled = store && store.companySettings
+      && store.companySettings[mod.id] === false;
+    const hasGrant = mod.grantLocked && grants && isModuleGrantedFor(grants, key, mod.id);
+    for (const action of PERMISSION_ACTIONS) {
+      const cell = mod.id + "|" + action;
+      let allowed;
+      if (companyDisabled) allowed = false;
+      else if (role === "guest" || access.mustChangePassword) {
+        allowed = Boolean(mod.calculator) && (action === "view" || action === "download");
+      } else if (userMap.has(cell)) allowed = userMap.get(cell) === "allow";
+      else if (hasGrant && grantActions.includes(action)) allowed = true;
+      else if (rules && isModuleDeniedFor(rules, key, [], mod.id)) allowed = false;
+      else if (!mod.grantLocked && deptMaps.some((m) => m.get(cell) === "deny")) allowed = false;
+      else if (!mod.grantLocked && deptMaps.some((m) => m.get(cell) === "allow")) allowed = true;
+      else if (!mod.grantLocked && rules && isModuleDeniedFor(rules, "", departments, mod.id)) allowed = false;
+      else allowed = (defaults[mod.id] || []).includes(action);
+      matrix[mod.id][action] = allowed;
+    }
+  }
+  return matrix;
+}
+async function effectivePermissionsForAccess(access) {
+  const config = await getConfig();
+  const [rules, grants, store] = await Promise.all([
+    loadModuleAccess(config), loadModuleGrants(config), loadPermissions(config),
+  ]);
+  return effectivePermissionsFor(access, rules, grants, store);
+}
+async function permissionDenied(event, moduleId, action = "view") {
+  const access = await accessForEvent(event);
+  if (access.mustChangePassword) {
+    return { ok: false, code: "must-change-password", message: "Please set a new password first — a temporary-password sign-in can only change the password." };
+  }
+  const label = (PERMISSION_MODULES.find((m) => m.id === moduleId) || {}).label || moduleId;
+  if (access.role === "guest" && !PUBLIC_GUEST_MODULE_IDS.has(moduleId)) {
+    return { ok: false, code: "sign-in-required", message: `Sign in to access ${label}.` };
+  }
+  if (access.role === "main_admin") return null;
+  const matrix = await effectivePermissionsForAccess(access);
+  if (matrix[moduleId] && matrix[moduleId][action]) return null;
+  return {
+    ok: false, code: "module-denied",
+    message: action === "view" && GRANT_MODULE_IDS.has(moduleId)
+      ? `Access to ${label} is locked. Please ask the Main Admin for access.`
+      : action === "view"
+      ? `Access to ${label} is disabled by the Admin.`
+      : `You do not have ${action} permission for ${label}. Please contact the Admin.`,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2107,10 +2278,12 @@ async function applyUserUpdateFile(buffer, source) {
   const moduleAccessFresh = await readShareJsonFresh(config, "module-access.json");
   const moduleGrantsFresh = await readShareJsonFresh(config, "module-grants.json");
   const recoveryFresh = await readShareJsonFresh(config, RECOVERY_REQUESTS_FILE);
+  const permissionsFresh = await readShareJsonFresh(config, "permissions.json");
   if (!registryMeta.fromShare
     || moduleAccessFresh.status === "unreadable"
     || moduleGrantsFresh.status === "unreadable"
-    || recoveryFresh.status === "unreadable") {
+    || recoveryFresh.status === "unreadable"
+    || permissionsFresh.status === "unreadable") {
     const result = {
       status: "queued", ok: false, fileId: file.fileId, source, pc, at: new Date().toISOString(),
       message: "A signed user update is waiting: the office account data could not be read just now, so it will be applied when the network returns.",
@@ -2122,6 +2295,7 @@ async function applyUserUpdateFile(buffer, source) {
     moduleAccess: normalizeModuleAccess(moduleAccessFresh.data),
     moduleGrants: normalizeModuleGrants(moduleGrantsFresh.data),
     recoveryRequests: Array.isArray(recoveryFresh.data) ? recoveryFresh.data : [],
+    permissions: normalizePermissions(permissionsFresh.data),
   };
 
   let applied;
@@ -2183,6 +2357,21 @@ async function applyUserUpdateFile(buffer, source) {
     if (applied.changed.recovery) {
       await saveRecoveryRequests(config, applied.state.recoveryRequests);
     }
+    if (applied.changed.permissions) {
+      const store = normalizePermissions(applied.state.permissions);
+      store.updatedBy = "web-admin-panel";
+      const freshKeys = [
+        ...Object.keys(freshState.permissions.users || {}).map((k) => "user:" + k),
+        ...Object.keys(freshState.permissions.departments || {}).map((k) => "dept:" + k),
+      ];
+      const nextKeys = new Set([
+        ...Object.keys(store.users || {}).map((k) => "user:" + k),
+        ...Object.keys(store.departments || {}).map((k) => "dept:" + k),
+      ]);
+      await savePermissions(config, store, {
+        removedScopeKeys: freshKeys.filter((k) => !nextKeys.has(k)),
+      });
+    }
   } catch (error) {
     const result = {
       status: "queued", ok: false, fileId: file.fileId, source, pc, at: new Date().toISOString(),
@@ -2203,6 +2392,7 @@ async function applyUserUpdateFile(buffer, source) {
   if (s.passwordsSet) parts.push(`password updated ${s.passwordsSet}`);
   if (s.moduleAccessUpdated) parts.push("module access updated");
   if (s.moduleGrantsUpdated) parts.push("module grants updated");
+  if (s.permissionsUpdated) parts.push("permissions updated");
   if (s.recoveryApproved) parts.push(`recovery approved ${s.recoveryApproved}`);
   if (s.recoveryRejected) parts.push(`recovery rejected ${s.recoveryRejected}`);
   let message = `User update applied: ${parts.length ? parts.join(", ") : "no changes"}. File ${file.fileId}.`;
@@ -2655,6 +2845,7 @@ async function exportUserStateFile(access) {
     registry,
     moduleAccess: normalizeModuleAccess((await readShareJsonFresh(config, "module-access.json")).data),
     moduleGrants: normalizeModuleGrants((await readShareJsonFresh(config, "module-grants.json")).data),
+    permissions: normalizePermissions((await readShareJsonFresh(config, "permissions.json")).data),
     recoveryRequests: await loadRecoveryRequests(config),
     appliedLog: await loadUserUpdateLog(config),
     exportedBy: access?.username || "",
@@ -6947,6 +7138,7 @@ app.whenReady().then(async () => {
         ? { rows: [], file: "", sheetName: "" }
         : codeRequirementPreview,
       moduleAccess,
+      modulePermissions: await effectivePermissionsForAccess(access),
       lockedModules,
     };
   });
@@ -6964,6 +7156,7 @@ app.whenReady().then(async () => {
       authenticated: adminAuthorized(event, access),
       profileImageDataUrl: guestLike ? "" : await profileImageDataUrl(access.username),
       moduleAccess,
+      modulePermissions: await effectivePermissionsForAccess(access),
       lockedModules,
       // User Usage Ranking (1.0.5): built from the activity log, so the
       // Admin panel shows recorded usage instead of always "0 USERS".
@@ -8822,6 +9015,108 @@ function summarizeUserActivity(events) {
       audit: await loadModuleAccessAudit(config),
     };
   });
+  // Allow-based permissions (Batch D): Main Admin matrix for one
+  // Square user, stored in LAN permissions.json. Salary is never a
+  // permission; Dia/Fabric view Allow also syncs the legacy grant.
+  ipcMain.handle("erp:get-permissions", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin") {
+      return { ok: false, message: "Only the Main Admin can manage permissions." };
+    }
+    const employeeId = String(payload?.employeeId || "").trim().toLowerCase();
+    if (!employeeId) return { ok: false, message: "Choose a user first." };
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const account = (registry.subAdmins || []).find((a) =>
+      String(a.employeeId || a.windowsUsername || "").toLowerCase() === employeeId);
+    if (!account) return { ok: false, message: "No account was found for this Employee ID." };
+    const [rules, grants, store] = await Promise.all([
+      loadModuleAccess(config), loadModuleGrants(config), loadPermissions(config, true),
+    ]);
+    const targetAccess = {
+      role: account.role, employeeId,
+      departments: account.department ? [account.department] : [],
+    };
+    const explicit = {};
+    for (const mod of PERMISSION_MODULES) {
+      explicit[mod.id] = Object.fromEntries(PERMISSION_ACTIONS.map((a) => [a, "inherit"]));
+    }
+    for (const row of store.users[employeeId] || []) explicit[row.module_id][row.action] = row.effect;
+    return {
+      ok: true, employeeId,
+      modules: PERMISSION_MODULES, actions: PERMISSION_ACTIONS,
+      explicit,
+      effective: effectivePermissionsFor(targetAccess, rules, grants, store),
+      note: "Fabric Material Code and Dia Wise Summary open only with an explicit per-user Allow. Salary is Main-Admin-only and is never a permission.",
+    };
+  });
+  ipcMain.handle("erp:set-permissions", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin") {
+      return { ok: false, message: "Only the Main Admin can manage permissions." };
+    }
+    const employeeId = String(payload?.employeeId || "").trim().toLowerCase();
+    if (!employeeId || MAIN_ADMIN_USERS.has(employeeId)) {
+      return { ok: false, message: "Choose a user first. The Main Admin always has full access." };
+    }
+    const matrix = payload?.matrix || {};
+    const rows = [];
+    for (const [moduleId, actions] of Object.entries(matrix)) {
+      if (/salar|sellary/i.test(moduleId)) {
+        return { ok: false, message: "Salary is visible to the Main Admin only and can never be granted as a permission." };
+      }
+      for (const [action, effect] of Object.entries(actions || {})) {
+        if (effect === "allow" || effect === "deny") {
+          rows.push({ module_id: moduleId, action, effect });
+        }
+      }
+    }
+    const cleanRows = userUpdate.normalizePermissionRows(rows);
+    if (!cleanRows) return { ok: false, message: "Invalid permission rows." };
+    const config = await getConfig();
+    const store = await loadPermissions(config, true);
+    const removedScopeKeys = store.users[employeeId] && !cleanRows.length
+      ? ["user:" + employeeId] : [];
+    if (cleanRows.length) store.users[employeeId] = cleanRows;
+    else delete store.users[employeeId];
+    store.updatedBy = access.username || "31001625";
+    try {
+      await savePermissions(config, store, { removedScopeKeys });
+    } catch (error) {
+      return { ok: false, message: error.message || String(error) };
+    }
+    // Sync legacy view deny/grant so older readers agree.
+    const viewRows = cleanRows.filter((r) => r.action === "view");
+    if (viewRows.length) {
+      const rules = await loadModuleAccess(config, true);
+      const grants = await loadModuleGrants(config, true);
+      let rulesChanged = false; let grantsChanged = false;
+      for (const r of viewRows) {
+        if (GRANT_MODULE_IDS.has(r.module_id)) {
+          const list = new Set(grants.grants[r.module_id] || []);
+          if (r.effect === "allow" && !list.has(employeeId)) { list.add(employeeId); grantsChanged = true; }
+          if (r.effect === "deny" && list.has(employeeId)) { list.delete(employeeId); grantsChanged = true; }
+          grants.grants[r.module_id] = [...list];
+        } else {
+          const list = new Set(rules.userDenies[employeeId] || []);
+          if (r.effect === "deny" && !list.has(r.module_id)) { list.add(r.module_id); rulesChanged = true; }
+          if (r.effect === "allow" && list.has(r.module_id)) { list.delete(r.module_id); rulesChanged = true; }
+          if (list.size) rules.userDenies[employeeId] = [...list];
+          else delete rules.userDenies[employeeId];
+        }
+      }
+      if (rulesChanged) await saveModuleAccess(config, rules, { removedScopeKeys: rules.userDenies[employeeId] ? [] : [employeeId] }).catch(() => {});
+      if (grantsChanged) await saveModuleGrants(config, grants, { removedIds: [] }).catch(() => {});
+    }
+    await appendModuleAccessAudit(config, {
+      at: new Date().toISOString(),
+      by: access.username || "31001625", byName: access.fullName || "",
+      scope: "user", scopeId: employeeId, module: "permissions",
+      moduleLabel: "Permissions", action: "permissions-changed",
+      note: `Permissions updated for user ${employeeId} (${cleanRows.length} explicit rules).`,
+    }).catch(() => {});
+    return { ok: true, message: `Permissions saved for user ${employeeId}.`, rows: cleanRows };
+  });
   ipcMain.handle("erp:get-user-update-status", async () => userUpdateWatcherStatus());
   ipcMain.handle("erp:set-user-update-watcher", async (event, payload) => {
     const access = await accessForEvent(event);
@@ -8899,7 +9194,7 @@ function summarizeUserActivity(events) {
       const grantDenied = await moduleGrantDenied(event, tableType);
       if (grantDenied) return grantDenied;
     } else if (MODULE_ACCESS_MODULES.some((m) => m.id === tableType)) {
-      const moduleDenied = await moduleAccessDenied(event, tableType);
+      const moduleDenied = await moduleAccessDenied(event, tableType, "download");
       if (moduleDenied) return moduleDenied;
     }
     if (tableType === "materials" && rows.length > 50000) {
@@ -9032,7 +9327,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "characteristicsUpload");
+    const moduleDenied = await moduleAccessDenied(event, "characteristicsUpload", "upload");
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
     if (!["master_user", "admin", "main_admin"].includes(access.role)) {
@@ -9200,7 +9495,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "sapAssistant");
+    const moduleDenied = await moduleAccessDenied(event, "sapAssistant", "upload");
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
@@ -9248,7 +9543,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "sapAssistant");
+    const moduleDenied = await moduleAccessDenied(event, "sapAssistant", "download");
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
@@ -9373,7 +9668,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "manpower");
+    const moduleDenied = await moduleAccessDenied(event, "manpower", "upload");
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
@@ -9421,7 +9716,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "manpower");
+    const moduleDenied = await moduleAccessDenied(event, "manpower", "download");
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
@@ -9458,7 +9753,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "manpower");
+    const moduleDenied = await moduleAccessDenied(event, "manpower", "edit");
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
@@ -9547,7 +9842,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile", "edit");
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
@@ -9612,7 +9907,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile", "delete");
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
@@ -9637,7 +9932,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile", "upload");
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
@@ -9689,7 +9984,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "machineProfile");
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile", "download");
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
@@ -9805,7 +10100,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "routingUploadFormat");
+    const moduleDenied = await moduleAccessDenied(event, "routingUploadFormat", "upload");
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
     if (!["master_user", "admin", "main_admin"].includes(access.role)) {
@@ -10338,7 +10633,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "diaWiseSummary");
+    const moduleDenied = await moduleAccessDenied(event, "diaWiseSummary", "upload");
     if (moduleDenied) return moduleDenied;
     // Dia Wise Summary is grant-only (1.0.66): upload needs the Dia
     // grant (or Main Admin) on top of the master-control role.
@@ -10448,7 +10743,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "zkngMaterialUpload");
+    const moduleDenied = await moduleAccessDenied(event, "zkngMaterialUpload", "upload");
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
     if (!["master_user", "admin", "main_admin"].includes(access.role)) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
@@ -10590,7 +10885,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload", "upload");
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
     if (!["master_user", "admin", "main_admin"].includes(access.role)) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
@@ -11612,7 +11907,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload", "upload");
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
     if (!["master_user", "admin", "main_admin"].includes(access.role)) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
@@ -11726,7 +12021,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload", "upload");
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
@@ -11795,7 +12090,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload", "edit");
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
@@ -11808,7 +12103,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload", "edit");
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;

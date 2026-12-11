@@ -214,6 +214,22 @@
         <button id="grantsSaveBtn" style="margin-top:14px">Save Grants</button>
       </section>
 
+      <section class="card" id="permissionsCard">
+        <h2>Permissions (Allow-Based)</h2>
+        <p class="muted">Per module and action: <strong>Allow</strong>, <strong>Deny</strong>, or <strong>Inherit</strong> (department, then role default decides). Fabric Material Code and Dia Wise Summary open only with an explicit per-user Allow — Dia Wise in Square Fashions is given by the Main Admin only. Salary is visible to the Main Admin only (desktop) and is never a permission. Changes are audit-logged.</p>
+        <div class="row">
+          <div><label for="permMode">Apply to</label>
+            <select id="permMode"><option value="user">One user (Employee ID)</option><option value="department">Department defaults</option><option value="company">Company module switches</option></select></div>
+          <div><label for="permKey">Employee ID / department</label><input id="permKey" placeholder="e.g. 31001625"></div>
+          <div style="flex:0"><button id="permLoadBtn" class="secondary">Load</button></div>
+        </div>
+        <p class="muted" id="permNote" style="margin-top:10px"></p>
+        <div id="permMatrix" style="margin-top:8px"></div>
+        <div id="permPreview" style="margin-top:12px"></div>
+        <button id="permPreviewBtn" class="secondary" style="margin-top:14px">Preview Change</button>
+        <button id="permSaveBtn" style="margin-top:14px">Save Permissions</button>
+      </section>
+
       <section class="card" id="companiesCard">
         <h2>Companies</h2>
         <p class="muted" id="companiesNote">Square Fashions is Company #1. The Super Admin creates/closes companies and sets the plan. Another company's private data is visible only with an approved support-access grant.</p>

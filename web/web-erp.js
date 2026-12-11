@@ -5847,6 +5847,18 @@ async function ensureSapAssistantSeed() {
 
     // ---- User Activity (1.0.63): desktop record-usage + admin view ----
     recordUsage: recordUsage,
+    // ---- Allow-based permissions (Batch D): in-app Administration
+    // matrix talks to the panel routes (company-scoped server-side).
+    getPermissions: function (payload) {
+      return adminApi("permissions?employeeId="
+        + encodeURIComponent((payload && payload.employeeId) || ""), "GET");
+    },
+    previewPermissions: function (payload) {
+      return adminApi("permissions/preview", "POST", payload || {});
+    },
+    setPermissions: function (payload) {
+      return adminApi("permissions", "POST", payload || {});
+    },
     getUserActivity: function (employeeId) {
       return parityApi("activity", "user-activity", { employeeId: employeeId || "" });
     },

@@ -752,6 +752,18 @@
               <div class="admin-user-table-wrap"><table class="department-file-table"><thead><tr><th>Date &amp; Time</th><th>Changed By</th><th>Module</th><th>Scope</th><th>Change</th></tr></thead><tbody id="moduleAccessAuditTable"></tbody></table></div>
             </div>
           </div>
+          <div class="panel main-admin-only" id="permissionsPanel">
+            <div class="panel-title"><div><h3>Permissions (Allow-Based)</h3><p>Per module and action: Allow, Deny, or Inherit (department, then role default decides). Fabric Material Code and Dia Wise Summary open only with an explicit per-user Allow. Salary is visible to the Main Admin only and is never a permission. Changes are audit-logged.</p></div><span class="role-chip">MAIN ADMIN ONLY</span></div>
+            <div class="admin-form">
+              <label>Employee ID<input id="permissionsEmployeeId" placeholder="e.g. 31001625"></label>
+              <button type="button" id="permissionsLoadBtn">Load Permissions</button>
+              <div id="permissionsMatrix" style="overflow-x:auto;margin-top:12px"></div>
+              <p class="module-access-note" id="permissionsNote">Load a user to see explicit rules and effective access.</p>
+              <div id="permissionsPreview"></div>
+              <button type="button" id="permissionsPreviewBtn">Preview Change</button>
+              <button type="button" class="primary" id="permissionsSaveBtn">Save Permissions</button>
+            </div>
+          </div>
           <div class="panel main-admin-only" id="moduleGrantsPanel">
             <div class="panel-title"><div><h3>Restricted Module Access</h3><p>Fabric Material Code and Dia Wise Summary are locked for everyone by default. Grant one user access to one module at a time — the two grants are separate, and granting one never grants the other. Only signed-in users with a grant (or the Main Admin) can open these modules.</p></div><span class="role-chip">MAIN ADMIN ONLY</span></div>
             <div class="admin-form">

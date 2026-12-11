@@ -33,6 +33,7 @@
 const crypto = require("node:crypto");
 const auth = require("./_auth.cjs");
 const companyModule = require("./_company.cjs");
+const permissionsModule = require("./_permissions.cjs");
 
 const BOM_PAYLOAD_CAP = 2.5 * 1024 * 1024;
 const DEPT_FILE_CAP = 2.5 * 1024 * 1024;
@@ -114,6 +115,15 @@ async function resolveSession(db, req, deps) {
   return session;
 }
 
+// Batch D: allow-based action check. Main Admin bypasses; a
+// session without a matrix (legacy/unit shape) keeps prior rules.
+function permDenied(session, moduleId, action) {
+  if (!session || session.kind === "main_admin") return false;
+  const matrix = session.modulePermissions
+    || (session.access && session.access.modulePermissions) || null;
+  if (!matrix) return false;
+  return !permissionsModule.can(matrix, moduleId, action);
+}
 function isBomAdmin(session) {
   const role = session && session.access && session.access.role;
   return role === "admin" || role === "main_admin" || role === "company_admin";
@@ -158,7 +168,7 @@ function createPersistHandlers(deps = {}) {
   const logActivity = deps.logActivity || (async () => {});
 
   async function bomSaveRun(req, res, session, body) {
-    if (!isBomAdmin(session)) {
+    if (!isBomAdmin(session) || permDenied(session, "lsmwBomUpload", "edit")) {
       sendJson(res, 403, { ok: false, message: "Access Restricted. Please sign in as Admin to run BOM Check." });
       return;
     }
@@ -236,7 +246,7 @@ function createPersistHandlers(deps = {}) {
   }
 
   async function bomHistory(req, res, session) {
-    if (!isBomAdmin(session)) {
+    if (!isBomAdmin(session) || permDenied(session, "lsmwBomUpload", "view")) {
       sendJson(res, 403, { ok: false, message: "Access Restricted. Please sign in as Admin to view BOM Check history." });
       return;
     }
@@ -264,7 +274,7 @@ function createPersistHandlers(deps = {}) {
   }
 
   async function bomRun(req, res, session, body) {
-    if (!isBomAdmin(session)) {
+    if (!isBomAdmin(session) || permDenied(session, "lsmwBomUpload", "view")) {
       sendJson(res, 403, { ok: false, message: "Access Restricted. Please sign in as Admin to view BOM Check history." });
       return;
     }
@@ -303,7 +313,12 @@ function createPersistHandlers(deps = {}) {
     }
     const access = session.access || {};
     const permissions = access.permissions || [];
-    if (!permissions.includes("upload")) {
+    const matrix = session.modulePermissions || access.modulePermissions || null;
+    if (matrix) {
+      if (!permissionsModule.can(matrix, "departmentFiles", "upload")) {
+        return { status: 403, message: "You do not have upload permission for Department Files. Please contact the Admin." };
+      }
+    } else if (!permissions.includes("upload")) {
       return { status: 403, message: "Your role does not have file-upload permission." };
     }
     const allowed = access.departments || [];
@@ -320,6 +335,10 @@ function createPersistHandlers(deps = {}) {
     }
     if (sessionScope(session).isFree) {
       sendJson(res, 403, { ok: false, code: "free-user", message: "Free accounts can use the calculators. Apply for a company workspace to access company data." });
+      return;
+    }
+    if (permDenied(session, "departmentFiles", "view")) {
+      sendJson(res, 403, { ok: false, code: "module-denied", message: "You do not have view permission for Department Files. Please contact the Admin." });
       return;
     }
     let rows;
@@ -450,6 +469,10 @@ function createPersistHandlers(deps = {}) {
     }
     if (sessionScope(session).isFree) {
       sendJson(res, 403, { ok: false, code: "free-user", message: "Free accounts can use the calculators. Apply for a company workspace to access company data." });
+      return;
+    }
+    if (permDenied(session, "departmentFiles", "download")) {
+      sendJson(res, 403, { ok: false, code: "module-denied", message: "You do not have download permission for Department Files. Please contact the Admin." });
       return;
     }
     const id = capText(body && body.id, 100);
