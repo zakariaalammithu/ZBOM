@@ -1429,12 +1429,24 @@ function createAdminHandlers(deps = {}) {
     activity,
     // Website shared masters (1.0.58, api/_masters.cjs). The handler()
     // wrapper enforces Main-Admin auth + body cap; saveMaster receives
-    // the already-parsed body.
+    // the already-parsed body. Master sync bridge (1.0.59): sealed
+    // export + office import route through the same dispatcher.
     listMasters: handler("GET", async ({ req, res }) => {
       await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).listMasters(req, res);
     }),
     saveMaster: (key) => handler("POST", async ({ req, res, actor, body }) => {
       await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).saveMaster(key)(req, res, actor, body);
+    }, mastersModule.MAX_MASTER_BYTES + 65536),
+    exportSealedMaster: (key) => handler("POST", async ({ req, res, actor }) => {
+      await mastersModule.createMasterHandlers({
+        db, now: nowFn, logActivity, signUpdateFile, signingKeyPem, newFileId,
+      }).exportSealedMaster(key)(req, res, actor);
+    }),
+    importMasterDiff: (key) => handler("POST", async ({ req, res, actor, body }) => {
+      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).importMasterDiff(key)(req, res, actor, body);
+    }, mastersModule.MAX_MASTER_BYTES + 65536),
+    importMasterConfirm: (key) => handler("POST", async ({ req, res, actor, body }) => {
+      await mastersModule.createMasterHandlers({ db, now: nowFn, logActivity }).importMasterConfirm(key)(req, res, actor, body);
     }, mastersModule.MAX_MASTER_BYTES + 65536),
   };
 }
@@ -1787,8 +1799,14 @@ function adminRouteKey(req) {
 function resolveAdminHandler(handlers, key, method) {
   if (key === "masters") return handlers.listMasters;
   if (key.startsWith("masters/")) {
-    const masterKey = key.slice("masters/".length);
-    return mastersModule.MASTER_DEFS[masterKey] ? handlers.saveMaster(masterKey) : null;
+    const rest = key.slice("masters/".length);
+    const [masterKey, action] = rest.split("/");
+    if (!mastersModule.MASTER_DEFS[masterKey]) return null;
+    if (!action) return handlers.saveMaster(masterKey);
+    if (action === "export-sealed") return handlers.exportSealedMaster(masterKey);
+    if (action === "import-diff") return handlers.importMasterDiff(masterKey);
+    if (action === "import-confirm") return handlers.importMasterConfirm(masterKey);
+    return null;
   }
   if (key === "module-access") {
     return method === "GET" ? handlers.getModuleAccess : handlers.setModuleAccess;
@@ -1823,8 +1841,13 @@ function hasValidAdminToken(req) {
 // (never 404/503); a valid token with no database config gets 503.
 async function dispatchAdmin(req, res) {
   const key = adminRouteKey(req);
+  const masterRoute = key.startsWith("masters/")
+    ? key.slice("masters/".length).split("/")
+    : null;
   const known = key === "module-access" || key === "module-grants" || key === "masters"
-    || (key.startsWith("masters/") && Boolean(mastersModule.MASTER_DEFS[key.slice("masters/".length)]))
+    || Boolean(masterRoute && mastersModule.MASTER_DEFS[masterRoute[0]]
+      && (!masterRoute[1] || ["export-sealed", "import-diff", "import-confirm"].includes(masterRoute[1]))
+      && masterRoute.length <= 2)
     || Object.prototype.hasOwnProperty.call(ADMIN_ROUTE_HANDLERS, key);
   if (!known) {
     sendJson(res, 404, { ok: false, message: "Not found." });

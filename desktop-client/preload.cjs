@@ -40,6 +40,7 @@ contextBridge.exposeInMainWorld("erp", {
   setUserUpdateWatcher: (payload) => ipcRenderer.invoke("erp:set-user-update-watcher", payload),
   importUserUpdateFile: () => ipcRenderer.invoke("erp:import-user-update-file"),
   exportUserState: () => ipcRenderer.invoke("erp:export-user-state"),
+  exportMasterState: (payload) => ipcRenderer.invoke("erp:export-master-state", payload),
   onUserUpdateNotice: (cb) => ipcRenderer.on("zbom:user-update-notice", (_e, data) => cb(data)),
   setModuleGrant: (payload) => ipcRenderer.invoke("erp:set-module-grant", payload),
   tryRememberedLogin: () => ipcRenderer.invoke("erp:try-remembered-login"),

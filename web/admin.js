@@ -259,18 +259,109 @@
         return "<tr><td>" + esc(m.label) + "</td><td>"
           + (m.uploaded ? '<span class="pill green">Uploaded</span>' : '<span class="pill grey">Bundled data</span>')
           + "</td><td>" + Number(m.rowCount || 0).toLocaleString() + "</td><td>" + esc(m.sourceFilename || "—")
-          + "</td><td>" + fmtDate(m.updatedAt) + "</td></tr>";
+          + "</td><td>" + fmtDate(m.updatedAt) + "</td>"
+          + '<td><button class="secondary master-export" data-master="' + esc(m.key) + '"'
+          + (m.uploaded ? "" : " disabled") + '>Export sealed update</button> '
+          + '<button class="secondary master-import" data-master="' + esc(m.key) + '">Import office file</button></td></tr>';
       });
       if (data.fabricMaster) {
-        rows.push("<tr><td>" + esc(data.fabricMaster.label) + '</td><td><span class="pill amber">Not yet</span></td><td colspan="3" class="muted">'
+        rows.push("<tr><td>" + esc(data.fabricMaster.label) + '</td><td><span class="pill amber">Not yet</span></td><td colspan="4" class="muted">'
           + esc(data.fabricMaster.blocked) + "</td></tr>");
       }
       body.innerHTML = rows.join("");
+      body.querySelectorAll(".master-export").forEach(function (btn) {
+        btn.addEventListener("click", function () { exportSealedMaster(btn.dataset.master); });
+      });
+      body.querySelectorAll(".master-import").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          state.masterImportKey = btn.dataset.master;
+          $("masterImportFile").value = "";
+          $("masterImportFile").click();
+        });
+      });
       $("mastersNote").textContent = "";
     } catch (error) {
-      body.innerHTML = '<tr><td colspan="5" class="muted">Master storage is not set up yet.</td></tr>';
+      body.innerHTML = '<tr><td colspan="6" class="muted">Master storage is not set up yet.</td></tr>';
       $("mastersNote").textContent = "One-time setup: run supabase/zbom-masters-schema.sql in the Supabase SQL editor, then refresh this panel.";
     }
+  }
+
+  async function exportSealedMaster(key) {
+    await guard(async function () {
+      var res = await api("/api/admin/masters/" + key + "/export-sealed", { method: "POST", body: {} });
+      if (!res.ok) {
+        var data = await res.json().catch(function () { return {}; });
+        throw new Error(data.message || "Export failed.");
+      }
+      var disposition = res.headers.get("Content-Disposition") || "";
+      var match = disposition.match(/filename="([^"]+)"/);
+      var filename = match ? match[1] : "ZBOM-Master-Update-" + key + ".json";
+      var blob = await res.blob();
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      panelMessage("Sealed master update downloaded: " + filename + ". Send it to any office user by WhatsApp or Outlook — the office desktop applies it automatically.", "ok");
+    });
+  }
+
+  async function reviewMasterImport(file) {
+    var key = state.masterImportKey;
+    if (!key || !file) return;
+    await guard(async function () {
+      var text = await file.text();
+      var parsed;
+      try { parsed = JSON.parse(text); }
+      catch (e) { throw new Error("That file is not valid JSON. Choose the ZBOM-Master-State-….json file exported from the desktop."); }
+      var data = await apiJson("/api/admin/masters/" + key + "/import-diff", { method: "POST", body: { state: parsed } });
+      state.masterImportState = parsed;
+      var d = data.diff;
+      var box = $("masterImportBox");
+      box.classList.remove("hidden");
+      box.innerHTML =
+        "<p style='margin:0'><strong>Import office " + esc(d.label) + "</strong></p>"
+        + "<p class='muted'>Office file: " + Number(d.incoming.rowCount).toLocaleString() + " row(s), exported "
+        + esc(fmtDate(d.incoming.exportedAt)) + (d.incoming.exportedBy ? " by " + esc(d.incoming.exportedBy) : "")
+        + (d.incoming.sourceFilename ? " from " + esc(d.incoming.sourceFilename) : "") + ".<br>"
+        + "Current website: " + (d.current.uploaded
+          ? Number(d.current.rowCount).toLocaleString() + " row(s), updated " + esc(fmtDate(d.current.updatedAt))
+            + (d.current.updatedBy ? " by " + esc(d.current.updatedBy) : "")
+            + (d.current.sourceFilename ? " from " + esc(d.current.sourceFilename) : "") + "."
+          : "bundled data (nothing uploaded yet).")
+        + "</p>"
+        + (d.warning ? "<p style='color:#b3261e'><strong>Warning:</strong> " + esc(d.warning) + "</p>" : "")
+        + '<div class="row" style="margin-top:10px">'
+        + '<div><p class="muted" style="margin:0">Nothing is saved until you confirm. After confirming, the website shows the office data.</p></div>'
+        + '<div style="flex:0"><button id="masterImportConfirmBtn">Confirm Import</button></div>'
+        + '<div style="flex:0"><button id="masterImportCancelBtn" class="secondary">Cancel</button></div>'
+        + "</div>";
+      $("masterImportConfirmBtn").addEventListener("click", confirmMasterImport);
+      $("masterImportCancelBtn").addEventListener("click", function () {
+        state.masterImportState = null;
+        box.classList.add("hidden");
+        box.innerHTML = "";
+      });
+      box.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
+
+  async function confirmMasterImport() {
+    if (!state.masterImportState || !state.masterImportKey) return;
+    await guard(async function () {
+      var data = await apiJson("/api/admin/masters/" + state.masterImportKey + "/import-confirm", {
+        method: "POST",
+        body: { state: state.masterImportState, confirm: true },
+      });
+      state.masterImportState = null;
+      $("masterImportBox").classList.add("hidden");
+      $("masterImportBox").innerHTML = "";
+      panelMessage(data.message || "Office master imported.", "ok");
+      await refreshMasters();
+    });
   }
 
   function fillDepartments() {
@@ -722,6 +813,9 @@
   $("addUserBtn").addEventListener("click", addUser);
   $("exportBtn").addEventListener("click", exportUpdate);
   $("importDiffBtn").addEventListener("click", reviewImport);
+  $("masterImportFile").addEventListener("change", function (e) {
+    reviewMasterImport(e.target.files && e.target.files[0]);
+  });
   $("accessLoadBtn").addEventListener("click", function () { renderAccessModules(currentAccessDenies()); });
   $("accessSaveBtn").addEventListener("click", saveModuleAccess);
   $("grantsSaveBtn").addEventListener("click", saveGrants);

@@ -1620,6 +1620,12 @@ function wireUserUpdateWatcher() {
     const result = await window.erp.exportUserState();
     showNotice(result?.message || "Export finished.", result?.ok ? "success" : "warning");
   });
+  document.querySelectorAll(".export-master-state").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const result = await window.erp.exportMasterState({ master: button.dataset.master });
+      showNotice(result?.message || "Export finished.", result?.ok ? "success" : "warning");
+    });
+  });
   refreshUserUpdateWatcher();
 }
 

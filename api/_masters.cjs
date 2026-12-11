@@ -118,6 +118,11 @@ function createMasterHandlers(deps = {}) {
   const db = deps.db;
   const nowFn = deps.now || (() => new Date());
   const logActivity = deps.logActivity || (async () => {});
+  // Master sync bridge (1.0.59): signing helpers injected from
+  // api/_admin.cjs to avoid a circular require.
+  const signUpdateFile = deps.signUpdateFile || null;
+  const signingKeyPem = deps.signingKeyPem || (() => "");
+  const newFileId = deps.newFileId || (() => "master-" + Date.now().toString(36));
 
   // GET /api/admin/masters — status of every master (no payloads).
   const listMasters = async (req, res) => {
@@ -206,7 +211,205 @@ function createMasterHandlers(deps = {}) {
     sendJson(res, 200, { ok: true, master: masterView(row), payload });
   };
 
-  return { listMasters, saveMaster, getMaster };
+  // -----------------------------------------------------------------
+  // Master sync bridge (1.0.59), panel -> office: export the stored
+  // website master as a SEALED file the office desktop watcher applies
+  // as a merge into the LAN share. Same Ed25519 seal as user updates;
+  // distinct format string so the watcher can tell them apart.
+  // POST /api/admin/masters/<key>/export-sealed
+  // -----------------------------------------------------------------
+  const exportSealedMaster = (key) => async (req, res, actor) => {
+    if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
+    if (!signUpdateFile || !signingKeyPem()) {
+      sendJson(res, 503, { ok: false, message: "Update signing is not configured yet (ZBOM_UPDATE_SIGNING_PRIVATE_KEY)." });
+      return;
+    }
+    let rows;
+    try {
+      rows = await db.select("masters", { eq: { key }, limit: 1 });
+    } catch (error) {
+      sendJson(res, 503, { ok: false, message: "Master storage is not available yet. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor first." });
+      return;
+    }
+    const row = rows[0] || null;
+    if (!row) {
+      sendJson(res, 409, { ok: false, message: "No " + MASTER_DEFS[key].label + " master has been uploaded to the website yet — upload it first, then export the sealed file for the office." });
+      return;
+    }
+    // Defence in depth: salary never rides in a sealed file.
+    const payload = key === "manpower" ? stripSalaryKeys(row.payload) : row.payload;
+    const checked = validateMasterPayload(key, payload);
+    if (!checked.ok) { sendJson(res, checked.status, { ok: false, message: checked.message }); return; }
+    const now = nowFn();
+    const fileId = newFileId(now);
+    const unsigned = {
+      format: "zbom-master-update",
+      version: 1,
+      fileId,
+      createdAt: now.toISOString(),
+      createdBy: actor || "",
+      master: key,
+      label: MASTER_DEFS[key].label,
+      source: {
+        updatedAt: row.updated_at || null,
+        updatedBy: row.updated_by || "",
+        sourceFilename: row.source_filename || "",
+        rowCount: checked.rowCount,
+      },
+      payload: checked.payload,
+    };
+    let signed;
+    try {
+      signed = signUpdateFile(unsigned, signingKeyPem());
+    } catch (error) {
+      console.log("ZBOM master export signing failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "Update signing is not configured correctly." });
+      return;
+    }
+    // Record in the same export log as user updates; the office
+    // applied-log (carried back in the user state export) marks it
+    // applied, exactly like a user update file.
+    try {
+      await db.insert("update_files", {
+        file_id: fileId,
+        created_at: now.toISOString(),
+        created_by: actor || "",
+        base_fingerprint: "",
+        ops_summary: { ["master:" + key]: checked.rowCount },
+        status: "exported",
+        applied_at: null,
+        applied_by_pc: null,
+      });
+    } catch (error) { /* log row is best-effort; the file is the deliverable */ }
+    await logActivity(actor || "", "master-export-sealed", null, { key, fileId, rowCount: checked.rowCount });
+    const p = (n) => String(n).padStart(2, "0");
+    const filename = "ZBOM-Master-Update-" + key + "-" + now.getFullYear() + "-" + p(now.getMonth() + 1) + "-" + p(now.getDate()) + "-" + p(now.getHours()) + p(now.getMinutes()) + ".json";
+    const body = JSON.stringify(signed, null, 2);
+    res.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Disposition": "attachment; filename=\"" + filename + "\"",
+      "Content-Length": Buffer.byteLength(body),
+    });
+    res.end(body);
+  };
+
+  // -----------------------------------------------------------------
+  // Master sync bridge (1.0.59), office -> panel: import an office
+  // master state export (ZBOM-Master-State-<key>-….json written by the
+  // desktop). Diff first (stores nothing), explicit confirm to save.
+  // A stale office export never silently overwrites a newer panel
+  // upload: the diff carries both timestamps and a stale flag.
+  // -----------------------------------------------------------------
+  function validateMasterStateFile(key, state) {
+    if (!state || typeof state !== "object" || Array.isArray(state)) {
+      return { ok: false, status: 400, message: "Choose the ZBOM-Master-State file exported from the desktop." };
+    }
+    if (state.format !== "zbom-master-state" || state.version !== 1) {
+      return { ok: false, status: 400, message: "This is not a ZBOM master state file." };
+    }
+    if (state.master !== key) {
+      return { ok: false, status: 400, message: "This file is for " + (MASTER_DEFS[state.master] ? MASTER_DEFS[state.master].label : state.master || "another master") + ", not " + MASTER_DEFS[key].label + "." };
+    }
+    const checked = validateMasterPayload(key, state.payload);
+    if (!checked.ok) return checked;
+    return {
+      ok: true,
+      payload: checked.payload,
+      rowCount: checked.rowCount,
+      exportedAt: typeof state.exportedAt === "string" ? state.exportedAt : "",
+      exportedBy: String(state.exportedBy || "").slice(0, 200),
+      sourceFilename: String(state.sourceFilename || "").slice(0, 300),
+    };
+  }
+
+  async function masterImportDiff(key, state) {
+    const checked = validateMasterStateFile(key, state);
+    if (!checked.ok) return checked;
+    let rows;
+    try {
+      rows = await db.select("masters", { eq: { key }, limit: 1 });
+    } catch (error) {
+      return { ok: false, status: 503, message: "Master storage is not available yet. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor first." };
+    }
+    const row = rows[0] || null;
+    const currentUpdatedAt = row ? (row.updated_at || null) : null;
+    const stale = Boolean(row && checked.exportedAt && currentUpdatedAt
+      && Date.parse(checked.exportedAt) < Date.parse(currentUpdatedAt));
+    return {
+      ok: true,
+      checked,
+      diff: {
+        master: key,
+        label: MASTER_DEFS[key].label,
+        current: row ? {
+          uploaded: true,
+          rowCount: row.row_count,
+          updatedAt: currentUpdatedAt,
+          updatedBy: row.updated_by || "",
+          sourceFilename: row.source_filename || "",
+        } : { uploaded: false, rowCount: 0, updatedAt: null, updatedBy: "", sourceFilename: "" },
+        incoming: {
+          rowCount: checked.rowCount,
+          exportedAt: checked.exportedAt || null,
+          exportedBy: checked.exportedBy,
+          sourceFilename: checked.sourceFilename,
+        },
+        rowDelta: checked.rowCount - (row ? row.row_count : 0),
+        stale,
+        warning: stale
+          ? "This office file was exported BEFORE the current website master was updated. Importing will replace the newer website data with this older office data."
+          : "",
+      },
+    };
+  }
+
+  // POST /api/admin/masters/<key>/import-diff { state }
+  const importMasterDiff = (key) => async (req, res, actor, parsedBody) => {
+    if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
+    const result = await masterImportDiff(key, parsedBody && parsedBody.state);
+    if (!result.ok) { sendJson(res, result.status, { ok: false, message: result.message }); return; }
+    sendJson(res, 200, { ok: true, diff: result.diff });
+  };
+
+  // POST /api/admin/masters/<key>/import-confirm { state, confirm:true }
+  const importMasterConfirm = (key) => async (req, res, actor, parsedBody) => {
+    if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
+    if (!parsedBody || parsedBody.confirm !== true) {
+      sendJson(res, 400, { ok: false, message: "Review the changes and confirm the import first." });
+      return;
+    }
+    const result = await masterImportDiff(key, parsedBody.state);
+    if (!result.ok) { sendJson(res, result.status, { ok: false, message: result.message }); return; }
+    const nowIso = nowFn().toISOString();
+    let saved;
+    try {
+      saved = await db.upsert("masters", {
+        key,
+        payload: result.checked.payload,
+        row_count: result.checked.rowCount,
+        source_filename: result.checked.sourceFilename || "Office master state import",
+        updated_at: nowIso,
+        updated_by: actor || "",
+      }, "key");
+    } catch (error) {
+      console.log("ZBOM master import failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "Master could not be saved. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor if you have not yet, then try again." });
+      return;
+    }
+    await logActivity(actor || "", "master-import-office", null, {
+      key, rowCount: result.checked.rowCount,
+      exportedAt: result.checked.exportedAt, stale: result.diff.stale,
+    });
+    sendJson(res, 200, {
+      ok: true,
+      diff: result.diff,
+      master: masterView(saved || { key, row_count: result.checked.rowCount, source_filename: result.checked.sourceFilename, updated_at: nowIso, updated_by: actor || "" }),
+      message: MASTER_DEFS[key].label + " imported from the office file (" + result.checked.rowCount.toLocaleString() + " rows). The website now shows this data.",
+    });
+  };
+
+  return { listMasters, saveMaster, getMaster, exportSealedMaster, importMasterDiff, importMasterConfirm };
 }
 
 module.exports = {

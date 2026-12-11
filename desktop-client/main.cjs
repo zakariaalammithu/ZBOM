@@ -2193,6 +2193,223 @@ async function applyUserUpdateFile(buffer, source) {
   return recordUserUpdateResult(result);
 }
 
+// ---------------------------------------------------------------------------
+// Master sync bridge (1.0.59): sealed master update apply (panel ->
+// office) + office master state export (office -> panel). Same seal,
+// same watcher folders, same applied log as user updates; distinct
+// format string. Apply merges into the LAN-share master using the
+// SAME merge functions as a desktop upload (merge-only, blank never
+// erases, supervisor-J wholesale, Machine column-V authoritative, SAP
+// drop-by-name); Manpower salary on the share is preserved because
+// the sealed payload carries no salary and the merge never erases it.
+// Queued when the office network is unreachable — never applied to
+// the local cache alone.
+// ---------------------------------------------------------------------------
+const MASTER_BRIDGE_LABELS = {
+  manpower: "Manpower",
+  machineProfile: "Machine Profile",
+  sapAssistant: "SAP Assistant",
+  diaWiseSummary: "Dia Wise Summary (Z Summary)",
+};
+
+async function applyMasterUpdateFile(buffer, source) {
+  const config = await getConfig();
+  const pc = os.hostname();
+  const reject = async (message, fileId = "") => {
+    const result = { status: "rejected", ok: false, fileId, source, pc, at: new Date().toISOString(), message };
+    await auditUserUpdate(config, "master-update-rejected", `${message}${fileId ? ` File ${fileId}.` : ""} Source: ${source}, PC: ${pc}.`);
+    return recordUserUpdateResult(result);
+  };
+
+  if (!Buffer.isBuffer(buffer) || buffer.length > userUpdate.MASTER_UPDATE_FILE_MAX_BYTES) {
+    return reject("This master update file is too large and was not applied.");
+  }
+  let file;
+  try {
+    file = JSON.parse(buffer.toString("utf8"));
+  } catch {
+    return reject("This file could not be read as a ZBOM master update and was not applied.");
+  }
+  const shape = userUpdate.validateMasterUpdateFileShape(file);
+  if (!shape.ok) return reject(shape.message, String(file?.fileId || ""));
+  const label = MASTER_BRIDGE_LABELS[file.master] || file.master;
+
+  const { pem, source: keySource } = await resolveUpdatePublicKey(config);
+  userUpdateState.publicKeySource = keySource;
+  if (!pem) {
+    return reject("No trusted update key is installed on this computer, so the file was not applied.", file.fileId);
+  }
+  if (!userUpdate.verifyUpdateFile(file, pem)) {
+    return reject("This file could not be verified — it was not applied. Only files exported from the admin panel are accepted.", file.fileId);
+  }
+
+  if (!(await isShareReachable(config))) {
+    const result = {
+      status: "queued", ok: false, fileId: file.fileId, source, pc, at: new Date().toISOString(),
+      message: `A signed ${label} master update is waiting: the office network could not be reached, so it will be applied when the network returns.`,
+    };
+    return recordUserUpdateResult(result);
+  }
+  await ensureShareUpdatePublicKey(config);
+
+  const log = await loadUserUpdateLog(config);
+  if (log.some((e) => e && e.fileId === file.fileId)) {
+    const result = {
+      status: "skipped", ok: true, fileId: file.fileId, source, pc, at: new Date().toISOString(),
+      message: `${label} master update ${file.fileId} was already applied and was skipped.`,
+    };
+    await auditUserUpdate(config, "master-update-skipped", `${result.message} Source: ${source}, PC: ${pc}.`);
+    return recordUserUpdateResult(result);
+  }
+
+  // Pull the latest share masters first so the merge base is the
+  // office's current data, not this PC's possibly stale local copy.
+  await syncSharedMasterFiles(config, true).catch(() => {});
+
+  // Defence in depth: salary never enters from a file, even a sealed
+  // one (the panel strips it; a hand-crafted payload is stripped here).
+  const payload = file.master === "manpower"
+    ? userUpdate.stripSalaryKeys(file.payload)
+    : file.payload;
+  const sourceName = String(file.source?.sourceFilename || `Panel ${label} export`);
+
+  let totals = null;
+  let published = { ok: true };
+  try {
+    if (file.master === "manpower") {
+      const existing = await loadManpowerData();
+      const merged = mergeManpowerData(existing, payload);
+      totals = merged.result.totals;
+      published = (await saveManpowerData(merged.data, sourceName)).published;
+    } else if (file.master === "machineProfile") {
+      const existing = await loadMachineProfileData();
+      const merged = mergeMachineProfileData(existing, payload);
+      totals = merged.result.totals;
+      published = (await saveMachineProfileData(merged.data, sourceName)).published;
+    } else if (file.master === "sapAssistant") {
+      const existing = await loadSapAssistantData();
+      const merged = mergeSapAssistantData(existing, payload);
+      totals = merged.result.totals;
+      published = (await saveSapAssistantData(merged.data, sourceName)).published;
+    } else if (file.master === "diaWiseSummary") {
+      // Dia Wise has no merge: a Z Summary upload replaces the rows
+      // (snapshot.zSummary), exactly like the desktop upload handler.
+      const snapshot = await loadCache();
+      snapshot.zSummary = payload.rows;
+      snapshot.zSummaryMeta = {
+        filename: sourceName,
+        uploadedAt: new Date().toISOString(),
+        rowCount: payload.rows.length,
+        hasBoking: payload.rows.some((r) => r && (r.Boking === "MRP" || r.Boking === "TBC")),
+      };
+      snapshot.sources = snapshot.sources || {};
+      snapshot.sources.zSummary = {
+        filename: sourceName,
+        size: buffer.length,
+        modifiedAt: new Date().toISOString(),
+      };
+      snapshot.version = String(Date.now());
+      snapshot.updatedAt = new Date().toISOString();
+      await writeJsonAtomic(userFile("snapshot.json"), snapshot);
+      cachedSnapshot = null;
+      totals = { added: payload.rows.length, updated: 0, unchanged: 0, skipped: 0 };
+    }
+  } catch (error) {
+    return reject(`This ${label} master update was not applied: ${error.message}`, file.fileId);
+  }
+
+  if (published && !published.ok) {
+    const result = {
+      status: "queued", ok: false, fileId: file.fileId, source, pc, at: new Date().toISOString(),
+      message: `${label} master merged on this computer but could not be published to the office share (${published.message || "share unavailable"}). The signed file stays queued and will be retried.`,
+    };
+    await auditUserUpdate(config, "master-update-queued", `${result.message} File ${file.fileId}. Source: ${source}, PC: ${pc}.`);
+    return recordUserUpdateResult(result);
+  }
+
+  const message = file.master === "diaWiseSummary"
+    ? `${label} master update applied: ${totals.added.toLocaleString()} rows. File ${file.fileId}.`
+    : `${label} master update applied: ${totals.added} new, ${totals.updated} updated, ${totals.unchanged} unchanged, ${totals.skipped} skipped. File ${file.fileId}.`;
+  const appliedByUser = currentActiveSession?.username || "guest";
+  await appendUserUpdateLog(config, {
+    fileId: file.fileId,
+    master: file.master,
+    appliedAt: new Date().toISOString(),
+    appliedByPc: pc,
+    appliedByUser,
+    summary: { master: file.master, totals },
+  }).catch(() => {});
+  await auditUserUpdate(config, "master-update-applied", `${message} Source: ${source}, PC: ${pc}, signed-in user: ${appliedByUser}.`);
+  const result = {
+    status: "applied", ok: true, fileId: file.fileId, master: file.master, source, pc,
+    at: new Date().toISOString(), message, summary: { master: file.master, totals },
+  };
+  return recordUserUpdateResult(result);
+}
+
+// Office -> panel: write the current office master data to Downloads
+// for the Main Admin to import into the web panel. Manpower salary is
+// stripped before the file is written (buildMasterStateExport).
+async function exportMasterStateFile(access, master) {
+  if (!userUpdate.MASTER_KEYS.includes(master)) {
+    return { ok: false, message: "Unknown master." };
+  }
+  const config = await getConfig();
+  if (!(await isShareReachable(config))) {
+    return { ok: false, message: "The office network could not be reached. Connect to the office network and try again." };
+  }
+  await syncSharedMasterFiles(config, true).catch(() => {});
+  const label = MASTER_BRIDGE_LABELS[master];
+  let payload;
+  let sourceFilename = "";
+  if (master === "manpower") {
+    payload = await loadManpowerData();
+    sourceFilename = MANPOWER_MASTER_FILE;
+  } else if (master === "machineProfile") {
+    payload = await loadMachineProfileData();
+    sourceFilename = MACHINE_PROFILE_MASTER_FILE;
+  } else if (master === "sapAssistant") {
+    payload = await loadSapAssistantData();
+    sourceFilename = SAP_ASSISTANT_MASTER_FILE;
+  } else {
+    const snapshot = await loadCache();
+    payload = { rows: Array.isArray(snapshot.zSummary) ? snapshot.zSummary : [] };
+    sourceFilename = snapshot.zSummaryMeta?.filename || "Z Summary";
+  }
+  const state = userUpdate.buildMasterStateExport({
+    master, payload, sourceFilename, exportedBy: access?.username || "",
+  });
+  if (!state.rowCount) {
+    return { ok: false, message: `No ${label} data on this computer yet — nothing to export.` };
+  }
+  const downloads = app.getPath("downloads");
+  await fsp.mkdir(downloads, { recursive: true });
+  const filename = userUpdate.masterStateFilename(master);
+  const target = path.join(downloads, filename);
+  await fsp.writeFile(target, JSON.stringify(state, null, 2), "utf8");
+  await auditUserUpdate(config, "master-state-exported",
+    `Office ${label} master exported to ${filename} (${state.rowCount} rows) by ${access?.username || "unknown"} on PC ${os.hostname()}.`);
+  return {
+    ok: true,
+    filename,
+    path: target,
+    rowCount: state.rowCount,
+    message: `${label} master exported: ${filename} (${state.rowCount.toLocaleString()} rows) in your Downloads folder. Send this file to the Main Admin to import into the web panel.`,
+  };
+}
+
+// One entry point for every sealed file (watcher + manual import):
+// dispatch on the format string; unknown formats go to the user-update
+// pipeline, which rejects them with a clear message.
+async function applySealedUpdateFile(buffer, source) {
+  let format = "";
+  try {
+    format = String(JSON.parse(buffer.toString("utf8"))?.format || "");
+  } catch { /* the pipelines below report the parse failure */ }
+  if (format === userUpdate.MASTER_UPDATE_FORMAT) return applyMasterUpdateFile(buffer, source);
+  return applyUserUpdateFile(buffer, source);
+}
+
 // Watched folders (plan §7.1). Downloads + share ZBOM-Updates always;
 // WhatsApp Desktop transfers resolved by globbing the Store package
 // folder (and the direct-download locations) at startup.
@@ -2302,7 +2519,7 @@ function queueUserUpdateFile(file, label) {
     } catch {
       return;
     }
-    const result = await applyUserUpdateFile(buffer, `watcher:${label}`);
+    const result = await applySealedUpdateFile(buffer, `watcher:${label}`);
     if (result.status === "applied" || result.status === "skipped") {
       await archiveAppliedUpdateFile(file, result.fileId);
     } else if (result.status === "queued") {
@@ -7797,13 +8014,18 @@ function summarizeUserActivity(events) {
     const access = await accessForEvent(event);
     if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can import a user update file." };
     const picked = await dialog.showOpenDialog(mainWindow, {
-      title: "Import user update file",
+      title: "Import signed update file",
       properties: ["openFile"],
-      filters: [{ name: "ZBOM user update", extensions: ["json"] }],
+      filters: [{ name: "ZBOM signed update", extensions: ["json"] }],
     });
     if (picked.canceled || !picked.filePaths.length) return { ok: false, canceled: true, message: "Import cancelled." };
     const buffer = await fsp.readFile(picked.filePaths[0]);
-    return applyUserUpdateFile(buffer, "manual-import");
+    return applySealedUpdateFile(buffer, "manual-import");
+  });
+  ipcMain.handle("erp:export-master-state", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can export office master data." };
+    return exportMasterStateFile(access, String(payload?.master || ""));
   });
   ipcMain.handle("erp:export-user-state", async (event) => {
     const access = await accessForEvent(event);

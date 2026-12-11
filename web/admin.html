@@ -126,13 +126,16 @@
 
       <section class="card" id="mastersCard">
         <h2>Website Masters (Circular Knitting files)</h2>
-        <p class="muted">Upload Manpower, Machine Profile, Dia Wise Summary (Z Summary) and SAP Assistant files from the <strong>main app</strong> while signed in as Main Admin (same sign-in as this panel) — open the module and use its Upload button. The merged data is saved on the <strong>website</strong> and shown to everyone from then on. <strong>Website only:</strong> this does not change the office desktop data on the LAN share. Manpower salary is never uploaded to the website.</p>
+        <p class="muted">Upload Manpower, Machine Profile, Dia Wise Summary (Z Summary) and SAP Assistant files from the <strong>main app</strong> while signed in as Main Admin (same sign-in as this panel) — open the module and use its Upload button. The merged data is saved on the <strong>website</strong> and shown to everyone from then on. Manpower salary is never uploaded to the website.</p>
+        <p class="muted"><strong>Two-way sync with the office:</strong> “Export sealed update” downloads a signed file — send it to any office user by WhatsApp/Outlook and the office desktop applies it to the LAN master automatically. “Import office file” takes the <strong>ZBOM-Master-State-….json</strong> exported from an office desktop (Settings → Export … for panel) and, after you review and confirm, makes the website show the office data.</p>
         <div style="overflow-x:auto">
           <table>
-            <thead><tr><th>Master</th><th>Status</th><th>Rows</th><th>Source file</th><th>Updated</th></tr></thead>
-            <tbody id="mastersBody"><tr><td colspan="5" class="muted">Loading…</td></tr></tbody>
+            <thead><tr><th>Master</th><th>Status</th><th>Rows</th><th>Source file</th><th>Updated</th><th>Office sync</th></tr></thead>
+            <tbody id="mastersBody"><tr><td colspan="6" class="muted">Loading…</td></tr></tbody>
           </table>
         </div>
+        <input id="masterImportFile" type="file" accept=".json,application/json" class="hidden">
+        <div id="masterImportBox" class="hidden" style="margin-top:14px"></div>
         <p class="muted" id="mastersNote"></p>
       </section>
 

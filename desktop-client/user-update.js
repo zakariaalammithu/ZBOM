@@ -15,8 +15,19 @@ const crypto = require("node:crypto");
 
 const UPDATE_FORMAT = "zbom-user-update";
 const STATE_FORMAT = "zbom-user-state";
+// Two-way master sync bridge (1.0.59): sealed master update files
+// (panel -> office) and office master state exports (office -> panel).
+// Distinct format strings so the watcher can tell them apart from
+// user-update files; same Ed25519 seal, same canonical JSON.
+const MASTER_UPDATE_FORMAT = "zbom-master-update";
+const MASTER_STATE_FORMAT = "zbom-master-state";
+const MASTER_KEYS = ["manpower", "machineProfile", "sapAssistant", "diaWiseSummary"];
 const UPDATE_FILE_MAX_BYTES = 1024 * 1024; // 1 MB (plan §5.1)
-const UPDATE_FILENAME_RE = /^ZBOM-User-Update-.*\.json$/i;
+// Master payloads are bigger (SAP Assistant ~1.06 MB object-form; the
+// panel save cap is ~3.8 MB). 5 MB fits all four masters with headroom
+// while still rejecting anything absurd cleanly.
+const MASTER_UPDATE_FILE_MAX_BYTES = 5 * 1024 * 1024;
+const UPDATE_FILENAME_RE = /^ZBOM-(User|Master)-Update-.*\.json$/i;
 const PANEL_ROLES = ["standard_user", "power_user"];
 const TEMP_PASSWORD_HOURS = 24;
 
@@ -496,15 +507,95 @@ function stateFilename(now = new Date()) {
   return `ZBOM-User-State-${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}.json`;
 }
 
+// ---------------------------------------------------------------------------
+// Master sync bridge (1.0.59) — pure helpers. main.cjs owns the share
+// reads/writes and the per-master merge/save calls.
+// ---------------------------------------------------------------------------
+
+// Salary hard rule: no salary-ish key ever rides in a master file in
+// either direction (same recursive strip as api/_masters.cjs).
+function stripSalaryKeys(value) {
+  if (Array.isArray(value)) return value.map(stripSalaryKeys);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (/salar|sellary/i.test(k)) continue;
+      out[k] = stripSalaryKeys(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function masterRowCount(key, payload) {
+  if (!isPlainObject(payload)) return 0;
+  if (key === "sapAssistant") {
+    return Object.values(payload.tables || {}).reduce(
+      (sum, t) => sum + (Array.isArray(t && t.rows) ? t.rows.length : 0), 0);
+  }
+  return Array.isArray(payload.rows) ? payload.rows.length : 0;
+}
+
+// Shape check for a sealed master update before verification.
+function validateMasterUpdateFileShape(file) {
+  if (!isPlainObject(file)) return { ok: false, message: "The master update file is not valid JSON data." };
+  if (file.format !== MASTER_UPDATE_FORMAT) return { ok: false, message: "This is not a ZBOM master update file." };
+  if (file.version !== 1) return { ok: false, message: `Unsupported master update file version: ${file.version}.` };
+  if (!String(file.fileId || "").trim()) return { ok: false, message: "The master update file has no file ID." };
+  if (!MASTER_KEYS.includes(file.master)) return { ok: false, message: `Unknown master in update file: ${file.master || "(blank)"}.` };
+  if (!isPlainObject(file.payload)) return { ok: false, message: "The master update file has no master data." };
+  if (file.master === "sapAssistant") {
+    if (!isPlainObject(file.payload.tables) || !Array.isArray(file.payload.sheetOrder)) {
+      return { ok: false, message: "The SAP Assistant data in this file is invalid." };
+    }
+  } else if (!Array.isArray(file.payload.rows)) {
+    return { ok: false, message: "The master data in this file is invalid." };
+  }
+  if (!masterRowCount(file.master, file.payload)) {
+    return { ok: false, message: "The master update file has no rows — refusing to apply an empty master." };
+  }
+  return { ok: true };
+}
+
+// Office -> panel export: current office master data for the panel to
+// import. Manpower salary is stripped before the file is written.
+function buildMasterStateExport({ master, payload, sourceFilename, exportedBy, now = new Date() }) {
+  const clean = master === "manpower" ? stripSalaryKeys(clone(payload)) : clone(payload);
+  return {
+    format: MASTER_STATE_FORMAT,
+    version: 1,
+    master,
+    exportedAt: now.toISOString(),
+    exportedBy: String(exportedBy || ""),
+    sourceFilename: String(sourceFilename || ""),
+    rowCount: masterRowCount(master, clean),
+    payload: clean,
+  };
+}
+
+function masterStateFilename(master, now = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `ZBOM-Master-State-${master}-${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}-${p(now.getHours())}${p(now.getMinutes())}.json`;
+}
+
 module.exports = {
   UPDATE_FORMAT,
   STATE_FORMAT,
+  MASTER_UPDATE_FORMAT,
+  MASTER_STATE_FORMAT,
+  MASTER_KEYS,
   UPDATE_FILE_MAX_BYTES,
+  MASTER_UPDATE_FILE_MAX_BYTES,
   UPDATE_FILENAME_RE,
   ACCOUNT_FIELDS,
   canonicalJson,
   verifyUpdateFile,
   validateUpdateFileShape,
+  validateMasterUpdateFileShape,
+  stripSalaryKeys,
+  masterRowCount,
+  buildMasterStateExport,
+  masterStateFilename,
   publicAccount,
   registryFingerprint,
   normalizeRuleMap,
