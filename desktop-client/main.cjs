@@ -7168,7 +7168,62 @@ app.whenReady().then(async () => {
   const USER_MESSAGES_MAX = 500;
   const USER_MESSAGE_MAX_CHARS = 2000;
   const USER_GROUP_NAME_MAX = 50;
-  function emptyUserMessageStore() { return { version: 1, conversations: {}, groups: {} }; }
+  function emptyUserMessageStore() { return { version: 1, conversations: {}, groups: {}, blocks: {} }; }
+  // Block / unblock (1.0.69, Batch C1): desktop LAN Messages are
+  // single-company, so blocks live in the same user-messages.json
+  // store as a `blocks` map keyed "blocker|blocked". Entries keep
+  // an `active` flag + `updatedAt` tombstone after unblock so the
+  // merge below never resurrects a block another computer removed.
+  // Rules mirror online Messages: a blocked person cannot send
+  // direct messages to the blocker, the blocker cannot send to
+  // someone they blocked until they unblock (same generic
+  // cannot-send answer either way), group messages from a blocked
+  // person are hidden for the blocker only, the Main Admin can
+  // never be blocked, anyone can message the Main Admin, the Main
+  // Admin can message anyone, and the Main Admin can remove any
+  // block. Saves go through saveUserMessagesMerged (fresh re-read
+  // + merge + backed-up atomic write), like every message save.
+  const USER_MESSAGE_BLOCKED_SEND = "This message could not be sent.";
+  function userMessageBlockKey(blocker, blocked) {
+    return `${String(blocker || "").trim().toLowerCase()}|${String(blocked || "").trim().toLowerCase()}`;
+  }
+  function userMessageIsMainAdminId(employeeId, directory) {
+    const id = String(employeeId || "").trim().toLowerCase();
+    return MAIN_ADMIN_USERS.has(id) || id === "31001625"
+      || (directory && directory.get(id)?.role === "main_admin");
+  }
+  function userMessageBlockedIds(store, me) {
+    const out = new Set();
+    for (const entry of Object.values(store?.blocks || {})) {
+      if (entry && entry.active !== false
+        && String(entry.blocker || "").toLowerCase() === me) {
+        out.add(String(entry.blocked || "").toLowerCase());
+      }
+    }
+    return out;
+  }
+  function userMessageBlockActive(store, blocker, blocked) {
+    const entry = store?.blocks?.[userMessageBlockKey(blocker, blocked)];
+    return Boolean(entry && entry.active !== false);
+  }
+  // Direct-send gate: true when the send must be refused with the
+  // generic answer. Main Admin pairs never refuse.
+  function userMessageDirectSendBlocked(store, me, peerId, directory, access) {
+    if (access?.role === "main_admin" || MAIN_ADMIN_USERS.has(me)) return false;
+    if (userMessageIsMainAdminId(peerId, directory)) return false;
+    return userMessageBlockActive(store, peerId, me)
+      || userMessageBlockActive(store, me, peerId);
+  }
+  // Plain-text preview: strip the safe formatting markup
+  // (**bold**, _italic_, ~~strike~~, [color=name]…[/color]).
+  function stripUserMessageFormatting(text) {
+    return String(text || "")
+      .replace(/\[color=(?:red|blue|green|orange|purple|pink|teal|brown)\]/gi, "")
+      .replace(/\[\/color\]/gi, "")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/~~([^~]+)~~/g, "$1")
+      .replace(/_([^_]+)_/g, "$1");
+  }
   function userMessageKey(a, b) {
     return [String(a || "").trim().toLowerCase(), String(b || "").trim().toLowerCase()].sort().join("|");
   }
@@ -7176,6 +7231,7 @@ app.whenReady().then(async () => {
     const raw = await loadSharedJson(config, USER_MESSAGES_FILE, emptyUserMessageStore());
     if (raw && raw.conversations && typeof raw.conversations === "object") {
       if (!raw.groups || typeof raw.groups !== "object") raw.groups = {};
+      if (!raw.blocks || typeof raw.blocks !== "object") raw.blocks = {};
       return raw;
     }
     return emptyUserMessageStore();
@@ -7187,7 +7243,7 @@ app.whenReady().then(async () => {
   function mergeUserMessageStores(base, incoming) {
     // Union the two stores by conversation key and message id. readBy is
     // unioned too, so a read marker made on another computer survives.
-    const out = { version: 1, conversations: {}, groups: {} };
+    const out = { version: 1, conversations: {}, groups: {}, blocks: {} };
     const mergeMessages = (a, b) => {
       const byId = new Map();
       for (const m of [...(a || []), ...(b || [])]) {
@@ -7219,6 +7275,15 @@ app.whenReady().then(async () => {
       const newer = (inc && (!b || String(inc.updatedAt || "") >= String(b.updatedAt || ""))) ? inc : b;
       out.groups[gid] = { ...(newer || {}), id: gid, messages: mergeMessages(b?.messages, inc?.messages) };
     }
+    // Blocks merge newest-wins per pair; the unblock tombstone
+    // (active:false) is kept so a stale store cannot resurrect it.
+    const blockKeys = new Set([...Object.keys(base?.blocks || {}), ...Object.keys(incoming?.blocks || {})]);
+    for (const key of blockKeys) {
+      const b = base?.blocks?.[key];
+      const inc = incoming?.blocks?.[key];
+      const newer = (inc && (!b || String(inc.updatedAt || inc.at || "") >= String(b.updatedAt || b.at || ""))) ? inc : b;
+      if (newer) out.blocks[key] = { ...newer };
+    }
     return out;
   }
   async function saveUserMessagesMerged(config, store) {
@@ -7241,7 +7306,7 @@ app.whenReady().then(async () => {
   }
   function userMessagePreviewText(m) {
     if (!m) return "";
-    if (m.text) return m.text;
+    if (m.text) return stripUserMessageFormatting(m.text);
     const atts = m.attachments || [];
     if (!atts.length) return "";
     if (atts.length === 1) return userMessageAttachmentLabel(atts[0]);
@@ -7322,8 +7387,10 @@ app.whenReady().then(async () => {
     users.sort((x, y) => String(x.fullName || "").localeCompare(String(y.fullName || ""), undefined, { sensitivity: "base" }));
     return users;
   }
-  function userMessageUnreadFor(conversation, me) {
-    return (conversation?.messages || []).filter((m) => m.from !== me && !(m.readBy || []).includes(me)).length;
+  function userMessageUnreadFor(conversation, me, blockedIds) {
+    return (conversation?.messages || []).filter((m) => m.from !== me
+      && !(m.readBy || []).includes(me)
+      && !(blockedIds && blockedIds.has(m.from))).length;
   }
   // ---- User-message groups (WhatsApp-style) ----
   // Same user-messages.json file, new top-level `groups` map. A group
@@ -7341,8 +7408,10 @@ app.whenReady().then(async () => {
   function userGroupCanManage(group, me) {
     return group?.createdBy === me || MAIN_ADMIN_USERS.has(me);
   }
-  function userGroupUnreadFor(group, me) {
-    return (group?.messages || []).filter((m) => m.type !== "system" && m.from !== me && !(m.readBy || []).includes(me)).length;
+  function userGroupUnreadFor(group, me, blockedIds) {
+    return (group?.messages || []).filter((m) => m.type !== "system" && m.from !== me
+      && !(m.readBy || []).includes(me)
+      && !(blockedIds && blockedIds.has(m.from))).length;
   }
   function userGroupSystemMessage(actorName, text) {
     return {
@@ -7351,23 +7420,32 @@ app.whenReady().then(async () => {
       at: new Date().toISOString(), readBy: [], attachments: [],
     };
   }
-  function userGroupSummary(group, directory, me) {
+  function userGroupSummary(group, directory, me, blockedIds) {
     const members = (group.members || []).map((id) => directory.get(id) || { employeeId: id, fullName: id, department: "", designation: "", role: "standard_user" });
     const last = (group.messages || []).length ? group.messages[group.messages.length - 1] : null;
+    const lastHidden = Boolean(last && last.type !== "system" && last.from !== me
+      && blockedIds && blockedIds.has(last.from));
     return {
       id: group.id, name: group.name, members, memberCount: members.length,
       createdBy: group.createdBy, createdAt: group.createdAt,
-      unread: userGroupUnreadFor(group, me),
+      unread: userGroupUnreadFor(group, me, blockedIds),
       messageCount: (group.messages || []).length,
-      lastMessage: userMessagePreviewText(last),
+      lastMessage: lastHidden ? "🚫 Blocked message hidden" : userMessagePreviewText(last),
       lastMessageFrom: last ? last.from : "",
-      lastMessageFromName: last ? (last.authorName || "") : "",
+      lastMessageFromName: lastHidden ? "" : (last ? (last.authorName || "") : ""),
       lastMessageAt: last ? last.at : "",
       lastMessageHasAttachments: Boolean((last?.attachments || []).length),
     };
   }
-  function userGroupDetail(group, directory, me) {
-    return { ...userGroupSummary(group, directory, me), messages: group.messages || [] };
+  function userGroupDetail(group, directory, me, blockedIds) {
+    // Group mute: a blocked person's messages are masked for the
+    // blocker only (body + attachments never leave main.cjs).
+    const messages = (group.messages || []).map((m) => (
+      blockedIds && blockedIds.size && m.type !== "system" && m.from !== me
+        && blockedIds.has(m.from)
+        ? { ...m, text: "", attachments: [], hiddenBlocked: true }
+        : m));
+    return { ...userGroupSummary(group, directory, me, blockedIds), messages };
   }
   ipcMain.handle("erp:list-chat-users", async (event) => {
     const access = await accessForEvent(event);
@@ -7388,6 +7466,7 @@ app.whenReady().then(async () => {
     const registry = await loadAccessRegistry(config);
     const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
     const store = await loadUserMessages(config);
+    const blockedIds = userMessageBlockedIds(store, me);
     const conversations = [];
     for (const [key, conv] of Object.entries(store.conversations || {})) {
       const parts = Array.isArray(conv.participants) ? conv.participants : key.split("|");
@@ -7396,7 +7475,8 @@ app.whenReady().then(async () => {
       const peer = directory.get(peerId) || { employeeId: peerId, fullName: peerId, department: "", designation: "", role: "standard_user" };
       const last = (conv.messages || []).length ? conv.messages[conv.messages.length - 1] : null;
       conversations.push({
-        key, peer, unread: userMessageUnreadFor(conv, me),
+        key, peer, blocked: blockedIds.has(peerId),
+        unread: userMessageUnreadFor(conv, me, blockedIds),
         messageCount: (conv.messages || []).length,
         lastMessage: userMessagePreviewText(last),
         lastMessageFrom: last ? last.from : "",
@@ -7434,7 +7514,7 @@ app.whenReady().then(async () => {
       }
     }
     if (changed) await saveUserMessagesMerged(config, store);
-    return { ok: true, peer, conversation: { key, participants: conversation.participants, messages: conversation.messages } };
+    return { ok: true, peer, blockedByMe: userMessageBlockActive(store, me, peerId), conversation: { key, participants: conversation.participants, messages: conversation.messages } };
   });
   ipcMain.handle("erp:send-user-message", async (event, payload) => {
     const access = await accessForEvent(event);
@@ -7455,9 +7535,14 @@ app.whenReady().then(async () => {
     if (to === me) return { ok: false, message: "You cannot message yourself." };
     const config = await getConfig();
     const registry = await loadAccessRegistry(config);
-    const peer = listChatUsersFromRegistry(registry).find((u) => u.employeeId === to);
+    const users = listChatUsersFromRegistry(registry);
+    const peer = users.find((u) => u.employeeId === to);
     if (!peer) return { ok: false, message: "That user was not found." };
     const store = await loadUserMessages(config);
+    const directory = new Map(users.map((u) => [u.employeeId, u]));
+    if (userMessageDirectSendBlocked(store, me, to, directory, access)) {
+      return { ok: false, message: USER_MESSAGE_BLOCKED_SEND };
+    }
     const key = userMessageKey(me, to);
     let conversation = store.conversations[key];
     if (!conversation) {
@@ -7506,7 +7591,7 @@ app.whenReady().then(async () => {
       }
     }
     if (changed) await saveUserMessagesMerged(config, store);
-    return { ok: true, unread: userMessageUnreadFor(conversation, me) };
+    return { ok: true, unread: userMessageUnreadFor(conversation, me, userMessageBlockedIds(store, me)) };
   });
   // ---- User-message groups: create / list / open / send / leave /
   // add / remove. Only members can read or send; only the creator or
@@ -7536,7 +7621,7 @@ app.whenReady().then(async () => {
     };
     store.groups[group.id] = group;
     await saveUserMessagesMerged(config, store);
-    return { ok: true, group: userGroupDetail(group, directory, me) };
+    return { ok: true, group: userGroupDetail(group, directory, me, userMessageBlockedIds(store, me)) };
   });
   ipcMain.handle("erp:get-user-groups", async (event) => {
     const access = await accessForEvent(event);
@@ -7550,7 +7635,7 @@ app.whenReady().then(async () => {
     const groups = [];
     for (const group of Object.values(store.groups || {})) {
       if (!userGroupIsMember(group, me)) continue;
-      groups.push(userGroupSummary(group, directory, me));
+      groups.push(userGroupSummary(group, directory, me, userMessageBlockedIds(store, me)));
     }
     groups.sort((a, b) => String(b.lastMessageAt || "").localeCompare(String(a.lastMessageAt || "")));
     return { ok: true, groups, totalUnread: groups.reduce((sum, g) => sum + g.unread, 0) };
@@ -7580,7 +7665,7 @@ app.whenReady().then(async () => {
       group.updatedAt = new Date().toISOString();
       await saveUserMessagesMerged(config, store);
     }
-    return { ok: true, group: userGroupDetail(group, directory, me) };
+    return { ok: true, group: userGroupDetail(group, directory, me, userMessageBlockedIds(store, me)) };
   });
   ipcMain.handle("erp:send-user-group-message", async (event, payload) => {
     const access = await accessForEvent(event);
@@ -7626,7 +7711,7 @@ app.whenReady().then(async () => {
     }
     group.updatedAt = new Date().toISOString();
     await saveUserMessagesMerged(config, store);
-    return { ok: true, group: userGroupDetail(group, directory, me), message: "Message sent." };
+    return { ok: true, group: userGroupDetail(group, directory, me, userMessageBlockedIds(store, me)), message: "Message sent." };
   });
   ipcMain.handle("erp:leave-user-group", async (event, payload) => {
     const access = await accessForEvent(event);
@@ -7676,7 +7761,7 @@ app.whenReady().then(async () => {
     }
     group.updatedAt = new Date().toISOString();
     await saveUserMessagesMerged(config, store);
-    return { ok: true, group: userGroupDetail(group, directory, me) };
+    return { ok: true, group: userGroupDetail(group, directory, me, userMessageBlockedIds(store, me)) };
   });
   ipcMain.handle("erp:remove-user-group-member", async (event, payload) => {
     const access = await accessForEvent(event);
@@ -7704,7 +7789,7 @@ app.whenReady().then(async () => {
     }
     group.updatedAt = new Date().toISOString();
     await saveUserMessagesMerged(config, store);
-    return { ok: true, group: userGroupDetail(group, directory, me) };
+    return { ok: true, group: userGroupDetail(group, directory, me, userMessageBlockedIds(store, me)) };
   });
   // User-message attachments: read one (image preview) or open it with the
   // system's default app. Only the two participants of the conversation
@@ -7739,6 +7824,14 @@ app.whenReady().then(async () => {
       .flatMap((m) => m.attachments || [])
       .find((a) => a.id === String(payload?.attachmentId || ""));
     if (!attachment) return { ok: false, message: "This attachment is not available." };
+    if (key.startsWith("ugrp-")) {
+      const owner = (container.messages || []).find((m) =>
+        (m.attachments || []).some((a) => a.id === attachment.id));
+      if (owner && owner.from !== me
+        && userMessageBlockedIds(store, me).has(owner.from)) {
+        return { ok: false, message: "This attachment is not available." };
+      }
+    }
     const file = await readUserMessageAttachmentFile(config, key, attachment);
     if (!file) return { ok: false, message: "The attachment file could not be found." };
     return {
@@ -7762,11 +7855,106 @@ app.whenReady().then(async () => {
       .flatMap((m) => m.attachments || [])
       .find((a) => a.id === String(payload?.attachmentId || ""));
     if (!attachment) return { ok: false, message: "This attachment is not available." };
+    if (key.startsWith("ugrp-")) {
+      const owner = (container.messages || []).find((m) =>
+        (m.attachments || []).some((a) => a.id === attachment.id));
+      if (owner && owner.from !== me
+        && userMessageBlockedIds(store, me).has(owner.from)) {
+        return { ok: false, message: "This attachment is not available." };
+      }
+    }
     const file = await readUserMessageAttachmentFile(config, key, attachment);
     if (!file) return { ok: false, message: "The attachment file could not be found." };
     const opened = await shell.openPath(file.path);
     if (opened) return { ok: false, message: opened };
     return { ok: true };
+  });
+  // Block / unblock (1.0.69, Batch C1) — same shapes as online
+  // Messages (api/_messages.cjs blocks/block/unblock). A normal
+  // user lists only their own blocks; the Main Admin lists every
+  // block and can remove any of them (unblock with `blocker`).
+  ipcMain.handle("erp:get-blocked-users", async (event) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const isMainAdmin = access.role === "main_admin" || MAIN_ADMIN_USERS.has(me);
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
+    const store = await loadUserMessages(config);
+    const out = [];
+    for (const entry of Object.values(store.blocks || {})) {
+      if (!entry || entry.active === false) continue;
+      const blockerId = String(entry.blocker || "").toLowerCase();
+      const blockedId = String(entry.blocked || "").toLowerCase();
+      if (!isMainAdmin && blockerId !== me) continue;
+      const person = directory.get(blockedId)
+        || { employeeId: blockedId, fullName: blockedId, department: "", designation: "", role: "standard_user" };
+      out.push({
+        ...person,
+        blockedAt: entry.at || "",
+        ...(isMainAdmin
+          ? { blockerId, blockerName: directory.get(blockerId)?.fullName || blockerId }
+          : {}),
+      });
+    }
+    out.sort((a, b) => String(a.fullName || "").localeCompare(String(b.fullName || ""), undefined, { sensitivity: "base" }));
+    return { ok: true, blocked: out, isMainAdmin };
+  });
+  ipcMain.handle("erp:block-user", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const target = String(payload?.blocked || payload?.with || payload?.employeeId || "").trim().toLowerCase();
+    if (!target) return { ok: false, message: "Choose a user to block." };
+    if (target === me) return { ok: false, message: "You cannot block yourself." };
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
+    if (userMessageIsMainAdminId(target, directory)) {
+      return { ok: false, message: "The Main Admin cannot be blocked." };
+    }
+    const store = await loadUserMessages(config);
+    if (!directory.has(target)) {
+      const coMember = Object.values(store.groups || {}).some((g) =>
+        userGroupIsMember(g, me) && (g.members || []).includes(target));
+      if (!coMember) return { ok: false, message: "That user was not found." };
+    }
+    if (userMessageBlockActive(store, me, target)) {
+      return { ok: true, message: "That user is already blocked." };
+    }
+    const now = new Date().toISOString();
+    store.blocks[userMessageBlockKey(me, target)] = {
+      blocker: me, blocked: target, at: now, updatedAt: now, active: true,
+    };
+    await saveUserMessagesMerged(config, store);
+    const name = directory.get(target)?.fullName || target;
+    return { ok: true, message: `${name} is blocked. They can no longer message you directly, and their group messages are hidden for you.` };
+  });
+  ipcMain.handle("erp:unblock-user", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const isMainAdmin = access.role === "main_admin" || MAIN_ADMIN_USERS.has(me);
+    const target = String(payload?.blocked || payload?.with || payload?.employeeId || "").trim().toLowerCase();
+    if (!target) return { ok: false, message: "Choose a user to unblock." };
+    // Only the Main Admin may remove someone else's block.
+    const blocker = isMainAdmin
+      ? (String(payload?.blocker || "").trim().toLowerCase() || me) : me;
+    const config = await getConfig();
+    const store = await loadUserMessages(config);
+    const key = userMessageBlockKey(blocker, target);
+    const entry = store.blocks?.[key];
+    if (!entry || entry.active === false) {
+      return { ok: true, message: "That user is not blocked." };
+    }
+    const now = new Date().toISOString();
+    store.blocks[key] = { ...entry, active: false, updatedAt: now };
+    await saveUserMessagesMerged(config, store);
+    return { ok: true, message: "Block removed. Direct messages are open again." };
   });
   // Genuine User Reviews: submit/update, list, and Admin moderation.
   ipcMain.handle("erp:submit-review", async (event, payload) => {

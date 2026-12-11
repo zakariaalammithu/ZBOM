@@ -37,6 +37,37 @@
 //
 // Tables: supabase/zbom-messages-schema.sql (RLS on, no policies,
 // server-side secret key only).
+//
+// Batch C1 (1.0.69) — direct-messaging rules + block/unblock:
+//   - Same-company users message DIRECTLY (no friend requests).
+//     Cross-company direct messaging is blocked server-side (the
+//     peer answers 404, exactly like a nonexistent user). Anyone —
+//     company user or free account — can message the Main Admin
+//     directly, and the Main Admin can message anyone. The Main
+//     Admin can never be blocked.
+//   - Block: a blocked person can no longer send direct messages
+//     to the blocker, and the blocker cannot send direct messages
+//     to someone they blocked until they unblock (WhatsApp-style).
+//     Both directions answer the same generic 403 "This message
+//     could not be sent." so a blocked sender learns nothing about
+//     whether they were blocked. In groups the blocked person's
+//     messages are hidden for the blocker only (body + attachments
+//     masked server-side, excluded from the blocker's unread
+//     count); everyone else sees them normally and group sending
+//     itself is never blocked. Unblock anytime; the Main Admin can
+//     remove any block between users (blocks list shows all).
+//   - Directory: own company + Main Admin; a free account sees only
+//     the Main Admin; free accounts never appear in a company
+//     directory. The Main Admin directory is Square + free accounts
+//     (Employee IDs are only unique inside a company, so other
+//     companies are reached through their existing conversation
+//     with the Main Admin, or by a unique Employee ID).
+//   - Group members must be same-company (+ Main Admin); adding a
+//     cross-company or free-account member is rejected. Free
+//     accounts cannot create groups — they message the Main Admin.
+//   - Table: supabase/zbom-messages-block.sql (message_blocks).
+//     Before that SQL runs, messaging works as before and only the
+//     block actions answer an honest 503.
 "use strict";
 
 const crypto = require("node:crypto");
@@ -55,7 +86,35 @@ const ROUTES = new Set([
   "directory", "conversations", "thread", "send", "mark-read",
   "groups", "group", "group-create", "group-send", "group-leave",
   "group-add", "group-remove", "attachment",
+  "blocks", "block", "unblock",
 ]);
+
+// Generic cannot-send answer for a blocked direct message (either
+// direction). Deliberately identical so the sender cannot tell
+// whether they were blocked, blocked the peer, or something else
+// refused the message.
+const BLOCKED_SEND_MESSAGE = "This message could not be sent.";
+const BLOCKS_NOT_READY_MESSAGE =
+  "Blocking is not available yet — the Main Admin needs to run supabase/zbom-messages-block.sql in Supabase first.";
+
+// Message formatting (1.0.69): the body stores a small safe markup
+// subset — **bold**, _italic_, ~~strikethrough~~ and
+// [color=name]text[/color] with a fixed palette — so old plain
+// messages stay valid unchanged. Rendering (web + desktop
+// renderers) escapes HTML first and only then applies the markup,
+// so raw HTML in a message can never inject markup. The server
+// only needs the plain-text form for list previews.
+const MESSAGE_COLOR_NAMES = [
+  "red", "blue", "green", "orange", "purple", "pink", "teal", "brown",
+];
+function stripMessageFormatting(text) {
+  return String(text || "")
+    .replace(/\[color=(?:red|blue|green|orange|purple|pink|teal|brown)\]/gi, "")
+    .replace(/\[\/color\]/gi, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/_([^_]+)_/g, "$1");
+}
 
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
@@ -156,7 +215,7 @@ function mainAdminDirectoryEntry() {
 // Main Admin + every active profile (desktop listChatUsersFromRegistry
 // mirror). A profile row for the Main Admin id never duplicates the
 // Main Admin entry.
-async function loadDirectory(db, scope) {
+async function loadDirectory(db, scope, opts = {}) {
   const rows = await companyModule.selectRows(db, "profiles", {
     columns: "employee_id,full_name,department,designation,role,active,company_id",
   });
@@ -168,7 +227,12 @@ async function loadDirectory(db, scope) {
   if (scope && scope.isFree) return users;
   for (const row of rows || []) {
     if (row.active === false) continue;
-    if (scope && !companyModule.rowMatchesScope(row, scope)) continue;
+    // Free accounts are never in a company directory (they can only
+    // message the Main Admin). The Main Admin directory lists them
+    // so the Admin can start a conversation with a free account.
+    if (row.role === "free_user") {
+      if (!opts.isMainAdmin) continue;
+    } else if (scope && !companyModule.rowMatchesScope(row, scope)) continue;
     const employeeId = normalizeId(row.employee_id);
     if (!employeeId || employeeId === MAIN_ADMIN_ID) continue;
     users.push({
@@ -196,7 +260,7 @@ function attachmentLabel(attachment) {
 
 function previewText(message, attachments) {
   if (!message) return "";
-  if (message.body) return message.body;
+  if (message.body) return stripMessageFormatting(message.body);
   const atts = attachments || [];
   if (!atts.length) return "";
   if (atts.length === 1) return attachmentLabel(atts[0]);
@@ -232,7 +296,8 @@ function createMessageHandlers(deps = {}) {
   const nowFn = deps.now || (() => new Date());
 
   async function directoryMap(session) {
-    const users = await loadDirectory(db, session && session.scope);
+    const users = await loadDirectory(db, session && session.scope,
+      { isMainAdmin: Boolean(session && session.isMainAdmin) });
     return { users, byId: new Map(users.map((u) => [u.employeeId, u])) };
   }
 
@@ -314,7 +379,7 @@ function createMessageHandlers(deps = {}) {
 
   // Latest page of a thread, oldest-first inside the page (desktop
   // keeps the last 500; `before` pages further back by timestamp).
-  async function threadMessages(conversationId, body) {
+  async function threadMessages(conversationId, body, blockedIds, me) {
     const limit = Math.min(
       Math.max(Number(body && body.limit) || THREAD_PAGE_MAX, 1), THREAD_PAGE_MAX);
     const rows = await db.select("msg_messages", {
@@ -324,7 +389,22 @@ function createMessageHandlers(deps = {}) {
     });
     const hasMore = rows.length > limit;
     const page = rows.slice(0, limit).reverse();
-    return { messages: await shapeMessages(page), hasMore };
+    const messages = await shapeMessages(page);
+    // Group mute (1.0.69): a blocked person's group messages are
+    // hidden for the blocker only — body and attachments are
+    // masked here, server-side, so they never reach the blocker.
+    // Direct threads keep their history (new sends are refused
+    // instead), so callers pass blockedIds only for groups.
+    if (blockedIds && blockedIds.size) {
+      for (const m of messages) {
+        if (m.type !== "system" && m.from !== me && blockedIds.has(m.from)) {
+          m.text = "";
+          m.attachments = [];
+          m.hiddenBlocked = true;
+        }
+      }
+    }
+    return { messages, hasMore };
   }
 
   async function markThreadRead(conversationId, me) {
@@ -351,13 +431,14 @@ function createMessageHandlers(deps = {}) {
     return unread.length;
   }
 
-  async function unreadCount(conversationId, me, myReadIds) {
+  async function unreadCount(conversationId, me, myReadIds, blockedIds) {
     const rows = await db.select("msg_messages", {
       columns: "id,sender_id,kind",
       eq: { conversation_id: conversationId },
     });
     return (rows || []).filter((r) => r.kind !== "system"
-      && normalizeId(r.sender_id) !== me && !myReadIds.has(r.id)).length;
+      && normalizeId(r.sender_id) !== me && !myReadIds.has(r.id)
+      && !(blockedIds && blockedIds.has(normalizeId(r.sender_id)))).length;
   }
 
   async function lastMessage(conversationId) {
@@ -401,12 +482,14 @@ function createMessageHandlers(deps = {}) {
     let scope = conversationScope(session, peerId);
     if (session.isMainAdmin && peerId !== MAIN_ADMIN_ID) {
       // A conversation the Main Admin starts with another company's
-      // user belongs to that user's company.
+      // user (or a free account) belongs to that user's company.
       const peerRows = await companyModule.selectRows(db, "profiles", {
         eq: { employee_id: peerId },
       });
-      const peer = (peerRows || []).find((r) => r.active !== false);
-      if (peer) scope = await companyModule.scopeForProfile(db, peer);
+      const active = (peerRows || []).filter((r) => r.active !== false);
+      if (active.length === 1) {
+        scope = await companyModule.scopeForProfile(db, active[0]);
+      }
     }
     const conv = await companyModule.insertRow(db, "msg_conversations", {
       id: newId("udm"), kind: "direct", name: "", pair_key: pairKey(me, peerId),
@@ -467,10 +550,13 @@ function createMessageHandlers(deps = {}) {
     return { employeeId: "system", fullName: session.fullName || "" };
   }
 
-  async function groupSummary(conv, byId, me, myReadIds) {
+  async function groupSummary(conv, byId, me, myReadIds, blockedIds) {
     const memberIds = await membersOf(conv.id);
     const members = memberIds.map((id) => byId.get(id) || peerFallback(id));
     const last = await lastMessage(conv.id);
+    const lastFrom = last.row ? normalizeId(last.row.sender_id) : "";
+    const lastHidden = Boolean(last.row && last.row.kind !== "system"
+      && lastFrom && lastFrom !== me && blockedIds && blockedIds.has(lastFrom));
     return {
       id: conv.id,
       name: conv.name || "",
@@ -478,11 +564,12 @@ function createMessageHandlers(deps = {}) {
       memberCount: members.length,
       createdBy: normalizeId(conv.created_by),
       createdAt: conv.created_at,
-      unread: await unreadCount(conv.id, me, myReadIds),
+      unread: await unreadCount(conv.id, me, myReadIds, blockedIds),
       messageCount: last.count,
-      lastMessage: previewText(last.row, last.attachments),
+      lastMessage: lastHidden ? "🚫 Blocked message hidden"
+        : previewText(last.row, last.attachments),
       lastMessageFrom: last.row ? normalizeId(last.row.sender_id) || last.row.sender_id : "",
-      lastMessageFromName: last.row ? (last.row.author_name || "") : "",
+      lastMessageFromName: lastHidden ? "" : (last.row ? (last.row.author_name || "") : ""),
       lastMessageAt: last.row ? last.row.created_at : "",
       lastMessageHasAttachments: last.attachments.length > 0,
     };
@@ -513,6 +600,121 @@ function createMessageHandlers(deps = {}) {
     return normalizeId(conv.created_by) === session.employeeId || session.isMainAdmin;
   }
 
+  // ---- Block / unblock (1.0.69, Batch C1) ----
+  // Rows live in message_blocks (supabase/zbom-messages-block.sql).
+  // Before that SQL runs the table is missing: read paths degrade
+  // to "no blocks" so messaging keeps working, and the block
+  // actions answer an honest 503 (BLOCKS_NOT_READY_MESSAGE).
+  function isBlocksMissing(error) {
+    return companyModule.isMissingSchemaError(error)
+      || /message_blocks/i.test(String((error && error.message) || ""));
+  }
+  // All block rows, or null when the table does not exist yet.
+  async function loadBlockRows() {
+    try {
+      return await db.select("message_blocks", {});
+    } catch (error) {
+      if (isBlocksMissing(error)) return null;
+      throw error;
+    }
+  }
+  // Does a stored block row belong to this session's company? The
+  // Main Admin sees every block; a free account only its own
+  // NULL-company rows; a company user their company's rows (a
+  // NULL-company row is a legacy Square row).
+  function blockRowInScope(row, session) {
+    if (session.isMainAdmin) return true;
+    const scope = session.scope;
+    if (!scope || scope.isFree) return !row.company_id;
+    if (!row.company_id) return scope.isSquare === true;
+    return String(row.company_id) === String(scope.companyId || "");
+  }
+  // Employee IDs this session has blocked (for masking / unread /
+  // UI state). Empty before the SQL runs.
+  async function myBlockedIds(session) {
+    const rows = await loadBlockRows();
+    if (!rows) return new Set();
+    return new Set(rows
+      .filter((r) => normalizeId(r.blocker_id) === session.employeeId
+        && blockRowInScope(r, session))
+      .map((r) => normalizeId(r.blocked_id))
+      .filter(Boolean));
+  }
+  // Is `blockedId` blocked by `blockerId` in the given company?
+  // The Main Admin is never blockable and can always send, so any
+  // pair involving the Main Admin as the blocked side — or as the
+  // sender checking the reverse — is answered by the callers'
+  // admin exceptions, never by a stored row.
+  async function blockExists(blockerId, blockedId, companyId) {
+    const rows = await loadBlockRows();
+    if (!rows) return false;
+    return rows.some((r) => normalizeId(r.blocker_id) === blockerId
+      && normalizeId(r.blocked_id) === blockedId
+      && (!r.company_id || !companyId
+        || String(r.company_id) === String(companyId)));
+  }
+  // Direct-send block gate. Returns true when the send must be
+  // refused with the generic cannot-send answer: the recipient
+  // blocked the sender, or the sender blocked the recipient and
+  // has not unblocked yet. Anyone can message the Main Admin and
+  // the Main Admin can message anyone, so admin pairs never refuse.
+  async function directSendBlocked(session, peerId) {
+    const me = session.employeeId;
+    if (session.isMainAdmin || peerId === MAIN_ADMIN_ID) return false;
+    const companyId = session.scope && !session.scope.isFree
+      ? session.scope.companyId : null;
+    if (await blockExists(peerId, me, companyId)) return true;
+    if (await blockExists(me, peerId, companyId)) return true;
+    return false;
+  }
+  // Active profile rows for an Employee ID across companies.
+  async function profilesFor(employeeId) {
+    const rows = await companyModule.selectRows(db, "profiles", {
+      eq: { employee_id: employeeId },
+    });
+    return (rows || []).filter((r) => r.active !== false);
+  }
+  function profileDirectoryEntry(row) {
+    return {
+      employeeId: normalizeId(row.employee_id),
+      fullName: String(row.full_name || row.employee_id),
+      department: String(row.department || ""),
+      designation: String(row.designation || ""),
+      role: auth.normalizeRole(row.role),
+    };
+  }
+  // Resolve a direct-message peer outside the caller's directory.
+  // Only the Main Admin may start a conversation with someone
+  // outside their directory (another company / a free account):
+  // the Employee ID must identify exactly one active profile, or
+  // an existing conversation must already disambiguate it. For
+  // everyone else an out-of-directory peer is indistinguishable
+  // from a nonexistent user (cross-company / free-account rule).
+  async function resolveOutOfDirectoryPeer(session, peerId) {
+    if (!session.isMainAdmin) return null;
+    const conv = await findDirect(session, peerId);
+    if (conv) {
+      const memberIds = await membersOf(conv.id);
+      if (!memberIds.includes(session.employeeId)) return null;
+      const rows = await profilesFor(peerId);
+      const match = rows.find((r) => conv.company_id
+        ? String(r.company_id || "") === String(conv.company_id)
+        : !r.company_id) || rows[0];
+      return match ? profileDirectoryEntry(match) : peerFallback(peerId);
+    }
+    const rows = await profilesFor(peerId);
+    if (rows.length !== 1) return null;
+    return profileDirectoryEntry(rows[0]);
+  }
+  // Company a new direct conversation with this peer belongs to
+  // when the Main Admin starts it (the peer's company; free
+  // accounts and Square stay NULL/Square as before).
+  async function peerCompanyScope(peerId) {
+    const rows = await profilesFor(peerId);
+    if (rows.length !== 1) return null;
+    return companyModule.scopeForProfile(db, rows[0]);
+  }
+
   const handlers = {
     async directory(session) {
       const { users } = await directoryMap(session);
@@ -525,16 +727,24 @@ function createMessageHandlers(deps = {}) {
       const convs = (await conversationsByIds(await myConversationIds(me)))
         .filter((c) => c.kind === "direct" && convMatchesSession(c, session));
       const myReadIds = await myReadIdSet(me);
+      const blockedIds = await myBlockedIds(session);
       const out = [];
       for (const conv of convs) {
         const memberIds = await membersOf(conv.id);
         if (!memberIds.includes(me)) continue;
         const peerId = memberIds.find((p) => p !== me) || "";
         const last = await lastMessage(conv.id);
+        let peer = byId.get(peerId);
+        if (!peer && session.isMainAdmin) {
+          // Another company's user (or a free account) who wrote to
+          // the Main Admin: show their real name in the list.
+          peer = await resolveOutOfDirectoryPeer(session, peerId);
+        }
         out.push({
           key: pairKey(me, peerId),
-          peer: byId.get(peerId) || peerFallback(peerId),
-          unread: await unreadCount(conv.id, me, myReadIds),
+          peer: peer || peerFallback(peerId),
+          blocked: blockedIds.has(peerId),
+          unread: await unreadCount(conv.id, me, myReadIds, blockedIds),
           messageCount: last.count,
           lastMessage: previewText(last.row, last.attachments),
           lastMessageFrom: last.row ? normalizeId(last.row.sender_id) : "",
@@ -554,21 +764,23 @@ function createMessageHandlers(deps = {}) {
       const { byId } = await directoryMap(session);
       let peer = byId.get(peerId);
       const conv = await findDirect(session, peerId);
-      if (!peer && conv) {
-        // Existing conversation (e.g. another company's user wrote
-        // to the Main Admin): the participant may open/reply even
-        // though that user is not in their directory.
-        const memberIds = await membersOf(conv.id);
-        if (memberIds.includes(me)) peer = peerFallback(peerId);
+      if (!peer) {
+        // Outside the directory: only the Main Admin may open a
+        // conversation there (another company / free account).
+        // For everyone else this is the cross-company / free-user
+        // rule — the same 404 as a nonexistent user, even when an
+        // old conversation exists.
+        peer = await resolveOutOfDirectoryPeer(session, peerId);
       }
       if (!peer) return { status: 404, payload: { ok: false, message: "That user was not found." } };
+      const blockedByMe = (await myBlockedIds(session)).has(peerId);
       if (!conv) {
-        return { status: 200, payload: { ok: true, peer, conversation: { key: pairKey(me, peerId), participants: [me, peerId].sort(), messages: [] } } };
+        return { status: 200, payload: { ok: true, peer, blockedByMe, conversation: { key: pairKey(me, peerId), participants: [me, peerId].sort(), messages: [] } } };
       }
       // Opening the conversation marks the peer's messages read (desktop).
       await markThreadRead(conv.id, me);
       const { messages, hasMore } = await threadMessages(conv.id, body);
-      return { status: 200, payload: { ok: true, peer, conversation: { key: pairKey(me, peerId), participants: [me, peerId].sort(), messages }, hasMore } };
+      return { status: 200, payload: { ok: true, peer, blockedByMe, conversation: { key: pairKey(me, peerId), participants: [me, peerId].sort(), messages }, hasMore } };
     },
 
     async send(session, body) {
@@ -584,11 +796,16 @@ function createMessageHandlers(deps = {}) {
       if (to === me) return { status: 400, payload: { ok: false, message: "You cannot message yourself." } };
       const { byId } = await directoryMap(session);
       if (!byId.has(to)) {
-        const existing = await findDirect(session, to);
-        const memberIds = existing ? await membersOf(existing.id) : [];
-        if (!existing || !memberIds.includes(me)) {
+        // Same-company direct messaging only; a free account
+        // reaches only the Main Admin. The Main Admin may message
+        // anyone (unique Employee ID or existing conversation).
+        const peer = await resolveOutOfDirectoryPeer(session, to);
+        if (!peer) {
           return { status: 404, payload: { ok: false, message: "That user was not found." } };
         }
+      }
+      if (await directSendBlocked(session, to)) {
+        return { status: 403, payload: { ok: false, message: BLOCKED_SEND_MESSAGE } };
       }
       const conv = await ensureDirect(session, to);
       await insertMessage(conv.id, session, text, attachments);
@@ -613,8 +830,11 @@ function createMessageHandlers(deps = {}) {
       const convs = (await conversationsByIds(await myConversationIds(me)))
         .filter((c) => c.kind === "group" && convMatchesSession(c, session));
       const myReadIds = await myReadIdSet(me);
+      const blockedIds = await myBlockedIds(session);
       const out = [];
-      for (const conv of convs) out.push(await groupSummary(conv, byId, me, myReadIds));
+      for (const conv of convs) {
+        out.push(await groupSummary(conv, byId, me, myReadIds, blockedIds));
+      }
       out.sort((a, b) => String(b.lastMessageAt || "").localeCompare(String(a.lastMessageAt || "")));
       return { status: 200, payload: { ok: true, groups: out, totalUnread: out.reduce((s, g) => s + g.unread, 0) } };
     },
@@ -624,13 +844,19 @@ function createMessageHandlers(deps = {}) {
       if (!found) return { status: 404, payload: { ok: false, message: "That group was not found." } };
       await markThreadRead(found.conv.id, session.employeeId);
       const { byId } = await directoryMap(session);
-      const summary = await groupSummary(found.conv, byId, session.employeeId, await myReadIdSet(session.employeeId));
-      const { messages, hasMore } = await threadMessages(found.conv.id, body);
+      const blockedIds = await myBlockedIds(session);
+      const summary = await groupSummary(found.conv, byId, session.employeeId,
+        await myReadIdSet(session.employeeId), blockedIds);
+      const { messages, hasMore } = await threadMessages(
+        found.conv.id, body, blockedIds, session.employeeId);
       return { status: 200, payload: { ok: true, group: { ...summary, messages }, hasMore } };
     },
 
     async "group-create"(session, body) {
       const me = session.employeeId;
+      if (session.scope && session.scope.isFree) {
+        return { status: 403, payload: { ok: false, message: "Free accounts can message the Main Admin directly. Groups are for company users." } };
+      }
       const name = String((body && body.name) || "").trim();
       if (!name) return { status: 400, payload: { ok: false, message: "Give the group a name." } };
       if (name.length > GROUP_NAME_MAX) return { status: 400, payload: { ok: false, message: "Keep the group name under 50 characters." } };
@@ -639,6 +865,11 @@ function createMessageHandlers(deps = {}) {
       if (!memberIds.length) return { status: 400, payload: { ok: false, message: "Choose at least one other member." } };
       const { byId } = await directoryMap(session);
       if (memberIds.some((m) => !byId.has(m))) {
+        return { status: 404, payload: { ok: false, message: "That user was not found." } };
+      }
+      // Members are same-company (+ Main Admin) by directory
+      // construction; a free account can never be a group member.
+      if (memberIds.some((m) => (byId.get(m) || {}).role === "free_user")) {
         return { status: 404, payload: { ok: false, message: "That user was not found." } };
       }
       const at = nowFn().toISOString();
@@ -656,8 +887,9 @@ function createMessageHandlers(deps = {}) {
       }
       await insertMessage(conv.id, systemSession(session),
         `${session.fullName || me} created the group`, [], "system");
-      const summary = await groupSummary(conv, byId, me, await myReadIdSet(me));
-      const { messages } = await threadMessages(conv.id, body);
+      const blockedIds = await myBlockedIds(session);
+      const summary = await groupSummary(conv, byId, me, await myReadIdSet(me), blockedIds);
+      const { messages } = await threadMessages(conv.id, body, blockedIds, me);
       return { status: 200, payload: { ok: true, group: { ...summary, messages } } };
     },
 
@@ -675,8 +907,11 @@ function createMessageHandlers(deps = {}) {
       if (!found) return { status: 404, payload: { ok: false, message: "That group was not found." } };
       await insertMessage(found.conv.id, session, text, attachments);
       const { byId } = await directoryMap(session);
-      const summary = await groupSummary(found.conv, byId, session.employeeId, await myReadIdSet(session.employeeId));
-      const { messages, hasMore } = await threadMessages(found.conv.id, body);
+      const blockedIds = await myBlockedIds(session);
+      const summary = await groupSummary(found.conv, byId, session.employeeId,
+        await myReadIdSet(session.employeeId), blockedIds);
+      const { messages, hasMore } = await threadMessages(
+        found.conv.id, body, blockedIds, session.employeeId);
       return { status: 200, payload: { ok: true, group: { ...summary, messages }, hasMore, message: "Message sent." } };
     },
 
@@ -705,6 +940,25 @@ function createMessageHandlers(deps = {}) {
       if (!canManage(found.conv, session)) {
         return { status: 403, payload: { ok: false, message: "Only the group creator or the Main Admin can add members." } };
       }
+      // Added members must belong to the group's company (the Main
+      // Admin may join any group). This stops the Main Admin —
+      // whose directory is Square — adding a Square user to
+      // another company's group, and keeps free accounts out.
+      for (const memberId of memberIds) {
+        if (memberId === MAIN_ADMIN_ID) continue;
+        if ((byId.get(memberId) || {}).role === "free_user") {
+          return { status: 404, payload: { ok: false, message: "That user was not found." } };
+        }
+        const rows = await profilesFor(memberId);
+        const groupCompanyId = found.conv.company_id || null;
+        const matches = rows.some((r) => r.role !== "free_user"
+          && (groupCompanyId
+            ? String(r.company_id || "") === String(groupCompanyId)
+            : !r.company_id));
+        if (!matches) {
+          return { status: 404, payload: { ok: false, message: "That user was not found." } };
+        }
+      }
       const added = memberIds.filter((m) => !found.memberIds.includes(m));
       if (!added.length) return { status: 400, payload: { ok: false, message: "Those users are already members." } };
       const at = nowFn().toISOString();
@@ -717,8 +971,9 @@ function createMessageHandlers(deps = {}) {
       const names = added.map((m) => (byId.get(m) || {}).fullName || m).join(", ");
       await insertMessage(found.conv.id, systemSession(session),
         `${session.fullName || me} added ${names}`, [], "system");
-      const summary = await groupSummary(found.conv, byId, me, await myReadIdSet(me));
-      const { messages } = await threadMessages(found.conv.id, body);
+      const blockedIds = await myBlockedIds(session);
+      const summary = await groupSummary(found.conv, byId, me, await myReadIdSet(me), blockedIds);
+      const { messages } = await threadMessages(found.conv.id, body, blockedIds, me);
       return { status: 200, payload: { ok: true, group: { ...summary, messages } } };
     },
 
@@ -740,9 +995,157 @@ function createMessageHandlers(deps = {}) {
       await db.remove("msg_members", { conversation_id: found.conv.id, employee_id: target });
       await insertMessage(found.conv.id, systemSession(session),
         `${session.fullName || me} removed ${targetName}`, [], "system");
-      const summary = await groupSummary(found.conv, byId, me, await myReadIdSet(me));
-      const { messages } = await threadMessages(found.conv.id, body);
+      const blockedIds = await myBlockedIds(session);
+      const summary = await groupSummary(found.conv, byId, me, await myReadIdSet(me), blockedIds);
+      const { messages } = await threadMessages(found.conv.id, body, blockedIds, me);
       return { status: 200, payload: { ok: true, group: { ...summary, messages } } };
+    },
+
+    // Blocked users list. A normal user sees only their own
+    // blocks; the Main Admin sees every block (and can remove
+    // any of them with unblock + blocker). Entries carry the
+    // blocked person's directory details where known.
+    async blocks(session) {
+      const rows = await loadBlockRows();
+      if (!rows) {
+        return { status: 503, payload: { ok: false, message: BLOCKS_NOT_READY_MESSAGE } };
+      }
+      const mine = rows.filter((r) => session.isMainAdmin
+        || (normalizeId(r.blocker_id) === session.employeeId
+          && blockRowInScope(r, session)));
+      const { byId } = await directoryMap(session);
+      const blocked = [];
+      for (const row of mine) {
+        const blockedId = normalizeId(row.blocked_id);
+        const blockerId = normalizeId(row.blocker_id);
+        let entry = byId.get(blockedId);
+        if (!entry) {
+          const profiles = await profilesFor(blockedId);
+          const match = profiles.find((r) => row.company_id
+            ? String(r.company_id || "") === String(row.company_id)
+            : !r.company_id) || profiles[0];
+          entry = match ? profileDirectoryEntry(match) : peerFallback(blockedId);
+        }
+        let blockerName = "";
+        if (session.isMainAdmin) {
+          const blockerEntry = byId.get(blockerId);
+          if (blockerEntry) blockerName = blockerEntry.fullName;
+          else {
+            const profiles = await profilesFor(blockerId);
+            blockerName = (profiles[0] && profiles[0].full_name) || blockerId;
+          }
+        }
+        blocked.push({
+          ...entry,
+          blockedAt: row.created_at || "",
+          ...(session.isMainAdmin
+            ? { blockerId, blockerName, companyId: row.company_id || null }
+            : {}),
+        });
+      }
+      blocked.sort((a, b) => String(a.fullName || "").localeCompare(
+        String(b.fullName || ""), undefined, { sensitivity: "base" }));
+      return { status: 200, payload: { ok: true, blocked, isMainAdmin: session.isMainAdmin } };
+    },
+
+    async block(session, body) {
+      const me = session.employeeId;
+      const target = normalizeId(body && (body.blocked || body.with || body.employeeId));
+      if (!target) return { status: 400, payload: { ok: false, message: "Choose a user to block." } };
+      if (target === me) return { status: 400, payload: { ok: false, message: "You cannot block yourself." } };
+      if (target === MAIN_ADMIN_ID) {
+        return { status: 400, payload: { ok: false, message: "The Main Admin cannot be blocked." } };
+      }
+      const rows = await loadBlockRows();
+      if (!rows) {
+        return { status: 503, payload: { ok: false, message: BLOCKS_NOT_READY_MESSAGE } };
+      }
+      // The target must be someone the caller can actually reach:
+      // in their directory, a group co-member, or (Main Admin) any
+      // unique active profile. Anything else is the usual 404.
+      const { byId } = await directoryMap(session);
+      let targetProfile = null;
+      if (!byId.has(target)) {
+        let reachable = false;
+        if (session.isMainAdmin) {
+          const profiles = await profilesFor(target);
+          if (profiles.length === 1) { reachable = true; targetProfile = profiles[0]; }
+        }
+        if (!reachable) {
+          const myGroups = (await conversationsByIds(await myConversationIds(me)))
+            .filter((c) => c.kind === "group");
+          for (const conv of myGroups) {
+            const memberIds = await membersOf(conv.id);
+            if (memberIds.includes(target)) { reachable = true; break; }
+          }
+        }
+        if (!reachable) {
+          return { status: 404, payload: { ok: false, message: "That user was not found." } };
+        }
+      }
+      if ((await myBlockedIds(session)).has(target)) {
+        return { status: 200, payload: { ok: true, message: "That user is already blocked." } };
+      }
+      // Company recorded on the row: the blocker's company; for a
+      // Main Admin block, the blocked person's company.
+      let companyId = session.scope && !session.scope.isFree
+        ? session.scope.companyId : null;
+      if (session.isMainAdmin) {
+        const scope = targetProfile
+          ? await companyModule.scopeForProfile(db, targetProfile)
+          : await peerCompanyScope(target);
+        companyId = scope && !scope.isFree ? scope.companyId : null;
+      }
+      try {
+        await db.insert("message_blocks", {
+          company_id: companyId,
+          blocker_id: me,
+          blocked_id: target,
+          created_at: nowFn().toISOString(),
+        });
+      } catch (error) {
+        if (isBlocksMissing(error)) {
+          return { status: 503, payload: { ok: false, message: BLOCKS_NOT_READY_MESSAGE } };
+        }
+        // Unique-pair race: already blocked is success.
+        if (!/duplicate|unique|23505/i.test(String(error.message || error.code || ""))) throw error;
+      }
+      const name = (byId.get(target) || {}).fullName || target;
+      return { status: 200, payload: { ok: true, message: `${name} is blocked. They can no longer message you directly, and their group messages are hidden for you.` } };
+    },
+
+    // Unblock: own block anytime. The Main Admin may also pass
+    // `blocker` to remove a block between two other users; a
+    // non-admin `blocker` value is ignored (own blocks only).
+    async unblock(session, body) {
+      const me = session.employeeId;
+      const target = normalizeId(body && (body.blocked || body.with || body.employeeId));
+      if (!target) return { status: 400, payload: { ok: false, message: "Choose a user to unblock." } };
+      const rows = await loadBlockRows();
+      if (!rows) {
+        return { status: 503, payload: { ok: false, message: BLOCKS_NOT_READY_MESSAGE } };
+      }
+      const blocker = session.isMainAdmin
+        ? (normalizeId(body && body.blocker) || me) : me;
+      const companyId = body && body.companyId ? String(body.companyId) : null;
+      const matching = rows.filter((r) => normalizeId(r.blocker_id) === blocker
+        && normalizeId(r.blocked_id) === target
+        && (session.isMainAdmin || blockRowInScope(r, session))
+        && (!companyId || String(r.company_id || "") === companyId));
+      if (!matching.length) {
+        return { status: 200, payload: { ok: true, message: "That user is not blocked." } };
+      }
+      for (const row of matching) {
+        // Remove by the full stored key so another company's pair
+        // with the same Employee IDs is never touched. A NULL
+        // company needs the isNull form (eq null never matches).
+        const eq = { blocker_id: row.blocker_id, blocked_id: row.blocked_id };
+        const opts = {};
+        if (row.company_id) eq.company_id = row.company_id;
+        else opts.isNull = ["company_id"];
+        await db.remove("message_blocks", eq, opts);
+      }
+      return { status: 200, payload: { ok: true, message: "Block removed. Direct messages are open again." } };
     },
 
     // Desktop getUserMessageAttachment shape: { ok, name, mime, size,
@@ -770,6 +1173,14 @@ function createMessageHandlers(deps = {}) {
       const rows = await db.select("msg_attachments", { eq: { id: attachmentId }, limit: 1 });
       const att = rows[0] || null;
       if (!att || att.conversation_id !== conv.id) return unavailable;
+      if (conv.kind === "group") {
+        const msgRows = await db.select("msg_messages", {
+          columns: "id,sender_id", eq: { id: att.message_id }, limit: 1,
+        });
+        const senderId = normalizeId(msgRows[0] && msgRows[0].sender_id);
+        if (senderId && senderId !== me
+          && (await myBlockedIds(session)).has(senderId)) return unavailable;
+      }
       const size = Buffer.from(String(att.data_base64 || ""), "base64").length;
       return {
         status: 200,
@@ -843,6 +1254,10 @@ async function dispatchMessages(req, res, routeName, deps = {}) {
 
 module.exports = {
   ROUTES,
+  BLOCKED_SEND_MESSAGE,
+  BLOCKS_NOT_READY_MESSAGE,
+  MESSAGE_COLOR_NAMES,
+  stripMessageFormatting,
   ATTACHMENT_MAX_FILES,
   ATTACHMENT_MAX_TOTAL_BYTES,
   validateAttachments,

@@ -22,6 +22,8 @@ const state = {
   // desktop. Message sound on by default, persisted in localStorage
   // under the desktop key zbom-message-sound ("0" = muted).
   userMessagesUsers: [],
+  userMessagesBlocked: [],
+  userMessagesBlockedError: "",
   userMessagesConversations: [],
   userMessagesGroups: [],
   userMessagesTotalUnread: 0,
@@ -6256,6 +6258,8 @@ function renderUserMessageSoundButtons() {
   }
   const dropBtn = $("#headerProfileSoundBtn");
   if (dropBtn) dropBtn.textContent = `${on ? "🔊" : "🔇"} Message sound: ${on ? "On" : "Off"}`;
+  const menuSoundBtn = $("#userMessagesMenuSound");
+  if (menuSoundBtn) menuSoundBtn.textContent = `Message sound: ${on ? "On" : "Off"}`;
 }
 function setUserMessageSoundEnabled(on) {
   state.messageSoundEnabled = Boolean(on);
@@ -6316,6 +6320,8 @@ async function loadUserMessagesView() {
     state.userMessagesGroups = [];
     state.userMessagesTotalUnread = 0;
     state.userMessagesPendingFiles = [];
+    state.userMessagesBlocked = [];
+    state.userMessagesBlockedError = "";
     state.userMessageAttachmentUrls = {};
     state.messageSoundLastUnreadTotal = null;
     renderUserMessagesFileChips();
@@ -6337,7 +6343,8 @@ async function loadUserMessagesView() {
     renderUserMessagesThread();
     return;
   }
-  await Promise.all([loadUserMessagesDirectory(), refreshUserMessagesBadge(true)]);
+  renderUserMessagesFormatBar();
+  await Promise.all([loadUserMessagesDirectory(), refreshUserMessagesBadge(true), loadUserMessagesBlocked()]);
   if (state.userMessagesSelectedGroupId) await loadUserMessagesGroup();
   else if (state.userMessagesSelectedId) await loadUserMessagesConversation();
 }
@@ -6358,6 +6365,243 @@ function userMessagesGroupFor(groupId) {
 function userMessagesFirstName(fullName) {
   return String(fullName || "").trim().split(/\s+/)[0] || "";
 }
+// ---- Message formatting + block/unblock (1.0.69, Batch C1) ----
+// The stored body carries a small safe markup subset: **bold**,
+// _italic_, ~~strikethrough~~ and [color=name]text[/color] with a
+// fixed palette. Rendering escapes HTML first (every plain segment
+// goes through escapeHtml) and only then applies the markup, so
+// raw HTML typed in a message can never inject markup (no XSS).
+// Old plain messages render exactly as before.
+// [zbom-format-start]
+const MESSAGE_FORMAT_COLORS = {
+  red: "#d32f2f", blue: "#1565c0", green: "#2e7d32", orange: "#e65100",
+  purple: "#6a1b9a", pink: "#c2185b", teal: "#00796b", brown: "#5d4037",
+};
+function formatMessageText(text) {
+  const src = String(text || "");
+  function renderSegment(str) {
+    let html = "";
+    let i = 0;
+    while (i < str.length) {
+      const rest = str.slice(i);
+      let matched = false;
+      const colorOpen = rest.match(/^\[color=(red|blue|green|orange|purple|pink|teal|brown)\]/i);
+      if (colorOpen) {
+        const closeAt = rest.toLowerCase().indexOf("[/color]", colorOpen[0].length);
+        if (closeAt > colorOpen[0].length) {
+          const inner = rest.slice(colorOpen[0].length, closeAt);
+          html += `<span style="color:${MESSAGE_FORMAT_COLORS[colorOpen[1].toLowerCase()]}">${renderSegment(inner)}</span>`;
+          i += closeAt + "[/color]".length;
+          matched = true;
+        }
+      }
+      if (!matched) {
+        for (const [marker, tag] of [["**", "strong"], ["~~", "s"]]) {
+          if (rest.startsWith(marker)) {
+            const closeAt = rest.indexOf(marker, marker.length);
+            if (closeAt > marker.length) {
+              html += `<${tag}>${renderSegment(rest.slice(marker.length, closeAt))}</${tag}>`;
+              i += closeAt + marker.length;
+              matched = true;
+            }
+            break;
+          }
+        }
+      }
+      if (!matched && rest.startsWith("_")) {
+        // Italic only at word boundaries, so snake_case stays plain.
+        const before = i === 0 ? "" : str[i - 1];
+        if (!/[A-Za-z0-9]/.test(before)) {
+          const closeAt = rest.indexOf("_", 1);
+          if (closeAt > 1) {
+            const after = rest[closeAt + 1] || "";
+            if (!/[A-Za-z0-9]/.test(after)) {
+              html += `<em>${renderSegment(rest.slice(1, closeAt))}</em>`;
+              i += closeAt + 1;
+              matched = true;
+            }
+          }
+        }
+      }
+      if (!matched) {
+        html += escapeHtml(str[i]);
+        i += 1;
+      }
+    }
+    return html;
+  }
+  return renderSegment(src);
+}
+function stripMessageFormatting(text) {
+  return String(text || "")
+    .replace(/\[color=(?:red|blue|green|orange|purple|pink|teal|brown)\]/gi, "")
+    .replace(/\[\/color\]/gi, "")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/_([^_]+)_/g, "$1");
+}
+// [zbom-format-end]
+function renderUserMessagesFormatBar() {
+  const colors = $("#userMessagesFormatColors");
+  if (!colors || colors.innerHTML) return;
+  colors.innerHTML = Object.entries(MESSAGE_FORMAT_COLORS).map(([name, hex]) =>
+    `<button type="button" class="user-messages-format-color" data-message-color="${name}" title="${name} text" aria-label="${name} text" style="background:${hex}"></button>`).join("");
+}
+function wrapUserMessageFormat(kind, colorName) {
+  const input = $("#userMessagesInput");
+  if (!input || input.disabled) return;
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  const selected = input.value.slice(start, end) || "text";
+  const wrappers = {
+    bold: ["**", "**"], italic: ["_", "_"], strike: ["~~", "~~"],
+    color: [`[color=${colorName}]`, "[/color]"],
+  };
+  const [open, close] = wrappers[kind] || wrappers.bold;
+  input.value = input.value.slice(0, start) + open + selected + close + input.value.slice(end);
+  input.focus();
+  input.setSelectionRange(start + open.length, start + open.length + selected.length);
+  userMessagesAutoGrow();
+}
+// Blocked users: my own blocks (the Main Admin sees every block and
+// can remove any). Group messages from a blocked person arrive
+// masked from the server (hiddenBlocked) and render as a muted
+// placeholder; direct history stays visible but sending is refused
+// until unblock.
+function userMessagesBlockedIds() {
+  const me = userMessagesMyId();
+  return new Set((state.userMessagesBlocked || [])
+    .filter((b) => !b.blockerId || b.blockerId === me)
+    .map((b) => String(b.employeeId || "").toLowerCase()));
+}
+function isUserMessageBlocked(employeeId) {
+  return userMessagesBlockedIds().has(String(employeeId || "").toLowerCase());
+}
+async function loadUserMessagesBlocked() {
+  try {
+    const result = await window.erp.getBlockedUsers();
+    if (result && result.ok) {
+      state.userMessagesBlocked = result.blocked || [];
+      state.userMessagesBlockedError = "";
+    } else {
+      state.userMessagesBlocked = [];
+      state.userMessagesBlockedError = result?.message || "Blocked users are not available right now.";
+    }
+  } catch (error) {
+    state.userMessagesBlocked = [];
+    state.userMessagesBlockedError = error.message || "Blocked users are not available right now.";
+  }
+  renderUserMessagesBlockedPanel();
+  renderUserMessagesBlockButton();
+}
+function renderUserMessagesBlockButton() {
+  const wrap = $("#userMessagesPeerActions");
+  const btn = $("#userMessagesBlockBtn");
+  if (!wrap || !btn) return;
+  const peer = state.userMessagesSelectedPeer;
+  const peerId = String(state.userMessagesSelectedId || "").toLowerCase();
+  const show = Boolean(peer && peerId && !state.userMessagesSelectedGroupId
+    && peer.role !== "main_admin" && peerId !== userMessagesMyId());
+  wrap.classList.toggle("hidden", !show);
+  if (show) btn.textContent = isUserMessageBlocked(peerId) ? "Unblock" : "Block";
+}
+function syncUserMessagesComposerBlocked() {
+  const input = $("#userMessagesInput");
+  const sendBtn = $("#userMessagesSendBtn");
+  if (!input) return;
+  const peerId = String(state.userMessagesSelectedId || "").toLowerCase();
+  const blocked = Boolean(peerId && !state.userMessagesSelectedGroupId
+    && isUserMessageBlocked(peerId));
+  input.disabled = blocked;
+  if (sendBtn) sendBtn.disabled = blocked;
+  input.placeholder = blocked
+    ? "You blocked this user — unblock to send a message."
+    : "Write a message…";
+}
+function openUserMessagesBlockedPanel() {
+  const panel = $("#userMessagesBlockedPanel");
+  const chat = panel?.closest(".user-messages-chat");
+  if (!panel || !chat) return;
+  $("#userMessagesGroupPanel")?.classList.add("hidden");
+  state.userMessagesGroupPanelMode = "";
+  chat.classList.add("message-group-panel-open");
+  panel.classList.remove("hidden");
+  renderUserMessagesBlockedPanel();
+  loadUserMessagesBlocked();
+}
+function closeUserMessagesBlockedPanel() {
+  const panel = $("#userMessagesBlockedPanel");
+  const chat = panel?.closest(".user-messages-chat");
+  if (!panel || !chat) return;
+  chat.classList.remove("message-group-panel-open");
+  panel.classList.add("hidden");
+  renderUserMessagesThread();
+}
+function renderUserMessagesBlockedPanel() {
+  const body = $("#userMessagesBlockedPanelBody");
+  if (!body) return;
+  const me = userMessagesMyId();
+  const isAdmin = state.access?.role === "main_admin";
+  const note = `<p class="user-messages-blocked-note">${isAdmin
+    ? "Every block between users is listed here. You can remove any block. The Main Admin can never be blocked."
+    : "A blocked user cannot message you directly, and their group messages are hidden for you. You cannot message them either until you unblock. The Main Admin can never be blocked."}</p>`;
+  if (state.userMessagesBlockedError) {
+    body.innerHTML = note + `<p class="module-access-note">${escapeHtml(state.userMessagesBlockedError)}</p>`;
+    return;
+  }
+  const rows = state.userMessagesBlocked || [];
+  if (!rows.length) {
+    body.innerHTML = note + `<p class="module-access-note">No blocked users.</p>`;
+    return;
+  }
+  body.innerHTML = note + rows.map((b) => {
+    const mine = !b.blockerId || b.blockerId === me;
+    const meta = [b.designation, b.department, b.employeeId ? `ID ${b.employeeId}` : "",
+      isAdmin && b.blockerName ? `blocked by ${b.blockerName}` : ""].filter(Boolean).join(" · ");
+    return `<div class="message-group-member-row"><span class="message-avatar">${escapeHtml(messageInitials(b.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(b.fullName || b.employeeId || "")}</b><small>${escapeHtml(meta)}</small></span><button type="button" class="message-head-btn" data-user-message-unblock="${escapeHtml(b.employeeId || "")}" data-user-message-unblock-blocker="${escapeHtml(b.blockerId || "")}" data-user-message-unblock-company="${escapeHtml(b.companyId || "")}">${mine ? "Unblock" : "Remove block"}</button></div>`;
+  }).join("");
+}
+async function refreshAfterBlockChange() {
+  await loadUserMessagesBlocked();
+  renderUserMessagesList();
+  if (state.userMessagesSelectedGroupId) await loadUserMessagesGroup();
+  else if (state.userMessagesSelectedId) await loadUserMessagesConversation();
+  await refreshUserMessagesBadge(true);
+  syncUserMessagesComposerBlocked();
+  renderUserMessagesBlockButton();
+}
+async function blockUserMessageUser(employeeId) {
+  if (!employeeId) return;
+  try {
+    const result = await window.erp.blockUser({ blocked: employeeId });
+    if (!result || !result.ok) { showNotice(result?.message || "That user could not be blocked.", "warning"); return; }
+    showNotice(result.message || "User blocked.", "success");
+    await refreshAfterBlockChange();
+  } catch (error) {
+    showNotice(`That user could not be blocked: ${error.message}`, "warning");
+  }
+}
+async function unblockUserMessageUser(employeeId, blockerId, companyId) {
+  if (!employeeId) return;
+  try {
+    const result = await window.erp.unblockUser({
+      blocked: employeeId, blocker: blockerId || "", companyId: companyId || "",
+    });
+    if (!result || !result.ok) { showNotice(result?.message || "That block could not be removed.", "warning"); return; }
+    showNotice(result.message || "Block removed.", "success");
+    await refreshAfterBlockChange();
+  } catch (error) {
+    showNotice(`That block could not be removed: ${error.message}`, "warning");
+  }
+}
+function toggleUserMessagesMenu(show) {
+  const menu = $("#userMessagesMenu");
+  if (!menu) return;
+  const willShow = typeof show === "boolean" ? show : menu.classList.contains("hidden");
+  menu.classList.toggle("hidden", !willShow);
+  if (willShow) renderUserMessageSoundButtons();
+}
+
 function renderUserMessagesList() {
   const list = $("#userMessagesList");
   const countEl = $("#userMessagesCount");
@@ -6375,19 +6619,19 @@ function renderUserMessagesList() {
   for (const u of state.userMessagesUsers) {
     if (search && !`${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search)) continue;
     const conv = userMessagesConversationFor(u.employeeId);
-    const last = conv?.lastMessage || "";
+    const last = stripMessageFormatting(conv?.lastMessage || "");
     const preview = last ? `${conv.lastMessageFrom === me ? "You: " : ""}${last}` : (u.designation || u.department || u.employeeId || "");
     items.push({
       kind: "chat", id: u.employeeId, name: u.fullName || u.employeeId,
       unread: conv?.unread || 0, lastMessageAt: conv?.lastMessageAt || "",
       preview, when: conv?.lastMessageAt ? messageTimeShort(conv.lastMessageAt) : "",
-      meta: [u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "),
+      meta: [u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : "", isUserMessageBlocked(u.employeeId) ? "🚫 Blocked" : ""].filter(Boolean).join(" · "),
     });
   }
   for (const g of state.userMessagesGroups || []) {
     const memberText = (g.members || []).map((m) => `${m.fullName || ""} ${m.employeeId || ""}`).join(" ");
     if (search && !`${g.name || ""} ${memberText}`.toLowerCase().includes(search)) continue;
-    let preview = g.lastMessage || "";
+    let preview = stripMessageFormatting(g.lastMessage || "");
     if (g.lastMessageFrom === "system") preview = g.lastMessage || "";
     else if (g.lastMessageFrom === me) preview = `You: ${preview}`;
     else if (g.lastMessageFromName) preview = `${userMessagesFirstName(g.lastMessageFromName)}: ${preview}`;
@@ -6626,6 +6870,8 @@ function renderUserMessagesThread() {
   const thread = $("#userMessagesThread");
   const peer = state.userMessagesSelectedPeer;
   $("#userMessagesGroupActions")?.classList.add("hidden");
+  renderUserMessagesBlockButton();
+  syncUserMessagesComposerBlocked();
   if (head) head.textContent = peer ? (peer.fullName || peer.employeeId || "") : "Select a user to start messaging";
   if (meta) meta.textContent = peer ? ([peer.designation, peer.department, peer.employeeId ? `ID ${peer.employeeId}` : ""].filter(Boolean).join(" · ") || peer.employeeId || "") : "Messages are saved online — the other user sees them when they sign in on the website.";
   if (avatar) avatar.textContent = peer ? messageInitials(peer.fullName || "?") : "?";
@@ -6640,12 +6886,15 @@ function renderUserMessagesThread() {
     return;
   }
   const messages = state.userMessagesThread || [];
+  const blockedBanner = isUserMessageBlocked(state.userMessagesSelectedId)
+    ? `<div class="message-blocked-banner"><span>You blocked ${escapeHtml(peer.fullName || peer.employeeId || "this user")}. They cannot message you, and you cannot message them until you unblock.</span><button type="button" class="message-head-btn" data-user-message-unblock="${escapeHtml(state.userMessagesSelectedId)}">Unblock</button></div>`
+    : "";
   if (!messages.length) {
-    thread.innerHTML = `<div class="user-messages-empty"><b>No messages yet</b><p>Write the first message to ${escapeHtml(peer.fullName || peer.employeeId || "")} below.</p></div>`;
+    thread.innerHTML = blockedBanner + `<div class="user-messages-empty"><b>No messages yet</b><p>Write the first message to ${escapeHtml(peer.fullName || peer.employeeId || "")} below.</p></div>`;
     return;
   }
   const peerId = String(state.userMessagesSelectedId || "").toLowerCase();
-  let html = "";
+  let html = blockedBanner;
   let lastDay = "";
   for (const m of messages) {
     const day = userMessageDayKey(m.at);
@@ -6656,7 +6905,7 @@ function renderUserMessagesThread() {
     const mine = m.from === me;
     const read = mine && (m.readBy || []).includes(peerId);
     const ticks = mine ? `<span class="message-ticks${read ? " read" : ""}">${read ? "✓✓" : "✓"}</span>` : "";
-    const body = m.text ? `<div class="message-bubble-body">${escapeHtml(m.text)}</div>` : "";
+    const body = m.text ? `<div class="message-bubble-body">${formatMessageText(m.text)}</div>` : "";
     html += `<div class="message-row ${mine ? "mine" : "theirs"}"><div class="message-bubble ${mine ? "mine" : "theirs"}">${body}${userMessageAttachmentsHtml(m, peerId)}<span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}${ticks}</span></div></div>`;
   }
   thread.innerHTML = html;
@@ -6672,6 +6921,8 @@ function renderUserMessagesGroupThread() {
   const addBtn = $("#userMessagesGroupAddBtn");
   const group = state.userMessagesSelectedGroup;
   const me = userMessagesMyId();
+  $("#userMessagesPeerActions")?.classList.add("hidden");
+  syncUserMessagesComposerBlocked();
   if (head) head.textContent = group ? (group.name || "Group") : "Select a user to start messaging";
   if (meta) {
     if (!group) {
@@ -6723,7 +6974,11 @@ function renderUserMessagesGroupThread() {
       ticks = `<span class="message-ticks${readAll ? " read" : ""}">${readSome ? "✓✓" : "✓"}</span>`;
     }
     const sender = mine ? "" : `<div class="message-sender-name" style="color:${userMessageSenderColor(m.from)}">${escapeHtml(userMessagesFirstName(m.authorName || m.from))}</div>`;
-    const body = m.text ? `<div class="message-bubble-body">${escapeHtml(m.text)}</div>` : "";
+    if (m.hiddenBlocked) {
+      html += `<div class="message-row theirs"><div class="message-bubble theirs hidden-blocked">${sender}<div class="message-bubble-body">🚫 Message from a blocked user is hidden.</div><span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}</span></div></div>`;
+      continue;
+    }
+    const body = m.text ? `<div class="message-bubble-body">${formatMessageText(m.text)}</div>` : "";
     html += `<div class="message-row ${mine ? "mine" : "theirs"}"><div class="message-bubble ${mine ? "mine" : "theirs"}">${sender}${body}${userMessageAttachmentsHtml(m, group.id)}<span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}${ticks}</span></div></div>`;
   }
   thread.innerHTML = html;
@@ -6837,6 +7092,7 @@ function openUserMessagesGroupPanel(mode) {
   const panel = $("#userMessagesGroupPanel");
   const chat = panel?.closest(".user-messages-chat");
   if (!panel || !chat) return;
+  $("#userMessagesBlockedPanel")?.classList.add("hidden");
   state.userMessagesGroupPanelMode = mode;
   $("#userMessagesGroupPanelTitle").textContent = mode === "manage" ? "Manage Group" : "New Group";
   chat.classList.add("message-group-panel-open");
@@ -6886,7 +7142,7 @@ function renderUserMessagesGroupManage(body) {
   const picked = new Set([...body.querySelectorAll("[data-user-message-group-member]:checked")].map((el) => el.dataset.userMessageGroupMember));
   const nonMembers = state.userMessagesUsers.filter((u) => !memberIds.has(u.employeeId) && (!search || `${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search)));
   body.innerHTML = `<div class="message-group-section"><b>Members (${memberIds.size})</b>`
-    + (group.members || []).map((m) => `<div class="message-group-member-row"><span class="message-avatar">${escapeHtml(messageInitials(m.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(m.fullName || "")}</b><small>${escapeHtml([m.designation, m.department, m.employeeId ? `ID ${m.employeeId}` : ""].filter(Boolean).join(" · "))}${m.employeeId === group.createdBy ? " · Creator" : ""}</small></span>${canManage && m.employeeId !== me ? `<button type="button" class="message-head-btn" data-user-message-group-remove="${escapeHtml(m.employeeId)}">Remove</button>` : ""}</div>`).join("")
+    + (group.members || []).map((m) => `<div class="message-group-member-row"><span class="message-avatar">${escapeHtml(messageInitials(m.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(m.fullName || "")}</b><small>${escapeHtml([m.designation, m.department, m.employeeId ? `ID ${m.employeeId}` : ""].filter(Boolean).join(" · "))}${m.employeeId === group.createdBy ? " · Creator" : ""}</small></span>${m.employeeId !== me && m.role !== "main_admin" ? `<button type="button" class="message-head-btn" data-user-message-block-toggle="${escapeHtml(m.employeeId)}">${isUserMessageBlocked(m.employeeId) ? "Unblock" : "Block"}</button>` : ""}${canManage && m.employeeId !== me ? `<button type="button" class="message-head-btn" data-user-message-group-remove="${escapeHtml(m.employeeId)}">Remove</button>` : ""}</div>`).join("")
     + `</div>`
     + (canManage ? `<div class="message-group-section"><b>Add members</b><label class="message-group-field"><input id="userMessagesGroupSearch" placeholder="Search name, ID, department…" value="${escapeHtml(search)}"></label><div class="message-group-members">${nonMembers.length ? nonMembers.map((u) => `<label class="message-group-member-row"><input type="checkbox" data-user-message-group-member="${escapeHtml(u.employeeId)}" ${picked.has(u.employeeId) ? "checked" : ""}><span class="message-avatar">${escapeHtml(messageInitials(u.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(u.fullName || "")}</b><small>${escapeHtml([u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "))}</small></span></label>`).join("") : `<p class="module-access-note">Everyone is already a member.</p>`}</div><div class="message-group-actions"><button type="button" class="primary" id="userMessagesGroupAddMembersBtn">Add Selected</button><button type="button" class="secondary" id="userMessagesGroupCancelBtn">Done</button></div></div>`
       : `<div class="message-group-actions"><button type="button" class="secondary" id="userMessagesGroupCancelBtn">Done</button></div>`);
@@ -7067,6 +7323,37 @@ document.addEventListener("click", (event) => {
 });
 $("#userMessagesSearch")?.addEventListener("input", () => renderUserMessagesList());
 $("#userMessagesNewGroupBtn")?.addEventListener("click", () => openUserMessagesGroupPanel("create"));
+$("#userMessagesMenuBtn")?.addEventListener("click", (event) => { event.stopPropagation(); toggleUserMessagesMenu(); });
+$("#userMessagesMenuNewGroup")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesGroupPanel("create"); });
+$("#userMessagesMenuBlocked")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesBlockedPanel(); });
+$("#userMessagesMenuSound")?.addEventListener("click", () => { toggleUserMessageSound(); });
+document.addEventListener("click", (event) => {
+  const menu = $("#userMessagesMenu");
+  if (menu && !menu.classList.contains("hidden")
+    && !event.target.closest("#userMessagesMenu")
+    && !event.target.closest("#userMessagesMenuBtn")) {
+    toggleUserMessagesMenu(false);
+  }
+  const unblockBtn = event.target.closest("[data-user-message-unblock]");
+  if (unblockBtn) {
+    unblockUserMessageUser(unblockBtn.dataset.userMessageUnblock,
+      unblockBtn.dataset.userMessageUnblockBlocker || "",
+      unblockBtn.dataset.userMessageUnblockCompany || "");
+  }
+});
+$("#userMessagesBlockedPanelClose")?.addEventListener("click", closeUserMessagesBlockedPanel);
+$("#userMessagesBlockBtn")?.addEventListener("click", () => {
+  const peerId = String(state.userMessagesSelectedId || "").toLowerCase();
+  if (!peerId) return;
+  if (isUserMessageBlocked(peerId)) unblockUserMessageUser(peerId);
+  else blockUserMessageUser(peerId);
+});
+$("#userMessagesFormatBar")?.addEventListener("click", (event) => {
+  const colorBtn = event.target.closest("[data-message-color]");
+  if (colorBtn) { wrapUserMessageFormat("color", colorBtn.dataset.messageColor); return; }
+  const formatBtn = event.target.closest("[data-message-format]");
+  if (formatBtn) wrapUserMessageFormat(formatBtn.dataset.messageFormat);
+});
 $("#userMessagesGroupPanelClose")?.addEventListener("click", closeUserMessagesGroupPanel);
 $("#userMessagesGroupAddBtn")?.addEventListener("click", () => openUserMessagesGroupPanel("manage"));
 $("#userMessagesGroupLeaveBtn")?.addEventListener("click", leaveUserMessagesGroup);
@@ -7076,6 +7363,12 @@ $("#userMessagesGroupPanelBody")?.addEventListener("click", (event) => {
   if (event.target.closest("#userMessagesGroupCancelBtn")) { closeUserMessagesGroupPanel(); return; }
   const removeBtn = event.target.closest("[data-user-message-group-remove]");
   if (removeBtn) removeUserMessagesGroupMember(removeBtn.dataset.userMessageGroupRemove);
+  const blockToggleBtn = event.target.closest("[data-user-message-block-toggle]");
+  if (blockToggleBtn) {
+    const memberId = blockToggleBtn.dataset.userMessageBlockToggle;
+    if (isUserMessageBlocked(memberId)) unblockUserMessageUser(memberId);
+    else blockUserMessageUser(memberId);
+  }
 });
 $("#calculatorBtn")?.addEventListener("click", toggleCalculator);
 $("#calculatorCloseBtn")?.addEventListener("click", closeCalculator);

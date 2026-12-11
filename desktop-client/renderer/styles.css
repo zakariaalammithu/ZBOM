@@ -1000,3 +1000,19 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .yd-validation li{margin:2px 0}
 .yd-note{margin:10px 0 0;color:#6a6d70;font-size:9px}
 #ydTotalKgs{background:#fffbe6}
+
+/* Messages Batch C1 (1.0.69): top ⋮ menu, blocked users, formatting */
+.user-messages-menu-wrap{position:relative;display:inline-flex}
+.user-messages-menu-btn{background:none;border:0;font-size:18px;line-height:1;cursor:pointer;padding:2px 6px;color:var(--deep)}
+.user-messages-menu{position:absolute;right:0;top:calc(100% + 4px);z-index:40;background:#fff;border:1px solid var(--line);box-shadow:0 8px 24px rgba(0,0,0,.16);display:flex;flex-direction:column;min-width:190px;padding:4px}
+.user-messages-menu.hidden{display:none}
+.user-messages-menu button{background:none;border:0;text-align:left;padding:9px 12px;font-size:12px;cursor:pointer;color:var(--deep)}
+.user-messages-menu button:hover{background:#eef4fb}
+.user-messages-format-bar{display:flex;align-items:center;gap:4px;padding:4px 2px 0;flex-wrap:wrap}
+.user-messages-format-btn{background:#fff;border:1px solid var(--line);width:26px;height:24px;cursor:pointer;font-size:12px;color:var(--deep);padding:0}
+.user-messages-format-btn:hover{background:#eef4fb}
+.user-messages-format-colors{display:inline-flex;gap:4px;margin-left:6px;align-items:center}
+.user-messages-format-color{width:16px;height:16px;border-radius:50%;border:1px solid rgba(0,0,0,.25);cursor:pointer;padding:0}
+.message-blocked-banner{background:#fdecea;border:1px solid #f3c2bd;color:#7a1f16;padding:10px 12px;margin:10px;font-size:12px;display:flex;gap:10px;align-items:center;justify-content:space-between}
+.message-bubble.hidden-blocked{opacity:.75;font-style:italic}
+.user-messages-blocked-note{font-size:11px;color:#6a6d70;margin:0 0 8px}

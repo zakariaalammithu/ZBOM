@@ -5872,6 +5872,9 @@ async function ensureSapAssistantSeed() {
     leaveUserGroup: function (payload) { return messageApi("group-leave", payload); },
     addUserGroupMembers: function (payload) { return messageApi("group-add", payload); },
     removeUserGroupMember: function (payload) { return messageApi("group-remove", payload); },
+    getBlockedUsers: function () { return messageApi("blocks", {}); },
+    blockUser: function (payload) { return messageApi("block", payload); },
+    unblockUser: function (payload) { return messageApi("unblock", payload); },
 
     // ---- auth: regular-user + Main Admin sign-in (1.0.60) ----
     // renderer.js calls adminLogin({ username, password, remember }) and
