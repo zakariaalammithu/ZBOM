@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZBOM Admin Panel</title>
+  <link rel="icon" type="image/x-icon" href="/web/assets/zcode.ico">
+  <style>
+    :root { --blue:#1450a0; --blue-dark:#0d3a78; --ink:#17233b; --muted:#5b6b85; --line:#d7e0ee; --bg:#eef2f8; --card:#fff; --red:#b3261e; --green:#177245; --amber:#9a6700; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+    header { background:var(--blue-dark); color:#fff; padding:14px 22px; display:flex; align-items:center; gap:14px; }
+    header img { height:34px; }
+    header h1 { font-size:18px; margin:0; }
+    header .spacer { flex:1; }
+    header a, header button { color:#fff; }
+    main { max-width:1180px; margin:22px auto; padding:0 16px 60px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; margin-bottom:16px; }
+    .card h2 { margin:0 0 12px; font-size:16px; }
+    .muted { color:var(--muted); font-size:13px; }
+    .banner { border-radius:10px; padding:12px 14px; margin-bottom:16px; font-size:14px; }
+    .banner.warn { background:#fff4d6; border:1px solid #e3c878; color:#5c4700; }
+    .banner.ok { background:#e2f3e8; border:1px solid #9fd3b2; color:#0d4d2a; }
+    .banner.err { background:#fbe7e5; border:1px solid #eda49e; color:#7a1710; }
+    label { display:block; font-size:13px; font-weight:600; margin:10px 0 4px; }
+    input, select, textarea { width:100%; padding:9px 10px; border:1px solid var(--line); border-radius:8px; font-size:14px; background:#fff; color:var(--ink); }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:0 14px; }
+    button { padding:9px 16px; border-radius:8px; border:1px solid var(--blue); background:var(--blue); color:#fff; font-size:14px; font-weight:600; cursor:pointer; }
+    button.secondary { background:#fff; color:var(--blue); }
+    button.danger { background:var(--red); border-color:var(--red); }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+    button.small { padding:5px 10px; font-size:13px; }
+    table { width:100%; border-collapse:collapse; font-size:13.5px; }
+    th, td { text-align:left; padding:8px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+    th { color:var(--muted); font-weight:600; }
+    tr.clickable { cursor:pointer; }
+    tr.clickable:hover { background:#f2f6fc; }
+    tr.selected { background:#e3edfb; }
+    .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; font-weight:600; }
+    .pill.green { background:#e2f3e8; color:var(--green); }
+    .pill.red { background:#fbe7e5; color:var(--red); }
+    .pill.amber { background:#fff4d6; color:var(--amber); }
+    .pill.grey { background:#e8edf4; color:var(--muted); }
+    .row { display:flex; gap:10px; flex-wrap:wrap; align-items:end; }
+    .row > div { flex:1; min-width:160px; }
+    .temp-password { font-family:monospace; font-size:22px; letter-spacing:2px; background:#fff4d6; border:1px dashed #e3c878; border-radius:10px; padding:12px; text-align:center; }
+    .hidden { display:none !important; }
+    #signInCard { max-width:420px; margin:60px auto; }
+    .ops { font-family:monospace; font-size:12.5px; white-space:pre-wrap; word-break:break-word; }
+  </style>
+</head>
+<body>
+  <header>
+    <img src="/web/assets/zb-logo.png" alt="ZBOM logo">
+    <h1>ZBOM Admin Panel</h1>
+    <div class="spacer"></div>
+    <span id="whoAmI" class="muted" style="color:#cfe0f5"></span>
+    <a href="/" style="font-size:14px">Main app</a>
+    <button id="signOutBtn" class="secondary small hidden">Sign out</button>
+  </header>
+
+  <main>
+    <!-- Sign in -->
+    <section id="signInCard" class="card">
+      <h2>Main Admin Sign In</h2>
+      <p class="muted">Sign in with the Main Admin email and password. The session lasts 30 minutes. Do not leave this panel signed in on a shared computer.</p>
+      <label for="loginEmail">Email</label>
+      <input id="loginEmail" type="email" autocomplete="username" placeholder="mithusquare@gmail.com">
+      <label for="loginPassword">Password</label>
+      <input id="loginPassword" type="password" autocomplete="current-password">
+      <div id="signInError" class="banner err hidden" style="margin-top:14px"></div>
+      <button id="signInBtn" style="margin-top:16px;width:100%">Sign In</button>
+    </section>
+
+    <!-- Panel -->
+    <div id="panel" class="hidden">
+      <div id="syncBanner" class="banner warn"></div>
+      <div id="panelMessage" class="banner hidden"></div>
+
+      <section class="card">
+        <h2>Users</h2>
+        <div class="row">
+          <div><label for="userSearch">Search by ID or name</label><input id="userSearch" type="search" placeholder="e.g. 31001625 or Zakaria"></div>
+          <div><label for="userDepartment">Department</label><select id="userDepartment"><option value="">All departments</option></select></div>
+          <div><label for="userValidity">Validity</label>
+            <select id="userValidity">
+              <option value="">All</option><option value="valid">Valid</option>
+              <option value="expiring">Expiring within 30 days</option><option value="expired">Expired</option>
+            </select></div>
+          <div style="flex:0"><button id="refreshUsersBtn" class="secondary">Refresh</button></div>
+        </div>
+        <div style="overflow-x:auto;margin-top:12px">
+          <table>
+            <thead><tr><th>Employee ID</th><th>Name</th><th>Department</th><th>Role</th><th>Valid until</th><th>Status</th></tr></thead>
+            <tbody id="usersBody"><tr><td colspan="6" class="muted">Loading…</td></tr></tbody>
+          </table>
+        </div>
+        <div id="userDetail" class="hidden" style="margin-top:16px;border-top:1px solid var(--line);padding-top:14px"></div>
+      </section>
+
+      <section class="card" id="subAdminCard">
+        <h2>Sub-Admin Requests</h2>
+        <div id="subAdminList"><p class="muted">No pending requests.</p></div>
+      </section>
+
+      <section class="card">
+        <h2>Add User</h2>
+        <p class="muted">The account is created with a generated temporary password, shown once. The user sets their own password at first sign-in.</p>
+        <div class="grid">
+          <div><label for="addFullName">Full name *</label><input id="addFullName"></div>
+          <div><label for="addEmployeeId">Employee ID *</label><input id="addEmployeeId"></div>
+          <div><label for="addMobile">Mobile *</label><input id="addMobile"></div>
+          <div><label for="addTelephone">Telephone</label><input id="addTelephone"></div>
+          <div><label for="addDesignation">Designation *</label><input id="addDesignation"></div>
+          <div><label for="addDepartment">Department *</label><select id="addDepartment"></select></div>
+          <div><label for="addCompany">Company *</label><input id="addCompany" value="SFL"></div>
+          <div><label for="addRole">Role</label>
+            <select id="addRole"><option value="standard_user">Standard User</option><option value="power_user">Power User</option></select></div>
+        </div>
+        <button id="addUserBtn" style="margin-top:16px">Create Account</button>
+        <div id="tempPasswordBox" class="hidden" style="margin-top:16px">
+          <p class="muted" id="tempPasswordNote"></p>
+          <div class="temp-password" id="tempPasswordValue"></div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Export Center</h2>
+        <p class="muted" id="exportBaseInfo"></p>
+        <div id="pendingOpsBox"><p class="muted">Loading pending changes…</p></div>
+        <button id="exportBtn" style="margin-top:14px">Download Update File</button>
+        <p class="muted">Send the downloaded file to any office user by WhatsApp or Outlook. Their ZBOM applies it automatically once the file is downloaded.</p>
+        <h2 style="margin-top:22px">Export Log</h2>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>File</th><th>Created</th><th>Changes</th><th>Status</th></tr></thead>
+            <tbody id="exportLogBody"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Recent Activity</h2>
+        <div id="activityList"><p class="muted">Loading…</p></div>
+      </section>
+    </div>
+  </main>
+
+  <script src="/web/admin.js"></script>
+</body>
+</html>

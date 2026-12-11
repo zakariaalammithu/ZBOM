@@ -1,0 +1,1021 @@
+// api/_admin.cjs — Remote Admin panel backend core (Batch 1, 1.0.52).
+//
+// Underscore-prefixed so Vercel does NOT treat this file as a serverless
+// function; the thin route files under api/admin/ require it.
+//
+// Design: ~/workspace/zbom/remote-admin-plan.md. The browser talks only
+// to /api/admin/* with the existing env-var admin HMAC token
+// (api/_auth.cjs). Supabase is reached server-side only, with the
+// service-role / secret key from Vercel env vars — the key is never
+// committed, never sent to the browser, never logged.
+//
+// Fail closed: until the first reverse import from the office lands
+// (sync_state.last_office_import_at), export is disabled. No seed
+// accounts are ever invented here.
+//
+// Passwords: panel-created accounts get a GENERATED temp password
+// (desktop rules, desktop-client/access.js). Only its PBKDF2 hash is
+// stored (profiles.temp_credential, server-side only) and shipped in
+// the signed update file as tempPasswordCredential; the plaintext is
+// returned exactly once, in the create response, for the Main Admin
+// to pass to the user. Hashes are never returned by any other route.
+"use strict";
+
+const crypto = require("node:crypto");
+const auth = require("./_auth.cjs");
+
+// ---------------------------------------------------------------------------
+// Constants mirrored from desktop-client/main.cjs (keep in sync by hand;
+// the desktop values are the source of truth).
+// ---------------------------------------------------------------------------
+const DEPARTMENTS = auth.DEPARTMENTS.slice();
+const MAIN_ADMIN_USERS = new Set(["zakaria-sflfu", "zakaria", "31001625"]);
+const VALIDITY_DEFAULT_MONTHS = 3;
+const VALIDITY_MONTH_OPTIONS = [1, 2, 3, 6, 12];
+const TEMP_PASSWORD_HOURS = 24;
+const TEMP_PASSWORD_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const TEMP_PASSWORD_LENGTH = 10;
+const MODULE_ACCESS_MODULE_IDS = [
+  "materials", "finishType", "codeRequirement", "zkngMaterialUpload",
+  "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload",
+  "sapAssistant", "summary", "diaWiseSummary", "manpower",
+  "machineProfile", "productionCalculation", "ydStripeCalculator",
+  "fleeceCalculation",
+];
+const GRANT_MODULE_IDS = [
+  "materials", "diaWiseSummary", "manpowerSalary", "manpowerSalaryOwn",
+  "manpowerSalaryFloorUnit1", "manpowerSalaryFloorUnit2",
+  "manpowerSalaryFloorUnit3", "manpowerSalaryFloorFlat",
+  "manpowerSalaryDeptKnitting", "manpowerSalaryDeptFlat",
+];
+const PANEL_ROLES = ["standard_user", "power_user"];
+const MAX_BODY_BYTES = 64 * 1024;
+const ACTIVITY_KEEP = 2000;
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+function readBody(req, cap = MAX_BODY_BYTES) {
+  return new Promise((resolve) => {
+    let data = "";
+    req.on("data", (chunk) => {
+      data += chunk;
+      if (data.length > cap) req.destroy();
+    });
+    req.on("end", () => resolve(data));
+    req.on("error", () => resolve(""));
+  });
+}
+
+async function readJsonBody(req) {
+  try {
+    return JSON.parse((await readBody(req)) || "{}");
+  } catch (error) {
+    return null;
+  }
+}
+
+function normalizeId(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+function isMainAdminId(employeeId) {
+  const id = normalizeId(employeeId);
+  return MAIN_ADMIN_USERS.has(id) || id === "admin" || id === "main_admin";
+}
+
+// Desktop hashPassword (access.js): PBKDF2-SHA256, 150,000 iterations,
+// 32-byte key, 16-byte hex salt (the hex string itself is the salt).
+function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
+  const hash = crypto.pbkdf2Sync(String(password), salt, 150000, 32, "sha256").toString("hex");
+  return { salt, hash };
+}
+
+function generateTempPasswordValue() {
+  let value = "";
+  for (let i = 0; i < TEMP_PASSWORD_LENGTH; i += 1) {
+    value += TEMP_PASSWORD_ALPHABET[crypto.randomInt(TEMP_PASSWORD_ALPHABET.length)];
+  }
+  return value;
+}
+
+// Same record shape as desktop buildTempCredential (access.js).
+function buildTempCredential(tempPassword, createdBy, now = new Date()) {
+  return {
+    ...hashPassword(tempPassword),
+    expiresAt: new Date(now.getTime() + TEMP_PASSWORD_HOURS * 60 * 60 * 1000).toISOString(),
+    createdAt: now.toISOString(),
+    createdBy: createdBy || "",
+    used: false,
+  };
+}
+
+// Desktop addMonthsToDate (main.cjs): clamp the day to the target month.
+function addMonthsToDate(date, months) {
+  const d = new Date(date);
+  if (isNaN(d.getTime())) return null;
+  const day = d.getDate();
+  d.setDate(1);
+  d.setMonth(d.getMonth() + months);
+  const lastDay = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  d.setDate(Math.min(day, lastDay));
+  return d;
+}
+
+// Desktop renewAccountValidity maths: new expiry counted from the later
+// of the current expiry and now; custom date must be in the future.
+// Returns { ok, validUntil } or { ok:false, message }.
+function computeRenewal(currentValidUntil, spec, now = new Date()) {
+  if (spec && spec.customDate) {
+    const custom = new Date(spec.customDate);
+    if (isNaN(custom.getTime()) || custom.getTime() <= now.getTime()) {
+      return { ok: false, message: "Choose a custom expiry date in the future." };
+    }
+    return { ok: true, validUntil: custom.toISOString() };
+  }
+  const months = Number(spec && spec.months);
+  if (!VALIDITY_MONTH_OPTIONS.includes(months)) {
+    return { ok: false, message: "Choose a renewal period of 1, 2, 3, 6, or 12 months, or a custom date." };
+  }
+  const currentMs = Date.parse(String(currentValidUntil || ""));
+  const baseMs = Number.isFinite(currentMs) ? Math.max(currentMs, now.getTime()) : now.getTime();
+  return { ok: true, validUntil: addMonthsToDate(new Date(baseMs), months).toISOString() };
+}
+
+// ---------------------------------------------------------------------------
+// Canonical JSON + Ed25519 signing (plan §5.1, §6)
+// ---------------------------------------------------------------------------
+function canonicalJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  const keys = Object.keys(value).sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(value[k])).join(",") + "}";
+}
+
+function signUpdateFile(fileWithoutSignature, privateKeyPem) {
+  const payload = Buffer.from(canonicalJson(fileWithoutSignature), "utf8");
+  const signature = crypto.sign(null, payload, privateKeyPem);
+  return { ...fileWithoutSignature, signature: signature.toString("base64") };
+}
+
+function verifyUpdateFile(file, publicKeyPem) {
+  try {
+    if (!file || typeof file !== "object" || typeof file.signature !== "string") return false;
+    const { signature, ...rest } = file;
+    const payload = Buffer.from(canonicalJson(rest), "utf8");
+    return crypto.verify(null, payload, publicKeyPem, Buffer.from(signature, "base64"));
+  } catch (error) {
+    return false;
+  }
+}
+
+function newFileId(now = new Date()) {
+  return "upd_" + now.getTime().toString(36) + crypto.randomBytes(6).toString("hex");
+}
+
+function exportFilename(now = new Date()) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `ZBOM-User-Update-${now.getUTCFullYear()}-${p(now.getUTCMonth() + 1)}-${p(now.getUTCDate())}-${p(now.getUTCHours())}${p(now.getUTCMinutes())}.json`;
+}
+
+// ---------------------------------------------------------------------------
+// Per-IP login-attempt cap (plan §4). In-memory per serverless instance —
+// a speed bump against password guessing, not a distributed lockout.
+// ---------------------------------------------------------------------------
+function createLoginLimiter({ maxFailures = 10, windowMs = 15 * 60 * 1000, now = () => Date.now() } = {}) {
+  const failures = new Map(); // ip -> [timestamps]
+  function prune(ip) {
+    const cutoff = now() - windowMs;
+    const list = (failures.get(ip) || []).filter((t) => t > cutoff);
+    if (list.length) failures.set(ip, list);
+    else failures.delete(ip);
+    return list;
+  }
+  return {
+    isBlocked(ip) {
+      return prune(String(ip || "unknown")).length >= maxFailures;
+    },
+    recordFailure(ip) {
+      const key = String(ip || "unknown");
+      const list = prune(key);
+      list.push(now());
+      failures.set(key, list);
+      return list.length;
+    },
+    recordSuccess(ip) {
+      failures.delete(String(ip || "unknown"));
+    },
+  };
+}
+
+function clientIp(req) {
+  const forwarded = String((req.headers && req.headers["x-forwarded-for"]) || "");
+  if (forwarded) return forwarded.split(",")[0].trim();
+  return (req.socket && req.socket.remoteAddress) || "unknown";
+}
+
+// ---------------------------------------------------------------------------
+// Supabase (PostgREST) client — server-side only.
+// Interface (also implemented by the test mock):
+//   select(table, {eq, isNull, order:{column,ascending}, limit, offset})
+//   insert(table, row)            -> inserted row
+//   update(table, eq, patch)      -> updated rows
+//   upsert(table, row, onConflict)-> row
+//   remove(table, eq)             -> removed rows
+// ---------------------------------------------------------------------------
+function createSupabaseDb(env = process.env, fetchImpl = fetch) {
+  const url = String(env.SUPABASE_URL || "").replace(/\/+$/, "");
+  const key = String(env.SUPABASE_SERVICE_ROLE_KEY || "");
+  if (!url || !key) {
+    throw new Error("Supabase is not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).");
+  }
+  const headers = {
+    apikey: key,
+    "Content-Type": "application/json",
+    Prefer: "return=representation",
+  };
+  // Legacy service-role keys are JWTs and go in Authorization too. The
+  // new sb_secret_ keys are not JWTs; Supabase expects them in the
+  // apikey header only.
+  if (!key.startsWith("sb_")) headers.Authorization = "Bearer " + key;
+
+  async function request(method, path, body, extraHeaders) {
+    const res = await fetchImpl(url + "/rest/v1/" + path, {
+      method,
+      headers: { ...headers, ...(extraHeaders || {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (error) { data = null; }
+    if (!res.ok) {
+      const detail = data && (data.message || data.hint || data.code) ? String(data.message || data.hint || data.code) : text.slice(0, 200);
+      throw new Error(`Supabase ${method} ${path.split("?")[0]} failed (${res.status}): ${detail}`);
+    }
+    return data;
+  }
+
+  function eqQuery(eq, isNull) {
+    const parts = [];
+    for (const [col, val] of Object.entries(eq || {})) {
+      parts.push(`${col}=eq.${encodeURIComponent(val)}`);
+    }
+    for (const col of isNull || []) parts.push(`${col}=is.null`);
+    return parts;
+  }
+
+  return {
+    async select(table, opts = {}) {
+      const parts = ["select=*", ...eqQuery(opts.eq, opts.isNull)];
+      if (opts.order) parts.push(`order=${opts.order.column}.${opts.order.ascending === false ? "desc" : "asc"}`);
+      if (opts.limit) parts.push(`limit=${Number(opts.limit)}`);
+      if (opts.offset) parts.push(`offset=${Number(opts.offset)}`);
+      const rows = await request("GET", `${table}?${parts.join("&")}`);
+      return Array.isArray(rows) ? rows : [];
+    },
+    async insert(table, row) {
+      const rows = await request("POST", table, row);
+      return Array.isArray(rows) ? rows[0] : rows;
+    },
+    async update(table, eq, patch) {
+      const rows = await request("PATCH", `${table}?${eqQuery(eq).join("&")}`, patch);
+      return Array.isArray(rows) ? rows : [];
+    },
+    async upsert(table, row, onConflict) {
+      const rows = await request(
+        "POST",
+        `${table}?on_conflict=${encodeURIComponent(onConflict)}`,
+        row,
+        { Prefer: "resolution=merge-duplicates,return=representation" },
+      );
+      return Array.isArray(rows) ? rows[0] : rows;
+    },
+    async remove(table, eq) {
+      const rows = await request("DELETE", `${table}?${eqQuery(eq).join("&")}`);
+      return Array.isArray(rows) ? rows : [];
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Profile mapping. The credential columns NEVER leave the server.
+// ---------------------------------------------------------------------------
+function publicProfile(row) {
+  if (!row) return null;
+  return {
+    employeeId: row.employee_id,
+    fullName: row.full_name || "",
+    mobile: row.mobile || "",
+    telephone: row.telephone || "",
+    designation: row.designation || "",
+    department: row.department || "",
+    company: row.company || "",
+    role: row.role || "standard_user",
+    active: row.active !== false,
+    validUntil: row.valid_until || "",
+    requestStatus: row.request_status || "none",
+    subAdminRequested: row.sub_admin_requested === true,
+    requestedDepartment: row.requested_department || "",
+    passwordSet: row.password_set === true,
+    createdAt: row.created_at || "",
+    updatedAt: row.updated_at || "",
+    updatedBy: row.updated_by || "",
+  };
+}
+
+// Desktop account-record shape for upsert-account ops (registerUserAccount).
+function accountRecordFromProfile(row, extra = {}) {
+  return {
+    windowsUsername: row.employee_id,
+    fullName: row.full_name || "",
+    employeeId: row.employee_id,
+    mobile: row.mobile || "",
+    telephone: row.telephone || "",
+    designation: row.designation || "",
+    department: row.department || "",
+    company: row.company || "",
+    role: row.role || "standard_user",
+    active: row.active !== false,
+    validUntil: row.valid_until || "",
+    requestStatus: row.request_status || "none",
+    subAdminRequested: row.sub_admin_requested === true,
+    requestedDepartment: row.requested_department || "",
+    createdAt: row.created_at || "",
+    updatedAt: row.updated_at || "",
+    updatedBy: row.updated_by || "",
+    ...extra,
+  };
+}
+
+function validateCreateInput(body) {
+  const input = {
+    fullName: String(body.fullName || "").trim(),
+    employeeId: normalizeId(body.employeeId),
+    mobile: String(body.mobile || "").trim(),
+    telephone: String(body.telephone || "").trim(),
+    designation: String(body.designation || "").trim(),
+    department: String(body.department || "").trim(),
+    company: String(body.company || "").trim(),
+    role: String(body.role || "standard_user").trim(),
+  };
+  if (!input.fullName || !input.employeeId || !input.mobile || !input.designation
+    || !input.company || !DEPARTMENTS.includes(input.department)) {
+    return { ok: false, message: "Complete all required fields and select a valid department." };
+  }
+  if (!PANEL_ROLES.includes(input.role)) {
+    return { ok: false, message: "Role must be Standard User or Power User." };
+  }
+  return { ok: true, input };
+}
+
+function validateRuleMap(map, validIds, label) {
+  if (!map || typeof map !== "object" || Array.isArray(map)) {
+    return { ok: false, message: `${label} must be an object.` };
+  }
+  const clean = {};
+  for (const [key, list] of Object.entries(map)) {
+    const cleanKey = String(key).trim().toLowerCase();
+    if (!cleanKey || !Array.isArray(list)) {
+      return { ok: false, message: `${label} has an invalid entry.` };
+    }
+    const ids = [...new Set(list.map((v) => String(v).trim()).filter(Boolean))];
+    const unknown = ids.filter((id) => !validIds.includes(id));
+    if (unknown.length) {
+      return { ok: false, message: `${label} contains unknown module: ${unknown[0]}` };
+    }
+    if (ids.length) clean[cleanKey] = ids;
+  }
+  return { ok: true, value: clean };
+}
+
+// ---------------------------------------------------------------------------
+// Handlers. `deps.db` is the Supabase-shaped client above; `deps.now`
+// and `deps.signingKeyPem` are injectable for tests.
+// ---------------------------------------------------------------------------
+function createAdminHandlers(deps = {}) {
+  const db = deps.db;
+  const nowFn = deps.now || (() => new Date());
+  const signingKeyPem = () => deps.signingKeyPem || process.env.ZBOM_UPDATE_SIGNING_PRIVATE_KEY || "";
+
+  function requireAdmin(req, res) {
+    const header = String((req.headers && req.headers.authorization) || "");
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    const config = auth.loadAdminConfig();
+    const username = token && config.secret ? auth.verifyToken(token, config.secret) : null;
+    if (!username) {
+      sendJson(res, 401, { ok: false, message: "Main Admin sign-in is required." });
+      return null;
+    }
+    return username;
+  }
+
+  async function logActivity(actor, action, targetEmployeeId, detail) {
+    try {
+      await db.insert("user_activity", {
+        actor,
+        action,
+        target_employee_id: targetEmployeeId || null,
+        detail: detail || {},
+        at: nowFn().toISOString(),
+      });
+      const old = await db.select("user_activity", {
+        order: { column: "at", ascending: false },
+        limit: 500,
+        offset: ACTIVITY_KEEP,
+      });
+      for (const row of old) await db.remove("user_activity", { id: row.id });
+    } catch (error) {
+      // Activity logging must never break the action itself.
+      console.log("ZBOM admin activity log failed: " + error.message);
+    }
+  }
+
+  async function appendOp(op, actor) {
+    await db.insert("pending_ops", {
+      op,
+      created_at: nowFn().toISOString(),
+      created_by: actor,
+      exported_file_id: null,
+    });
+  }
+
+  async function getProfile(employeeId) {
+    const rows = await db.select("profiles", { eq: { employee_id: normalizeId(employeeId) }, limit: 1 });
+    return rows[0] || null;
+  }
+
+  async function getSyncState() {
+    const rows = await db.select("sync_state", { eq: { id: 1 }, limit: 1 });
+    return rows[0] || { id: 1, last_office_fingerprint: null, last_office_import_at: null, last_export_file_id: null };
+  }
+
+  function syncView(sync) {
+    return {
+      synced: Boolean(sync.last_office_import_at),
+      lastOfficeImportAt: sync.last_office_import_at || null,
+      lastOfficeFingerprint: sync.last_office_fingerprint || null,
+      lastExportFileId: sync.last_export_file_id || null,
+    };
+  }
+
+  async function pendingOps() {
+    return db.select("pending_ops", {
+      isNull: ["exported_file_id"],
+      order: { column: "created_at", ascending: true },
+    });
+  }
+
+  // Wrap a handler: admin auth first, JSON body for POST, uniform errors.
+  function handler(method, fn) {
+    return async (req, res) => {
+      if (req.method !== method) {
+        res.writeHead(405, { Allow: method });
+        res.end("Method Not Allowed");
+        return;
+      }
+      const actor = requireAdmin(req, res);
+      if (!actor) return;
+      let body = {};
+      if (method === "POST") {
+        body = await readJsonBody(req);
+        if (body === null) {
+          sendJson(res, 400, { ok: false, message: "Invalid request body." });
+          return;
+        }
+      }
+      try {
+        await fn({ req, res, actor, body });
+      } catch (error) {
+        console.log("ZBOM admin route failed: " + error.message);
+        sendJson(res, 500, { ok: false, message: "The admin panel could not complete that. Please try again." });
+      }
+    };
+  }
+
+  const getState = handler("GET", async ({ res }) => {
+    const [sync, ops] = await Promise.all([getSyncState(), pendingOps()]);
+    sendJson(res, 200, {
+      ok: true,
+      sync: syncView(sync),
+      pendingOps: ops.map((row) => ({ id: row.id, op: row.op, createdAt: row.created_at, createdBy: row.created_by })),
+      departments: DEPARTMENTS,
+    });
+  });
+
+  const listUsers = handler("GET", async ({ req, res }) => {
+    const url = new URL(req.url, "http://localhost");
+    const q = normalizeId(url.searchParams.get("q"));
+    const department = String(url.searchParams.get("department") || "").trim();
+    const validity = String(url.searchParams.get("validity") || "").trim();
+    const rows = await db.select("profiles", { order: { column: "full_name", ascending: true } });
+    const now = nowFn().getTime();
+    const users = rows.map(publicProfile).filter((user) => {
+      if (q && !(user.employeeId.includes(q) || user.fullName.toLowerCase().includes(q))) return false;
+      if (department && user.department !== department) return false;
+      if (validity) {
+        const until = Date.parse(user.validUntil || "");
+        const expired = !Number.isFinite(until) || until <= now;
+        const expiring = !expired && until - now <= 30 * 24 * 60 * 60 * 1000;
+        if (validity === "expired" && !expired) return false;
+        if (validity === "expiring" && !expiring) return false;
+        if (validity === "valid" && expired) return false;
+      }
+      return true;
+    });
+    const sync = await getSyncState();
+    sendJson(res, 200, { ok: true, users, sync: syncView(sync) });
+  });
+
+  const createUser = handler("POST", async ({ res, actor, body }) => {
+    const validated = validateCreateInput(body);
+    if (!validated.ok) {
+      sendJson(res, 400, { ok: false, message: validated.message });
+      return;
+    }
+    const input = validated.input;
+    if (isMainAdminId(input.employeeId)) {
+      sendJson(res, 400, { ok: false, message: "An account already exists for this Employee ID." });
+      return;
+    }
+    const existing = await getProfile(input.employeeId);
+    if (existing && existing.active !== false) {
+      sendJson(res, 400, { ok: false, message: "An account already exists for this Employee ID." });
+      return;
+    }
+    const now = nowFn();
+    const tempPassword = generateTempPasswordValue();
+    const tempCredential = buildTempCredential(tempPassword, actor, now);
+    const row = {
+      employee_id: input.employeeId,
+      full_name: input.fullName,
+      mobile: input.mobile,
+      telephone: input.telephone,
+      designation: input.designation,
+      department: input.department,
+      company: input.company,
+      role: input.role,
+      active: true,
+      valid_until: addMonthsToDate(now, VALIDITY_DEFAULT_MONTHS).toISOString(),
+      request_status: "none",
+      sub_admin_requested: false,
+      requested_department: "",
+      password_set: false,
+      password_credential: null,
+      temp_credential: tempCredential,
+      created_at: existing ? existing.created_at : now.toISOString(),
+      updated_at: now.toISOString(),
+      updated_by: actor,
+    };
+    const saved = await db.upsert("profiles", row, "employee_id");
+    await appendOp({
+      type: "upsert-account",
+      account: accountRecordFromProfile(saved, { tempPasswordCredential: tempCredential }),
+    }, actor);
+    await logActivity(actor, "user-created", input.employeeId, { department: input.department, role: input.role });
+    // The temp password plaintext is returned exactly once, here.
+    sendJson(res, 200, {
+      ok: true,
+      user: publicProfile(saved),
+      tempPassword,
+      tempExpiresAt: tempCredential.expiresAt,
+      message: "Account created. Give the temporary password to the user — it is shown only once.",
+    });
+  });
+
+  const removeUser = handler("POST", async ({ res, actor, body }) => {
+    const employeeId = normalizeId(body.employeeId);
+    const reason = String(body.reason || "").trim();
+    if (!employeeId || !reason) {
+      sendJson(res, 400, { ok: false, message: "Employee ID and a reason are required." });
+      return;
+    }
+    if (isMainAdminId(employeeId)) {
+      sendJson(res, 400, { ok: false, message: "The Main Admin account cannot be removed." });
+      return;
+    }
+    const existing = await getProfile(employeeId);
+    if (!existing) {
+      sendJson(res, 404, { ok: false, message: "No account was found for this Employee ID." });
+      return;
+    }
+    const now = nowFn();
+    const [saved] = await db.update("profiles", { employee_id: employeeId }, {
+      active: false,
+      updated_at: now.toISOString(),
+      updated_by: actor,
+    });
+    await appendOp({ type: "remove-account", employeeId }, actor);
+    await logActivity(actor, "user-removed", employeeId, { reason });
+    sendJson(res, 200, { ok: true, user: publicProfile(saved || { ...existing, active: false }) });
+  });
+
+  const renewUser = handler("POST", async ({ res, actor, body }) => {
+    const employeeId = normalizeId(body.employeeId);
+    const existing = employeeId ? await getProfile(employeeId) : null;
+    if (!existing) {
+      sendJson(res, 404, { ok: false, message: "No account was found for this Employee ID." });
+      return;
+    }
+    const renewal = computeRenewal(existing.valid_until, body, nowFn());
+    if (!renewal.ok) {
+      sendJson(res, 400, { ok: false, message: renewal.message });
+      return;
+    }
+    const now = nowFn();
+    const [saved] = await db.update("profiles", { employee_id: employeeId }, {
+      valid_until: renewal.validUntil,
+      updated_at: now.toISOString(),
+      updated_by: actor,
+    });
+    await appendOp({ type: "set-validity", employeeId, validUntil: renewal.validUntil }, actor);
+    await logActivity(actor, "user-renewed", employeeId, {
+      previousValidUntil: existing.valid_until || "",
+      newValidUntil: renewal.validUntil,
+    });
+    sendJson(res, 200, { ok: true, user: publicProfile(saved || { ...existing, valid_until: renewal.validUntil }) });
+  });
+
+  const setRole = handler("POST", async ({ res, actor, body }) => {
+    const employeeId = normalizeId(body.employeeId);
+    const role = String(body.role || "").trim();
+    if (!PANEL_ROLES.includes(role)) {
+      sendJson(res, 400, { ok: false, message: "Role must be Standard User or Power User." });
+      return;
+    }
+    if (isMainAdminId(employeeId)) {
+      sendJson(res, 400, { ok: false, message: "The Main Admin role cannot be changed from the panel." });
+      return;
+    }
+    const existing = employeeId ? await getProfile(employeeId) : null;
+    if (!existing) {
+      sendJson(res, 404, { ok: false, message: "No account was found for this Employee ID." });
+      return;
+    }
+    const now = nowFn();
+    const [saved] = await db.update("profiles", { employee_id: employeeId }, {
+      role,
+      updated_at: now.toISOString(),
+      updated_by: actor,
+    });
+    await appendOp({ type: "set-role", employeeId, role }, actor);
+    await logActivity(actor, "user-role-changed", employeeId, { from: existing.role, to: role });
+    sendJson(res, 200, { ok: true, user: publicProfile(saved || { ...existing, role }) });
+  });
+
+  const subadminReview = handler("POST", async ({ res, actor, body }) => {
+    const employeeId = normalizeId(body.employeeId);
+    const approved = body.approved === true;
+    const existing = employeeId ? await getProfile(employeeId) : null;
+    if (!existing || existing.request_status !== "pending") {
+      sendJson(res, 404, { ok: false, message: "No pending Sub-Admin request was found." });
+      return;
+    }
+    const now = nowFn();
+    const patch = {
+      request_status: approved ? "approved" : "rejected",
+      role: approved ? "power_user" : "standard_user",
+      department: approved ? (existing.requested_department || existing.department) : existing.department,
+      updated_at: now.toISOString(),
+      updated_by: actor,
+    };
+    const [saved] = await db.update("profiles", { employee_id: employeeId }, patch);
+    const merged = saved || { ...existing, ...patch };
+    await appendOp({ type: "upsert-account", account: accountRecordFromProfile(merged) }, actor);
+    await logActivity(actor, approved ? "subadmin-approved" : "subadmin-rejected", employeeId, {});
+    sendJson(res, 200, { ok: true, user: publicProfile(merged) });
+  });
+
+  async function getSingleRow(table, defaults) {
+    const rows = await db.select(table, { eq: { id: 1 }, limit: 1 });
+    return rows[0] || { id: 1, ...defaults };
+  }
+
+  const getModuleAccess = handler("GET", async ({ res }) => {
+    const row = await getSingleRow("module_access", { user_denies: {}, department_denies: {} });
+    sendJson(res, 200, {
+      ok: true,
+      userDenies: row.user_denies || {},
+      departmentDenies: row.department_denies || {},
+      updatedAt: row.updated_at || null,
+      updatedBy: row.updated_by || null,
+    });
+  });
+
+  const setModuleAccess = handler("POST", async ({ res, actor, body }) => {
+    const userDenies = validateRuleMap(body.userDenies, MODULE_ACCESS_MODULE_IDS, "User denies");
+    if (!userDenies.ok) { sendJson(res, 400, { ok: false, message: userDenies.message }); return; }
+    const departmentDenies = validateRuleMap(body.departmentDenies, MODULE_ACCESS_MODULE_IDS, "Department denies");
+    if (!departmentDenies.ok) { sendJson(res, 400, { ok: false, message: departmentDenies.message }); return; }
+    const current = await getSingleRow("module_access", { user_denies: {}, department_denies: {}, synced_user_denies: {}, synced_department_denies: {} });
+    const now = nowFn();
+    await db.upsert("module_access", {
+      id: 1,
+      user_denies: userDenies.value,
+      department_denies: departmentDenies.value,
+      synced_user_denies: current.synced_user_denies || {},
+      synced_department_denies: current.synced_department_denies || {},
+      updated_at: now.toISOString(),
+      updated_by: actor,
+    }, "id");
+    await appendOp({
+      type: "set-module-access",
+      userDenies: userDenies.value,
+      departmentDenies: departmentDenies.value,
+      baseUserDenies: current.synced_user_denies || {},
+      baseDepartmentDenies: current.synced_department_denies || {},
+    }, actor);
+    await logActivity(actor, "module-access-changed", null, {});
+    sendJson(res, 200, { ok: true, userDenies: userDenies.value, departmentDenies: departmentDenies.value });
+  });
+
+  const getModuleGrants = handler("GET", async ({ res }) => {
+    const row = await getSingleRow("module_grants", { grants: {} });
+    sendJson(res, 200, {
+      ok: true,
+      grants: row.grants || {},
+      updatedAt: row.updated_at || null,
+      updatedBy: row.updated_by || null,
+    });
+  });
+
+  const setModuleGrants = handler("POST", async ({ res, actor, body }) => {
+    // Grants map shape is {moduleId: [employeeId…]} — keys are module
+    // ids (camelCase, exact), values are employee ids (lowercased).
+    if (!body.grants || typeof body.grants !== "object" || Array.isArray(body.grants)) {
+      sendJson(res, 400, { ok: false, message: "Grants must be an object." });
+      return;
+    }
+    const clean = {};
+    for (const [moduleId, ids] of Object.entries(body.grants)) {
+      if (!GRANT_MODULE_IDS.includes(moduleId)) {
+        sendJson(res, 400, { ok: false, message: `Grants contains unknown module: ${moduleId}` });
+        return;
+      }
+      if (!Array.isArray(ids)) {
+        sendJson(res, 400, { ok: false, message: "Grants has an invalid entry." });
+        return;
+      }
+      const cleanIds = [...new Set(ids.map(normalizeId).filter(Boolean))];
+      if (cleanIds.length) clean[moduleId] = cleanIds;
+    }
+    const current = await getSingleRow("module_grants", { grants: {}, synced_grants: {} });
+    const now = nowFn();
+    await db.upsert("module_grants", {
+      id: 1,
+      grants: clean,
+      synced_grants: current.synced_grants || {},
+      updated_at: now.toISOString(),
+      updated_by: actor,
+    }, "id");
+    await appendOp({
+      type: "set-module-grants",
+      grants: clean,
+      baseGrants: current.synced_grants || {},
+    }, actor);
+    await logActivity(actor, "module-grants-changed", null, {});
+    sendJson(res, 200, { ok: true, grants: clean });
+  });
+
+  const listRecoveryRequests = handler("GET", async ({ res }) => {
+    const rows = await db.select("recovery_requests", {
+      order: { column: "requested_at", ascending: false },
+      limit: 200,
+    });
+    sendJson(res, 200, {
+      ok: true,
+      requests: rows.map((row) => ({
+        id: row.id,
+        employeeId: row.employee_id,
+        requestedAt: row.requested_at,
+        status: row.status,
+        reviewedAt: row.reviewed_at || null,
+        reviewedBy: row.reviewed_by || null,
+        note: row.note || "",
+      })),
+    });
+  });
+
+  const respondRecovery = handler("POST", async ({ res, actor, body }) => {
+    const requestId = String(body.requestId || "").trim();
+    const approved = body.approved === true;
+    const rows = requestId
+      ? await db.select("recovery_requests", { eq: { id: requestId }, limit: 1 })
+      : [];
+    const request = rows[0];
+    if (!request || request.status !== "pending") {
+      sendJson(res, 404, { ok: false, message: "No pending recovery request was found." });
+      return;
+    }
+    const employeeId = normalizeId(request.employee_id);
+    let validUntil = null;
+    if (approved) {
+      const profile = await getProfile(employeeId);
+      const renewal = computeRenewal(profile && profile.valid_until, body, nowFn());
+      if (!renewal.ok) {
+        sendJson(res, 400, { ok: false, message: renewal.message });
+        return;
+      }
+      validUntil = renewal.validUntil;
+      await db.update("profiles", { employee_id: employeeId }, {
+        valid_until: validUntil,
+        updated_at: nowFn().toISOString(),
+        updated_by: actor,
+      });
+    }
+    const now = nowFn();
+    await db.update("recovery_requests", { id: requestId }, {
+      status: approved ? "approved" : "rejected",
+      reviewed_at: now.toISOString(),
+      reviewed_by: actor,
+    });
+    const op = { type: "respond-recovery", requestId, employeeId, approved };
+    if (validUntil) op.validUntil = validUntil;
+    await appendOp(op, actor);
+    await logActivity(actor, approved ? "recovery-approved" : "recovery-rejected", employeeId, { requestId });
+    sendJson(res, 200, { ok: true, requestId, employeeId, approved, validUntil });
+  });
+
+  const exportUpdate = handler("POST", async ({ res, actor }) => {
+    const sync = await getSyncState();
+    if (!sync.last_office_import_at) {
+      // Fail closed (plan §3): never export from an unsynced base.
+      sendJson(res, 409, {
+        ok: false,
+        message: "Office state not synced yet — import a state file first. Export stays disabled until the first import.",
+      });
+      return;
+    }
+    const privateKey = signingKeyPem();
+    if (!privateKey) {
+      sendJson(res, 503, { ok: false, message: "Update signing is not configured yet (ZBOM_UPDATE_SIGNING_PRIVATE_KEY)." });
+      return;
+    }
+    const ops = await pendingOps();
+    if (!ops.length) {
+      sendJson(res, 400, { ok: false, message: "There are no pending changes to export." });
+      return;
+    }
+    const now = nowFn();
+    const fileId = newFileId(now);
+    const opList = ops.map((row) => row.op);
+    const unsigned = {
+      format: "zbom-user-update",
+      version: 1,
+      fileId,
+      createdAt: now.toISOString(),
+      createdBy: actor,
+      base: {
+        registryFingerprint: sync.last_office_fingerprint || "",
+        exportedFrom: "panel",
+        baseSyncedAt: sync.last_office_import_at,
+      },
+      ops: opList,
+    };
+    let signed;
+    try {
+      signed = signUpdateFile(unsigned, privateKey);
+    } catch (error) {
+      console.log("ZBOM export signing failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "Update signing is not configured correctly." });
+      return;
+    }
+    const opsSummary = {};
+    for (const op of opList) opsSummary[op.type] = (opsSummary[op.type] || 0) + 1;
+    await db.insert("update_files", {
+      file_id: fileId,
+      created_at: now.toISOString(),
+      created_by: actor,
+      base_fingerprint: sync.last_office_fingerprint || "",
+      ops_summary: opsSummary,
+      status: "exported",
+      applied_at: null,
+      applied_by_pc: null,
+    });
+    for (const row of ops) {
+      await db.update("pending_ops", { id: row.id }, { exported_file_id: fileId });
+    }
+    await db.upsert("sync_state", {
+      id: 1,
+      last_office_fingerprint: sync.last_office_fingerprint,
+      last_office_import_at: sync.last_office_import_at,
+      last_export_file_id: fileId,
+    }, "id");
+    await logActivity(actor, "update-exported", null, { fileId, opsSummary });
+    const body = JSON.stringify(signed, null, 2);
+    res.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Disposition": `attachment; filename="${exportFilename(now)}"`,
+      "Content-Length": Buffer.byteLength(body),
+    });
+    res.end(body);
+  });
+
+  const exportLog = handler("GET", async ({ res }) => {
+    const rows = await db.select("update_files", {
+      order: { column: "created_at", ascending: false },
+      limit: 100,
+    });
+    sendJson(res, 200, {
+      ok: true,
+      files: rows.map((row) => ({
+        fileId: row.file_id,
+        createdAt: row.created_at,
+        createdBy: row.created_by,
+        baseFingerprint: row.base_fingerprint || "",
+        opsSummary: row.ops_summary || {},
+        status: row.status || "exported",
+        appliedAt: row.applied_at || null,
+        appliedByPc: row.applied_by_pc || null,
+      })),
+    });
+  });
+
+  const activity = handler("GET", async ({ res }) => {
+    const rows = await db.select("user_activity", {
+      order: { column: "at", ascending: false },
+      limit: 200,
+    });
+    sendJson(res, 200, {
+      ok: true,
+      activity: rows.map((row) => ({
+        actor: row.actor,
+        action: row.action,
+        targetEmployeeId: row.target_employee_id || null,
+        detail: row.detail || {},
+        at: row.at,
+      })),
+    });
+  });
+
+  return {
+    getState,
+    listUsers,
+    createUser,
+    removeUser,
+    renewUser,
+    setRole,
+    subadminReview,
+    getModuleAccess,
+    setModuleAccess,
+    getModuleGrants,
+    setModuleGrants,
+    listRecoveryRequests,
+    respondRecovery,
+    exportUpdate,
+    exportLog,
+    activity,
+  };
+}
+
+// Route files call this: lazily builds handlers with the real Supabase
+// client so a missing env var fails that route only, never the site.
+let cachedHandlers = null;
+function route(name) {
+  return async (req, res) => {
+    try {
+      if (!cachedHandlers) cachedHandlers = createAdminHandlers({ db: createSupabaseDb() });
+    } catch (error) {
+      sendJson(res, 503, { ok: false, message: "The admin panel database is not configured yet." });
+      return;
+    }
+    return cachedHandlers[name](req, res);
+  };
+}
+
+module.exports = {
+  DEPARTMENTS,
+  MAIN_ADMIN_USERS,
+  VALIDITY_MONTH_OPTIONS,
+  MODULE_ACCESS_MODULE_IDS,
+  GRANT_MODULE_IDS,
+  hashPassword,
+  generateTempPasswordValue,
+  buildTempCredential,
+  addMonthsToDate,
+  computeRenewal,
+  canonicalJson,
+  signUpdateFile,
+  verifyUpdateFile,
+  newFileId,
+  exportFilename,
+  createLoginLimiter,
+  clientIp,
+  createSupabaseDb,
+  publicProfile,
+  accountRecordFromProfile,
+  validateCreateInput,
+  validateRuleMap,
+  createAdminHandlers,
+  route,
+};

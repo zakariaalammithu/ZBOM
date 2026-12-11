@@ -16,3 +16,6 @@ Circular Knitting.xls
 Code UPload file
 LSMW BOM Upload file
 Routing
+# Remote Admin (1.0.52): schema SQL + helper scripts are not web assets.
+supabase
+scripts

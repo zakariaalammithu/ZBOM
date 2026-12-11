@@ -17,8 +17,13 @@
 "use strict";
 
 const auth = require("./_auth.cjs");
+const admin = require("./_admin.cjs");
 
 const FAIL = { ok: false, message: "Incorrect username or password." };
+// Per-IP failed-attempt cap (1.0.52): 10 failures in 15 minutes locks
+// that IP out of further attempts until the window passes. In-memory
+// per serverless instance — a speed bump, not a distributed lockout.
+const loginLimiter = admin.createLoginLimiter({ maxFailures: 10, windowMs: 15 * 60 * 1000 });
 
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
@@ -49,10 +54,17 @@ module.exports = async (req, res) => {
     res.end("Method Not Allowed");
     return;
   }
+  const ip = admin.clientIp(req);
+  if (loginLimiter.isBlocked(ip)) {
+    console.log("ZBOM login blocked: too many failed attempts from this IP");
+    sendJson(res, 429, { ok: false, message: "Too many sign-in attempts. Please wait 15 minutes and try again." });
+    return;
+  }
   let body = {};
   try {
     body = JSON.parse((await readBody(req)) || "{}");
   } catch (error) {
+    loginLimiter.recordFailure(ip);
     sendJson(res, 401, FAIL);
     return;
   }
@@ -73,14 +85,17 @@ module.exports = async (req, res) => {
     failReason = "password mismatch";
   }
   if (failReason) {
+    loginLimiter.recordFailure(ip);
     console.log("ZBOM login fail: " + failReason);
     sendJson(res, 401, FAIL);
     return;
   }
   const token = auth.issueToken(config.username, config.secret);
   if (!token) {
+    loginLimiter.recordFailure(ip);
     sendJson(res, 401, FAIL);
     return;
   }
+  loginLimiter.recordSuccess(ip);
   sendJson(res, 200, { ok: true, token, access: auth.adminAccess(config.username) });
 };
