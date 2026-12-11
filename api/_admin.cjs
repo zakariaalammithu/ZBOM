@@ -1,7 +1,10 @@
 // api/_admin.cjs — Remote Admin panel backend core (Batch 1, 1.0.52).
 //
 // Underscore-prefixed so Vercel does NOT treat this file as a serverless
-// function; the thin route files under api/admin/ require it.
+// function. ALL /api/admin/* paths route through ONE catch-all function
+// (api/admin/[...route].js) that dispatches here — the Vercel Hobby plan
+// allows at most 12 serverless functions per deployment, so never add a
+// per-route file under api/ again (1.0.52 failed to deploy that way).
 //
 // Design: ~/workspace/zbom/remote-admin-plan.md. The browser talks only
 // to /api/admin/* with the existing env-var admin HMAC token
@@ -993,6 +996,99 @@ function route(name) {
   };
 }
 
+
+// ---------------------------------------------------------------------------
+// Single-function dispatcher (1.0.53). Every /api/admin/* URL the panel
+// calls maps to a handler above; api/admin/[...route].js is the only
+// admin serverless function. Unknown paths 404; known paths keep the
+// handlers' own auth (401), status codes, and response shapes.
+// ---------------------------------------------------------------------------
+const ADMIN_ROUTE_HANDLERS = {
+  "state": "getState",
+  "users": "listUsers",
+  "users/create": "createUser",
+  "users/remove": "removeUser",
+  "users/renew": "renewUser",
+  "users/role": "setRole",
+  "subadmin-review": "subadminReview",
+  "recovery-requests": "listRecoveryRequests",
+  "recovery-requests/respond": "respondRecovery",
+  "export": "exportUpdate",
+  "export-log": "exportLog",
+  "activity": "activity",
+};
+
+function adminRouteKey(req) {
+  let pathname = "";
+  try {
+    pathname = new URL(req.url || "/", "http://localhost").pathname;
+  } catch (error) {
+    pathname = String(req.url || "").split("?")[0];
+  }
+  try { pathname = decodeURIComponent(pathname); } catch (error) { /* keep raw */ }
+  pathname = pathname.replace(/\/+$/, "");
+  const prefix = "/api/admin/";
+  if (pathname.startsWith(prefix)) return pathname.slice(prefix.length);
+  // Vercel catch-all also exposes the segments as req.query.route.
+  const segments = req.query && req.query.route;
+  if (Array.isArray(segments)) return segments.join("/");
+  if (typeof segments === "string") return segments;
+  return "";
+}
+
+function resolveAdminHandler(handlers, key, method) {
+  if (key === "module-access") {
+    return method === "GET" ? handlers.getModuleAccess : handlers.setModuleAccess;
+  }
+  if (key === "module-grants") {
+    return method === "GET" ? handlers.getModuleGrants : handlers.setModuleGrants;
+  }
+  const name = ADMIN_ROUTE_HANDLERS[key];
+  return name ? handlers[name] : null;
+}
+
+function createAdminDispatcher(handlers) {
+  return async (req, res) => {
+    const handler = resolveAdminHandler(handlers, adminRouteKey(req), req.method);
+    if (!handler) {
+      sendJson(res, 404, { ok: false, message: "Not found." });
+      return;
+    }
+    return handler(req, res);
+  };
+}
+
+function hasValidAdminToken(req) {
+  const header = String((req.headers && req.headers.authorization) || "");
+  const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+  const config = auth.loadAdminConfig();
+  return Boolean(token && config.secret && auth.verifyToken(token, config.secret));
+}
+
+// Production entry for api/admin/[...route].js. Auth is checked before
+// the database is touched so an unauthenticated call always gets 401
+// (never 404/503); a valid token with no database config gets 503.
+async function dispatchAdmin(req, res) {
+  const key = adminRouteKey(req);
+  const known = key === "module-access" || key === "module-grants"
+    || Object.prototype.hasOwnProperty.call(ADMIN_ROUTE_HANDLERS, key);
+  if (!known) {
+    sendJson(res, 404, { ok: false, message: "Not found." });
+    return;
+  }
+  if (!hasValidAdminToken(req)) {
+    sendJson(res, 401, { ok: false, message: "Main Admin sign-in is required." });
+    return;
+  }
+  try {
+    if (!cachedHandlers) cachedHandlers = createAdminHandlers({ db: createSupabaseDb() });
+  } catch (error) {
+    sendJson(res, 503, { ok: false, message: "The admin panel database is not configured yet." });
+    return;
+  }
+  return resolveAdminHandler(cachedHandlers, key, req.method)(req, res);
+}
+
 module.exports = {
   DEPARTMENTS,
   MAIN_ADMIN_USERS,
@@ -1017,5 +1113,7 @@ module.exports = {
   validateCreateInput,
   validateRuleMap,
   createAdminHandlers,
+  createAdminDispatcher,
+  dispatchAdmin,
   route,
 };

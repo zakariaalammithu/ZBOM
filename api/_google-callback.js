@@ -11,7 +11,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
-const auth = require("../../_auth.cjs");
+const auth = require("./_auth.cjs");
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
