@@ -1,4 +1,5 @@
-// web/admin.js — ZBOM Remote Admin panel (Batch 1, 1.0.52).
+// web/admin.js — ZBOM Remote Admin panel (Batch 1, 1.0.52; Batch 3,
+// 1.0.55: reverse import, module access/grants/recovery, temp reset).
 // Main Admin only: sign-in reuses POST /api/login (env-var admin,
 // 30-minute HMAC token in sessionStorage, shared with the main app).
 // All data comes from /api/admin/*; the browser never talks to
@@ -7,7 +8,8 @@
 
 (function () {
   var TOKEN_KEY = "zbom-online-token";
-  var state = { users: [], selectedId: "", sync: null, pendingOps: [], departments: [] };
+  var state = { users: [], selectedId: "", sync: null, pendingOps: [], departments: [],
+    moduleAccessModules: [], grantModules: [], access: null, grants: null, importState: null };
 
   function $(id) { return document.getElementById(id); }
   function esc(value) {
@@ -105,8 +107,10 @@
       $("exportBtn").disabled = true;
       $("exportBaseInfo").textContent = "Base: not synced yet.";
     } else {
-      banner.className = "banner ok";
-      banner.textContent = "Office state last synced: " + fmtDate(sync.lastOfficeImportAt) + ".";
+      var ageDays = (Date.now() - Date.parse(sync.lastOfficeImportAt)) / 86400000;
+      banner.className = "banner " + (ageDays > 7 ? "warn" : "ok");
+      banner.textContent = "Office state last synced: " + fmtDate(sync.lastOfficeImportAt) + "."
+        + (ageDays > 7 ? " This base is over 7 days old — import a fresh state file before a big export." : "");
       $("exportBtn").disabled = state.pendingOps.length === 0;
       $("exportBaseInfo").textContent = "Base synced " + fmtDate(sync.lastOfficeImportAt)
         + (sync.lastExportFileId ? " · Last export: " + sync.lastExportFileId : "");
@@ -216,11 +220,17 @@
       + '<div style="flex:0"><button id="roleBtn" class="secondary">Set Role</button></div>'
       + "</div>"
       + '<div class="row" style="margin-top:14px">'
+      + '<div><label>Temporary password reset</label>'
+      + '<p class="muted" style="margin:0">Creates a one-time temporary password (shown once). The user signs in with it and sets their own password. It works in the office after the update file is applied there.</p></div>'
+      + '<div style="flex:0"><button id="resetPasswordBtn" class="secondary">Reset Password</button></div>'
+      + "</div>"
+      + '<div class="row" style="margin-top:14px">'
       + '<div><label>Remove account — reason (required)</label><input id="removeReason" placeholder="Why is this account being removed?"></div>'
       + '<div style="flex:0"><button id="removeBtn" class="danger">Remove Account</button></div>'
       + "</div>";
     $("renewBtn").addEventListener("click", renewSelected);
     $("roleBtn").addEventListener("click", setRoleSelected);
+    $("resetPasswordBtn").addEventListener("click", resetPasswordSelected);
     $("removeBtn").addEventListener("click", removeSelected);
   }
 
@@ -229,10 +239,14 @@
     state.sync = stateData.sync;
     state.pendingOps = stateData.pendingOps || [];
     state.departments = stateData.departments || [];
+    state.moduleAccessModules = stateData.moduleAccessModules || [];
+    state.grantModules = stateData.grantModules || [];
     fillDepartments();
     await refreshUsers();
     renderPendingOps();
     await refreshExportLog();
+    await refreshRecovery();
+    await refreshAccessAndGrants();
     await refreshActivity();
   }
 
@@ -403,6 +417,247 @@
     });
   }
 
+  async function resetPasswordSelected() {
+    var user = selectedUser();
+    if (!user) return;
+    if (!window.confirm("Create a temporary password for " + user.fullName + " (" + user.employeeId + ")? "
+      + "Their current password keeps working until they sign in with the temporary one.")) return;
+    await guard(async function () {
+      var data = await apiJson("/api/admin/users/reset-password", {
+        method: "POST", body: { employeeId: user.employeeId },
+      });
+      $("tempPasswordNote").textContent = "Temporary password for " + user.fullName
+        + " (" + user.employeeId + ") — shown only once. Export the update file so the office receives it; "
+        + "the 24-hour window starts when the file is applied in the office.";
+      $("tempPasswordValue").textContent = data.tempPassword;
+      $("tempPasswordBox").classList.remove("hidden");
+      $("tempPasswordBox").scrollIntoView({ behavior: "smooth", block: "center" });
+      panelMessage("Temporary password created. Export the update file to apply it in the office.", "ok");
+      await refreshAll();
+    });
+  }
+
+  // ---- Reverse import (Batch 3) ----
+  function diffList(title, entries, render) {
+    if (!entries.length) return "";
+    return "<p style='margin:10px 0 4px'><strong>" + esc(title) + " (" + entries.length + ")</strong></p>"
+      + '<div class="ops">' + entries.map(render).join("\n") + "</div>";
+  }
+
+  async function reviewImport() {
+    var input = $("importFile");
+    var file = input.files && input.files[0];
+    if (!file) { panelMessage("Choose the ZBOM-User-State file first.", "err"); return; }
+    await guard(async function () {
+      var text = await file.text();
+      var parsed;
+      try { parsed = JSON.parse(text); }
+      catch (e) { throw new Error("That file is not valid JSON. Choose the ZBOM-User-State-….json file exported from the desktop."); }
+      var data = await apiJson("/api/admin/import-state/diff", { method: "POST", body: { state: parsed } });
+      state.importState = parsed;
+      var d = data.diff;
+      var box = $("importDiffBox");
+      box.classList.remove("hidden");
+      box.innerHTML =
+        "<p style='margin:0'><strong>State exported " + esc(fmtDate(d.exportedAt))
+        + (d.exportedBy ? " by " + esc(d.exportedBy) : "") + "</strong> · "
+        + d.counts.accountsInFile + " account(s) in the file.</p>"
+        + (data.pendingOpsCount
+          ? '<p class="muted">You have ' + data.pendingOpsCount + " pending change(s) not yet exported. "
+            + "Accounts they target are kept"
+            + (data.pendingWholeSetRules ? ", and your unsaved-to-office module rules are kept — re-save them after importing so they export against the new base" : "")
+            + ".</p>"
+          : "")
+        + diffList("Accounts added from the office", d.added, function (a) {
+            return "+ " + a.employeeId + " · " + a.fullName + " · " + a.department + (a.returning ? " (returning)" : "");
+          })
+        + diffList("Accounts removed in the office (will be marked removed here)", d.removed, function (a) {
+            return "- " + a.employeeId + " · " + a.fullName + " · " + a.department;
+          })
+        + diffList("Panel accounts kept (pending changes target them)", d.keptPending, function (a) {
+            return "= " + a.employeeId + " · " + a.fullName;
+          })
+        + diffList("Accounts changed", d.changed, function (a) {
+            return "~ " + a.employeeId + " · " + a.fullName + ": "
+              + a.fields.map(function (f) { return f.field + " " + (f.from || "—") + " → " + (f.to || "—"); }).join("; ");
+          })
+        + (d.moduleAccessChanges.length
+          ? "<p style='margin:10px 0 4px'><strong>Module access rules change</strong> ("
+            + d.moduleAccessChanges.map(function (c) { return c.label; }).join(", ") + ")</p>"
+          : "")
+        + (d.moduleGrantsChange ? "<p style='margin:10px 0 4px'><strong>Module grants change</strong></p>" : "")
+        + "<p style='margin:10px 0 4px'><strong>Recovery requests pending in the office: "
+        + d.counts.recoveryPending + "</strong></p>"
+        + '<div class="row" style="margin-top:14px">'
+        + '<div><p class="muted" style="margin:0">Nothing is saved until you confirm. After confirming, this becomes the panel base and export is unlocked.</p></div>'
+        + '<div style="flex:0"><button id="importConfirmBtn">Confirm Import</button></div>'
+        + '<div style="flex:0"><button id="importCancelBtn" class="secondary">Cancel</button></div>'
+        + "</div>";
+      $("importConfirmBtn").addEventListener("click", confirmImport);
+      $("importCancelBtn").addEventListener("click", function () {
+        state.importState = null;
+        box.classList.add("hidden");
+        box.innerHTML = "";
+      });
+      box.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
+
+  async function confirmImport() {
+    if (!state.importState) return;
+    await guard(async function () {
+      var data = await apiJson("/api/admin/import-state/confirm", {
+        method: "POST",
+        body: {
+          state: state.importState,
+          confirm: true,
+          fingerprint: state.importState.registryFingerprint,
+        },
+      });
+      state.importState = null;
+      $("importDiffBox").classList.add("hidden");
+      $("importDiffBox").innerHTML = "";
+      $("importFile").value = "";
+      panelMessage(data.message || "Office state imported.", "ok");
+      await refreshAll();
+    });
+  }
+
+  // ---- Recovery requests (Batch 3) ----
+  async function refreshRecovery() {
+    var data = await apiJson("/api/admin/recovery-requests");
+    var pending = (data.requests || []).filter(function (r) { return r.status === "pending"; });
+    var box = $("recoveryList");
+    if (!pending.length) {
+      box.innerHTML = '<p class="muted">No pending recovery requests. Requests made in the office appear here after a state import.</p>';
+      return;
+    }
+    box.innerHTML = pending.map(function (r) {
+      return '<div class="row" style="align-items:center;border-bottom:1px solid var(--line);padding:8px 0">'
+        + "<div><strong>" + esc(r.employeeId) + "</strong><br>"
+        + '<span class="muted">Requested ' + esc(fmtDate(r.requestedAt))
+        + (r.note ? " · " + esc(r.note) : "") + "</span></div>"
+        + '<div style="flex:0"><label>Renew</label><select data-recovery-months="' + esc(r.id) + '">'
+        + '<option value="1">1 month</option><option value="3" selected>3 months</option>'
+        + '<option value="6">6 months</option><option value="12">12 months</option></select></div>'
+        + '<div style="flex:0"><button class="small" data-recovery-approve="' + esc(r.id) + '">Approve</button> '
+        + '<button class="small secondary" data-recovery-reject="' + esc(r.id) + '">Reject</button></div></div>';
+    }).join("");
+    box.querySelectorAll("[data-recovery-approve]").forEach(function (btn) {
+      btn.addEventListener("click", function () { respondRecovery(btn.dataset.recoveryApprove, true); });
+    });
+    box.querySelectorAll("[data-recovery-reject]").forEach(function (btn) {
+      btn.addEventListener("click", function () { respondRecovery(btn.dataset.recoveryReject, false); });
+    });
+  }
+
+  async function respondRecovery(requestId, approved) {
+    await guard(async function () {
+      var monthsSelect = document.querySelector('[data-recovery-months="' + requestId + '"]');
+      await apiJson("/api/admin/recovery-requests/respond", {
+        method: "POST",
+        body: { requestId: requestId, approved: approved, months: monthsSelect ? Number(monthsSelect.value) : 3 },
+      });
+      panelMessage(approved
+        ? "Recovery approved and validity renewed. Export the update file to apply it in the office."
+        : "Recovery request rejected. Export the update file to apply it in the office.", "ok");
+      await refreshAll();
+    });
+  }
+
+  // ---- Module access + grants (Batch 3) ----
+  function moduleLabel(id) {
+    return id.replace(/([A-Z])/g, " $1").replace(/^./, function (c) { return c.toUpperCase(); });
+  }
+
+  function renderAccessModules(checked) {
+    $("accessModules").innerHTML = state.moduleAccessModules.map(function (id) {
+      return '<label style="display:inline-block;font-weight:400;margin:4px 14px 4px 0">'
+        + '<input type="checkbox" data-access-module="' + esc(id) + '"'
+        + (checked.indexOf(id) >= 0 ? " checked" : "")
+        + ' style="width:auto;margin-right:6px">' + esc(moduleLabel(id)) + "</label>";
+    }).join("");
+  }
+
+  function accessScope() {
+    var type = $("accessScopeType").value;
+    var key = $("accessScopeKey").value.trim().toLowerCase();
+    return { type: type, key: key };
+  }
+
+  function currentAccessDenies() {
+    var scope = accessScope();
+    if (!state.access || !scope.key) return [];
+    var map = scope.type === "user" ? state.access.userDenies : state.access.departmentDenies;
+    return (map && map[scope.key]) || [];
+  }
+
+  function renderAccessCurrent() {
+    if (!state.access) { $("accessCurrent").textContent = ""; return; }
+    var lines = [];
+    Object.entries(state.access.userDenies || {}).forEach(function (e) {
+      lines.push("User " + e[0] + ": blocked " + e[1].join(", "));
+    });
+    Object.entries(state.access.departmentDenies || {}).forEach(function (e) {
+      lines.push("Department " + e[0] + ": blocked " + e[1].join(", "));
+    });
+    $("accessCurrent").innerHTML = lines.length
+      ? "<strong>Current rules</strong><br>" + lines.map(esc).join("<br>")
+      : "No module access restrictions right now.";
+  }
+
+  function renderGrants() {
+    $("grantsList").innerHTML = state.grantModules.map(function (id) {
+      var ids = (state.grants && state.grants.grants && state.grants.grants[id]) || [];
+      return '<div class="row" style="align-items:center">'
+        + '<div style="flex:0;min-width:230px"><label>' + esc(moduleLabel(id)) + "</label></div>"
+        + '<div><input data-grant-module="' + esc(id) + '" value="' + esc(ids.join(", ")) + '" placeholder="Employee IDs, comma-separated"></div>'
+        + "</div>";
+    }).join("");
+  }
+
+  async function refreshAccessAndGrants() {
+    state.access = await apiJson("/api/admin/module-access");
+    state.grants = await apiJson("/api/admin/module-grants");
+    renderAccessModules(currentAccessDenies());
+    renderAccessCurrent();
+    renderGrants();
+  }
+
+  async function saveModuleAccess() {
+    var scope = accessScope();
+    if (!scope.key) { panelMessage("Write the Employee ID or department first.", "err"); return; }
+    var checked = Array.prototype.map.call(
+      document.querySelectorAll("[data-access-module]:checked"),
+      function (box) { return box.dataset.accessModule; },
+    );
+    await guard(async function () {
+      var userDenies = Object.assign({}, state.access.userDenies);
+      var departmentDenies = Object.assign({}, state.access.departmentDenies);
+      var target = scope.type === "user" ? userDenies : departmentDenies;
+      if (checked.length) target[scope.key] = checked;
+      else delete target[scope.key];
+      await apiJson("/api/admin/module-access", {
+        method: "POST", body: { userDenies: userDenies, departmentDenies: departmentDenies },
+      });
+      panelMessage("Module access saved. Export the update file to apply it in the office.", "ok");
+      await refreshAll();
+    });
+  }
+
+  async function saveGrants() {
+    var grants = {};
+    document.querySelectorAll("[data-grant-module]").forEach(function (input) {
+      var ids = input.value.split(",").map(function (v) { return v.trim().toLowerCase(); }).filter(Boolean);
+      if (ids.length) grants[input.dataset.grantModule] = ids;
+    });
+    await guard(async function () {
+      await apiJson("/api/admin/module-grants", { method: "POST", body: { grants: grants } });
+      panelMessage("Grants saved. Export the update file to apply them in the office.", "ok");
+      await refreshAll();
+    });
+  }
+
   async function signIn() {
     var email = $("loginEmail").value.trim();
     var password = $("loginPassword").value;
@@ -443,6 +698,10 @@
   $("userValidity").addEventListener("change", function () { guard(refreshUsers); });
   $("addUserBtn").addEventListener("click", addUser);
   $("exportBtn").addEventListener("click", exportUpdate);
+  $("importDiffBtn").addEventListener("click", reviewImport);
+  $("accessLoadBtn").addEventListener("click", function () { renderAccessModules(currentAccessDenies()); });
+  $("accessSaveBtn").addEventListener("click", saveModuleAccess);
+  $("grantsSaveBtn").addEventListener("click", saveGrants);
 
   // Existing session (shared with the main app) goes straight in.
   if (getToken()) {

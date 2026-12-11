@@ -124,6 +124,16 @@
         </div>
       </section>
 
+      <section class="card" id="importCard">
+        <h2>Import Office State</h2>
+        <p class="muted">On an office computer, open ZBOM as Main Admin and use "Export current user state…" — it writes a <strong>ZBOM-User-State-….json</strong> file to Downloads. Send that file to yourself (WhatsApp/Outlook), then upload it here. You will see exactly what changes before anything is saved.</p>
+        <div class="row">
+          <div><label for="importFile">State file</label><input id="importFile" type="file" accept=".json,application/json"></div>
+          <div style="flex:0"><button id="importDiffBtn" class="secondary">Review Changes</button></div>
+        </div>
+        <div id="importDiffBox" class="hidden" style="margin-top:14px"></div>
+      </section>
+
       <section class="card">
         <h2>Export Center</h2>
         <p class="muted" id="exportBaseInfo"></p>
@@ -137,6 +147,32 @@
             <tbody id="exportLogBody"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody>
           </table>
         </div>
+      </section>
+
+      <section class="card" id="recoveryCard">
+        <h2>Account Recovery Requests</h2>
+        <div id="recoveryList"><p class="muted">Loading…</p></div>
+      </section>
+
+      <section class="card" id="moduleAccessCard">
+        <h2>Module Access</h2>
+        <p class="muted">Ticked modules are <strong>blocked</strong> for the selected user or department. Saving replaces the whole rule set; it takes effect in the office when the update file is applied there.</p>
+        <div class="row">
+          <div><label for="accessScopeType">Apply to</label>
+            <select id="accessScopeType"><option value="user">One user (Employee ID)</option><option value="department">Department</option></select></div>
+          <div><label for="accessScopeKey">Employee ID / department</label><input id="accessScopeKey" placeholder="e.g. 31001625"></div>
+          <div style="flex:0"><button id="accessLoadBtn" class="secondary">Show Current</button></div>
+        </div>
+        <div id="accessModules" style="margin-top:12px"></div>
+        <button id="accessSaveBtn" style="margin-top:14px">Save Module Access</button>
+        <div id="accessCurrent" class="muted" style="margin-top:12px"></div>
+      </section>
+
+      <section class="card" id="grantsCard">
+        <h2>Module Grants</h2>
+        <p class="muted">Employee IDs allowed to use each restricted module (comma-separated). Salary grants control who can see Manpower salaries on the desktop. Saving replaces the whole grants map.</p>
+        <div id="grantsList"></div>
+        <button id="grantsSaveBtn" style="margin-top:14px">Save Grants</button>
       </section>
 
       <section class="card">

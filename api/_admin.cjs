@@ -1,4 +1,5 @@
-// api/_admin.cjs — Remote Admin panel backend core (Batch 1, 1.0.52).
+// api/_admin.cjs — Remote Admin panel backend core (Batch 1, 1.0.52;
+// Batch 3, 1.0.55: reverse import + temp-password reset).
 //
 // Underscore-prefixed so Vercel does NOT treat this file as a serverless
 // function. ALL /api/admin/* paths route through ONE catch-all function
@@ -53,6 +54,7 @@ const GRANT_MODULE_IDS = [
 ];
 const PANEL_ROLES = ["standard_user", "power_user"];
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_IMPORT_BODY_BYTES = 1024 * 1024; // reverse state file (plan §4/§8)
 const ACTIVITY_KEEP = 2000;
 
 // ---------------------------------------------------------------------------
@@ -80,9 +82,9 @@ function readBody(req, cap = MAX_BODY_BYTES) {
   });
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, cap = MAX_BODY_BYTES) {
   try {
-    return JSON.parse((await readBody(req)) || "{}");
+    return JSON.parse((await readBody(req, cap)) || "{}");
   } catch (error) {
     return null;
   }
@@ -402,6 +404,243 @@ function validateRuleMap(map, validIds, label) {
 }
 
 // ---------------------------------------------------------------------------
+// Reverse state import (Batch 3, plan §8). The desktop writes
+// ZBOM-User-State-*.json (desktop-client/user-update.js
+// buildReverseState): public records only, NO hashes. Validation is
+// strict — a malformed or wrong-format file changes nothing — and the
+// registry fingerprint is recomputed here and must match the file, so
+// a hand-edited or truncated file is rejected before any diff/confirm.
+// ---------------------------------------------------------------------------
+const STATE_ACCOUNT_FIELDS = [
+  "windowsUsername", "fullName", "employeeId", "mobile", "telephone",
+  "designation", "department", "company", "role", "active",
+  "validUntil", "requestStatus", "subAdminRequested",
+  "requestedDepartment", "createdAt", "updatedAt", "updatedBy",
+];
+
+function statePublicAccount(account) {
+  const out = {};
+  for (const field of STATE_ACCOUNT_FIELDS) {
+    if (account && account[field] !== undefined) out[field] = account[field];
+  }
+  out.employeeId = normalizeId(out.employeeId || out.windowsUsername);
+  out.windowsUsername = normalizeId(out.windowsUsername || out.employeeId);
+  out.passwordSet = Boolean(account && account.passwordSet);
+  return out;
+}
+
+// Must stay byte-identical with desktop registryFingerprint.
+function registryFingerprintFromState(state) {
+  const accounts = (state.accounts || [])
+    .map(statePublicAccount)
+    .sort((a, b) => a.employeeId.localeCompare(b.employeeId));
+  const payload = { departments: [...(state.departments || [])], accounts };
+  return crypto.createHash("sha256").update(canonicalJson(payload), "utf8").digest("hex");
+}
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+// Returns { ok:true, state } (normalized) or { ok:false, message }.
+function validateReverseState(raw) {
+  const bad = (message) => ({ ok: false, message });
+  if (!isPlainObject(raw)) return bad("The state file is not valid JSON data.");
+  if (raw.format !== "zbom-user-state") return bad("This is not a ZBOM user state file. Export it from the desktop Admin panel (\"Export current user state…\").");
+  if (raw.version !== 1) return bad(`Unsupported state file version: ${raw.version}.`);
+  if (!Number.isFinite(Date.parse(String(raw.exportedAt || "")))) return bad("The state file has no valid export date.");
+  if (!/^[0-9a-f]{64}$/i.test(String(raw.registryFingerprint || ""))) return bad("The state file has no valid registry fingerprint.");
+  if (!Array.isArray(raw.departments) || raw.departments.some((d) => typeof d !== "string" || !d.trim())) {
+    return bad("The state file has an invalid department list.");
+  }
+  if (!Array.isArray(raw.accounts)) return bad("The state file has no accounts list.");
+  if (raw.accounts.length > 5000) return bad("The state file has too many accounts.");
+  const seen = new Set();
+  const accounts = [];
+  for (const entry of raw.accounts) {
+    if (!isPlainObject(entry)) return bad("The state file contains an invalid account record.");
+    // Hashes must never travel in the state file (plan §8); refuse a
+    // file that carries any, rather than silently importing them.
+    if (entry.passwordCredential !== undefined || entry.tempPasswordCredential !== undefined) {
+      return bad("The state file contains password credentials, which it must never carry. Nothing was imported.");
+    }
+    const account = statePublicAccount(entry);
+    if (!account.employeeId) return bad("The state file contains an account with no Employee ID.");
+    if (seen.has(account.employeeId)) return bad(`The state file contains Employee ID ${account.employeeId} twice.`);
+    seen.add(account.employeeId);
+    if (isMainAdminId(account.employeeId)) return bad("The state file contains the Main Admin account, which the panel never manages.");
+    if (!String(account.fullName || "").trim()) return bad(`Account ${account.employeeId} has no full name.`);
+    if (!raw.departments.includes(String(account.department || ""))) {
+      return bad(`Account ${account.employeeId} has a department that is not in the file's department list.`);
+    }
+    if (!PANEL_ROLES.includes(String(account.role || "standard_user"))) {
+      return bad(`Account ${account.employeeId} has an invalid role.`);
+    }
+    if (account.validUntil && !Number.isFinite(Date.parse(String(account.validUntil)))) {
+      return bad(`Account ${account.employeeId} has an invalid validity date.`);
+    }
+    accounts.push(account);
+  }
+  const moduleAccess = isPlainObject(raw.moduleAccess) ? raw.moduleAccess : null;
+  if (!moduleAccess) return bad("The state file has no module access rules.");
+  const userDenies = validateRuleMap(moduleAccess.userDenies || {}, MODULE_ACCESS_MODULE_IDS, "User denies");
+  if (!userDenies.ok) return bad(userDenies.message);
+  const departmentDenies = validateRuleMap(moduleAccess.departmentDenies || {}, MODULE_ACCESS_MODULE_IDS, "Department denies");
+  if (!departmentDenies.ok) return bad(departmentDenies.message);
+  const grantsRaw = isPlainObject(raw.moduleGrants) && isPlainObject(raw.moduleGrants.grants)
+    ? raw.moduleGrants.grants : null;
+  if (!grantsRaw) return bad("The state file has no module grants.");
+  const grants = {};
+  for (const [moduleId, ids] of Object.entries(grantsRaw)) {
+    if (!GRANT_MODULE_IDS.includes(moduleId)) return bad(`Module grants contains unknown module: ${moduleId}`);
+    if (!Array.isArray(ids)) return bad("Module grants has an invalid entry.");
+    const cleanIds = [...new Set(ids.map(normalizeId).filter(Boolean))].sort();
+    if (cleanIds.length) grants[moduleId] = cleanIds;
+  }
+  const recoveryRequests = [];
+  for (const entry of Array.isArray(raw.recoveryRequests) ? raw.recoveryRequests : []) {
+    if (!isPlainObject(entry) || !String(entry.id || "").trim() || !normalizeId(entry.employeeId)) {
+      return bad("The state file contains an invalid recovery request.");
+    }
+    recoveryRequests.push({
+      id: String(entry.id).trim(),
+      employeeId: normalizeId(entry.employeeId),
+      fullName: String(entry.fullName || ""),
+      previousValidUntil: String(entry.previousValidUntil || ""),
+      requestedAt: Number.isFinite(Date.parse(String(entry.requestedAt || "")))
+        ? new Date(entry.requestedAt).toISOString() : new Date(raw.exportedAt).toISOString(),
+      status: "pending",
+      note: String(entry.note || ""),
+    });
+  }
+  const appliedLog = (Array.isArray(raw.appliedLog) ? raw.appliedLog : [])
+    .filter((e) => isPlainObject(e) && String(e.fileId || "").trim())
+    .slice(0, 200)
+    .map((e) => ({
+      fileId: String(e.fileId).trim(),
+      appliedAt: Number.isFinite(Date.parse(String(e.appliedAt || ""))) ? new Date(e.appliedAt).toISOString() : null,
+      appliedByPc: String(e.appliedByPc || ""),
+    }));
+  const state = {
+    format: "zbom-user-state",
+    version: 1,
+    exportedAt: new Date(raw.exportedAt).toISOString(),
+    exportedBy: String(raw.exportedBy || ""),
+    registryFingerprint: String(raw.registryFingerprint).toLowerCase(),
+    departments: raw.departments.slice(),
+    accounts,
+    moduleAccess: { userDenies: userDenies.value, departmentDenies: departmentDenies.value },
+    moduleGrants: { grants },
+    recoveryRequests,
+    appliedLog,
+  };
+  if (registryFingerprintFromState(state) !== state.registryFingerprint) {
+    return bad("The state file does not match its fingerprint — it may be edited or incomplete. Nothing was imported.");
+  }
+  return { ok: true, state };
+}
+
+const DIFF_FIELDS = [
+  ["fullName", "full_name"], ["mobile", "mobile"], ["telephone", "telephone"],
+  ["designation", "designation"], ["department", "department"], ["company", "company"],
+  ["role", "role"], ["validUntil", "valid_until"], ["requestStatus", "request_status"],
+  ["requestedDepartment", "requested_department"],
+];
+
+function diffReverseState(state, profiles, currentAccess, currentGrants, currentRecovery, pendingTargets) {
+  const panelById = new Map(profiles.map((row) => [normalizeId(row.employee_id), row]));
+  const fileIds = new Set(state.accounts.map((a) => a.employeeId));
+  const added = [];
+  const changed = [];
+  for (const account of state.accounts) {
+    const row = panelById.get(account.employeeId);
+    if (!row || row.active === false) {
+      added.push({ employeeId: account.employeeId, fullName: account.fullName, department: account.department, returning: Boolean(row) });
+      continue;
+    }
+    const fields = [];
+    for (const [fileField, rowField] of DIFF_FIELDS) {
+      const from = String(row[rowField] || "");
+      const to = String(account[fileField] || "");
+      if (from !== to) fields.push({ field: fileField, from, to });
+    }
+    if (Boolean(row.password_set) !== Boolean(account.passwordSet)) {
+      fields.push({ field: "passwordSet", from: String(Boolean(row.password_set)), to: String(Boolean(account.passwordSet)) });
+    }
+    if (fields.length) changed.push({ employeeId: account.employeeId, fullName: account.fullName, fields });
+  }
+  const removed = [];
+  const keptPending = [];
+  for (const row of profiles) {
+    const id = normalizeId(row.employee_id);
+    if (row.active === false || fileIds.has(id)) continue;
+    const entry = { employeeId: id, fullName: row.full_name || "", department: row.department || "" };
+    if (pendingTargets.has(id)) keptPending.push(entry);
+    else removed.push(entry);
+  }
+  const ruleDiff = (label, from, to) => (canonicalJson(from || {}) === canonicalJson(to || {})
+    ? null
+    : { label, from: from || {}, to: to || {} });
+  const moduleAccessChanges = [
+    ruleDiff("userDenies", currentAccess.user_denies, state.moduleAccess.userDenies),
+    ruleDiff("departmentDenies", currentAccess.department_denies, state.moduleAccess.departmentDenies),
+  ].filter(Boolean);
+  const moduleGrantsChange = ruleDiff("grants", currentGrants.grants, state.moduleGrants.grants);
+  const panelRecoveryIds = new Set(currentRecovery
+    .filter((r) => r.status === "pending")
+    .map((r) => recoveryOfficeId(r))
+    .filter(Boolean));
+  const fileRecoveryIds = new Set(state.recoveryRequests.map((r) => r.id));
+  return {
+    exportedAt: state.exportedAt,
+    exportedBy: state.exportedBy,
+    registryFingerprint: state.registryFingerprint,
+    departments: state.departments,
+    counts: {
+      accountsInFile: state.accounts.length,
+      added: added.length,
+      removed: removed.length,
+      changed: changed.length,
+      keptPending: keptPending.length,
+      recoveryPending: state.recoveryRequests.length,
+    },
+    added,
+    removed,
+    keptPending,
+    changed,
+    moduleAccessChanges,
+    moduleGrantsChange,
+    recovery: {
+      pending: state.recoveryRequests,
+      newInOffice: state.recoveryRequests.filter((r) => !panelRecoveryIds.has(r.id)).map((r) => r.id),
+      resolvedInOffice: [...panelRecoveryIds].filter((id) => !fileRecoveryIds.has(id)),
+    },
+    appliedFileIds: state.appliedLog.map((e) => e.fileId),
+  };
+}
+
+// Desktop recovery ids are "rec-…" strings; the Supabase table's id is
+// a uuid, so the office id rides in the note with a fixed prefix and
+// is parsed back out for the respond-recovery op (the desktop matches
+// requests by their office id). The prefix is stripped before display.
+const RECOVERY_OFFICE_ID_PREFIX = "office-id:";
+function recoveryNote(officeId, note) {
+  return RECOVERY_OFFICE_ID_PREFIX + officeId + (note ? " | " + note : "");
+}
+function recoveryOfficeId(row) {
+  const note = String((row && row.note) || "");
+  if (!note.startsWith(RECOVERY_OFFICE_ID_PREFIX)) return "";
+  return note.slice(RECOVERY_OFFICE_ID_PREFIX.length).split(" | ")[0].trim();
+}
+function recoveryDisplayNote(row) {
+  const note = String((row && row.note) || "");
+  if (!note.startsWith(RECOVERY_OFFICE_ID_PREFIX)) return note;
+  const rest = note.slice(RECOVERY_OFFICE_ID_PREFIX.length);
+  const idx = rest.indexOf(" | ");
+  return idx >= 0 ? rest.slice(idx + 3) : "";
+}
+
+// ---------------------------------------------------------------------------
 // Handlers. `deps.db` is the Supabase-shaped client above; `deps.now`
 // and `deps.signingKeyPem` are injectable for tests.
 // ---------------------------------------------------------------------------
@@ -479,7 +718,7 @@ function createAdminHandlers(deps = {}) {
   }
 
   // Wrap a handler: admin auth first, JSON body for POST, uniform errors.
-  function handler(method, fn) {
+  function handler(method, fn, cap = MAX_BODY_BYTES) {
     return async (req, res) => {
       if (req.method !== method) {
         res.writeHead(405, { Allow: method });
@@ -490,7 +729,7 @@ function createAdminHandlers(deps = {}) {
       if (!actor) return;
       let body = {};
       if (method === "POST") {
-        body = await readJsonBody(req);
+        body = await readJsonBody(req, cap);
         if (body === null) {
           sendJson(res, 400, { ok: false, message: "Invalid request body." });
           return;
@@ -512,6 +751,8 @@ function createAdminHandlers(deps = {}) {
       sync: syncView(sync),
       pendingOps: ops.map((row) => ({ id: row.id, op: row.op, createdAt: row.created_at, createdBy: row.created_by })),
       departments: DEPARTMENTS,
+      moduleAccessModules: MODULE_ACCESS_MODULE_IDS,
+      grantModules: GRANT_MODULE_IDS,
     });
   });
 
@@ -803,7 +1044,7 @@ function createAdminHandlers(deps = {}) {
         status: row.status,
         reviewedAt: row.reviewed_at || null,
         reviewedBy: row.reviewed_by || null,
-        note: row.note || "",
+        note: recoveryDisplayNote(row),
       })),
     });
   });
@@ -841,12 +1082,216 @@ function createAdminHandlers(deps = {}) {
       reviewed_at: now.toISOString(),
       reviewed_by: actor,
     });
-    const op = { type: "respond-recovery", requestId, employeeId, approved };
+    const op = { type: "respond-recovery", requestId: recoveryOfficeId(request) || requestId, employeeId, approved };
     if (validUntil) op.validUntil = validUntil;
     await appendOp(op, actor);
     await logActivity(actor, approved ? "recovery-approved" : "recovery-rejected", employeeId, { requestId });
     sendJson(res, 200, { ok: true, requestId, employeeId, approved, validUntil });
   });
+
+  // Temp-password reset (Batch 3, plan §5.2/§5.3): generated temp,
+  // shown once, hash stored server-side only, shipped in the next
+  // export as a reset-password op; the desktop refreshes the 24 h
+  // window at apply time. This is also the one-time panel password
+  // set that gives an existing office account online sign-in later
+  // (Batch 5) — there is deliberately no "set password to X" box.
+  const resetPassword = handler("POST", async ({ res, actor, body }) => {
+    const employeeId = normalizeId(body.employeeId);
+    if (isMainAdminId(employeeId)) {
+      sendJson(res, 400, { ok: false, message: "The Main Admin password cannot be reset from the panel." });
+      return;
+    }
+    const existing = employeeId ? await getProfile(employeeId) : null;
+    if (!existing || existing.active === false) {
+      sendJson(res, 404, { ok: false, message: "No active account was found for this Employee ID." });
+      return;
+    }
+    const now = nowFn();
+    const tempPassword = generateTempPasswordValue();
+    const tempCredential = buildTempCredential(tempPassword, actor, now);
+    await db.update("profiles", { employee_id: employeeId }, {
+      temp_credential: tempCredential,
+      updated_at: now.toISOString(),
+      updated_by: actor,
+    });
+    await appendOp({ type: "reset-password", employeeId, tempPasswordCredential: tempCredential }, actor);
+    await logActivity(actor, "password-reset", employeeId, {});
+    sendJson(res, 200, {
+      ok: true,
+      employeeId,
+      tempPassword,
+      tempExpiresAt: tempCredential.expiresAt,
+      message: "Temporary password created. Give it to the user — it is shown only once. It starts working in the office once the update file is applied there.",
+    });
+  });
+
+  async function loadImportContext() {
+    const [profiles, access, grants, recovery, ops] = await Promise.all([
+      db.select("profiles"),
+      getSingleRow("module_access", { user_denies: {}, department_denies: {} }),
+      getSingleRow("module_grants", { grants: {} }),
+      db.select("recovery_requests", { order: { column: "requested_at", ascending: false }, limit: 200 }),
+      pendingOps(),
+    ]);
+    const pendingTargets = new Set();
+    let pendingWholeSet = false;
+    for (const row of ops) {
+      const op = row.op || {};
+      const target = normalizeId(op.employeeId || (op.account && op.account.employeeId));
+      if (target) pendingTargets.add(target);
+      if (op.type === "set-module-access" || op.type === "set-module-grants") pendingWholeSet = true;
+    }
+    return { profiles, access, grants, recovery, ops, pendingTargets, pendingWholeSet };
+  }
+
+  // Diff only — stores nothing (plan §8). The panel shows this and the
+  // Main Admin must explicitly confirm before anything is written.
+  const importStateDiff = handler("POST", async ({ res, body }) => {
+    const validated = validateReverseState(body.state);
+    if (!validated.ok) {
+      sendJson(res, 400, { ok: false, message: validated.message });
+      return;
+    }
+    const ctx = await loadImportContext();
+    const diff = diffReverseState(validated.state, ctx.profiles, ctx.access, ctx.grants, ctx.recovery, ctx.pendingTargets);
+    const sync = await getSyncState();
+    sendJson(res, 200, {
+      ok: true,
+      diff,
+      sync: syncView(sync),
+      pendingOpsCount: ctx.ops.length,
+      pendingWholeSetRules: ctx.pendingWholeSet,
+    });
+  }, MAX_IMPORT_BODY_BYTES);
+
+  const importStateConfirm = handler("POST", async ({ res, actor, body }) => {
+    if (body.confirm !== true) {
+      sendJson(res, 400, { ok: false, message: "Import was not confirmed. Review the diff and confirm explicitly." });
+      return;
+    }
+    const validated = validateReverseState(body.state);
+    if (!validated.ok) {
+      sendJson(res, 400, { ok: false, message: validated.message });
+      return;
+    }
+    const state = validated.state;
+    if (String(body.fingerprint || "").toLowerCase() !== state.registryFingerprint) {
+      sendJson(res, 409, { ok: false, message: "The confirmed file does not match the diffed file. Upload it again and review the diff." });
+      return;
+    }
+    const ctx = await loadImportContext();
+    const diff = diffReverseState(state, ctx.profiles, ctx.access, ctx.grants, ctx.recovery, ctx.pendingTargets);
+    const now = nowFn();
+    const nowIso = now.toISOString();
+    const panelById = new Map(ctx.profiles.map((row) => [normalizeId(row.employee_id), row]));
+
+    for (const account of state.accounts) {
+      const existing = panelById.get(account.employeeId);
+      await db.upsert("profiles", {
+        employee_id: account.employeeId,
+        full_name: account.fullName || "",
+        mobile: account.mobile || "",
+        telephone: account.telephone || "",
+        designation: account.designation || "",
+        department: account.department || "",
+        company: account.company || "",
+        role: account.role || "standard_user",
+        active: account.active !== false,
+        valid_until: account.validUntil || null,
+        request_status: account.requestStatus || "none",
+        sub_admin_requested: account.subAdminRequested === true,
+        requested_department: account.requestedDepartment || "",
+        // Panel-side hashes are preserved; the file carries none.
+        password_set: Boolean(account.passwordSet || (existing && existing.password_credential)),
+        password_credential: existing ? existing.password_credential : null,
+        temp_credential: existing ? existing.temp_credential : null,
+        created_at: account.createdAt || (existing && existing.created_at) || nowIso,
+        updated_at: account.updatedAt || nowIso,
+        updated_by: account.updatedBy || actor,
+      }, "employee_id");
+    }
+    for (const entry of diff.removed) {
+      await db.update("profiles", { employee_id: entry.employeeId }, {
+        active: false, updated_at: nowIso, updated_by: actor,
+      });
+    }
+
+    // Whole-set rules: the office file becomes the synced base. Panel
+    // rule changes still waiting for export are kept as the current
+    // set (their pending op ships with the new base on next export
+    // only if re-saved; the diff warns about this).
+    await db.upsert("module_access", {
+      id: 1,
+      user_denies: ctx.pendingWholeSet ? (ctx.access.user_denies || {}) : state.moduleAccess.userDenies,
+      department_denies: ctx.pendingWholeSet ? (ctx.access.department_denies || {}) : state.moduleAccess.departmentDenies,
+      synced_user_denies: state.moduleAccess.userDenies,
+      synced_department_denies: state.moduleAccess.departmentDenies,
+      updated_at: nowIso,
+      updated_by: actor,
+    }, "id");
+    await db.upsert("module_grants", {
+      id: 1,
+      grants: ctx.pendingWholeSet ? (ctx.grants.grants || {}) : state.moduleGrants.grants,
+      synced_grants: state.moduleGrants.grants,
+      updated_at: nowIso,
+      updated_by: actor,
+    }, "id");
+
+    // Recovery: office pending set becomes the panel pending set.
+    const fileRecoveryIds = new Set(state.recoveryRequests.map((r) => r.id));
+    for (const row of ctx.recovery) {
+      if (row.status === "pending" && !fileRecoveryIds.has(recoveryOfficeId(row))) {
+        await db.remove("recovery_requests", { id: row.id });
+      }
+    }
+    const existingRecovery = new Map(ctx.recovery.map((r) => [recoveryOfficeId(r), r]));
+    for (const request of state.recoveryRequests) {
+      const existing = existingRecovery.get(request.id);
+      if (existing) {
+        if (existing.status !== "pending") {
+          await db.update("recovery_requests", { id: existing.id }, {
+            status: "pending", reviewed_at: null, reviewed_by: null,
+          });
+        }
+      } else {
+        await db.insert("recovery_requests", {
+          employee_id: request.employeeId,
+          requested_at: request.requestedAt,
+          status: "pending",
+          reviewed_at: null,
+          reviewed_by: null,
+          note: recoveryNote(request.id, request.note),
+        });
+      }
+    }
+
+    // Reconcile the export log with what the office applied.
+    for (const entry of state.appliedLog) {
+      await db.update("update_files", { file_id: entry.fileId }, {
+        status: "applied",
+        applied_at: entry.appliedAt,
+        applied_by_pc: entry.appliedByPc || null,
+      });
+    }
+
+    const sync = await getSyncState();
+    await db.upsert("sync_state", {
+      id: 1,
+      last_office_fingerprint: state.registryFingerprint,
+      last_office_import_at: nowIso,
+      last_export_file_id: sync.last_export_file_id || null,
+    }, "id");
+    await logActivity(actor, "office-state-imported", null, {
+      exportedAt: state.exportedAt,
+      counts: diff.counts,
+    });
+    sendJson(res, 200, {
+      ok: true,
+      diff,
+      sync: { synced: true, lastOfficeImportAt: nowIso, lastOfficeFingerprint: state.registryFingerprint, lastExportFileId: sync.last_export_file_id || null },
+      message: "Office state imported. The panel base is now synced and export is unlocked.",
+    });
+  }, MAX_IMPORT_BODY_BYTES);
 
   const exportUpdate = handler("POST", async ({ res, actor }) => {
     const sync = await getSyncState();
@@ -975,6 +1420,9 @@ function createAdminHandlers(deps = {}) {
     setModuleGrants,
     listRecoveryRequests,
     respondRecovery,
+    resetPassword,
+    importStateDiff,
+    importStateConfirm,
     exportUpdate,
     exportLog,
     activity,
@@ -1010,6 +1458,9 @@ const ADMIN_ROUTE_HANDLERS = {
   "users/remove": "removeUser",
   "users/renew": "renewUser",
   "users/role": "setRole",
+  "users/reset-password": "resetPassword",
+  "import-state/diff": "importStateDiff",
+  "import-state/confirm": "importStateConfirm",
   "subadmin-review": "subadminReview",
   "recovery-requests": "listRecoveryRequests",
   "recovery-requests/respond": "respondRecovery",
@@ -1112,6 +1563,9 @@ module.exports = {
   accountRecordFromProfile,
   validateCreateInput,
   validateRuleMap,
+  validateReverseState,
+  diffReverseState,
+  registryFingerprintFromState,
   createAdminHandlers,
   createAdminDispatcher,
   dispatchAdmin,

@@ -157,7 +157,7 @@ function applyOps(inputState, ops, opts = {}) {
   const baseMismatch = Boolean(opts.baseFingerprint) && opts.baseFingerprint !== freshFingerprint;
 
   const summary = {
-    added: 0, updated: 0, removed: 0, renewed: 0, roleChanged: 0,
+    added: 0, updated: 0, removed: 0, renewed: 0, roleChanged: 0, passwordResets: 0,
     moduleAccessUpdated: false, moduleGrantsUpdated: false,
     recoveryApproved: 0, recoveryRejected: 0,
     baseMismatch, keptOfficeAccountIds: [],
@@ -289,6 +289,32 @@ function applyOps(inputState, ops, opts = {}) {
         account.updatedAt = nowIso;
         account.updatedBy = "web-admin-panel";
         summary.roleChanged += 1;
+        changed.registry = true;
+        break;
+      }
+      case "reset-password": {
+        // Batch 3 (plan §5.2): replace the account's temp credential.
+        // The 24 h window refreshes from apply time, exactly like a
+        // new account's tempPasswordCredential; use-once still applies
+        // and the existing passwordCredential is left untouched until
+        // the user signs in with the temp password and sets their own.
+        const id = requireTargetId(op);
+        if (!validTempCredential(op.tempPasswordCredential)) {
+          fail(`reset-password for ${id} has an invalid temporary credential.`);
+        }
+        const account = findAccount(id);
+        if (!account) { skipped.push({ type: op.type, employeeId: id, reason: "Account not found in the office registry." }); break; }
+        account.tempPasswordCredential = {
+          salt: String(op.tempPasswordCredential.salt),
+          hash: String(op.tempPasswordCredential.hash),
+          expiresAt: new Date(now.getTime() + TEMP_PASSWORD_HOURS * 60 * 60 * 1000).toISOString(),
+          createdAt: String(op.tempPasswordCredential.createdAt || nowIso),
+          createdBy: String(op.tempPasswordCredential.createdBy || "web-admin-panel"),
+          used: false,
+        };
+        account.updatedAt = nowIso;
+        account.updatedBy = "web-admin-panel";
+        summary.passwordResets += 1;
         changed.registry = true;
         break;
       }

@@ -2164,6 +2164,7 @@ async function applyUserUpdateFile(buffer, source) {
   if (s.removed) parts.push(`removed ${s.removed}`);
   if (s.renewed) parts.push(`renewed ${s.renewed}`);
   if (s.roleChanged) parts.push(`role changed ${s.roleChanged}`);
+  if (s.passwordResets) parts.push(`password reset ${s.passwordResets}`);
   if (s.moduleAccessUpdated) parts.push("module access updated");
   if (s.moduleGrantsUpdated) parts.push("module grants updated");
   if (s.recoveryApproved) parts.push(`recovery approved ${s.recoveryApproved}`);
