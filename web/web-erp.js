@@ -23,13 +23,15 @@
 //     after 30 minutes and cannot be revoked earlier (stateless HMAC).
 //   - getZkngState / getLsmwBomState / getRoutingState /
 //     getCharacteristicsState — live in-memory session states for the
-//     free upload modules (see below). masterReady, canManageMaster and
-//     canImport are all true for everyone: no login is needed.
-//   - Free upload modules — ZKNG / LSMW BOM / Routing / Characteristics
+//     upload modules (see below). Since 1.0.65 they are private:
+//     sign-in + module access required (guest = public calculators
+//     only); the server gates every master/seed behind them.
+//   - Upload modules — ZKNG / LSMW BOM / Routing / Characteristics
 //     generation runs entirely in the browser, ported from the desktop
 //     handlers in desktop-client/main.cjs (same matching rules, same
 //     output shapes). The masters are bundled as JSON under
-//     /web/masters-data/ (built by scripts/build-master-index.cjs); the
+//     api/masters-data/ and served authenticated-only via
+//     /api/seed/* (built by scripts/build-master-index.cjs); the
 //     user's file is read with a file picker and never leaves their
 //     computer; the ready file is generated in memory and downloaded
 //     with a Blob. A page reload loses the ready file.
@@ -259,9 +261,10 @@
   async function fetchServerMaster(key) {
     try {
       var res = await fetch("/api/masters/" + key, { headers: authHeaders() });
-      if (res.status === 403) {
-        // Signed-in user denied this module (or expired validity):
-        // the bundled seed must NOT be substituted — data is withheld.
+      if (res.status === 401 || res.status === 403) {
+        // Guest (401, 1.0.65) or signed-in user denied this module /
+        // expired validity (403): the bundled seed must NOT be
+        // substituted — data is withheld.
         var denied = await res.json().catch(function () { return null; });
         return { denied: true, code: denied && denied.code, message: denied && denied.message };
       }
@@ -269,6 +272,26 @@
       var data = await res.json().catch(function () { return null; });
       return data && data.ok && data.payload ? data : null;
     } catch (error) { return null; }
+  }
+  // Client-side module gate mirroring the server rule (1.0.65):
+  // guest -> sign in; expired -> renew; denied / ungranted -> Access
+  // Denied. Returns null when allowed, else { ok:false, message }.
+  // The server re-checks every private API, so this is UX + defence
+  // in depth for browser-local work (Dia local upload, generators).
+  async function requireModuleAccess(moduleId, label) {
+    var accessState;
+    try { accessState = await getAccessState(); } catch (error) { accessState = null; }
+    if (!accessState || !accessState.authenticated) {
+      return { ok: false, message: "Sign in to access " + label + "." };
+    }
+    if (accessState.access && accessState.access.role === "main_admin") return null;
+    if (accessState.validity && accessState.validity.expired) {
+      return { ok: false, message: "Your Account Validity Has Expired! Please request the Admin to renew your account access." };
+    }
+    if (accessState.moduleAccess && accessState.moduleAccess[moduleId] === false) {
+      return { ok: false, message: "Access Denied! You are not authorized to access this module. Please contact the Admin to request access." };
+    }
+    return null;
   }
   async function persistMaster(key, payload, sourceFilename) {
     try {
@@ -460,7 +483,9 @@
       departmentFiles: [], departmentStatuses: {}, subAdmins: null,
     };
     var jobs = [];
-    jobs.push(fetchServerMaster("departments").then(function (data) {
+    // Department list is company structure (1.0.65): guests do not
+    // fetch it; /api/masters/departments is 401 for them anyway.
+    if (meta && meta.authenticated) jobs.push(fetchServerMaster("departments").then(function (data) {
       if (data && data.payload && Array.isArray(data.payload.rows) && data.payload.rows.length) {
         out.departments = data.payload.rows.map(function (r) { return r.name; }).filter(Boolean);
       }
@@ -501,88 +526,111 @@
 
   async function getState() {
     var meta = await apiJson("/api/state");
-    var materials = meta.moduleAccess && meta.moduleAccess.materials === false
-      ? []
-      : await loadMaterialWindow();
-    var snapshot = emptySnapshot();
-    snapshot.materials = materials;
-    snapshot.sources = (meta.snapshot && meta.snapshot.sources) || snapshot.sources;
-    // Finish Type + Code Requirement template data are small static JSON
-    // files under /web/masters-data/ (built from the desktop seed
-    // workbooks). They load for everyone, guests included; a failed load
-    // just leaves that view empty instead of breaking the page.
-    var codeRequirementPreview = { rows: [], file: "", sheetName: "" };
-    try {
-      var finishTypeData = await fetchMasterJson("/web/masters-data/finish-type.json");
-      snapshot.finishType = (finishTypeData.rows || []).map(function (row) {
-        var obj = {};
-        (finishTypeData.columns || []).forEach(function (column, i) { obj[column] = row[i] ?? ""; });
-        return obj;
-      });
-      snapshot.sources.finishType = { filename: "Finsih Type Short Name.xlsx", sheet: "Sheet1", modifiedAt: null };
-    } catch (error) { /* leave the Finish Type page empty */ }
-    try {
-      var previewData = await fetchMasterJson("/web/masters-data/code-requirement-preview.json");
-      codeRequirementPreview = {
-        rows: Array.isArray(previewData.rows) ? previewData.rows : [],
-        file: previewData.file || "Code Requirement.xlsx",
-        sheetName: previewData.sheetName || "",
-        worksheetRange: previewData.worksheetRange || "",
-        columnWidths: previewData.columnWidths || [],
-      };
-    } catch (error) { /* leave the preview empty */ }
-    // Phase 2-lite: /api/state returns the main-admin access object when
-    // the session token is valid; otherwise it returns guest. Trust the
-    // server's answer — never upgrade the role in the browser.
+    // Access Management Batch A1 (1.0.65): a guest loads NO private
+    // data at all — no Fabric window, no Finish/Code seeds, no Dia,
+    // no frozen masters, no departments. The public calculators
+    // need none of it. Trust the server's authenticated answer —
+    // never upgrade the role in the browser.
     var authenticated = Boolean(meta.authenticated);
-    try {
-      var diaMaster = await fetchServerMaster("diaWiseSummary");
-      if (diaMaster && diaMaster.payload && Array.isArray(diaMaster.payload.rows) && diaMaster.payload.rows.length) {
-        snapshot.zSummary = diaMaster.payload.rows;
-        snapshot.zSummaryMeta = diaMaster.payload.meta || {
-          filename: diaMaster.master.sourceFilename || "Z Summary",
-          uploadedAt: diaMaster.master.updatedAt, rowCount: diaMaster.master.rowCount, hasBoking: true
-        };
-        snapshot.sources.zSummary = { filename: snapshot.zSummaryMeta.filename, size: 0, modifiedAt: diaMaster.master.updatedAt };
+    var snapshot = emptySnapshot();
+    var codeRequirementPreview = { rows: [], file: "", sheetName: "" };
+    if (authenticated) {
+      var materials = meta.moduleAccess && meta.moduleAccess.materials === false
+        ? []
+        : await loadMaterialWindow();
+      snapshot.materials = materials;
+      snapshot.sources = (meta.snapshot && meta.snapshot.sources) || snapshot.sources;
+      // Finish Type + Code Requirement seed data comes from the
+      // authenticated /api/seed/* route (api/_seeds.cjs); a denied
+      // module (403) leaves that view empty — the seed is never
+      // substituted for a user the server withheld it from.
+      if (!meta.moduleAccess || meta.moduleAccess.finishType !== false) {
+        try {
+          var finishTypeData = await fetchMasterJson("/api/seed/finish-type.json");
+          snapshot.finishType = (finishTypeData.rows || []).map(function (row) {
+            var obj = {};
+            (finishTypeData.columns || []).forEach(function (column, i) { obj[column] = row[i] ?? ""; });
+            return obj;
+          });
+          snapshot.sources.finishType = { filename: "Finsih Type Short Name.xlsx", sheet: "Sheet1", modifiedAt: null };
+        } catch (error) { /* leave the Finish Type page empty */ }
       }
-    } catch (error) { /* Dia Wise stays empty, as before */ }
-    // Uploaded frozen masters override the bundled seeds (1.0.64).
-    try {
-      var serverMasters = await Promise.all([
-        fetchServerMaster("finishType"), fetchServerMaster("summary"),
-        fetchServerMaster("codeRequirement"),
-      ]);
-      var finishMaster = serverMasters[0];
-      if (finishMaster && finishMaster.payload && Array.isArray(finishMaster.payload.rows)
-        && finishMaster.payload.rows.length) {
-        snapshot.finishType = finishMaster.payload.rows;
-        snapshot.sources.finishType = {
-          filename: finishMaster.master.sourceFilename || "Finish Type Short Name.xlsx",
-          sheet: "Sheet1", modifiedAt: finishMaster.master.updatedAt,
-        };
+      if (!meta.moduleAccess || meta.moduleAccess.codeRequirement !== false) {
+        try {
+          var previewData = await fetchMasterJson("/api/seed/code-requirement-preview.json");
+          codeRequirementPreview = {
+            rows: Array.isArray(previewData.rows) ? previewData.rows : [],
+            file: previewData.file || "Code Requirement.xlsx",
+            sheetName: previewData.sheetName || "",
+            worksheetRange: previewData.worksheetRange || "",
+            columnWidths: previewData.columnWidths || [],
+          };
+        } catch (error) { /* leave the preview empty */ }
       }
-      var summaryMaster = serverMasters[1];
-      if (summaryMaster && summaryMaster.payload && Array.isArray(summaryMaster.payload.rows)
-        && summaryMaster.payload.rows.length) {
-        snapshot.summary = summaryMaster.payload.rows;
-        snapshot.sources.summary = {
-          filename: summaryMaster.master.sourceFilename || "Circular Knitting.xlsx",
-          sheet: summaryMaster.payload.sheetName || "Mastar File",
-          modifiedAt: summaryMaster.master.updatedAt,
-        };
+      // Dia Wise stored data: grant-only, server-enforced. Only ask
+      // when this user actually holds the grant (or is Main Admin),
+      // so a non-granted user never receives stored Dia rows.
+      var diaAllowed = (meta.access && meta.access.role === "main_admin")
+        || (meta.moduleAccess && meta.moduleAccess.diaWiseSummary === true);
+      if (diaAllowed) {
+        try {
+          var diaMaster = await fetchServerMaster("diaWiseSummary");
+          if (diaMaster && diaMaster.payload && Array.isArray(diaMaster.payload.rows) && diaMaster.payload.rows.length) {
+            snapshot.zSummary = diaMaster.payload.rows;
+            snapshot.zSummaryMeta = diaMaster.payload.meta || {
+              filename: diaMaster.master.sourceFilename || "Z Summary",
+              uploadedAt: diaMaster.master.updatedAt, rowCount: diaMaster.master.rowCount, hasBoking: true
+            };
+            snapshot.sources.zSummary = { filename: snapshot.zSummaryMeta.filename, size: 0, modifiedAt: diaMaster.master.updatedAt };
+          }
+        } catch (error) { /* Dia Wise stays empty, as before */ }
       }
-      var codeMaster = serverMasters[2];
-      if (codeMaster && codeMaster.payload && Array.isArray(codeMaster.payload.rows)
-        && codeMaster.payload.rows.length) {
-        codeRequirementPreview = {
-          rows: codeMaster.payload.rows,
-          file: codeMaster.master.sourceFilename || "Code Requirement.xlsx",
-          sheetName: codeMaster.payload.sheetName || "",
-          worksheetRange: codeMaster.payload.worksheetRange || "",
-          columnWidths: codeMaster.payload.columnWidths || [],
-        };
-      }
-    } catch (error) { /* seeds stay */ }
+      // Uploaded frozen masters override the bundled seeds (1.0.64).
+      // A denied master clears any seed copy instead of keeping it.
+      try {
+        var serverMasters = await Promise.all([
+          fetchServerMaster("finishType"), fetchServerMaster("summary"),
+          fetchServerMaster("codeRequirement"),
+        ]);
+        var finishMaster = serverMasters[0];
+        if (finishMaster && finishMaster.denied) {
+          snapshot.finishType = [];
+          delete snapshot.sources.finishType;
+        } else if (finishMaster && finishMaster.payload && Array.isArray(finishMaster.payload.rows)
+          && finishMaster.payload.rows.length) {
+          snapshot.finishType = finishMaster.payload.rows;
+          snapshot.sources.finishType = {
+            filename: finishMaster.master.sourceFilename || "Finish Type Short Name.xlsx",
+            sheet: "Sheet1", modifiedAt: finishMaster.master.updatedAt,
+          };
+        }
+        var summaryMaster = serverMasters[1];
+        if (summaryMaster && summaryMaster.denied) {
+          snapshot.summary = [];
+        } else if (summaryMaster && summaryMaster.payload && Array.isArray(summaryMaster.payload.rows)
+          && summaryMaster.payload.rows.length) {
+          snapshot.summary = summaryMaster.payload.rows;
+          snapshot.sources.summary = {
+            filename: summaryMaster.master.sourceFilename || "Circular Knitting.xlsx",
+            sheet: summaryMaster.payload.sheetName || "Mastar File",
+            modifiedAt: summaryMaster.master.updatedAt,
+          };
+        }
+        var codeMaster = serverMasters[2];
+        if (codeMaster && codeMaster.denied) {
+          codeRequirementPreview = { rows: [], file: "", sheetName: "" };
+        } else if (codeMaster && codeMaster.payload && Array.isArray(codeMaster.payload.rows)
+          && codeMaster.payload.rows.length) {
+          codeRequirementPreview = {
+            rows: codeMaster.payload.rows,
+            file: codeMaster.master.sourceFilename || "Code Requirement.xlsx",
+            sheetName: codeMaster.payload.sheetName || "",
+            worksheetRange: codeMaster.payload.worksheetRange || "",
+            columnWidths: codeMaster.payload.columnWidths || [],
+          };
+        }
+      } catch (error) { /* seeds stay for allowed modules */ }
+    }
     var adminState = await loadAdminState(meta);
     var accessOut = authenticated && meta.access ? meta.access : guestAccess();
     if (adminState.subAdmins) accessOut = Object.assign({}, accessOut, { subAdmins: adminState.subAdmins });
@@ -594,9 +642,9 @@
       moduleAccess: authenticated ? (meta.moduleAccess || {}) : {},
       lockedModules: authenticated ? (meta.lockedModules || []) : [],
       validity: authenticated ? (meta.validity || null) : null,
-      departments: adminState.departments,
-      departmentStatuses: adminState.departmentStatuses,
-      departmentFiles: adminState.departmentFiles,
+      departments: authenticated ? adminState.departments : [],
+      departmentStatuses: authenticated ? adminState.departmentStatuses : {},
+      departmentFiles: authenticated ? adminState.departmentFiles : [],
       usageAnalytics: [],
       authenticated: authenticated,
       profileImageDataUrl: profileImageFor(noteIdentity(meta.access, authenticated)),
@@ -615,9 +663,9 @@
       moduleAccess: authenticated ? (meta.moduleAccess || {}) : {},
       lockedModules: authenticated ? (meta.lockedModules || []) : [],
       validity: authenticated ? (meta.validity || null) : null,
-      departments: adminState.departments,
-      departmentStatuses: adminState.departmentStatuses,
-      departmentFiles: adminState.departmentFiles,
+      departments: authenticated ? adminState.departments : [],
+      departmentStatuses: authenticated ? adminState.departmentStatuses : {},
+      departmentFiles: authenticated ? adminState.departmentFiles : [],
       usageAnalytics: [],
       authenticated: authenticated,
       profileImageDataUrl: profileImageFor(noteIdentity(meta.access, authenticated)),
@@ -711,7 +759,7 @@
   // Client-side only: no login, no server, no database. The four
   // generators are ported from the desktop handlers in
   // desktop-client/main.cjs (same matching rules, same output shapes).
-  // The masters are bundled as JSON under /web/masters-data/ (built by
+  // The masters are bundled as JSON under /api/seed/ (built by
   // scripts/build-master-index.cjs from the seed workbooks — the raw
   // master .xlsx files are never published). The user's file is read
   // with a file picker and never leaves their computer. The ready file
@@ -788,9 +836,12 @@
 
   var mastersCache = {};
 
+  // Seed masters are authenticated-only since 1.0.65 (/api/seed/*,
+  // api/_seeds.cjs): always send the session token; a guest gets
+  // 401 and this throws, leaving the private view empty.
   function fetchMasterJson(urlPath) {
     if (mastersCache[urlPath]) return Promise.resolve(mastersCache[urlPath]);
-    return fetch(urlPath).then(function (res) {
+    return fetch(urlPath, { headers: authHeaders() }).then(function (res) {
       if (!res.ok) throw new Error("Master data could not be loaded (" + res.status + "). Please reload the page and try again.");
       return res.json();
     }).then(function (data) {
@@ -897,7 +948,7 @@
   // ---- ZKNG --------------------------------------------------------
   // Port of generateZkngReadyWorkbook() in desktop-client/main.cjs.
   // The template (Formet sheet, rows 1-4) comes from
-  // /web/masters-data/zkng-template.json: rows 1-3 are the headers,
+  // /api/seed/zkng-template.json: rows 1-3 are the headers,
   // row 4 is the template row whose fixed columns (G..FF) are copied
   // into every output row, then A-F / AI / BM / CN / CP / CR / DS are
   // overwritten from the source row. One output row per source row.
@@ -974,7 +1025,7 @@
   // Port of erp:import-routing-material in desktop-client/main.cjs.
   // The lookup (materialType+group+fabricType -> unit / work centre /
   // control key / operation description / base quantity) comes from
-  // /web/masters-data/routing-lookup.json, built with the exact desktop
+  // /api/seed/routing-lookup.json, built with the exact desktop
   // rules ("coming soon" and duplicate keys skipped).
   var routingLookupMap = null;
 
@@ -1232,6 +1283,10 @@
 
   // Ready-file restore after reload (1.0.64).
   function restoreReady(kind, session, apply) {
+    // Generator ready files are private work product (1.0.65): a
+    // guest never restores/downloads them, even from localStorage
+    // left by a previous signed-in session on this browser.
+    if (!getToken()) return;
     if (session.state && session.state.ready) return;
     var stored = loadReadyFile(kind);
     if (stored && stored.state && stored.files && stored.files.length) apply(stored);
@@ -1269,6 +1324,8 @@
   }
 
   async function importZkngMaterial() {
+    var gate = await requireModuleAccess("zkngMaterialUpload", "ZKNG Material Upload File");
+    if (gate) return gate;
     try {
       requireSheetJS();
       var file = await pickFile(".xlsx,.xls,.csv");
@@ -1276,9 +1333,12 @@
       var matRows = await readInputWorkbook(file);
       if (!matRows.length) return { ok: false, message: "No valid rows were found in the selected Material Code file." };
       var serverTemplate = await fetchServerMaster("zkng");
+      if (serverTemplate && serverTemplate.denied) {
+        return { ok: false, message: serverTemplate.message || "Access Denied! You are not authorized to access this module." };
+      }
       var template = serverTemplate && serverTemplate.payload && serverTemplate.payload.cells
         ? serverTemplate.payload
-        : await fetchMasterJson("/web/masters-data/zkng-template.json");
+        : await fetchMasterJson("/api/seed/zkng-template.json");
       var dateStr = todayDateStr();
       var generated = generateZkngWorkbook(template, matRows);
       var readyName = "ZKNG Material Upload File - Ready-" + dateStr + ".xlsx";
@@ -1310,6 +1370,8 @@
   }
 
   async function importLsmwBomMaterial() {
+    var gate = await requireModuleAccess("lsmwBomUpload", "LSMW BOM Upload File");
+    if (gate) return gate;
     try {
       requireSheetJS();
       var file = await pickFile(".xlsx,.xls,.csv");
@@ -2199,6 +2261,11 @@
     });
   }
   async function uploadZSummaryFile() {
+    // Dia Wise Summary is grant-only (1.0.65): guest and signed-in
+    // users without the grant cannot upload/view/download Dia data,
+    // including a locally uploaded Z Summary. Main Admin may.
+    var diaGate = await requireModuleAccess("diaWiseSummary", "Dia Wise Summary");
+    if (diaGate) return diaGate;
     try {
       requireSheetJS();
       var file = await pickFile(".xlsx,.xls");
@@ -4108,8 +4175,8 @@ function machineRequirementToAoA(result, input) {
 // MACHINE-PROFILE-ENGINE-END
 
 
-// SAP Assistant seed (1.0.27): the live site shows the data for everyone
-// (guests included) without any upload. The seed is the merged/deduped
+// SAP Assistant seed (1.0.27; authenticated-only since 1.0.65): signed-in
+// users with module access see the data without any upload. The seed is the merged/deduped
 // dataset built from the user's SAP_Assistant.xlsx (see
 // build-sap-assistant-seed.mjs); it loads LAZILY on first open of the
 // module, never on page load. A failed load leaves the view empty instead
@@ -4162,7 +4229,7 @@ async function ensureSapAssistantSeed() {
         sapAssistantSeedState.tried = true;
         return;
       }
-      var seed = await fetchMasterJson("/web/masters-data/sap-assistant.json");
+      var seed = await fetchMasterJson("/api/seed/sap-assistant.json");
       var data = sapSeedToData(seed);
       if (!(data.sheetOrder || []).length) throw new Error("SAP Assistant seed is empty.");
       sapAssistantSession.data = data;
@@ -4177,8 +4244,8 @@ async function ensureSapAssistantSeed() {
 }
 
   // SAP Assistant session (1.0.26): in-memory only, like the yarn master —
-  // a reload drops the data (documented limit). VIEW is open to everyone;
-  // UPLOAD and DOWNLOAD are admin-only (Phase 2-lite single-admin login).
+  // a reload drops the data (documented limit). VIEW needs sign-in +
+  // module access (1.0.65); UPLOAD and DOWNLOAD are admin-only.
   var sapAssistantSession = { data: emptySapData(), meta: null, lastUpload: null };
 
   async function getSapAssistantState() {
@@ -4312,8 +4379,8 @@ async function ensureSapAssistantSeed() {
 
 
   // Manpower session (1.0.29): bundled seed + in-memory admin merge, like
-  // SAP Assistant. VIEW is open to everyone (guests included). UPLOAD and
-  // SOP edit are admin-only (Phase 2-lite single-admin login). SALARY IS
+  // SAP Assistant. VIEW needs sign-in + module access (1.0.65). UPLOAD and
+  // SOP edit are admin-only. SALARY IS
   // NEVER HERE: the seed has no salary column (refused at load if one
   // appears), uploads are stripped of salary right after parsing, and
   // every response carries salaryAllowed: false. A reload drops uploads
@@ -4350,7 +4417,7 @@ async function ensureSapAssistantSeed() {
           manpowerSeedState.tried = true;
           return;
         }
-        var seed = await fetchMasterJson("/web/masters-data/manpower.json");
+        var seed = await fetchMasterJson("/api/seed/manpower.json");
         var data = mpSeedToData(seed);
         if (!data.rows.length) throw new Error("Manpower seed is empty.");
         manpowerSession.data = data;
@@ -4507,9 +4574,9 @@ async function ensureSapAssistantSeed() {
   }
 
   // Machine Profile session (1.0.33): bundled seed + in-memory admin merge,
-  // like Manpower / SAP Assistant. VIEW is open to everyone (guests
-  // included). UPLOAD, Add/Edit/Delete are admin-only (Phase 2-lite
-  // single-admin login). A reload drops uploads and edits (documented web
+  // like Manpower / SAP Assistant. VIEW needs sign-in + module access
+  // (1.0.65). UPLOAD, Add/Edit/Delete are admin-only. A reload drops
+  // uploads and edits (documented web
   // limit, same as Manpower / SAP Assistant).
   var machineProfileSeedState = { tried: false, loading: null };
   var machineProfileSession = { data: emptyMachineProfileData(), meta: null, lastUpload: null };
@@ -4538,7 +4605,7 @@ async function ensureSapAssistantSeed() {
           machineProfileSeedState.tried = true;
           return;
         }
-        var seed = await fetchMasterJson("/web/masters-data/machine-profile.json");
+        var seed = await fetchMasterJson("/api/seed/machine-profile.json");
         var data = mcpSeedToData(seed);
         if (!data.rows.length) throw new Error("Machine Profile seed is empty.");
         machineProfileSession.data = data;
@@ -5179,6 +5246,8 @@ async function ensureSapAssistantSeed() {
   }
 
   async function importRoutingMaterial() {
+    var gate = await requireModuleAccess("routingUploadFormat", "ROUTING Upload File");
+    if (gate) return gate;
     try {
       requireSheetJS();
       var file = await pickFile(".xlsx,.xls,.csv");
@@ -5186,9 +5255,12 @@ async function ensureSapAssistantSeed() {
       var sourceRows = await readInputWorkbook(file);
       if (!sourceRows.length) return { ok: false, message: "No valid Material Code rows were found." };
       var serverRouting = await fetchServerMaster("routing");
+      if (serverRouting && serverRouting.denied) {
+        return { ok: false, message: serverRouting.message || "Access Denied! You are not authorized to access this module." };
+      }
       var lookupData = serverRouting && serverRouting.payload && serverRouting.payload.entries
         ? serverRouting.payload
-        : await fetchMasterJson("/web/masters-data/routing-lookup.json");
+        : await fetchMasterJson("/api/seed/routing-lookup.json");
       if (serverRouting && serverRouting.payload) routingLookupMap = null;
       var lookup = getRoutingLookup(lookupData);
       var matched = matchRoutingRows(lookup, sourceRows);
@@ -5259,6 +5331,8 @@ async function ensureSapAssistantSeed() {
   }
 
   async function importCharacteristicsMaterial() {
+    var gate = await requireModuleAccess("characteristicsUpload", "Characteristics Upload File");
+    if (gate) return gate;
     try {
       requireSheetJS();
       var file = await pickFile(".xlsx,.xls,.csv");
@@ -5306,6 +5380,20 @@ async function ensureSapAssistantSeed() {
   }
 
   function resetMasterSessions() {
+    // Sign-in/sign-out boundary (1.0.65): no seed, ready file or
+    // generator session from the previous identity may leak into
+    // the next one (guest included).
+    mastersCache = {};
+    ["zkng", "lsmw", "routing", "characteristics"].forEach(function (kind) {
+      try { clearReadyFile(kind); } catch (error) {}
+    });
+    try {
+      zkngSession = { state: initialZkngState(), workbook: null, filename: null, storedFile: null };
+      lsmwSession = { state: initialLsmwState(), files: null, storedFiles: null };
+      routingSession = { state: initialRoutingState(), workbook: null, filename: null, storedFile: null };
+      characteristicsSession = { state: initialCharacteristicsState(), workbook: null, filename: null, storedFile: null };
+      routingLookupMap = null;
+    } catch (error) { /* sessions not initialised yet */ }
     try {
       sapAssistantSession = { data: emptySapData(), meta: null, lastUpload: null };
       sapAssistantSeedState = { tried: false, loading: null };
@@ -5725,7 +5813,7 @@ async function ensureSapAssistantSeed() {
     saveSettings: async function (settings) { return settings || {}; },
     exportRows: exportRows,
 
-    // ---- service states: free upload modules (in-memory sessions) ----
+    // ---- service states: upload modules (in-memory sessions) ----
     getZkngState,
     getLsmwBomState,
     getRoutingState,
@@ -5867,8 +5955,9 @@ async function ensureSapAssistantSeed() {
     setAdminPassword: setAdminPasswordOnline,
 
     // ---- uploads / imports / generation / downloads ----
-    // The four upload modules are free for everyone (client-side, no
-    // login); only master replacement stays admin-only (Phase 2).
+    // The four upload modules are private since 1.0.65 (sign-in +
+    // module access; guest = public calculators only); master
+    // replacement stays Main-Admin-only online.
     uploadZkngMaster: uploadZkngMaster,
     importZkngMaterial,
     downloadZkngReady,
@@ -5899,11 +5988,13 @@ async function ensureSapAssistantSeed() {
     uploadDepartmentFile: uploadDepartmentFile,
     saveDepartmentFile: saveDepartmentFile,
     downloadDepartmentFile: downloadDepartmentFile,
-    // The Code Requirement template is a free download for everyone,
-    // like the upload modules. The workbook is a static file under
-    // /web/masters-data/ (a copy of the desktop seed workbook).
+    // Code Requirement is company data (1.0.65): sign-in + module
+    // access required. The workbook is served from the authenticated
+    // /api/seed/ route, never as a public static file.
     downloadResource: async function (resourceId) {
       if (resourceId !== "codeRequirement") return notAvailable();
+      var gate = await requireModuleAccess("codeRequirement", "Code Requirement File");
+      if (gate) return gate;
       try {
         var uploaded = await fetchServerMaster("codeRequirement");
         if (uploaded && uploaded.payload && Array.isArray(uploaded.payload.rows)
@@ -5916,7 +6007,7 @@ async function ensureSapAssistantSeed() {
           await downloadXlsxWorkbook(wb2, "Code Requirement.xlsx");
           return { ok: true, message: "Code Requirement file downloaded.", path: "Code Requirement.xlsx" };
         }
-        var res = await fetch("/web/masters-data/code-requirement.xlsx");
+        var res = await fetch("/api/seed/code-requirement.xlsx", { headers: authHeaders() });
         if (!res.ok) return { ok: false, message: "Code Requirement template is not available. Please reload the page and try again." };
         var blob = await res.blob();
         triggerDownload(blob, "Code Requirement.xlsx");

@@ -1,9 +1,9 @@
 // Build the bundled master data for the free client-side upload modules
 // (see ONLINE_PLAN.md). The raw seed workbooks must NOT be published on
 // the site, so this script extracts only what the matching/generation
-// logic needs into small JSON files under web/masters-data/:
+// logic needs into small JSON files under api/masters-data/:
 //
-//   web/masters-data/zkng-template.json
+//   api/masters-data/zkng-template.json
 //     The ZKNG template ("Formet" sheet, rows 1-4 only): the header rows
 //     and the template row 4 whose fixed columns (G..FF) the desktop
 //     generator copies into every output row. Only the fields SheetJS
@@ -13,7 +13,7 @@
 //     does not carry them either. Dates are stored as ISO strings and
 //     rebuilt as Date objects in the browser.
 //
-//   web/masters-data/routing-lookup.json
+//   api/masters-data/routing-lookup.json
 //     The Routing master lookup (materialType+group+fabricType key ->
 //     unit / work centre / control key / operation description / base
 //     quantity), built with the exact rules of the desktop
@@ -35,7 +35,10 @@ const XLSX = require("xlsx");
 
 const REPO_ROOT = path.join(__dirname, "..");
 const SEED_DIR = path.join(REPO_ROOT, "desktop-client", "seed-data");
-const OUT_DIR = path.join(REPO_ROOT, "web", "masters-data");
+// Seeds live under api/ (NOT web/): files under api/ are bundled
+// into the function and never served as public static assets.
+// They are served authenticated-only via /api/seed/* (1.0.65).
+const OUT_DIR = path.join(REPO_ROOT, "api", "masters-data");
 
 const ZKNG_TEMPLATE_FILE = "ZKNG Material Upload File.xlsx";
 const ROUTING_MASTER_FILE = "Routing Upload File Master.xlsx";

@@ -18,7 +18,10 @@
 //     history entry); a removed review no longer counts, so the user
 //     can submit a fresh one afterwards (desktop rule).
 //   - The visible list (not hidden, not removed) is public — guests
-//     see it too, exactly like desktop. `own` is the caller's active
+//     see it too (approved: Reviews public, no company name). Since
+//     1.0.65 the public/signed-in list carries no employee id and no
+//     moderation history; only the Main Admin `all` list has those.
+//     `own` is the caller's active
 //     review. Only the Main Admin receives `all` (incl. hidden /
 //     removed) and can hide / unhide / remove; every moderation
 //     action is kept in that review's history.
@@ -181,6 +184,21 @@ function reviewView(row) {
   };
 }
 
+// Public review shape: name/stars/comment/dates only — no employee
+// id, no history, no company data.
+function publicReviewView(review) {
+  return {
+    id: review.id,
+    userName: review.userName || "",
+    stars: review.stars,
+    comment: review.comment || "",
+    createdAt: review.createdAt || "",
+    updatedAt: review.updatedAt || review.createdAt || "",
+    hidden: false,
+    removed: false,
+  };
+}
+
 function reviewSummary(reviews) {
   const visible = reviews.filter((r) => !r.hidden && !r.removed);
   const four = visible.filter((r) => r.stars === 4).length;
@@ -217,7 +235,7 @@ function createReviewHandlers(deps = {}) {
         status: 200,
         payload: {
           ok: true,
-          reviews: visible,
+          reviews: visible.map(publicReviewView),
           all: isMainAdmin ? reviews : undefined,
           own,
           summary: reviewSummary(reviews),
@@ -228,7 +246,7 @@ function createReviewHandlers(deps = {}) {
 
     async submit(session, body) {
       if (session.kind === "guest" || !session.employeeId) {
-        return { status: 200, payload: { ok: false, message: "Sign in before leaving a review." } };
+        return { status: 401, payload: { ok: false, code: "sign-in-required", message: "Sign in before leaving a review." } };
       }
       const stars = Number(body && body.stars);
       if (!REVIEW_STARS.includes(stars)) {
@@ -284,7 +302,7 @@ function createReviewHandlers(deps = {}) {
 
     async moderate(session, body) {
       if (session.kind !== "main_admin") {
-        return { status: 200, payload: { ok: false, message: "Only the Main Admin can moderate reviews." } };
+        return { status: session.kind === "guest" ? 401 : 403, payload: { ok: false, message: "Only the Main Admin can moderate reviews." } };
       }
       const reviewId = String((body && body.reviewId) || "");
       const action = String((body && body.action) || "");
@@ -374,7 +392,7 @@ function createActivityHandlers(deps = {}) {
   // Desktop erp:record-usage mirror.
   async function record(session, body) {
     if (session.kind === "guest" || !session.employeeId) {
-      return { status: 200, payload: { ok: true, recorded: false } };
+      return { status: 401, payload: { ok: false, code: "sign-in-required", recorded: false, message: "Sign in before recording activity." } };
     }
     const label = safeActivityText(body && body.module, 120);
     const file = safeActivityText(body && body.file, 200);
@@ -493,7 +511,7 @@ function createActivityHandlers(deps = {}) {
   // the database is touched, and again here).
   async function userActivity(session, body) {
     if (session.kind !== "main_admin") {
-      return { status: 200, payload: { ok: false, message: "Only the Main Admin can view user activity." } };
+      return { status: session.kind === "guest" ? 401 : 403, payload: { ok: false, message: "Only the Main Admin can view user activity." } };
     }
     const [profileRows, accessRows, grantRows, activityRows] = await Promise.all([
       db.select("profiles", {
@@ -629,19 +647,19 @@ async function dispatchParity(req, res, kind, routeName, deps = {}) {
   }
   // Database-free denials first (desktop messages, desktop shapes).
   if (kind === "reviews" && routeName === "submit" && !hasValidSessionToken(req)) {
-    sendJson(res, 200, { ok: false, message: "Sign in before leaving a review." });
+    sendJson(res, 401, { ok: false, code: "sign-in-required", message: "Sign in before leaving a review." });
     return;
   }
   if (kind === "reviews" && routeName === "moderate" && !isMainAdminToken(req)) {
-    sendJson(res, 200, { ok: false, message: "Only the Main Admin can moderate reviews." });
+    sendJson(res, 403, { ok: false, message: "Only the Main Admin can moderate reviews." });
     return;
   }
   if (kind === "activity" && routeName === "user-activity" && !isMainAdminToken(req)) {
-    sendJson(res, 200, { ok: false, message: "Only the Main Admin can view user activity." });
+    sendJson(res, 403, { ok: false, message: "Only the Main Admin can view user activity." });
     return;
   }
   if (kind === "activity" && routeName === "record" && !hasValidSessionToken(req)) {
-    sendJson(res, 200, { ok: true, recorded: false });
+    sendJson(res, 401, { ok: false, code: "sign-in-required", recorded: false, message: "Sign in before recording activity." });
     return;
   }
   let db = deps.db || null;

@@ -435,6 +435,21 @@ async function dispatchPersist(req, res, route, deps = {}) {
     res.end("Method Not Allowed");
     return;
   }
+  // Guest first (1.0.65, Batch A1): every persist route is private
+  // (BOM history / department files). No token or a token that is
+  // not a valid ZBOM session is 401 before the body/database, so a
+  // guest never gets 404/405/503 or any company data here.
+  const header = String((req.headers && req.headers.authorization) || "");
+  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  const config = auth.loadAdminConfig();
+  const tokenValid = Boolean(token && config.secret && (
+    (auth.verifyToken(token, config.secret)
+      && auth.verifyToken(token, config.secret).toLowerCase() === config.username)
+    || auth.verifyWebToken(token, config.secret)));
+  if (!tokenValid) {
+    sendJson(res, 401, { ok: false, code: "sign-in-required", message: "Sign in before using department files or BOM Check history." });
+    return;
+  }
   const body = await readJsonBody(req);
   if (body === null) {
     sendJson(res, 413, { ok: false, message: "Request is too large or invalid." });

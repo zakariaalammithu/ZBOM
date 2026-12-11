@@ -122,6 +122,56 @@ state.columnWidths.materials ||= {};
 state.columnWidths.summary ||= {};
 state.columnWidths.finishType ||= {};
 const previewMode = new URLSearchParams(window.location.search).get("preview") === "1";
+
+// Access Management Batch A1 (1.0.65): a guest gets ONLY the public
+// calculators — header Calculator (popup, #calculatorBtn),
+// Production Calculation, YD Stripe Calculator and Yarn Calculation
+// (fleeceCalculation; rename is a later batch) — plus sign-in and
+// the visible Reviews list. Every other view is private company
+// data and is hidden from guest navigation AND blocked in
+// changeView, so signing out can never widen access. The server
+// enforces the same rule on every private API (401 for guest);
+// this UI gate is the visible half, never the only half.
+const PUBLIC_GUEST_VIEWS = new Set([
+  "productionCalculation", "ydStripeCalculator", "fleeceCalculation",
+]);
+function hasStoredSessionToken() {
+  try {
+    return Boolean(sessionStorage.getItem("zbom-online-token")
+      || localStorage.getItem("zbom-online-token"));
+  } catch (e) { return false; }
+}
+// True when the caller must be treated as guest right now. A stored
+// token means sign-in state is still being confirmed by /api/state,
+// so the initial private view is not yanked away from a signed-in
+// user on reload; once state resolves as guest, renderAccess /
+// changeView apply the public-only rule (and no private data was
+// loaded in the meantime — web-erp.js skips it for guests).
+function isGuestPublicOnly() {
+  return !state.authenticated && !hasStoredSessionToken();
+}
+function applyGuestNavLockdown() {
+  const guest = !state.authenticated;
+  $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
+    if (guest && !PUBLIC_GUEST_VIEWS.has(button.dataset.view)) {
+      button.classList.add("hidden");
+    }
+  });
+  $$(".nav-group").forEach((el) => el.classList.toggle("hidden", guest));
+  $("#departmentNav")?.classList.toggle("hidden", guest);
+  if (guest) {
+    // The three public calculators live inside the Circular Knitting
+    // group: keep the group open, hide its private toggle/children.
+    $("#summarySubmodules")?.classList.remove("hidden");
+    $("#materialSubmodules")?.classList.add("hidden");
+    $("#administrationSubmodules")?.classList.add("hidden");
+    const adminPanelNav = $("#adminPanelNav");
+    if (adminPanelNav) adminPanelNav.style.display = "none";
+    $("#headerProfileSupportBtn")?.classList.add("hidden");
+  } else {
+    $("#headerProfileSupportBtn")?.classList.remove("hidden");
+  }
+}
 if (previewMode) $("#previewBadge")?.classList.remove("hidden");
 
 function showNotice(message, type = "info", action) {
@@ -5866,9 +5916,10 @@ function closeCalculator() {
   $("#calculatorBtn")?.classList.remove("active");
 }
 
-// The four upload modules used to be restricted to Master User / Admin.
-// Since 2026-11-12 they are free for everyone (client-side generation,
-// no login — see web-erp.js and ONLINE_PLAN.md), so the set is empty.
+// The four upload modules are private since 1.0.65 (sign-in +
+// module access; guests get only the public calculators — see
+// PUBLIC_GUEST_VIEWS above). This set stays empty because the
+// guest/module-access gates in changeView do the restricting.
 // To restrict a module again later, add its view id back here.
 const RESTRICTED_MODULES = new Set([]);
 const RESTRICTED_ROLES = new Set(["master_user", "admin", "main_admin"]);
@@ -7044,6 +7095,13 @@ async function moderateReview(reviewId, action) {
 
 function changeView(view) {
   if (!view) return;
+  // Guest lockdown (1.0.65): private views redirect to a public
+  // calculator instead of rendering company data. This also covers
+  // a denied/expired user who signs out — guest is narrower, never
+  // wider, than any signed-in account.
+  if (isGuestPublicOnly() && !PUBLIC_GUEST_VIEWS.has(view)) {
+    view = "productionCalculation";
+  }
   try {
     if (RESTRICTED_MODULES.has(view) && !canAccessRestrictedModule()) {
       showAccessRestricted();
@@ -8085,6 +8143,14 @@ function renderAccess() {
   if (isMainAdmin) loadAdminPanels();
   renderProfileImage();
   renderOverviewStatus();
+  // Guest lockdown last, so no earlier un-hide can reopen a private
+  // module for a guest (1.0.65). If the current view is private and
+  // the session resolved as guest, move to a public calculator.
+  applyGuestNavLockdown();
+  if (!state.authenticated && !hasStoredSessionToken()
+    && !PUBLIC_GUEST_VIEWS.has(state.view)) {
+    changeView("productionCalculation");
+  }
 }
 
 async function refreshSnapshot() {
@@ -8490,6 +8556,13 @@ async function updateEverything() {
 }
 
 async function exportCurrent(format) {
+  // Dia Wise Summary is grant-only (1.0.65): no grant, no download
+  // of stored or locally uploaded Dia data. Main Admin always may.
+  if (state.view === "diaWiseSummary" && state.access.role !== "main_admin"
+    && (!state.authenticated || (state.moduleAccess || {}).diaWiseSummary !== true)) {
+    showAccessDenied();
+    return;
+  }
   if (!state.authenticated) {
     showNotice("Create an account or sign in before downloading files.", "warning");
     openAdminLogin();
@@ -8564,7 +8637,7 @@ async function initialize() {
   renderState();
   renderCodeRequirementPreview();
   // After an "Update Now" reload, return to the view the user was on.
-  let initialView = "materials";
+  let initialView = hasStoredSessionToken() ? "materials" : "productionCalculation";
   try {
     const savedView = sessionStorage.getItem("zbom-update-view");
     if (savedView && document.getElementById(savedView)) { initialView = savedView; sessionStorage.removeItem("zbom-update-view"); }
@@ -8778,9 +8851,9 @@ async function submitRegistration() {
 }
 
 async function downloadResource(resourceId) {
-  // The Code Requirement template is free for everyone, like the upload
-  // modules — guests may download it without signing in.
-  if (!state.authenticated && resourceId !== "codeRequirement") {
+  // Code Requirement is company data (1.0.65): sign-in required,
+  // guests get only the public calculators.
+  if (!state.authenticated) {
     showNotice("Create an account or sign in before downloading this file.", "warning");
     openAdminLogin();
     return;
@@ -9708,8 +9781,32 @@ async function performLogoutAndSwitchUser() {
     designation: "",
     departments: [],
     permissions: ["view"],
-    filePermissions: ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "productionCalculation", "ydStripeCalculator", "fleeceCalculation", "department"],
+    filePermissions: ["productionCalculation", "ydStripeCalculator", "fleeceCalculation"],
   };
+  // Sign-out must not leave company data on screen or in memory
+  // (1.0.65 sign-out bypass fix): drop every private snapshot,
+  // module state, message and department file before rendering the
+  // guest view. Visible Reviews are public and reload on demand.
+  state.snapshot = { materials: [], summary: [], diaWiseSummary: [], diaWiseTotals: {}, zSummary: [], zSummaryMeta: null, finishType: [], sources: {}, updatedAt: null };
+  state.codeRequirementPreview = { rows: [], file: "", sheetName: "" };
+  state.departmentFiles = [];
+  state.departmentStatuses = {};
+  state.departments = [];
+  state.sapAssistant = null;
+  state.manpower = null;
+  state.manpowerPerson = null;
+  state.machineProfile = null;
+  state.machineProfileDetail = null;
+  state.userMessagesUsers = [];
+  state.userMessagesConversations = [];
+  state.userMessagesGroups = [];
+  state.userMessagesThread = [];
+  state.userMessagesTotalUnread = 0;
+  state.reviewsData = null;
+  state.filteredMaterials = [];
+  state.filteredSummary = [];
+  state.filteredDiaWiseSummary = [];
+  state.filteredFinishType = [];
   state.profileImageDataUrl = "";
   state.moduleAccess = {};
   state.lockedModules = [];
@@ -9718,7 +9815,7 @@ async function performLogoutAndSwitchUser() {
   state.logoutCompletedAt = Date.now();
   renderAccess();
   refreshUserMessagesBadge().catch(() => {});
-  changeView("dashboard");
+  changeView("productionCalculation");
   $("#adminLoginOverlay")?.classList.add("hidden");
   showNotice("Signed out successfully. You are now using Guest mode.", "success");
   if (window.erp && typeof window.erp.logout === "function") {
@@ -10142,7 +10239,7 @@ $("#downloadCharacteristicsReady")?.addEventListener("click", async () => {
 // SAP Assistant (1.0.26): upload merges new rows into the session master;
 // search filters the current sheet (debounced, server-side); the pager
 // moves one page at a time. Upload needs the admin sign-in (the erp layer
-// enforces it); view and download are open to everyone.
+// enforces it); view/download need sign-in + module access (1.0.65).
 $("#uploadSapAssistantFile")?.addEventListener("click", async () => {
   if (typeof window.erp.uploadSapAssistantFile !== "function") return;
   const button = $("#uploadSapAssistantFile");

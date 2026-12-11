@@ -1802,10 +1802,10 @@ async function loadAccessRules(db) {
 // Resolve the caller's web session for data endpoints (state, masters,
 // materials). Kinds: "main_admin" (env token), "web_user" (profile
 // token, profile re-read so removal/role/deny changes apply at once),
-// "guest" (no/invalid token, or profile gone/inactive — guest data is
-// public on the website today, so this never widens access beyond
-// what a guest already sees). Throws only on database failure; the
-// caller decides whether that is a 503 (signed-in) or guest fallback.
+// "guest" (no/invalid token, or profile gone/inactive — since
+// 1.0.65 a guest session reaches only the public calculators, so
+// falling back to guest never widens access). Throws only on
+// database failure; the caller decides whether that is a 503 (signed-in) or guest fallback.
 async function resolveWebSession(db, req, nowFn = () => new Date()) {
   const header = String((req.headers && req.headers.authorization) || "");
   const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
@@ -1844,13 +1844,26 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
 }
 
 // Server-side data gate for a module, mirroring desktop IPC gates.
-// Returns null when allowed, or { status, payload } to send. Guests
-// keep today's public website access (parity decision pending with
-// the user — desktop guests are grant-locked); signed-in users get
-// the full desktop rule: expired validity blocks data work, grant
-// modules need a grant, denied modules are withheld.
+// Returns null when allowed, or { status, payload } to send.
+// Access Management Batch A1 (1.0.65): guests get ONLY the public
+// calculators, which need no private API — every private module is
+// 401 for guest/no-token/invalid-token, so signing out can never
+// widen access (sign-out bypass closed). Signed-in users get the
+// full desktop rule: expired validity blocks data work, grant
+// modules need a grant, denied modules are withheld. Main Admin is
+// never gated. Salary has no web gate because salary is never
+// online for anyone, Main Admin included.
 function moduleDataGate(session, moduleId, label) {
-  if (!session || session.kind === "guest" || session.kind === "main_admin") return null;
+  if (session && session.kind === "main_admin") return null;
+  if (!session || session.kind === "guest") {
+    return {
+      status: 401,
+      payload: {
+        ok: false, code: "sign-in-required",
+        message: "Sign in to access " + (label || moduleId) + ".",
+      },
+    };
+  }
   if (session.validity && session.validity.expired) {
     return {
       status: 403,

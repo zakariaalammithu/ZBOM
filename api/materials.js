@@ -218,17 +218,25 @@ module.exports = async (req, res) => {
     res.end("Method Not Allowed");
     return;
   }
-  // Fabric Material Code is grant-locked on desktop. Enforcement
-  // (1.0.60, parity Batch A): a signed-in regular user needs the
-  // materials grant (and unexpired validity) — otherwise 403, the
-  // Access Denied rule. Guests keep today's public search and the
-  // Main Admin is never gated; that guest difference from desktop is
-  // a pending user decision, not silently changed here. Only a
-  // web_user token triggers the profile/rules lookup.
+  // Fabric Material Code is grant-locked. Enforcement (1.0.65,
+  // Access Management Batch A1): guest/no-token/invalid-token is
+  // 401 — decided without touching the database or the index, so
+  // no Fabric row ever reaches a guest. A signed-in regular user
+  // needs the materials grant (and unexpired validity) — otherwise
+  // 403, the Access Denied rule. The Main Admin is never gated.
+  // Only a web_user token triggers the profile/rules lookup.
   const header = String((req.headers && req.headers.authorization) || "");
   const bearer = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
   const config = auth.loadAdminConfig();
-  if (bearer && config.secret && auth.verifyWebToken(bearer, config.secret)) {
+  const adminUsername = bearer && config.secret
+    ? auth.verifyToken(bearer, config.secret) : null;
+  const isMainAdmin = Boolean(adminUsername);
+  if (!isMainAdmin) {
+    if (!bearer || !config.secret || !auth.verifyWebToken(bearer, config.secret)) {
+      const gate = adminCore.moduleDataGate({ kind: "guest" }, "materials", "Fabric Material Code");
+      sendJson(res, gate.status, gate.payload);
+      return;
+    }
     let session;
     try {
       session = await adminCore.resolveWebSession(adminCore.createSupabaseDb(), req);

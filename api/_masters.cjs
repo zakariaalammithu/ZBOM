@@ -1,6 +1,6 @@
 // api/_masters.cjs — website shared masters (1.0.58).
 // Underscore-prefixed: NOT a serverless function. Admin save/list route
-// through api/admin.js; public read routes through api/state.js
+// through api/admin.js; signed-in read routes through api/state.js
 // (vercel.json rewrites). Never add an api/ route file (Hobby limit).
 //
 // The browser does the Excel parse + merge with the SAME engine code the
@@ -18,9 +18,12 @@ const auth = require("./_auth.cjs");
 const MAX_MASTER_BYTES = 3.8 * 1024 * 1024; // under Vercel's ~4.5 MB body limit
 
 const MASTER_DEFS = {
-  manpower: { label: "Manpower", publicRead: true },
-  machineProfile: { label: "Machine Profile", publicRead: true },
-  sapAssistant: { label: "SAP Assistant", publicRead: true },
+  // Access Management Batch A1 (1.0.65): NO master is public-read.
+  // Guests get only the public calculators (no private API); every
+  // master below requires sign-in plus its module rule.
+  manpower: { label: "Manpower", publicRead: false },
+  machineProfile: { label: "Machine Profile", publicRead: false },
+  sapAssistant: { label: "SAP Assistant", publicRead: false },
   // Dia Wise stored data is grant-locked like desktop (1.0.60): the
   // Main Admin and users with the diaWiseSummary grant may read it;
   // guests and users without the grant may not.
@@ -34,13 +37,13 @@ const MASTER_DEFS = {
   // /api/admin/masters/<key> (existing masters system); desktop also
   // lets master_user/admin upload — on the website those roles get
   // the honest Main-Admin message (panel authority), documented.
-  zkng: { label: "ZKNG Master", publicRead: true },
-  lsmwBom: { label: "LSMW BOM Master", publicRead: true },
-  routing: { label: "ROUTING Master", publicRead: true },
-  characteristics: { label: "Characteristics Master", publicRead: true },
-  finishType: { label: "Finish Type Short Name", publicRead: true },
-  summary: { label: "Circular Knitting Summary", publicRead: true },
-  codeRequirement: { label: "Code Requirement File", publicRead: true },
+  zkng: { label: "ZKNG Master", publicRead: false },
+  lsmwBom: { label: "LSMW BOM Master", publicRead: false },
+  routing: { label: "ROUTING Master", publicRead: false },
+  characteristics: { label: "Characteristics Master", publicRead: false },
+  finishType: { label: "Finish Type Short Name", publicRead: false },
+  summary: { label: "Circular Knitting Summary", publicRead: false },
+  codeRequirement: { label: "Code Requirement File", publicRead: false },
   // Yarn for BOM Check master (1.0.64): admin-uploaded on desktop,
   // replace semantics. Signed-in read only (guests never had it).
   yarnBomCheck: { label: "Yarn for BOM Check", publicRead: false },
@@ -52,7 +55,7 @@ const MASTER_DEFS = {
   // publicRead false and getMaster refuses this key outright.
   fabricMaster: { label: "Fabric Master", publicRead: false },
   // Department list managed in-app (1.0.64): rows of {name}.
-  departments: { label: "Departments", publicRead: true },
+  departments: { label: "Departments", publicRead: false },
 };
 
 // Safe diagnostic for 503 bodies (1.0.62) -- duplicated 4-liner from
@@ -271,10 +274,11 @@ function createMasterHandlers(deps = {}) {
   };
 
   // GET /api/masters/<key> — website read path (via api/state.js).
-  // Enforcement (1.0.60): guests keep today's public read of the
-  // public masters and still cannot read stored Dia data; a signed-in
-  // regular user gets the desktop rule — denied module withheld (403),
-  // Dia needs the grant, expired validity blocks data work.
+  // Enforcement (1.0.65, Batch A1): guest/no-token is 401 for EVERY
+  // master (decided before the database is touched, so it holds even
+  // while Supabase is unreachable); a signed-in regular user gets
+  // the desktop rule — denied module withheld (403), Dia/Fabric
+  // need their grant, expired validity blocks data work.
   const getMaster = async (req, res, key) => {
     if (!MASTER_DEFS[key]) { sendJson(res, 404, { ok: false, message: "Unknown master." }); return; }
     if (key === "fabricMaster") {
@@ -299,14 +303,23 @@ function createMasterHandlers(deps = {}) {
         session = { kind: "guest" };
       }
     }
-    if (!MASTER_DEFS[key].publicRead && session.kind === "guest") {
-      sendJson(res, 401, { ok: false, message: "Sign in with Dia Wise Summary access to view this data." });
+    if (session.kind === "guest") {
+      sendJson(res, 401, {
+        ok: false, code: "sign-in-required",
+        message: key === "diaWiseSummary"
+          ? "Sign in with Dia Wise Summary access to view this data."
+          : "Sign in to access " + MASTER_DEFS[key].label + ".",
+      });
+      return;
+    }
+    if (!db) {
+      sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(null) });
       return;
     }
     if (moduleDataGate) {
       const gate = moduleDataGate(session, MASTER_MODULE_IDS[key], MASTER_DEFS[key].label);
       if (gate) { sendJson(res, gate.status, gate.payload); return; }
-    } else if (!MASTER_DEFS[key].publicRead && session.kind !== "main_admin") {
+    } else if (session.kind !== "main_admin") {
       sendJson(res, 401, { ok: false, message: "Main Admin sign-in is required." });
       return;
     }

@@ -15,8 +15,11 @@
 // user's real access object + moduleAccess map + lockedModules +
 // validity, mirroring desktop erp:get-state; the profile and rules are
 // re-read from Supabase on every call so panel changes apply at once.
-// No/invalid token gets exactly the guest response (guest behaviour is
-// unchanged). Plain Node req/res only — no framework.
+// No/invalid token gets the guest response: since 1.0.65 (Access
+// Management Batch A1) that carries NO company data at all — no
+// departments, no master source/row counts — because guests get
+// only the public calculators, which need no private API.
+// Plain Node req/res only — no framework.
 //
 // Online Messages (1.0.61, parity Batch B) also route through THIS
 // function: vercel.json rewrites /api/messages/<route> here as
@@ -32,6 +35,7 @@ const mastersModule = require("./_masters.cjs");
 const messagesModule = require("./_messages.cjs");
 const parityModule = require("./_parity.cjs");
 const persistModule = require("./_persist.cjs");
+const seedsModule = require("./_seeds.cjs");
 
 const DEPARTMENTS = [
   "Circular Knitting",
@@ -88,11 +92,25 @@ module.exports = async (req, res) => {
       await persistModule.dispatchPersist(req, res, pdRoute);
       return;
     }
-    const masterKey = new URL(req.url || "/", "http://localhost").searchParams.get("__master");
+    const seedName = params.get("__seed");
+    if (seedName) {
+      // Bundled seed masters (1.0.65): authenticated only, served
+      // from api/masters-data/ — never public static files. A guest
+      // is rejected inside serveSeed without touching the database.
+      let db = null;
+      try { db = adminCore.createSupabaseDb(); } catch (error) { db = null; }
+      await seedsModule.serveSeed(req, res, seedName, {
+        resolveSession: (r) => adminCore.resolveWebSession(db, r),
+        moduleDataGate: adminCore.moduleDataGate,
+      });
+      return;
+    }
+    const masterKey = params.get("__master");
     if (masterKey) {
-      let db;
-      try { db = adminCore.createSupabaseDb(); }
-      catch (error) { sendJson(res, 503, { ok: false, code: "not-configured", upstreamStatus: 0, upstreamCode: null, message: "Master storage is not available right now." }); return; }
+      // db may be null when Supabase is not configured: getMaster
+      // still answers guest 401 first, signed-in gets an honest 503.
+      let db = null;
+      try { db = adminCore.createSupabaseDb(); } catch (error) { db = null; }
       await mastersModule.createMasterHandlers({
         db,
         resolveSession: (r) => adminCore.resolveWebSession(db, r),
@@ -143,7 +161,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.64",
+    appVersion: "1.0.65",
     phase: 1,
     online: true,
     config: { autoUpdate: false },
@@ -155,31 +173,32 @@ module.exports = async (req, res) => {
       zSummary: [],
       zSummaryMeta: null,
       finishType: [],
-      sources: {
+      sources: authenticated ? {
         materials: {
           filename: "Fabric Material code-.xlsx",
           sheet: "Mastar file",
           modifiedAt: null,
         },
-      },
+      } : {},
       updatedAt: null,
     },
     access,
+    publicModules: ["calculator", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"],
     moduleAccess,
     lockedModules,
     validity,
-    departments: DEPARTMENTS,
+    departments: authenticated ? DEPARTMENTS : [],
     departmentStatuses: {},
     departmentFiles: [],
     usageAnalytics: [],
     authenticated,
     profileImageDataUrl: "",
     codeRequirementPreview: { rows: [], file: "", sheetName: "" },
-    materialsSource: {
+    materialsSource: authenticated ? {
       file: "Fabric Material code-.xlsx",
       sheet: "Mastar file",
       rows: 103710,
       note: "Search via GET /api/materials?q=... — the full master is never sent to the browser.",
-    },
+    } : null,
   });
 };
