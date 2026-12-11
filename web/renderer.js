@@ -16,6 +16,26 @@ const state = {
   lockedModules: [],
   validity: null,
   validityPopupShown: false,
+  // Online Messages (1.0.61, parity Batch B): same state fields as
+  // desktop. Message sound on by default, persisted in localStorage
+  // under the desktop key zbom-message-sound ("0" = muted).
+  userMessagesUsers: [],
+  userMessagesConversations: [],
+  userMessagesGroups: [],
+  userMessagesTotalUnread: 0,
+  userMessagesOwnerId: "",
+  userMessagesSelectedId: "",
+  userMessagesSelectedPeer: null,
+  userMessagesSelectedGroupId: "",
+  userMessagesSelectedGroup: null,
+  userMessagesGroupPanelMode: "",
+  userMessagesThread: [],
+  userMessagesPendingFiles: [],
+  userMessageAttachmentUrls: {},
+  messageSoundEnabled: (() => {
+    try { return localStorage.getItem("zbom-message-sound") !== "0"; } catch { return true; }
+  })(),
+  messageSoundLastUnreadTotal: null,
   profileImageDataUrl: "",
   profileImagesByUser: {},
   codeRequirementPreview: { rows: [], file: "", sheetName: "" },
@@ -5720,6 +5740,981 @@ function setMaterialMenuExpanded(expanded) {
   setNavGroupExpanded("materialModuleToggle", "materialSubmodules", expanded);
 }
 
+
+// =====================================================================
+// Online Messages (1.0.61, parity Batch B) — ported from
+// desktop-client/renderer/renderer.js. The web renderer has no global
+// escapeHtml (each table defines its own), so alias escapeHtmlLocal.
+const escapeHtml = escapeHtmlLocal;
+
+// Shared message helpers (used by user-to-user Messages): byte sizes,
+// initials avatars, short times, and picking attachment files.
+function messageFormatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+function messageInitials(name) {
+  const parts = String(name || "?").trim().split(/\s+/).filter(Boolean);
+  const first = (parts[0] || "?")[0] || "?";
+  const second = parts.length > 1 ? (parts[parts.length - 1][0] || "") : "";
+  return (first + second).toUpperCase();
+}
+function messageTimeShort(at) {
+  const d = new Date(at);
+  if (isNaN(d.getTime())) return "";
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return d.toLocaleDateString([], { day: "2-digit", month: "short" });
+}
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  return btoa(binary);
+}
+// Shared attachment intake for the Messages composer: the attach button
+// and paste both feed files here, so the limits and the chip rendering
+// are identical on both paths (paste added in 1.0.49 on desktop).
+// ONLINE CAP (1.0.61): up to 5 files, 3 MB TOTAL per message — the
+// Vercel request-body limit is 4.5 MB and base64 inflates by 4/3.
+// The desktop app keeps 5 x 10 MB on the office LAN. The cap is also
+// stated in the composer copy and enforced again server-side.
+const USER_MESSAGE_ONLINE_ATTACHMENT_MAX_TOTAL = 3 * 1024 * 1024;
+async function messageFilesAddFiles(files, target, renderChips) {
+  for (const file of files || []) {
+    const name = file.name || "pasted-image.png";
+    if (state[target].length >= 5) { showNotice("Attach up to 5 files per message.", "warning"); break; }
+    const pendingTotal = state[target].reduce((sum, f) => sum + (Number(f.size) || 0), 0);
+    if (pendingTotal + file.size > USER_MESSAGE_ONLINE_ATTACHMENT_MAX_TOTAL) {
+      showNotice(`"${name}" is too large for online Messages — up to 3 MB total per message online (the desktop app allows 10 MB per file).`, "warning");
+      continue;
+    }
+    const buffer = await file.arrayBuffer();
+    state[target].push({ name, size: file.size, mime: file.type || "", data: arrayBufferToBase64(buffer) });
+  }
+  renderChips();
+}
+async function messageFilesFromInput(input, target, renderChips) {
+  const files = [...(input.files || [])];
+  input.value = "";
+  await messageFilesAddFiles(files, target, renderChips);
+}
+// Paste support (1.0.49): like WhatsApp, a screenshot copied with the
+// Snipping Tool (or any copied file, e.g. a zip from Explorer) pasted
+// into the composer becomes an attachment. Plain-text pastes are left
+// alone so pasting text still works.
+async function userMessagesOnPaste(event) {
+  const items = event.clipboardData?.items || [];
+  const files = [];
+  for (const item of items) {
+    if (item.kind === "file") {
+      const file = item.getAsFile?.();
+      if (file) files.push(file);
+    }
+  }
+  if (!files.length) return;
+  event.preventDefault();
+  await messageFilesAddFiles(files, "userMessagesPendingFiles", renderUserMessagesFileChips);
+}
+
+
+// Online Messages (1.0.61, parity Batch B): any signed-in user <->
+// any other user, ported from the desktop renderer (same functions,
+// same shapes; window.erp message methods are shimmed in web-erp.js
+// to POST /api/messages/<route>). WhatsApp-style bubbles for a
+// conversation with a peer user. Polling (no realtime in the
+// serverless model): open thread every 5s, badge/list every 15s —
+// see pollUserMessages below. Desktop Messages stay LAN-only; there
+// is no office<->online live messaging.
+function userMessagesMyId() {
+  return String(state.access?.employeeId || "").toLowerCase();
+}
+function userMessagesCanChat() {
+  return state.authenticated && Boolean(userMessagesMyId());
+}
+
+// Message notification sound: a short "ding" when a new message
+// arrives from someone else. Desktop plays a shipped WAV with a Web
+// Audio two-tone fallback; online there is no WAV asset, so the same
+// 0.45s two-tone Web Audio beep (880 Hz then 1318.5 Hz) is the sound.
+// `window.__zbomMessageSoundPlays` counts every attempted play so the
+// CDP tests can observe the sound path without hearing audio.
+const MESSAGE_SOUND_KEY = "zbom-message-sound";
+window.__zbomMessageSoundPlays = 0;
+function userMessageSoundEnabled() {
+  return state.messageSoundEnabled !== false;
+}
+function renderUserMessageSoundButtons() {
+  const on = userMessageSoundEnabled();
+  const headBtn = $("#userMessagesSoundBtn");
+  if (headBtn) {
+    headBtn.textContent = on ? "🔊" : "🔇";
+    headBtn.title = on ? "Message sound on — click to mute" : "Message sound off — click to unmute";
+    headBtn.classList.toggle("muted", !on);
+  }
+  const dropBtn = $("#headerProfileSoundBtn");
+  if (dropBtn) dropBtn.textContent = `${on ? "🔊" : "🔇"} Message sound: ${on ? "On" : "Off"}`;
+}
+function setUserMessageSoundEnabled(on) {
+  state.messageSoundEnabled = Boolean(on);
+  try { localStorage.setItem(MESSAGE_SOUND_KEY, state.messageSoundEnabled ? "1" : "0"); } catch {}
+  renderUserMessageSoundButtons();
+}
+function toggleUserMessageSound() {
+  setUserMessageSoundEnabled(!userMessageSoundEnabled());
+}
+function userMessageSoundFallbackBeep() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return false;
+    const ctx = new Ctx();
+    for (const [freq, delay] of [[880, 0], [1318.5, 0.2]]) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      const t = ctx.currentTime + delay;
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(0.25, t + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.25);
+    }
+    return true;
+  } catch { return false; }
+}
+async function playUserMessageSound() {
+  if (!userMessageSoundEnabled()) return false;
+  window.__zbomMessageSoundPlays = (window.__zbomMessageSoundPlays || 0) + 1;
+  return userMessageSoundFallbackBeep();
+}
+// The unread total only grows when a message arrives from someone else:
+// own messages and system pills never count as unread (see main.cjs).
+// Called with the fresh total from refreshUserMessagesBadge.
+function userMessageSoundMaybePlay(totalUnread) {
+  const prev = state.messageSoundLastUnreadTotal;
+  state.messageSoundLastUnreadTotal = totalUnread;
+  if (prev !== null && totalUnread > prev) playUserMessageSound();
+}
+async function loadUserMessagesView() {
+  // The renderer state survives sign-in switches in one Electron session:
+  // when the signed-in user changes, drop the previous user's open thread
+  // and selection instead of flashing it to the new user.
+  if (state.userMessagesOwnerId !== userMessagesMyId()) {
+    state.userMessagesOwnerId = userMessagesMyId();
+    state.userMessagesSelectedId = "";
+    state.userMessagesSelectedPeer = null;
+    state.userMessagesSelectedGroupId = "";
+    state.userMessagesSelectedGroup = null;
+    state.userMessagesGroupPanelMode = "";
+    state.userMessagesThread = [];
+    state.userMessagesConversations = [];
+    state.userMessagesGroups = [];
+    state.userMessagesTotalUnread = 0;
+    state.userMessagesPendingFiles = [];
+    state.userMessageAttachmentUrls = {};
+    state.messageSoundLastUnreadTotal = null;
+    renderUserMessagesFileChips();
+    toggleUserMessagesEmojiPanel(false);
+    closeUserMessagesGroupPanel();
+    renderUserMessagesBadge();
+    // Web: clear the previous user's list/thread from the DOM at once,
+    // before the directory fetch returns — never flash another user's
+    // conversations to the newly signed-in user.
+    renderUserMessagesList();
+    renderUserMessagesThread();
+  }
+  if (!userMessagesCanChat()) {
+    state.userMessagesUsers = [];
+    state.userMessagesConversations = [];
+    state.userMessagesGroups = [];
+    state.userMessagesTotalUnread = 0;
+    renderUserMessagesList();
+    renderUserMessagesThread();
+    return;
+  }
+  await Promise.all([loadUserMessagesDirectory(), refreshUserMessagesBadge(true)]);
+  if (state.userMessagesSelectedGroupId) await loadUserMessagesGroup();
+  else if (state.userMessagesSelectedId) await loadUserMessagesConversation();
+}
+async function loadUserMessagesDirectory() {
+  try {
+    const result = await window.erp.listChatUsers();
+    if (!result || !result.ok) { state.userMessagesUsers = []; return; }
+    state.userMessagesUsers = result.users || [];
+    renderUserMessagesList();
+  } catch { state.userMessagesUsers = []; }
+}
+function userMessagesConversationFor(peerId) {
+  return (state.userMessagesConversations || []).find((c) => c.peer?.employeeId === peerId) || null;
+}
+function userMessagesGroupFor(groupId) {
+  return (state.userMessagesGroups || []).find((g) => g.id === groupId) || null;
+}
+function userMessagesFirstName(fullName) {
+  return String(fullName || "").trim().split(/\s+/)[0] || "";
+}
+function renderUserMessagesList() {
+  const list = $("#userMessagesList");
+  const countEl = $("#userMessagesCount");
+  if (countEl) countEl.textContent = state.userMessagesUsers.length ? `${state.userMessagesUsers.length} users` : "";
+  if (!list) return;
+  if (!userMessagesCanChat()) {
+    list.innerHTML = `<div class="user-messages-empty" style="padding:20px"><b>Sign in to message other users</b><p>Messages are only available to signed-in users.</p></div>`;
+    return;
+  }
+  const search = ($("#userMessagesSearch")?.value || "").trim().toLowerCase();
+  const me = userMessagesMyId();
+  // Unified list: 1:1 chats + groups, most recent message first (users
+  // with no conversation yet sort last, by name).
+  const items = [];
+  for (const u of state.userMessagesUsers) {
+    if (search && !`${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search)) continue;
+    const conv = userMessagesConversationFor(u.employeeId);
+    const last = conv?.lastMessage || "";
+    const preview = last ? `${conv.lastMessageFrom === me ? "You: " : ""}${last}` : (u.designation || u.department || u.employeeId || "");
+    items.push({
+      kind: "chat", id: u.employeeId, name: u.fullName || u.employeeId,
+      unread: conv?.unread || 0, lastMessageAt: conv?.lastMessageAt || "",
+      preview, when: conv?.lastMessageAt ? messageTimeShort(conv.lastMessageAt) : "",
+      meta: [u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "),
+    });
+  }
+  for (const g of state.userMessagesGroups || []) {
+    const memberText = (g.members || []).map((m) => `${m.fullName || ""} ${m.employeeId || ""}`).join(" ");
+    if (search && !`${g.name || ""} ${memberText}`.toLowerCase().includes(search)) continue;
+    let preview = g.lastMessage || "";
+    if (g.lastMessageFrom === "system") preview = g.lastMessage || "";
+    else if (g.lastMessageFrom === me) preview = `You: ${preview}`;
+    else if (g.lastMessageFromName) preview = `${userMessagesFirstName(g.lastMessageFromName)}: ${preview}`;
+    items.push({
+      kind: "group", id: g.id, name: g.name || "Group",
+      unread: g.unread || 0, lastMessageAt: g.lastMessageAt || "",
+      preview, when: g.lastMessageAt ? messageTimeShort(g.lastMessageAt) : "",
+      meta: `${g.memberCount || (g.members || []).length} member${(g.memberCount || (g.members || []).length) === 1 ? "" : "s"}`,
+    });
+  }
+  items.sort((a, b) => String(b.lastMessageAt || "").localeCompare(String(a.lastMessageAt || ""))
+    || String(a.name || "").localeCompare(String(b.name || ""), undefined, { sensitivity: "base" }));
+  if (!items.length) {
+    list.innerHTML = `<div class="user-messages-empty" style="padding:20px"><b>No users found</b><p>${search ? "Try a different search." : "No other users yet."}</p></div>`;
+    return;
+  }
+  list.innerHTML = items.map((item) => {
+    if (item.kind === "group") {
+      const selected = item.id === state.userMessagesSelectedGroupId;
+      return `<div class="user-messages-user-row ${selected ? "selected" : ""}" data-user-messages-open-group="${escapeHtml(item.id)}">`
+        + `<span class="message-group-icon">👥</span>`
+        + `<div class="user-messages-user-row-main"><div class="user-messages-user-row-top"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.when)}</small></div>`
+        + `<small class="preview${item.unread ? " unread" : ""}">${escapeHtml(item.preview)}</small>`
+        + `<small>${escapeHtml(item.meta)}${item.unread ? ` <span class="message-unread-count">${item.unread}</span>` : ""}</small></div></div>`;
+    }
+    const selected = item.id === state.userMessagesSelectedId;
+    return `<div class="user-messages-user-row ${selected ? "selected" : ""}" data-user-messages-open="${escapeHtml(item.id)}">`
+      + `<span class="message-avatar">${escapeHtml(messageInitials(item.name))}</span>`
+      + `<div class="user-messages-user-row-main"><div class="user-messages-user-row-top"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.when)}</small></div>`
+      + `<small class="preview${item.unread ? " unread" : ""}">${escapeHtml(item.preview)}</small>`
+      + `<small>${escapeHtml(item.meta)}${item.unread ? ` <span class="message-unread-count">${item.unread}</span>` : ""}</small></div></div>`;
+  }).join("");
+}
+function clearUserMessagesComposer() {
+  const input = $("#userMessagesInput");
+  if (input) { input.value = ""; userMessagesAutoGrow(); }
+  state.userMessagesPendingFiles = [];
+  renderUserMessagesFileChips();
+  toggleUserMessagesEmojiPanel(false);
+}
+async function selectUserMessagesPeer(employeeId) {
+  const peer = (state.userMessagesUsers || []).find((u) => u.employeeId === employeeId);
+  if (!peer) return;
+  state.userMessagesSelectedId = employeeId;
+  state.userMessagesSelectedPeer = peer;
+  state.userMessagesSelectedGroupId = "";
+  state.userMessagesSelectedGroup = null;
+  closeUserMessagesGroupPanel();
+  clearUserMessagesComposer();
+  renderUserMessagesList();
+  await loadUserMessagesConversation();
+  $("#userMessagesInput")?.focus();
+}
+async function selectUserMessagesGroup(groupId) {
+  const group = userMessagesGroupFor(groupId);
+  if (!group) return;
+  state.userMessagesSelectedGroupId = groupId;
+  state.userMessagesSelectedGroup = group;
+  state.userMessagesSelectedId = "";
+  state.userMessagesSelectedPeer = null;
+  closeUserMessagesGroupPanel();
+  clearUserMessagesComposer();
+  renderUserMessagesList();
+  await loadUserMessagesGroup();
+  $("#userMessagesInput")?.focus();
+}
+async function loadUserMessagesGroup() {
+  const groupId = state.userMessagesSelectedGroupId;
+  if (!groupId) { renderUserMessagesThread(); return; }
+  try {
+    const result = await window.erp.getUserGroup({ id: groupId });
+    if (!result || !result.ok) { showNotice(result?.message || "The group could not be opened.", "warning"); return; }
+    state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
+    state.userMessagesThread = (result.group?.messages || []).slice();
+    renderUserMessagesThread();
+    // Opening the group cleared its unread count — refresh the list.
+    await refreshUserMessagesBadge(true);
+  } catch (error) {
+    showNotice(`The group could not be opened: ${error.message}`, "warning");
+  }
+}
+async function loadUserMessagesConversation() {
+  const peerId = state.userMessagesSelectedId;
+  if (!peerId) { renderUserMessagesThread(); return; }
+  try {
+    const result = await window.erp.getUserConversation({ with: peerId });
+    if (!result || !result.ok) { showNotice(result?.message || "The conversation could not be opened.", "warning"); return; }
+    state.userMessagesSelectedPeer = result.peer || state.userMessagesSelectedPeer;
+    state.userMessagesThread = (result.conversation?.messages || []).slice();
+    renderUserMessagesThread();
+    // Opening the conversation cleared its unread count — refresh the list.
+    await refreshUserMessagesBadge(true);
+  } catch (error) {
+    showNotice(`The conversation could not be opened: ${error.message}`, "warning");
+  }
+}
+// Messages composer: auto-growing box, emoji picker, file attachments,
+// paste to attach (desktop 1.0.49).
+// Online limits: up to 5 files, 3 MB total per message (enforced by
+// messageFilesAddFiles on pick/paste, and again server-side).
+const USER_MESSAGE_EMOJIS = ["😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇", "🙂", "🙃", "😉", "😌", "😍", "🥰", "😘", "😗", "😙", "😚", "😋", "😛", "😝", "😜", "🤪", "🤨", "🧐", "🤓", "😎", "🤩", "🥳", "😏", "😒", "😞", "😔", "😟", "😕", "🙁", "☹️", "😣", "😖", "😫", "😩", "🥺", "😢", "😭", "😤", "😠", "😡", "🤯", "😳", "🥵", "🥶", "😱", "😨", "😰", "😥", "😓", "🤗", "🤔", "🤭", "🤫", "🤥", "😶", "😐", "😑", "😬", "🙄", "😯", "😦", "😧", "😮", "😲", "🥱", "😴", "🤤", "😪", "😷", "🤒", "🤕", "🤢", "🤮", "🤧", "🥴", "😵", "🤐", "🤠", "👍", "👎", "👏", "🙌", "🙏", "💪", "❤️", "💛", "💚", "💙", "💜", "💯", "✨", "🎉", "🎊", "🎁", "🌹", "🌸", "🌻", "🌞", "🌙", "⭐", "🔥", "👋", "✌️", "🤞", "👌"];
+function userMessagesAutoGrow() {
+  const input = $("#userMessagesInput");
+  if (!input) return;
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 120)}px`;
+}
+function renderUserMessagesEmojiPanel() {
+  const panel = $("#userMessagesEmojiPanel");
+  if (!panel) return;
+  panel.innerHTML = USER_MESSAGE_EMOJIS.map((e) => `<button type="button" data-user-message-emoji="${e}">${e}</button>`).join("");
+}
+function toggleUserMessagesEmojiPanel(show) {
+  const panel = $("#userMessagesEmojiPanel");
+  if (!panel) return;
+  const willShow = typeof show === "boolean" ? show : panel.classList.contains("hidden");
+  if (willShow && !panel.innerHTML) renderUserMessagesEmojiPanel();
+  panel.classList.toggle("hidden", !willShow);
+}
+function insertUserMessageEmoji(emoji) {
+  const input = $("#userMessagesInput");
+  if (!input) return;
+  const start = input.selectionStart ?? input.value.length;
+  const end = input.selectionEnd ?? input.value.length;
+  input.value = input.value.slice(0, start) + emoji + input.value.slice(end);
+  const caret = start + emoji.length;
+  input.focus();
+  input.setSelectionRange(caret, caret);
+  userMessagesAutoGrow();
+}
+function userMessageIsImage(attachment) {
+  return String(attachment?.mime || "").startsWith("image/") || /\.(png|jpe?g|gif|bmp|webp)$/i.test(attachment?.name || "");
+}
+function userMessageAttachmentsHtml(message, contextKey) {
+  const attachments = Array.isArray(message.attachments) ? message.attachments : [];
+  if (!attachments.length) return "";
+  const context = String(contextKey || "").toLowerCase();
+  return `<div class="message-attachments">` + attachments.map((a) => {
+    const key = `${context}|${a.id}`;
+    if (userMessageIsImage(a)) {
+      const cached = state.userMessageAttachmentUrls[key];
+      if (cached) {
+        return `<button type="button" class="message-attachment-image-btn" data-message-open-file="${escapeHtml(key)}" title="${escapeHtml(a.name || "")} — click to open"><img class="message-attachment-image" src="${cached}" alt="${escapeHtml(a.name || "")}"></button>`;
+      }
+      return `<button type="button" class="message-attachment-loading" data-message-attachment="${escapeHtml(key)}">📷 ${escapeHtml(a.name || "")} · ${messageFormatBytes(a.size)}</button>`;
+    }
+    const icon = /\.(xlsx?|csv)$/i.test(a.name || "") ? "📊" : /\.pdf$/i.test(a.name || "") ? "📄" : /\.(docx?|txt)$/i.test(a.name || "") ? "📝" : "📎";
+    return `<button type="button" class="message-attachment-file" data-message-open-file="${escapeHtml(key)}"><span class="message-attachment-icon">${icon}</span><span class="message-attachment-name">${escapeHtml(a.name || "")}</span><span class="message-attachment-size">${messageFormatBytes(a.size)}</span><span class="message-attachment-open">Open</span></button>`;
+  }).join("") + `</div>`;
+}
+async function loadUserMessageAttachmentImages(scope) {
+  const root = scope || document;
+  const placeholders = [...root.querySelectorAll("[data-message-attachment]")];
+  for (const el of placeholders) {
+    const key = el.dataset.messageAttachment || "";
+    const [peerId, attachmentId] = key.split("|");
+    if (!peerId || !attachmentId || state.userMessageAttachmentUrls[key]) continue;
+    try {
+      const result = await window.erp.getUserMessageAttachment({ with: peerId, attachmentId });
+      if (result && result.ok && result.dataUrl) {
+        state.userMessageAttachmentUrls[key] = result.dataUrl;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "message-attachment-image-btn";
+        btn.dataset.messageOpenFile = key;
+        btn.title = "Click to open";
+        const img = document.createElement("img");
+        img.className = "message-attachment-image";
+        img.src = result.dataUrl;
+        img.alt = "";
+        btn.appendChild(img);
+        el.replaceWith(btn);
+      } else {
+        el.textContent = "📷 Attachment unavailable";
+      }
+    } catch {
+      el.textContent = "📷 Attachment unavailable";
+    }
+  }
+}
+async function openUserMessageAttachment(key) {
+  const [peerId, attachmentId] = String(key || "").split("|");
+  if (!peerId || !attachmentId) return;
+  try {
+    const result = await window.erp.openUserMessageAttachment({ with: peerId, attachmentId });
+    if (!result || !result.ok) showNotice(result?.message || "The attachment could not be opened.", "warning");
+  } catch (error) {
+    showNotice(`The attachment could not be opened: ${error.message}`, "warning");
+  }
+}
+function renderUserMessagesFileChips() {
+  const wrap = $("#userMessagesFileChips");
+  if (!wrap) return;
+  wrap.innerHTML = state.userMessagesPendingFiles.map((f, i) =>
+    `<span class="user-messages-file-chip">${escapeHtml(f.name)} · ${messageFormatBytes(f.size)}<button type="button" data-user-message-remove-file="${i}" title="Remove">×</button></span>`).join("");
+  wrap.classList.toggle("hidden", !state.userMessagesPendingFiles.length);
+}
+// WhatsApp-style thread rendering for user-to-user Messages: no avatars,
+// own bubbles right (green) with sent/read ticks, theirs left (white),
+// one date pill per day ("Today" / "Yesterday" / "5 Dec 2026").
+function userMessageDayKey(iso) {
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? "" : d.toDateString();
+}
+function userMessageDayLabel(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  const now = new Date();
+  if (d.toDateString() === now.toDateString()) return "Today";
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  return `${d.getDate()} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()]} ${d.getFullYear()}`;
+}
+function userMessageTime(iso) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+// WhatsApp-style group thread: sender names above bubbles (one stable
+// colour per member), system events as centred pills, ticks: single grey
+// = sent, double grey = read by at least one other member, double blue =
+// read by every other member.
+const USER_MESSAGE_SENDER_COLORS = ["#00a884", "#027eb5", "#7c3aed", "#d97706", "#dc2626", "#db2777", "#4d7c0f", "#0891b2"];
+function userMessageSenderColor(employeeId) {
+  let h = 0;
+  const s = String(employeeId || "");
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return USER_MESSAGE_SENDER_COLORS[h % USER_MESSAGE_SENDER_COLORS.length];
+}
+function renderUserMessagesThread() {
+  if (state.userMessagesSelectedGroupId) { renderUserMessagesGroupThread(); return; }
+  const head = $("#userMessagesPeerName");
+  const meta = $("#userMessagesPeerMeta");
+  const avatar = $("#userMessagesPeerAvatar");
+  const thread = $("#userMessagesThread");
+  const peer = state.userMessagesSelectedPeer;
+  $("#userMessagesGroupActions")?.classList.add("hidden");
+  if (head) head.textContent = peer ? (peer.fullName || peer.employeeId || "") : "Select a user to start messaging";
+  if (meta) meta.textContent = peer ? ([peer.designation, peer.department, peer.employeeId ? `ID ${peer.employeeId}` : ""].filter(Boolean).join(" · ") || peer.employeeId || "") : "Messages are saved online — the other user sees them when they sign in on the website.";
+  if (avatar) avatar.textContent = peer ? messageInitials(peer.fullName || "?") : "?";
+  if (!thread) return;
+  const me = userMessagesMyId();
+  if (!userMessagesCanChat()) {
+    thread.innerHTML = `<div class="user-messages-empty"><b>Sign in to message other users</b><p>Messages are only available to signed-in users.</p></div>`;
+    return;
+  }
+  if (!peer) {
+    thread.innerHTML = `<div class="user-messages-empty"><b>No conversation selected</b><p>Choose a user on the left to start messaging.</p></div>`;
+    return;
+  }
+  const messages = state.userMessagesThread || [];
+  if (!messages.length) {
+    thread.innerHTML = `<div class="user-messages-empty"><b>No messages yet</b><p>Write the first message to ${escapeHtml(peer.fullName || peer.employeeId || "")} below.</p></div>`;
+    return;
+  }
+  const peerId = String(state.userMessagesSelectedId || "").toLowerCase();
+  let html = "";
+  let lastDay = "";
+  for (const m of messages) {
+    const day = userMessageDayKey(m.at);
+    if (day && day !== lastDay) {
+      html += `<div class="message-date-sep">${escapeHtml(userMessageDayLabel(m.at))}</div>`;
+      lastDay = day;
+    }
+    const mine = m.from === me;
+    const read = mine && (m.readBy || []).includes(peerId);
+    const ticks = mine ? `<span class="message-ticks${read ? " read" : ""}">${read ? "✓✓" : "✓"}</span>` : "";
+    const body = m.text ? `<div class="message-bubble-body">${escapeHtml(m.text)}</div>` : "";
+    html += `<div class="message-row ${mine ? "mine" : "theirs"}"><div class="message-bubble ${mine ? "mine" : "theirs"}">${body}${userMessageAttachmentsHtml(m, peerId)}<span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}${ticks}</span></div></div>`;
+  }
+  thread.innerHTML = html;
+  loadUserMessageAttachmentImages(thread);
+  thread.scrollTop = thread.scrollHeight;
+}
+function renderUserMessagesGroupThread() {
+  const head = $("#userMessagesPeerName");
+  const meta = $("#userMessagesPeerMeta");
+  const avatar = $("#userMessagesPeerAvatar");
+  const thread = $("#userMessagesThread");
+  const actions = $("#userMessagesGroupActions");
+  const addBtn = $("#userMessagesGroupAddBtn");
+  const group = state.userMessagesSelectedGroup;
+  const me = userMessagesMyId();
+  if (head) head.textContent = group ? (group.name || "Group") : "Select a user to start messaging";
+  if (meta) {
+    if (!group) {
+      meta.textContent = "Messages are saved online — the other user sees them when they sign in on the website.";
+    } else {
+      const names = (group.members || []).map((m) => userMessagesFirstName(m.fullName || m.employeeId)).filter(Boolean);
+      meta.textContent = `${names.join(", ")} · ${group.memberCount || (group.members || []).length} members`;
+    }
+  }
+  if (avatar) avatar.textContent = group ? "👥" : "?";
+  if (actions) actions.classList.toggle("hidden", !group);
+  if (addBtn && group) {
+    const canManage = group.createdBy === me || state.access?.role === "main_admin";
+    addBtn.classList.toggle("hidden", !canManage);
+  }
+  if (!thread) return;
+  if (!userMessagesCanChat()) {
+    thread.innerHTML = `<div class="user-messages-empty"><b>Sign in to message other users</b><p>Messages are only available to signed-in users.</p></div>`;
+    return;
+  }
+  if (!group) {
+    thread.innerHTML = `<div class="user-messages-empty"><b>No conversation selected</b><p>Choose a user on the left to start messaging.</p></div>`;
+    return;
+  }
+  const messages = state.userMessagesThread || [];
+  if (!messages.length) {
+    thread.innerHTML = `<div class="user-messages-empty"><b>No messages yet</b><p>Write the first message to the group below.</p></div>`;
+    return;
+  }
+  const others = (group.members || []).map((m) => String(m.employeeId || "").toLowerCase()).filter((id) => id && id !== me);
+  let html = "";
+  let lastDay = "";
+  for (const m of messages) {
+    const day = userMessageDayKey(m.at);
+    if (day && day !== lastDay) {
+      html += `<div class="message-date-sep">${escapeHtml(userMessageDayLabel(m.at))}</div>`;
+      lastDay = day;
+    }
+    if (m.type === "system") {
+      html += `<div class="message-system">${escapeHtml(m.text || "")}</div>`;
+      continue;
+    }
+    const mine = m.from === me;
+    let ticks = "";
+    if (mine) {
+      const readCount = others.filter((id) => (m.readBy || []).includes(id)).length;
+      const readAll = others.length > 0 && readCount === others.length;
+      const readSome = readCount > 0;
+      ticks = `<span class="message-ticks${readAll ? " read" : ""}">${readSome ? "✓✓" : "✓"}</span>`;
+    }
+    const sender = mine ? "" : `<div class="message-sender-name" style="color:${userMessageSenderColor(m.from)}">${escapeHtml(userMessagesFirstName(m.authorName || m.from))}</div>`;
+    const body = m.text ? `<div class="message-bubble-body">${escapeHtml(m.text)}</div>` : "";
+    html += `<div class="message-row ${mine ? "mine" : "theirs"}"><div class="message-bubble ${mine ? "mine" : "theirs"}">${sender}${body}${userMessageAttachmentsHtml(m, group.id)}<span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}${ticks}</span></div></div>`;
+  }
+  thread.innerHTML = html;
+  loadUserMessageAttachmentImages(thread);
+  thread.scrollTop = thread.scrollHeight;
+}
+function renderUserMessagesBadge() {
+  const total = state.userMessagesTotalUnread || 0;
+  const navBadge = $("#userMessagesNavBadge");
+  if (navBadge) {
+    navBadge.textContent = total > 0 ? String(total) : "";
+    navBadge.classList.toggle("hidden", total <= 0);
+  }
+  const totalBadge = $("#userMessagesTotalBadge");
+  if (totalBadge) {
+    totalBadge.textContent = total > 0 ? String(total) : "";
+    totalBadge.classList.toggle("hidden", total <= 0);
+  }
+}
+async function refreshUserMessagesBadge(refreshList = false) {
+  if (!userMessagesCanChat()) {
+    if (state.userMessagesTotalUnread !== 0) { state.userMessagesTotalUnread = 0; renderUserMessagesBadge(); }
+    state.messageSoundLastUnreadTotal = null;
+    return;
+  }
+  try {
+    const [convResult, groupResult] = await Promise.all([
+      window.erp.getUserConversations(),
+      window.erp.getUserGroups(),
+    ]);
+    if (convResult && convResult.ok) state.userMessagesConversations = convResult.conversations || [];
+    if (groupResult && groupResult.ok) state.userMessagesGroups = groupResult.groups || [];
+    state.userMessagesTotalUnread = (convResult?.totalUnread || 0) + (groupResult?.totalUnread || 0);
+    // A new message from someone else grows the unread total — ding once.
+    // The first reading after sign-in is the baseline, so old unread
+    // messages never sound. This runs before the open thread reloads (and
+    // marks its messages read), so a reply in the open chat still dings.
+    userMessageSoundMaybePlay(state.userMessagesTotalUnread);
+    renderUserMessagesBadge();
+    if (refreshList || state.view === "userMessages") renderUserMessagesList();
+    // A new reply in the open chat appears without re-opening it.
+    if (state.view === "userMessages" && state.userMessagesSelectedGroupId) {
+      const group = userMessagesGroupFor(state.userMessagesSelectedGroupId);
+      if (group && (group.messageCount || 0) !== (state.userMessagesThread || []).length) {
+        await loadUserMessagesGroup();
+      }
+    } else if (state.view === "userMessages" && state.userMessagesSelectedId) {
+      const conv = userMessagesConversationFor(state.userMessagesSelectedId);
+      if (conv && (conv.messageCount || 0) !== (state.userMessagesThread || []).length) {
+        await loadUserMessagesConversation();
+      }
+    }
+  } catch {}
+}
+async function sendUserMessage() {
+  if (state.userMessagesSelectedGroupId) { await sendUserGroupMessage(); return; }
+  const input = $("#userMessagesInput");
+  const peerId = state.userMessagesSelectedId;
+  if (!peerId) { showNotice("Choose a user to message first.", "warning"); return; }
+  const text = (input?.value || "").trim();
+  const attachments = state.userMessagesPendingFiles.slice();
+  if (!text && !attachments.length) { showNotice("Write a message or attach a file first.", "warning"); return; }
+  const btn = $("#userMessagesSendBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const result = await window.erp.sendUserMessage({ to: peerId, text, attachments });
+    if (!result || !result.ok) { showNotice(result?.message || "The message could not be sent.", "warning"); return; }
+    if (input) { input.value = ""; userMessagesAutoGrow(); }
+    state.userMessagesPendingFiles = [];
+    renderUserMessagesFileChips();
+    toggleUserMessagesEmojiPanel(false);
+    state.userMessagesThread = (result.conversation?.messages || []).slice();
+    renderUserMessagesThread();
+    await refreshUserMessagesBadge(true);
+  } catch (error) {
+    showNotice(`The message could not be sent: ${error.message}`, "warning");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function sendUserGroupMessage() {
+  const input = $("#userMessagesInput");
+  const groupId = state.userMessagesSelectedGroupId;
+  if (!groupId) { showNotice("Choose a group to message first.", "warning"); return; }
+  const text = (input?.value || "").trim();
+  const attachments = state.userMessagesPendingFiles.slice();
+  if (!text && !attachments.length) { showNotice("Write a message or attach a file first.", "warning"); return; }
+  const btn = $("#userMessagesSendBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const result = await window.erp.sendUserGroupMessage({ groupId, text, attachments });
+    if (!result || !result.ok) { showNotice(result?.message || "The message could not be sent.", "warning"); return; }
+    if (input) { input.value = ""; userMessagesAutoGrow(); }
+    state.userMessagesPendingFiles = [];
+    renderUserMessagesFileChips();
+    toggleUserMessagesEmojiPanel(false);
+    state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
+    state.userMessagesThread = (result.group?.messages || []).slice();
+    renderUserMessagesThread();
+    await refreshUserMessagesBadge(true);
+  } catch (error) {
+    showNotice(`The message could not be sent: ${error.message}`, "warning");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// ---- User-message groups: New Group panel (create) + Manage panel ----
+function openUserMessagesGroupPanel(mode) {
+  const panel = $("#userMessagesGroupPanel");
+  const chat = panel?.closest(".user-messages-chat");
+  if (!panel || !chat) return;
+  state.userMessagesGroupPanelMode = mode;
+  $("#userMessagesGroupPanelTitle").textContent = mode === "manage" ? "Manage Group" : "New Group";
+  chat.classList.add("message-group-panel-open");
+  panel.classList.remove("hidden");
+  renderUserMessagesGroupPanel();
+  $("#userMessagesGroupName")?.focus();
+}
+function closeUserMessagesGroupPanel() {
+  const panel = $("#userMessagesGroupPanel");
+  const chat = panel?.closest(".user-messages-chat");
+  if (!panel || !chat) return;
+  state.userMessagesGroupPanelMode = "";
+  chat.classList.remove("message-group-panel-open");
+  panel.classList.add("hidden");
+  renderUserMessagesThread();
+}
+function renderUserMessagesGroupPanel() {
+  const body = $("#userMessagesGroupPanelBody");
+  if (!body) return;
+  if (state.userMessagesGroupPanelMode === "manage") { renderUserMessagesGroupManage(body); return; }
+  // Create mode: name + member picker over the recognizable directory.
+  const search = ($("#userMessagesGroupSearch")?.value || "").trim().toLowerCase();
+  const picked = new Set([...body.querySelectorAll("[data-user-message-group-member]:checked")].map((el) => el.dataset.userMessageGroupMember));
+  const users = state.userMessagesUsers.filter((u) => {
+    if (!search) return true;
+    return `${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search);
+  });
+  body.innerHTML = `<label class="message-group-field">Group name<input id="userMessagesGroupName" maxlength="50" placeholder="e.g. Knitting Team" value="${escapeHtml(body.querySelector("#userMessagesGroupName")?.value || "")}"></label>`
+    + `<label class="message-group-field">Add members<input id="userMessagesGroupSearch" placeholder="Search name, ID, department…" value="${escapeHtml(search)}"></label>`
+    + `<div class="message-group-members">${users.length ? users.map((u) => `<label class="message-group-member-row"><input type="checkbox" data-user-message-group-member="${escapeHtml(u.employeeId)}" ${picked.has(u.employeeId) ? "checked" : ""}><span class="message-avatar">${escapeHtml(messageInitials(u.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(u.fullName || "")}</b><small>${escapeHtml([u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "))}</small></span></label>`).join("") : `<p class="module-access-note">No users found.</p>`}</div>`
+    + `<div class="message-group-actions"><button type="button" class="primary" id="userMessagesGroupCreateBtn">Create Group</button><button type="button" class="secondary" id="userMessagesGroupCancelBtn">Cancel</button></div>`;
+  const searchInput = body.querySelector("#userMessagesGroupSearch");
+  searchInput?.addEventListener("input", () => {
+    const caret = searchInput.selectionStart ?? searchInput.value.length;
+    renderUserMessagesGroupPanel();
+    const next = body.querySelector("#userMessagesGroupSearch");
+    if (next) { next.focus(); next.setSelectionRange(caret, caret); }
+  });
+}
+function renderUserMessagesGroupManage(body) {
+  const group = state.userMessagesSelectedGroup;
+  if (!group) { body.innerHTML = `<p class="module-access-note">Open a group first.</p>`; return; }
+  const me = userMessagesMyId();
+  const canManage = group.createdBy === me || state.access?.role === "main_admin";
+  const memberIds = new Set((group.members || []).map((m) => String(m.employeeId || "").toLowerCase()));
+  const search = ($("#userMessagesGroupSearch")?.value || "").trim().toLowerCase();
+  const picked = new Set([...body.querySelectorAll("[data-user-message-group-member]:checked")].map((el) => el.dataset.userMessageGroupMember));
+  const nonMembers = state.userMessagesUsers.filter((u) => !memberIds.has(u.employeeId) && (!search || `${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search)));
+  body.innerHTML = `<div class="message-group-section"><b>Members (${memberIds.size})</b>`
+    + (group.members || []).map((m) => `<div class="message-group-member-row"><span class="message-avatar">${escapeHtml(messageInitials(m.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(m.fullName || "")}</b><small>${escapeHtml([m.designation, m.department, m.employeeId ? `ID ${m.employeeId}` : ""].filter(Boolean).join(" · "))}${m.employeeId === group.createdBy ? " · Creator" : ""}</small></span>${canManage && m.employeeId !== me ? `<button type="button" class="message-head-btn" data-user-message-group-remove="${escapeHtml(m.employeeId)}">Remove</button>` : ""}</div>`).join("")
+    + `</div>`
+    + (canManage ? `<div class="message-group-section"><b>Add members</b><label class="message-group-field"><input id="userMessagesGroupSearch" placeholder="Search name, ID, department…" value="${escapeHtml(search)}"></label><div class="message-group-members">${nonMembers.length ? nonMembers.map((u) => `<label class="message-group-member-row"><input type="checkbox" data-user-message-group-member="${escapeHtml(u.employeeId)}" ${picked.has(u.employeeId) ? "checked" : ""}><span class="message-avatar">${escapeHtml(messageInitials(u.fullName || "?"))}</span><span class="message-group-member-main"><b>${escapeHtml(u.fullName || "")}</b><small>${escapeHtml([u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : ""].filter(Boolean).join(" · "))}</small></span></label>`).join("") : `<p class="module-access-note">Everyone is already a member.</p>`}</div><div class="message-group-actions"><button type="button" class="primary" id="userMessagesGroupAddMembersBtn">Add Selected</button><button type="button" class="secondary" id="userMessagesGroupCancelBtn">Done</button></div></div>`
+      : `<div class="message-group-actions"><button type="button" class="secondary" id="userMessagesGroupCancelBtn">Done</button></div>`);
+  const searchInput = body.querySelector("#userMessagesGroupSearch");
+  searchInput?.addEventListener("input", () => {
+    const caret = searchInput.selectionStart ?? searchInput.value.length;
+    renderUserMessagesGroupPanel();
+    const next = body.querySelector("#userMessagesGroupSearch");
+    if (next) { next.focus(); next.setSelectionRange(caret, caret); }
+  });
+}
+async function submitUserMessagesGroupCreate() {
+  const body = $("#userMessagesGroupPanelBody");
+  if (!body) return;
+  const name = (body.querySelector("#userMessagesGroupName")?.value || "").trim();
+  const members = [...body.querySelectorAll("[data-user-message-group-member]:checked")].map((el) => el.dataset.userMessageGroupMember);
+  if (!name) { showNotice("Give the group a name.", "warning"); return; }
+  if (!members.length) { showNotice("Choose at least one member.", "warning"); return; }
+  try {
+    const result = await window.erp.createUserGroup({ name, members });
+    if (!result || !result.ok) { showNotice(result?.message || "The group could not be created.", "warning"); return; }
+    const groupId = result.group?.id || "";
+    closeUserMessagesGroupPanel();
+    await refreshUserMessagesBadge(true);
+    if (groupId) await selectUserMessagesGroup(groupId);
+    showNotice("Group created.", "success");
+  } catch (error) {
+    showNotice(`The group could not be created: ${error.message}`, "warning");
+  }
+}
+async function submitUserMessagesGroupAdd() {
+  const body = $("#userMessagesGroupPanelBody");
+  const groupId = state.userMessagesSelectedGroupId;
+  if (!body || !groupId) return;
+  const members = [...body.querySelectorAll("[data-user-message-group-member]:checked")].map((el) => el.dataset.userMessageGroupMember);
+  if (!members.length) { showNotice("Choose at least one user to add.", "warning"); return; }
+  try {
+    const result = await window.erp.addUserGroupMembers({ id: groupId, members });
+    if (!result || !result.ok) { showNotice(result?.message || "Members could not be added.", "warning"); return; }
+    state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
+    state.userMessagesThread = (result.group?.messages || []).slice();
+    closeUserMessagesGroupPanel();
+    renderUserMessagesThread();
+    await refreshUserMessagesBadge(true);
+    showNotice("Members added.", "success");
+  } catch (error) {
+    showNotice(`Members could not be added: ${error.message}`, "warning");
+  }
+}
+async function removeUserMessagesGroupMember(memberId) {
+  const groupId = state.userMessagesSelectedGroupId;
+  if (!groupId || !memberId) return;
+  try {
+    const result = await window.erp.removeUserGroupMember({ id: groupId, member: memberId });
+    if (!result || !result.ok) { showNotice(result?.message || "That member could not be removed.", "warning"); return; }
+    state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
+    state.userMessagesThread = (result.group?.messages || []).slice();
+    renderUserMessagesGroupPanel();
+    renderUserMessagesThread();
+    await refreshUserMessagesBadge(true);
+    showNotice("Member removed.", "success");
+  } catch (error) {
+    showNotice(`That member could not be removed: ${error.message}`, "warning");
+  }
+}
+async function leaveUserMessagesGroup() {
+  const groupId = state.userMessagesSelectedGroupId;
+  if (!groupId) return;
+  try {
+    const result = await window.erp.leaveUserGroup({ id: groupId });
+    if (!result || !result.ok) { showNotice(result?.message || "You could not leave the group.", "warning"); return; }
+    state.userMessagesSelectedGroupId = "";
+    state.userMessagesSelectedGroup = null;
+    state.userMessagesThread = [];
+    renderUserMessagesThread();
+    await refreshUserMessagesBadge(true);
+    showNotice("You left the group.", "success");
+  } catch (error) {
+    showNotice(`You could not leave the group: ${error.message}`, "warning");
+  }
+}
+
+// ---- Genuine User Reviews (4 or 5 stars only) ----
+
+// ---- Online Messages polling (1.0.61) ----
+// Realtime does not fit the serverless function model, so the web UI
+// polls: the open thread every 5 seconds while the Messages view is
+// showing, and the unread badge / conversation list every 15 seconds
+// otherwise (the 5s tick also refreshes the badge first, so a reply
+// in the open chat still dings before it is marked read — the same
+// ordering as desktop). The thread fetch compares a signature so an
+// unchanged thread (including read ticks) never re-renders or jumps
+// the scroll position while the user is reading history.
+const USER_MESSAGES_THREAD_POLL_MS = 5000;
+const USER_MESSAGES_BADGE_POLL_MS = 15000;
+let userMessagesPollTick = 0;
+let userMessagesPollBusy = false;
+async function pollUserMessagesThread() {
+  const threadEl = $("#userMessagesThread");
+  const wasNearBottom = !threadEl
+    || threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight < 80;
+  const prevScrollTop = threadEl ? threadEl.scrollTop : 0;
+  let result = null;
+  try {
+    if (state.userMessagesSelectedGroupId) {
+      result = await window.erp.getUserGroup({ id: state.userMessagesSelectedGroupId });
+      if (!result || !result.ok) return;
+      const next = result.group?.messages || [];
+      if (JSON.stringify(next) === JSON.stringify(state.userMessagesThread)
+        && JSON.stringify(result.group?.members || []) === JSON.stringify(state.userMessagesSelectedGroup?.members || [])) return;
+      state.userMessagesSelectedGroup = result.group || state.userMessagesSelectedGroup;
+      state.userMessagesThread = next.slice();
+    } else if (state.userMessagesSelectedId) {
+      result = await window.erp.getUserConversation({ with: state.userMessagesSelectedId });
+      if (!result || !result.ok) return;
+      const next = result.conversation?.messages || [];
+      if (JSON.stringify(next) === JSON.stringify(state.userMessagesThread)) return;
+      state.userMessagesSelectedPeer = result.peer || state.userMessagesSelectedPeer;
+      state.userMessagesThread = next.slice();
+    } else {
+      return;
+    }
+  } catch { return; }
+  renderUserMessagesThread();
+  if (threadEl && !wasNearBottom) threadEl.scrollTop = prevScrollTop;
+}
+async function pollUserMessages() {
+  if (userMessagesPollBusy || !userMessagesCanChat()) return;
+  userMessagesPollBusy = true;
+  try {
+    userMessagesPollTick += 1;
+    const inMessages = state.view === "userMessages";
+    const badgeEvery = Math.max(1, Math.round(USER_MESSAGES_BADGE_POLL_MS / USER_MESSAGES_THREAD_POLL_MS));
+    if (inMessages || userMessagesPollTick % badgeEvery === 0) {
+      await refreshUserMessagesBadge(inMessages);
+    }
+    if (inMessages) await pollUserMessagesThread();
+  } catch {} finally {
+    userMessagesPollBusy = false;
+  }
+}
+function startUserMessagesPolling() {
+  window.setInterval(() => { pollUserMessages().catch(() => {}); }, USER_MESSAGES_THREAD_POLL_MS);
+}
+
+// User-to-User Messages: send, Enter to send, auto-growing box, emoji
+// picker, file attachments, search, and user selection.
+$("#userMessagesSendBtn")?.addEventListener("click", sendUserMessage);
+$("#userMessagesInput")?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendUserMessage(); }
+});
+$("#userMessagesInput")?.addEventListener("input", userMessagesAutoGrow);
+$("#userMessagesInput")?.addEventListener("paste", userMessagesOnPaste);
+$("#userMessagesEmojiBtn")?.addEventListener("click", (event) => { event.stopPropagation(); toggleUserMessagesEmojiPanel(); });
+$("#userMessagesEmojiPanel")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-user-message-emoji]");
+  if (btn) insertUserMessageEmoji(btn.dataset.userMessageEmoji || "");
+});
+$("#userMessagesAttachBtn")?.addEventListener("click", () => $("#userMessagesFileInput")?.click());
+$("#userMessagesFileInput")?.addEventListener("change", (event) => messageFilesFromInput(event.target, "userMessagesPendingFiles", renderUserMessagesFileChips));
+$("#userMessagesFileChips")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-user-message-remove-file]");
+  if (!btn) return;
+  state.userMessagesPendingFiles.splice(Number(btn.dataset.userMessageRemoveFile), 1);
+  renderUserMessagesFileChips();
+});
+$("#userMessagesThread")?.addEventListener("click", (event) => {
+  const openBtn = event.target.closest("[data-message-open-file]");
+  if (openBtn) openUserMessageAttachment(openBtn.dataset.messageOpenFile);
+});
+document.addEventListener("click", (event) => {
+  const panel = $("#userMessagesEmojiPanel");
+  if (panel && !panel.classList.contains("hidden")
+    && !event.target.closest("#userMessagesEmojiPanel")
+    && !event.target.closest("#userMessagesEmojiBtn")) {
+    toggleUserMessagesEmojiPanel(false);
+  }
+});
+$("#userMessagesSearch")?.addEventListener("input", () => renderUserMessagesList());
+$("#userMessagesNewGroupBtn")?.addEventListener("click", () => openUserMessagesGroupPanel("create"));
+$("#userMessagesGroupPanelClose")?.addEventListener("click", closeUserMessagesGroupPanel);
+$("#userMessagesGroupAddBtn")?.addEventListener("click", () => openUserMessagesGroupPanel("manage"));
+$("#userMessagesGroupLeaveBtn")?.addEventListener("click", leaveUserMessagesGroup);
+$("#userMessagesGroupPanelBody")?.addEventListener("click", (event) => {
+  if (event.target.closest("#userMessagesGroupCreateBtn")) { submitUserMessagesGroupCreate(); return; }
+  if (event.target.closest("#userMessagesGroupAddMembersBtn")) { submitUserMessagesGroupAdd(); return; }
+  if (event.target.closest("#userMessagesGroupCancelBtn")) { closeUserMessagesGroupPanel(); return; }
+  const removeBtn = event.target.closest("[data-user-message-group-remove]");
+  if (removeBtn) removeUserMessagesGroupMember(removeBtn.dataset.userMessageGroupRemove);
+});
+$("#userMessagesList")?.addEventListener("click", (event) => {
+  const groupRow = event.target.closest("[data-user-messages-open-group]");
+  if (groupRow) { selectUserMessagesGroup(groupRow.dataset.userMessagesOpenGroup); return; }
+  const row = event.target.closest("[data-user-messages-open]");
+  if (row) selectUserMessagesPeer(row.dataset.userMessagesOpen);
+});
+// Message sound toggles (Messages head + profile dropdown) and the
+// Support row: opens Messages with the Main Admin conversation
+// (found by role in the directory, never hardcoded); guests get the
+// sign-in dialog. Logout stays the last row of the dropdown.
+$("#headerProfileSoundBtn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  toggleUserMessageSound();
+});
+$("#userMessagesSoundBtn")?.addEventListener("click", () => toggleUserMessageSound());
+$("#headerProfileSupportBtn")?.addEventListener("click", async (e) => {
+  e.stopPropagation();
+  toggleHeaderProfileDropdown(false);
+  if (!state.authenticated) {
+    openAdminLogin();
+    return;
+  }
+  try {
+    if (!state.userMessagesUsers?.length) await loadUserMessagesView();
+  } catch {}
+  const admin = (state.userMessagesUsers || []).find((u) => u.role === "main_admin");
+  if (!admin) {
+    showNotice("The Main Admin is not available in the user directory.", "warning");
+    return;
+  }
+  changeView("userMessages");
+  await selectUserMessagesPeer(admin.employeeId);
+});
+
 function changeView(view) {
   if (!view) return;
   try {
@@ -5744,7 +6739,7 @@ function changeView(view) {
       dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File",
       routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", finishType: "Finish Type Short Name",
       summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace",
-      administration: "Administration", settings: "Settings",
+      administration: "Administration", settings: "Settings", userMessages: "Messages",
     }[previousView] || previousView;
     if (previousView && window.erp && typeof window.erp.recordUsage === "function") {
       try {
@@ -5785,8 +6780,10 @@ function changeView(view) {
         department: state.department || "Department Workspace",
         administration: "Administration",
         settings: "Settings",
+        userMessages: "Messages",
       }[view] || "Overview";
     }
+    if (view === "userMessages") loadUserMessagesView();
     if (view === "dashboard") renderOverviewStatus();
     if (view === "department") {
       if ($("#departmentWorkspaceTitle")) $("#departmentWorkspaceTitle").textContent = state.department;
@@ -6537,6 +7534,13 @@ function renderAccess() {
     $("#primarySummaryNav")?.classList.add("hidden");
     setNavGroupExpanded("primarySummaryNav", "summarySubmodules", false);
   }
+  // Messages is for signed-in users only — guests have no account to
+  // message from, so the entry (and the sound row) stays hidden until
+  // sign-in. This runs after the module-access nav loop above, which
+  // would otherwise un-hide it (Messages is not a module-access module).
+  $("#userMessagesNav")?.classList.toggle("hidden", !state.authenticated);
+  $("#headerProfileSoundBtn")?.classList.toggle("hidden", !state.authenticated);
+  renderUserMessageSoundButtons();
   renderSubAdmins();
   renderDepartmentFiles();
   if (isFullAdmin) renderPasswordAccounts();
@@ -6581,6 +7585,7 @@ async function refreshAccess() {
   renderAccess();
   if (state.view === "department") renderDepartmentStatus(state.department);
   renderOverviewStatus();
+  refreshUserMessagesBadge().catch(() => {});
 }
 
 async function checkSoftwareUpdate(silent = true) {
@@ -6769,7 +7774,10 @@ async function initialize() {
     renderAccess();
     renderState();
     renderCodeRequirementPreview();
+    refreshUserMessagesBadge().catch(() => {});
   }).catch(() => {});
+  // Online Messages polling: open thread 5s, badge/list 15s.
+  startUserMessagesPolling();
 
   // Non-blocking background data sync
   setConnection(false, "Checking shared folder…");
@@ -7794,9 +8802,9 @@ $("#changeOwnPassword")?.addEventListener("click", async () => {
 // Header profile dropdown (1.0.24, web parity batch 1): same as desktop —
 // the name (left) and the avatar (right) open the same dropdown; it closes
 // on outside click, Escape, or after choosing an action. The web dropdown
-// holds account info + Sign In / Logout only: Change Photo does not work
-// on web (chooseProfileImage is a desktop-only no-op returning null —
-// see web-desktop-parity.md B1), and there is no Messages/Support online.
+// holds account info, Message sound, Support (Messages with the Main
+// Admin, 1.0.61) and Sign In / Logout. Change Photo still does not work
+// on web (chooseProfileImage is a desktop-only no-op — Batch C).
 function toggleHeaderProfileDropdown(show) {
   const drop = $("#headerProfileDropdown");
   const btn = $("#headerProfileBtn");
@@ -7844,6 +8852,7 @@ async function performLogoutAndSwitchUser() {
   state.validityPopupShown = false;
   state.logoutCompletedAt = Date.now();
   renderAccess();
+  refreshUserMessagesBadge().catch(() => {});
   changeView("dashboard");
   $("#adminLoginOverlay")?.classList.add("hidden");
   showNotice("Signed out successfully. You are now using Guest mode.", "success");
@@ -8632,7 +9641,7 @@ $$(".export").forEach((button) => button.addEventListener("click", () => exportC
 initialize().catch((error) => showNotice(`Software could not start: ${error.message}`, "warning"));
 window.setInterval(async () => {
   const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
-  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings" }[state.view] || state.view;
+  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fleece Fabric Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
   window.erp.recordUsage({ module: currentLabel, seconds, count: false, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
   state.viewStartedAt = Date.now();
   const result = await window.erp.accountHeartbeat();

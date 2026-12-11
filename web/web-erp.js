@@ -49,6 +49,18 @@
 //     (office LAN registry). Open self-registration on the public
 //     website would create accounts outside that registry/approval
 //     flow, so the dialog explains this instead of faking creation.
+//   - Messages (1.0.61, parity Batch B) — REAL: the window.erp
+//     message methods (listChatUsers, getUserConversations,
+//     getUserConversation, sendUserMessage, markUserConversationRead,
+//     getUserMessageAttachment, openUserMessageAttachment,
+//     createUserGroup, getUserGroups, getUserGroup,
+//     sendUserGroupMessage, leaveUserGroup, addUserGroupMembers,
+//     removeUserGroupMember) POST to /api/messages/<route> with the
+//     session token, returning the exact desktop handler shapes, so
+//     the ported desktop Messages UI in renderer.js works unchanged.
+//     Online attachment cap: 5 files, 3 MB total per message (Vercel
+//     4.5 MB body limit); openUserMessageAttachment downloads the file
+//     with a Blob instead of opening it with a desktop app.
 //   - changeOwnPassword — REAL for regular users (POST
 //     /api/web-change-password; the new password also queues for the
 //     office via the sealed update file). The Main Admin panel
@@ -4509,6 +4521,51 @@ async function ensureSapAssistantSeed() {
     } catch (error) { /* sessions not initialised yet */ }
   }
 
+
+  // ---- Online Messages (1.0.61): desktop window.erp message methods
+  // backed by POST /api/messages/<route> (api/_messages.cjs through
+  // the api/state.js dispatcher). Shapes match desktop main.cjs.
+  async function messageApi(route, payload) {
+    var token = getToken();
+    if (!token) return { ok: false, message: "Please sign in to message other users." };
+    try {
+      var res = await fetch("/api/messages/" + route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
+        body: JSON.stringify(payload || {}),
+      });
+      var data = await res.json().catch(function () { return null; });
+      if (data && typeof data === "object") return data;
+      return { ok: false, message: "Messages are not available right now. Please try again later." };
+    } catch (error) {
+      return { ok: false, message: "Messages are not available right now. Please try again later." };
+    }
+  }
+  async function openMessageAttachment(payload) {
+    var result = await messageApi("attachment", payload);
+    if (!result.ok || !result.dataUrl) {
+      return { ok: false, message: result.message || "This attachment is not available." };
+    }
+    try {
+      var parts = String(result.dataUrl).split(",");
+      var binary = atob(parts[1] || "");
+      var bytes = new Uint8Array(binary.length);
+      for (var i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      var blob = new Blob([bytes], { type: result.mime || "application/octet-stream" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = result.name || "attachment";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, message: "The attachment could not be opened." };
+    }
+  }
+
   window.erp = {
     // ---- real in Phase 1 (API-backed) ----
     getState: getState,
@@ -4545,6 +4602,22 @@ async function ensureSapAssistantSeed() {
     // ---- harmless counters (desktop handlers are stubs too) ----
     recordUsage: async function () { return { ok: true }; },
     accountHeartbeat: async function () { return { ok: true }; },
+
+    // ---- Messages (1.0.61): same names/shapes as desktop preload ----
+    listChatUsers: function () { return messageApi("directory", {}); },
+    getUserConversations: function () { return messageApi("conversations", {}); },
+    getUserConversation: function (payload) { return messageApi("thread", payload); },
+    sendUserMessage: function (payload) { return messageApi("send", payload); },
+    markUserConversationRead: function (payload) { return messageApi("mark-read", payload); },
+    getUserMessageAttachment: function (payload) { return messageApi("attachment", payload); },
+    openUserMessageAttachment: openMessageAttachment,
+    createUserGroup: function (payload) { return messageApi("group-create", payload); },
+    getUserGroups: function () { return messageApi("groups", {}); },
+    getUserGroup: function (payload) { return messageApi("group", payload); },
+    sendUserGroupMessage: function (payload) { return messageApi("group-send", payload); },
+    leaveUserGroup: function (payload) { return messageApi("group-leave", payload); },
+    addUserGroupMembers: function (payload) { return messageApi("group-add", payload); },
+    removeUserGroupMember: function (payload) { return messageApi("group-remove", payload); },
 
     // ---- auth: regular-user + Main Admin sign-in (1.0.60) ----
     // renderer.js calls adminLogin({ username, password, remember }) and

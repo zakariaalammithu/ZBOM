@@ -825,3 +825,109 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .trial-status{margin:8px 10px 0;padding:8px 11px;border:1px solid #bcd6f5;background:#eef5fd;color:#0a4a8a;font-size:9px}
 .notice-action{margin-left:12px;height:26px;padding:0 10px;border:1px solid var(--blue);background:#fff;color:var(--blue);border-radius:3px;font-size:10px;font-weight:600;cursor:pointer}
 .validity-recovery-note{font-size:9px;color:#256f3a;background:#f1f9f3;border:1px solid #a9d3b8;padding:8px 10px;line-height:1.5}
+
+/* ---- Online Messages (1.0.61, parity Batch B): ported verbatim
+   from desktop-client/renderer/styles.css ---- */
+/* ---- User-to-User Messages ---- */
+.user-messages-layout{display:grid;grid-template-columns:300px 1fr;gap:12px;align-items:start}
+.user-messages-users{background:#fff;border:1px solid var(--line);display:flex;flex-direction:column;max-height:calc(100vh - 160px)}
+.user-messages-users-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px;border-bottom:1px solid var(--line)}
+.user-messages-users-head h3{margin:0;font-size:13px;color:var(--deep)}
+.user-messages-users-head p{margin:3px 0 0;font-size:9px;color:#6a6d70}
+.user-messages-search{padding:10px 12px;border-bottom:1px solid var(--line)}
+.user-messages-search input{width:100%;height:32px;border:1px solid #a8b3bd;padding:0 9px;font-size:10px;outline:0}
+.user-messages-search input:focus{border-color:var(--blue);box-shadow:0 0 0 1px var(--blue)}
+.user-messages-list{overflow-y:auto;flex:1}
+.user-messages-user-row{display:flex;gap:10px;align-items:flex-start;padding:11px 12px;border-bottom:1px solid #eef1f2;cursor:pointer}
+.user-messages-user-row:hover{background:#edf5fc}
+.user-messages-user-row.selected{background:#e5f0fa;box-shadow:inset 3px 0 var(--blue)}
+.user-messages-user-row-main{flex:1;min-width:0}
+.user-messages-user-row-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.user-messages-user-row-top b{font-size:11px}
+.user-messages-user-row-top small{font-size:8px;color:#6a6d70;white-space:nowrap}
+.user-messages-user-row-main small{display:block;font-size:9px;color:#6a6d70;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.user-messages-user-row-main small.preview{color:#354a5f}
+.user-messages-user-row-main small.preview.unread{font-weight:700;color:#0a4a8a}
+.user-messages-chat{background:#fff;border:1px solid var(--line);display:flex;flex-direction:column;height:calc(100vh - 160px)}
+.user-messages-chat-head{display:flex;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid var(--line);background:#f0f2f5}
+.user-messages-chat-head b{font-size:12px;color:#0a4a8a;display:block}
+.user-messages-chat-head small{font-size:9px;color:#52616e}
+.user-messages-thread{flex:1;overflow-y:auto;padding:14px 18px;display:flex;flex-direction:column;gap:6px;background:#efeae2}
+/* ---- Messages (user-to-user) — WhatsApp-style bubbles, ticks, date pills ---- */
+.message-avatar{flex:none;width:34px;height:34px;border-radius:50%;background:#5b7a99;color:#fff;font-size:11px;font-weight:700;display:grid;place-items:center}
+.message-unread-count{display:inline-block;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#25d366;color:#fff;font-size:9px;font-weight:700;text-align:center;line-height:18px;margin-left:5px}
+.message-date-sep{align-self:center;background:#fff;color:#54656f;font-size:9px;font-weight:600;padding:5px 12px;border-radius:8px;box-shadow:0 1px 1px rgba(0,0,0,.12);margin:6px 0}
+.message-row{display:flex}
+.message-row.mine{justify-content:flex-end}
+.message-row.theirs{justify-content:flex-start}
+.message-bubble{max-width:75%;padding:7px 9px 5px;border-radius:8px;font-size:11px;line-height:1.45;box-shadow:0 1px 1px rgba(0,0,0,.12);display:flex;flex-direction:column}
+.message-bubble.mine{background:#d9fdd3;border-radius:8px 8px 2px 8px}
+.message-bubble.theirs{background:#fff;border-radius:8px 8px 8px 2px}
+.message-bubble-body{white-space:pre-wrap;word-break:break-word}
+.message-bubble-meta{align-self:flex-end;margin-top:2px;font-size:8px;color:#667781;display:flex;align-items:center;gap:3px}
+.message-ticks{font-size:10px;color:#8696a0}
+.message-ticks.read{color:#53bdeb}
+.user-messages-composer textarea{border-radius:20px}
+.user-messages-send-btn{flex:none;width:42px;height:42px;border-radius:50%;border:0;background:#00a884;color:#fff;font-size:16px;cursor:pointer;display:grid;place-items:center;padding:0}
+.user-messages-send-btn:hover{background:#008f73}
+.user-messages-send-btn:disabled{background:#a8b3bd;cursor:default}
+.user-messages-composer{border-top:1px solid var(--line);padding:10px;display:flex;flex-direction:column;gap:8px;position:relative}
+.user-messages-composer-row{display:flex;gap:8px;align-items:flex-end}
+.user-messages-composer textarea{flex:1;min-height:40px;max-height:120px;border:1px solid #a8b3bd;padding:8px 12px;font-size:11px;line-height:1.45;outline:0;resize:none;overflow-y:auto}
+.user-messages-icon-btn{flex:none;width:42px;height:42px;border:0;border-radius:50%;background:transparent;font-size:18px;cursor:pointer;display:grid;place-items:center;padding:0}
+.user-messages-icon-btn:hover{background:#f0f2f5}
+.user-messages-emoji-panel{position:absolute;left:10px;bottom:calc(100% - 6px);z-index:30;width:300px;max-height:220px;overflow-y:auto;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 24px rgba(34,53,72,.25);padding:8px;display:grid;grid-template-columns:repeat(8,1fr);gap:2px}
+.user-messages-emoji-panel button{border:0;background:transparent;font-size:19px;line-height:1.4;padding:4px 2px;cursor:pointer;border-radius:8px}
+.user-messages-emoji-panel button:hover{background:#f0f2f5}
+.user-messages-chips{display:flex;flex-wrap:wrap;gap:6px}
+.user-messages-file-chip{display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:4px 6px 4px 10px;background:#e5f0fa;border:1px solid #b7d3ea;border-radius:12px;font-size:9px;color:#0a4a8a}
+.user-messages-file-chip button{border:0;background:transparent;color:#0a4a8a;font-size:13px;line-height:1;cursor:pointer;padding:0 2px}
+.message-attachments{display:grid;gap:6px}
+.message-bubble-body + .message-attachments{margin-top:6px}
+.message-attachment-image-btn{border:0;background:transparent;padding:0;cursor:pointer;text-align:left}
+.message-attachment-image{display:block;max-width:220px;max-height:180px;width:100%;height:auto;border-radius:8px;object-fit:cover}
+.message-attachment-loading{border:1px dashed #9fc4e6;background:#f5fafe;border-radius:8px;padding:10px;font-size:10px;color:#0a4a8a;cursor:default;text-align:left}
+.message-attachment-file{display:flex;gap:8px;align-items:center;width:100%;text-align:left;background:#fff;border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:10px;cursor:pointer}
+.message-attachment-file:hover{border-color:var(--blue)}
+.message-attachment-icon{font-size:15px}
+.message-attachment-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;color:#0a4a8a}
+.message-attachment-size{color:#6a6d70;font-size:9px;flex:none}
+.message-attachment-open{color:var(--blue);font-weight:700;font-size:9px;flex:none}
+.user-messages-composer textarea:focus{border-color:var(--blue);box-shadow:0 0 0 1px var(--blue)}
+/* ---- Messages: groups ---- */
+.message-group-icon{flex:none;width:34px;height:34px;border-radius:50%;background:#00a884;color:#fff;font-size:16px;display:grid;place-items:center}
+.message-head-title{flex:1;min-width:0}
+.message-head-actions{display:flex;gap:6px;align-items:center}
+.message-head-btn{border:1px solid #a8b3bd;background:#fff;border-radius:14px;padding:5px 10px;font-size:10px;font-weight:700;color:#0a4a8a;cursor:pointer;white-space:nowrap}
+.message-head-btn:hover{border-color:var(--blue)}
+.message-sender-name{font-size:9px;font-weight:700;margin-bottom:2px}
+.message-system{align-self:center;background:#fff;color:#54656f;font-size:9px;padding:5px 12px;border-radius:8px;box-shadow:0 1px 1px rgba(0,0,0,.12);margin:6px 0;text-align:center;max-width:85%}
+.user-messages-new-group{padding:0 12px 10px;border-bottom:1px solid var(--line)}
+.user-messages-new-group-btn{width:100%;font-size:10px;padding:7px 10px}
+.user-messages-group-panel{flex:1;overflow-y:auto;background:#fff;display:none;flex-direction:column;gap:10px;padding:14px}
+.user-messages-chat.message-group-panel-open .user-messages-thread,.user-messages-chat.message-group-panel-open .user-messages-composer{display:none}
+.user-messages-chat.message-group-panel-open .user-messages-group-panel{display:flex}
+.user-messages-group-panel-head{display:flex;align-items:center;justify-content:space-between}
+.user-messages-group-panel-head b{font-size:13px;color:#0a4a8a}
+.user-messages-group-close{border:0;background:none;font-size:18px;color:#52616e;cursor:pointer;padding:2px 8px}
+.user-messages-group-panel-body{display:flex;flex-direction:column;gap:10px}
+.message-group-field{display:grid;gap:4px;font-size:11px;color:#354a5f;font-weight:600}
+.message-group-field input{height:36px;border:1px solid #a8b3bd;padding:0 10px;font-size:11px;outline:0;border-radius:6px}
+.message-group-field input:focus{border-color:var(--blue);box-shadow:0 0 0 1px var(--blue)}
+.message-group-members{display:grid}
+.message-group-member-row{display:flex;gap:10px;align-items:center;padding:8px 4px;border-bottom:1px solid #eef1f2;cursor:pointer}
+.message-group-member-row input[type="checkbox"]{width:16px;height:16px;accent-color:var(--blue);flex:none;cursor:pointer}
+.message-group-member-main{flex:1;min-width:0;display:grid}
+.message-group-member-main b{font-size:11px;color:#0a4a8a}
+.message-group-member-main small{font-size:9px;color:#6a6d70;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.message-group-section{display:grid;gap:4px}
+.message-group-section > b{font-size:11px;color:#354a5f}
+.message-group-actions{display:flex;gap:8px;margin-top:4px}
+.message-group-actions .primary,.message-group-actions .secondary{font-size:11px;padding:8px 14px}
+.user-messages-empty{margin:auto;text-align:center;color:#6a6d70;font-size:11px;line-height:1.6}
+.user-messages-empty b{display:block;font-size:12px;color:#354a5f;margin-bottom:4px}
+.user-messages-head-actions{display:flex;align-items:center;gap:4px}
+.user-messages-sound-btn{border:0;background:transparent;font-size:16px;line-height:1;padding:4px;cursor:pointer;border-radius:50%}
+.user-messages-sound-btn:hover{background:#e5f0fa}
+.user-messages-sound-btn.muted{opacity:.55}
+.user-messages-attach-hint{font-size:9px;color:#6a6d70}

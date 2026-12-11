@@ -17,11 +17,16 @@
 // re-read from Supabase on every call so panel changes apply at once.
 // No/invalid token gets exactly the guest response (guest behaviour is
 // unchanged). Plain Node req/res only — no framework.
+//
+// Online Messages (1.0.61, parity Batch B) also route through THIS
+// function: vercel.json rewrites /api/messages/<route> here as
+// ?__msg=<route> (see api/_messages.cjs). Still exactly 5 functions.
 "use strict";
 
 const auth = require("./_auth.cjs");
 const adminCore = require("./_admin.cjs");
 const mastersModule = require("./_masters.cjs");
+const messagesModule = require("./_messages.cjs");
 
 const DEPARTMENTS = [
   "Circular Knitting",
@@ -57,6 +62,11 @@ module.exports = async (req, res) => {
   // Website shared-master read (1.0.58): /api/masters/<key> rewrites
   // here as ?__master=<key> so no new serverless function is added.
   try {
+    const msgRoute = new URL(req.url || "/", "http://localhost").searchParams.get("__msg");
+    if (msgRoute) {
+      await messagesModule.dispatchMessages(req, res, msgRoute);
+      return;
+    }
     const masterKey = new URL(req.url || "/", "http://localhost").searchParams.get("__master");
     if (masterKey) {
       let db;
@@ -112,7 +122,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.60",
+    appVersion: "1.0.61",
     phase: 1,
     online: true,
     config: { sharePath: "", autoUpdate: false },

@@ -248,7 +248,11 @@ function clientIp(req) {
 // ---------------------------------------------------------------------------
 // Supabase (PostgREST) client — server-side only.
 // Interface (also implemented by the test mock):
-//   select(table, {eq, isNull, order:{column,ascending}, limit, offset})
+//   select(table, {eq, isNull, in:{column,values}, columns,
+//                  order:{column,ascending}, limit, offset})
+//                  (in/columns added 1.0.61 for online Messages:
+//                  batch read-state lookup + attachment metadata
+//                  without pulling base64 file data)
 //   insert(table, row)            -> inserted row
 //   update(table, eq, patch)      -> updated rows
 //   upsert(table, row, onConflict)-> row
@@ -297,7 +301,11 @@ function createSupabaseDb(env = process.env, fetchImpl = fetch) {
 
   return {
     async select(table, opts = {}) {
-      const parts = ["select=*", ...eqQuery(opts.eq, opts.isNull)];
+      const parts = ["select=" + (opts.columns || "*"), ...eqQuery(opts.eq, opts.isNull)];
+      if (opts.in && opts.in.column && Array.isArray(opts.in.values)) {
+        const values = opts.in.values.map((v) => '"' + String(v).replace(/"/g, "") + '"');
+        parts.push(`${opts.in.column}=in.(${values.join(",")})`);
+      }
       if (opts.order) parts.push(`order=${opts.order.column}.${opts.order.ascending === false ? "desc" : "asc"}`);
       if (opts.limit) parts.push(`limit=${Number(opts.limit)}`);
       if (opts.offset) parts.push(`offset=${Number(opts.offset)}`);

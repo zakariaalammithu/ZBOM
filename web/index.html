@@ -56,6 +56,7 @@
           <button class="submodule-nav" data-view="administration" data-admin-section="accountManagementPanel"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 15H6a4 4 0 0 0-4 4v2" /><path d="m14.305 16.53.923-.382" /><path d="m15.228 13.852-.923-.383" /><path d="m16.852 12.228-.383-.923" /><path d="m16.852 17.772-.383.924" /><path d="m19.148 12.228.383-.923" /><path d="m19.53 18.696-.382-.924" /><path d="m20.772 13.852.924-.383" /><path d="m20.772 16.148.924.383" /><circle cx="18" cy="15" r="3" /><circle cx="9" cy="7" r="4" /></svg></i> Account Management</button>
         </div>
         <a href="/web/admin.html" id="adminPanelNav" style="height:40px;text-decoration:none;color:#354a5f;padding:0 11px;display:flex;align-items:center;gap:10px"><i style="width:20px;text-align:center;color:var(--blue);font-style:normal;display:inline-flex;align-items:center;justify-content:center"><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg></i> <span>Admin Panel</span></a>
+        <button data-view="userMessages" id="userMessagesNav" class="hidden"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" /></svg></i> Messages <span class="message-unread-count hidden" id="userMessagesNavBadge"></span></button>
         <button data-view="settings"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" /><circle cx="12" cy="12" r="3" /></svg></i> Settings</button>
       </nav>
       <div class="side-status hidden" id="sideStatus"><i></i><span><b>Checking LAN…</b><small id="sideUpdated">No local update</small></span></div>
@@ -71,7 +72,9 @@
             <button type="button" class="header-profile-avatar-btn" id="headerProfileBtn" aria-haspopup="true" aria-expanded="false" title="Account settings"><span class="header-profile-photo"><span id="profileInitials">GU</span><img class="hidden" id="profileImage" alt="Profile"></span><span class="header-profile-chevron">▾</span></button>
             <div class="header-profile-dropdown hidden" id="headerProfileDropdown" role="menu">
               <div class="header-profile-info"><b id="profileFullName">Guest User</b><small id="profileRole">Guest User</small><small id="profileEmployeeId" class="hidden"></small></div>
+              <button type="button" class="header-profile-item hidden" id="headerProfileSoundBtn">🔊 Message sound: On</button>
               <div class="header-profile-divider"></div>
+              <button type="button" class="header-profile-item" id="headerProfileSupportBtn">💬 Support</button>
               <button type="button" class="header-profile-item header-profile-logout" id="logoutUser">Sign In / Create Account</button>
             </div>
           </div>
@@ -726,6 +729,26 @@
               <button type="button" class="primary" id="saveSubAdmin">Add / Update Account</button>
             </div>
             <div class="subadmin-list" id="subAdminList"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="userMessages">
+        <div class="user-messages-layout">
+          <div class="user-messages-users">
+            <div class="user-messages-users-head"><div><h3>Messages</h3><p>Message any user — replies arrive here.</p></div><div class="user-messages-head-actions"><button type="button" class="user-messages-sound-btn" id="userMessagesSoundBtn" title="Message sound on — click to mute" aria-label="Message sound on or off">🔊</button><span class="message-unread-count hidden" id="userMessagesTotalBadge"></span></div></div>
+            <div class="user-messages-search"><input id="userMessagesSearch" placeholder="Search users…"></div>
+            <div class="user-messages-new-group"><button type="button" class="secondary user-messages-new-group-btn" id="userMessagesNewGroupBtn">+ New Group</button></div>
+            <div class="user-messages-list" id="userMessagesList"></div>
+          </div>
+          <div class="user-messages-chat">
+            <div class="user-messages-chat-head"><span class="message-avatar" id="userMessagesPeerAvatar">?</span><div class="message-head-title"><b id="userMessagesPeerName">Select a user to start messaging</b><small id="userMessagesPeerMeta">Messages are saved online — the other user sees them when they sign in on the website.</small></div><span class="message-head-actions hidden" id="userMessagesGroupActions"><button type="button" class="message-head-btn" id="userMessagesGroupAddBtn">+ Add</button><button type="button" class="message-head-btn" id="userMessagesGroupLeaveBtn">Leave</button></span></div>
+            <div class="user-messages-group-panel hidden" id="userMessagesGroupPanel">
+              <div class="user-messages-group-panel-head"><b id="userMessagesGroupPanelTitle">New Group</b><button type="button" class="user-messages-group-close" id="userMessagesGroupPanelClose" aria-label="Close">×</button></div>
+              <div class="user-messages-group-panel-body" id="userMessagesGroupPanelBody"></div>
+            </div>
+            <div class="user-messages-thread" id="userMessagesThread"></div>
+            <div class="user-messages-composer"><small class="user-messages-attach-hint">Online attachments: up to 5 files, 3 MB total per message.</small><div class="user-messages-chips hidden" id="userMessagesFileChips"></div><div class="user-messages-emoji-panel hidden" id="userMessagesEmojiPanel"></div><div class="user-messages-composer-row"><button type="button" class="user-messages-icon-btn" id="userMessagesEmojiBtn" title="Add emoji" aria-label="Add emoji">😊</button><button type="button" class="user-messages-icon-btn" id="userMessagesAttachBtn" title="Attach a file or image (online: up to 5 files, 3 MB total per message)" aria-label="Attach a file or image">📎</button><input type="file" id="userMessagesFileInput" class="hidden" multiple><textarea id="userMessagesInput" placeholder="Write a message…" rows="1"></textarea><button type="button" class="user-messages-send-btn" id="userMessagesSendBtn" aria-label="Send">➤</button></div></div>
           </div>
         </div>
       </section>
