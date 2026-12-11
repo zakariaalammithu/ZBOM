@@ -1471,8 +1471,14 @@ const ADMIN_ROUTE_HANDLERS = {
 
 function adminRouteKey(req) {
   let pathname = "";
+  let rewritten = "";
   try {
-    pathname = new URL(req.url || "/", "http://localhost").pathname;
+    const url = new URL(req.url || "/", "http://localhost");
+    pathname = url.pathname;
+    // vercel.json rewrites /api/admin/<path> to the single function
+    // as /api/admin?__route=<path> (1.0.56; the catch-all file only
+    // matched one segment on Vercel plain-function routing).
+    rewritten = url.searchParams.get("__route") || "";
   } catch (error) {
     pathname = String(req.url || "").split("?")[0];
   }
@@ -1480,7 +1486,7 @@ function adminRouteKey(req) {
   pathname = pathname.replace(/\/+$/, "");
   const prefix = "/api/admin/";
   if (pathname.startsWith(prefix)) return pathname.slice(prefix.length);
-  // Vercel catch-all also exposes the segments as req.query.route.
+  if (rewritten) return rewritten.replace(/^\/+|\/+$/g, "");
   const segments = req.query && req.query.route;
   if (Array.isArray(segments)) return segments.join("/");
   if (typeof segments === "string") return segments;
