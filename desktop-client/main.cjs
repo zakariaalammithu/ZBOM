@@ -1383,7 +1383,7 @@ function migrateRegistryDepartments(registry) {
   }
 }
 
-async function loadAccessRegistry(config, force = false) {
+async function loadAccessRegistry(config, force = false, meta = null) {
   const now = Date.now();
   if (!force && cachedAccessRegistry && (now - cachedAccessRegistryTime < 30000)) {
     return cachedAccessRegistry;
@@ -1418,6 +1418,10 @@ async function loadAccessRegistry(config, force = false) {
     // stale local cache. Falls back to the local cache when the share
     // cannot be reached, so offline sign-in still works.
     const remote = await readShared();
+    // Callers that must explain WHY sign-in failed (1.0.51) need to
+    // know whether the registry in use came from the share or is only
+    // the local cache because the share could not be read.
+    if (meta) meta.fromShare = Boolean(remote);
     if (remote) {
       registry = remote;
       migrateRegistryDepartments(registry);
@@ -2021,7 +2025,8 @@ async function verifyAdminPassword(usernameInput, password) {
   // current-password check) must be judged against the credential on
   // the share right now, not a cached copy from before access.json
   // was replaced.
-  const registry = await loadAccessRegistry(config, true);
+  const registryMeta = {};
+  const registry = await loadAccessRegistry(config, true, registryMeta);
   const access = await getCurrentAccess(username);
   const registeredAccount = (registry.subAdmins || []).find(
     (admin) => String(admin.windowsUsername || "").toLowerCase() === access.username
@@ -2037,12 +2042,14 @@ async function verifyAdminPassword(usernameInput, password) {
   let isValid = Boolean(access && access.username) && passwordMatches(password, credential);
   let tempPasswordUsed = false;
   let tempError = "";
+  let tempCredential = null;
   if (!isValid) {
     // Fall back to a temporary password created by the Main Admin: it
     // works once, within 24 hours, and is then marked used. The main
     // password is never changed by this. The decision (used / expired /
     // mismatch / ok) lives in access.js — this is its only caller.
     const temp = tempPasswordForAccount(registry, registeredAccount, access.role === "main_admin");
+    tempCredential = temp;
     const check = checkTempCredential(temp, password);
     if (check.status === "used" || check.status === "expired") {
       tempError = check.error;
@@ -2069,6 +2076,14 @@ async function verifyAdminPassword(usernameInput, password) {
     }
   }
 
+  // 1.0.51: distinguish "the password is wrong" from "this computer
+  // has nothing to check the password against" — a fresh install at
+  // home, where the office share cannot be read and the local cache
+  // holds no credential (main or temporary) for the entered account.
+  // The accept/reject outcome is unchanged; only the explanation the
+  // sign-in dialog shows differs. When the share WAS read, an unknown
+  // account stays indistinguishable from a wrong password.
+  const hasSavedCredential = Boolean(credential?.salt && credential?.hash) || Boolean(tempCredential);
   return {
     access,
     accountExists: true,
@@ -2076,6 +2091,7 @@ async function verifyAdminPassword(usernameInput, password) {
     valid: isValid,
     tempPasswordUsed,
     tempError,
+    noSavedAccount: !hasSavedCredential && registryMeta.fromShare === false,
   };
 }
 
@@ -8231,7 +8247,16 @@ function summarizeUserActivity(events) {
     const username = String(payload?.username || "").trim().toLowerCase();
     const result = await verifyAdminPassword(username, payload?.password);
     if (!result.accountExists || !result.active) return { ok: false, message: "This account is not active." };
-    if (!result.valid) return { ok: false, message: result.tempError || "Incorrect username or password." };
+    if (!result.valid) {
+      // Fresh install away from the office: no saved account on this
+      // computer and the office network cannot be reached, so the
+      // password was never actually checked — say so instead of
+      // blaming the password (1.0.51).
+      const message = result.tempError || (result.noSavedAccount
+        ? "The office network could not be reached, and this computer has no saved account yet. Sign in once at the office — after that, sign-in works from home too."
+        : "Incorrect username or password.");
+      return { ok: false, message };
+    }
     currentActiveSession = { username: result.access.username, lastActivityAt: Date.now() };
     authenticatedAdminSessions.set(event.sender.id, currentActiveSession);
     accountActivitySessions.set(event.sender.id, { username: result.access.username, lastHeartbeat: Date.now() });
