@@ -137,6 +137,7 @@ module.exports = async (req, res) => {
   let lockedModules = [];
   let validity = null;
   let sessionScope = null;
+  let mustChangePassword = false;
   const header = String((req.headers && req.headers.authorization) || "");
   const match = /^Bearer\s+(.+)$/.exec(header);
   if (match) {
@@ -161,6 +162,32 @@ module.exports = async (req, res) => {
           lockedModules = session.lockedModules;
           validity = session.validity;
           sessionScope = session.scope || null;
+        } else if (session.kind === "must_change_password") {
+          // Temporary-password token (1.0.66 scope, identity fixed
+          // 1.0.72): NOT authenticated for data — guest lockdown,
+          // calculators only, no departments/sources/materials —
+          // but the header keeps the user's own name/ID so the
+          // forced password-change notice is not overwritten by a
+          // Guest User refresh. Own identity only; filePermissions
+          // and departments are stripped.
+          authenticated = false;
+          mustChangePassword = true;
+          access = {
+            role: session.access.role,
+            fullName: session.access.fullName,
+            username: session.access.username,
+            employeeId: session.access.employeeId,
+            departments: [],
+            subAdmins: [],
+            permissions: ["view"],
+            filePermissions: ["calculator", "productionCalculation",
+              "ydStripeCalculator", "fleeceCalculation"],
+            mustChangePassword: true,
+          };
+          moduleAccess = adminCore.calculatorOnlyModuleAccess();
+          lockedModules = session.lockedModules || [];
+          validity = session.validity;
+          sessionScope = null;
         }
       } catch (error) {
         console.log("ZBOM state web session failed: " + error.message);
@@ -168,7 +195,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.71",
+    appVersion: "1.0.72",
     phase: 1,
     online: true,
     config: { autoUpdate: false },
@@ -204,6 +231,7 @@ module.exports = async (req, res) => {
     departmentFiles: [],
     usageAnalytics: [],
     authenticated,
+    mustChangePassword,
     profileImageDataUrl: "",
     codeRequirementPreview: { rows: [], file: "", sheetName: "" },
     materialsSource: authenticated && sessionScope && sessionScope.isSquare ? {

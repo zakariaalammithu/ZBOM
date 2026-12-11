@@ -639,21 +639,26 @@
       } catch (error) { /* seeds stay for allowed modules */ }
     }
     var adminState = await loadAdminState(meta);
-    var accessOut = authenticated && meta.access ? meta.access : guestAccess();
+    // mustChangePassword (1.0.72): identity only, authenticated stays
+    // false so guest lockdown holds; server already stripped access
+    // to calculators-only with no departments/file permissions.
+    var mustChange = Boolean(meta.mustChangePassword);
+    var accessOut = (authenticated || mustChange) && meta.access ? meta.access : guestAccess();
     if (adminState.subAdmins) accessOut = Object.assign({}, accessOut, { subAdmins: adminState.subAdmins });
     return {
       config: meta.config || {},
       snapshot: snapshot,
       appVersion: meta.appVersion || "1.0.1",
       access: accessOut,
-      moduleAccess: authenticated ? (meta.moduleAccess || {}) : {},
-      lockedModules: authenticated ? (meta.lockedModules || []) : [],
-      validity: authenticated ? (meta.validity || null) : null,
+      moduleAccess: (authenticated || mustChange) ? (meta.moduleAccess || {}) : {},
+      lockedModules: (authenticated || mustChange) ? (meta.lockedModules || []) : [],
+      validity: (authenticated || mustChange) ? (meta.validity || null) : null,
       departments: authenticated ? adminState.departments : [],
       departmentStatuses: authenticated ? adminState.departmentStatuses : {},
       departmentFiles: authenticated ? adminState.departmentFiles : [],
       usageAnalytics: [],
       authenticated: authenticated,
+      mustChangePassword: mustChange,
       profileImageDataUrl: profileImageFor(noteIdentity(meta.access, authenticated)),
       codeRequirementPreview: codeRequirementPreview,
     };
@@ -662,19 +667,21 @@
   async function getAccessState() {
     var meta = await apiJson("/api/state");
     var authenticated = Boolean(meta.authenticated);
+    var mustChange = Boolean(meta.mustChangePassword);
     var adminState = await loadAdminState(meta);
-    var accessOut = authenticated && meta.access ? meta.access : guestAccess();
+    var accessOut = (authenticated || mustChange) && meta.access ? meta.access : guestAccess();
     if (adminState.subAdmins) accessOut = Object.assign({}, accessOut, { subAdmins: adminState.subAdmins });
     return {
       access: accessOut,
-      moduleAccess: authenticated ? (meta.moduleAccess || {}) : {},
-      lockedModules: authenticated ? (meta.lockedModules || []) : [],
-      validity: authenticated ? (meta.validity || null) : null,
+      moduleAccess: (authenticated || mustChange) ? (meta.moduleAccess || {}) : {},
+      lockedModules: (authenticated || mustChange) ? (meta.lockedModules || []) : [],
+      validity: (authenticated || mustChange) ? (meta.validity || null) : null,
       departments: authenticated ? adminState.departments : [],
       departmentStatuses: authenticated ? adminState.departmentStatuses : {},
       departmentFiles: authenticated ? adminState.departmentFiles : [],
       usageAnalytics: [],
       authenticated: authenticated,
+      mustChangePassword: mustChange,
       profileImageDataUrl: profileImageFor(noteIdentity(meta.access, authenticated)),
     };
   }
