@@ -59,6 +59,7 @@
         <button data-view="settings"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" /><circle cx="12" cy="12" r="3" /></svg></i> Settings</button>
       </nav>
       <div class="side-status hidden" id="sideStatus"><i></i><span><b>Checking LAN…</b><small id="sideUpdated">No local update</small></span></div>
+      <div class="trial-status hidden" id="validityStatus"></div>
     </aside>
 
     <main>
@@ -69,7 +70,7 @@
             <button type="button" class="header-profile-name-btn" id="headerProfileNameBtn" aria-haspopup="true" aria-expanded="false" title="Account settings"><span class="header-profile-name" id="profileName">Guest User</span></button>
             <button type="button" class="header-profile-avatar-btn" id="headerProfileBtn" aria-haspopup="true" aria-expanded="false" title="Account settings"><span class="header-profile-photo"><span id="profileInitials">GU</span><img class="hidden" id="profileImage" alt="Profile"></span><span class="header-profile-chevron">▾</span></button>
             <div class="header-profile-dropdown hidden" id="headerProfileDropdown" role="menu">
-              <div class="header-profile-info"><b id="profileFullName">Guest User</b><small id="profileRole">Guest User</small></div>
+              <div class="header-profile-info"><b id="profileFullName">Guest User</b><small id="profileRole">Guest User</small><small id="profileEmployeeId" class="hidden"></small></div>
               <div class="header-profile-divider"></div>
               <button type="button" class="header-profile-item header-profile-logout" id="logoutUser">Sign In / Create Account</button>
             </div>
@@ -769,7 +770,7 @@
       <img class="login-logo" src="/web/assets/zb-logo.png" alt="ZBOM logo">
       <b>ZBOM Account Sign In</b>
       <p>Sign in with an Admin, Sub-Admin or User account. Access will follow the assigned role.</p>
-      <label>Email<input type="email" id="adminLoginUsername" autocomplete="email" placeholder="Enter your email"></label>
+      <label>Employee ID / Username<input id="adminLoginUsername" autocomplete="username" placeholder="Enter employee ID"></label>
       <label>Password<div class="password-input"><input type="password" id="adminLoginPassword" autocomplete="current-password" placeholder="Enter password"><button type="button" class="toggle-password" data-password-target="adminLoginPassword" title="Show password" aria-label="Show password">◉</button></div></label>
       <small class="login-error hidden" id="adminLoginError"></small>
       <div style="margin-top:12px;"><button type="button" class="secondary" id="googleSignIn" style="width:100%;">Continue with Google</button></div>
@@ -788,11 +789,31 @@
       </div>
     </div>
   </div>
+  <div class="admin-login-overlay hidden" id="accessDeniedOverlay">
+    <div class="admin-login-card">
+      <img class="login-logo" src="/web/assets/zb-logo.png" alt="ZBOM logo">
+      <b>Access Denied!</b>
+      <p>You are not authorized to access this module. Please contact the Admin to request access.</p>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:15px;">
+        <button class="primary" id="cancelAccessDenied">Close</button>
+      </div>
+    </div>
+  </div>
+  <div class="admin-login-overlay hidden" id="validityExpiredOverlay">
+    <div class="admin-login-card">
+      <img class="login-logo" src="/web/assets/zb-logo.png" alt="ZBOM logo">
+      <b>Your Account Validity Has Expired!</b>
+      <p>Your account validity has expired. Please request the Admin to renew your account access.</p>
+      <p class="validity-recovery-note hidden" id="validityRecoveryNote">Your recovery request was sent to the Admin. Your access will return after the Admin renews your account.</p>
+      <div><button class="secondary" id="validityCloseBtn">Close</button><button class="primary" id="validityRequestRecoveryBtn">Request Account Recovery</button></div>
+    </div>
+  </div>
   <div class="admin-login-overlay hidden" id="registrationOverlay">
     <div class="admin-login-card registration-card">
       <img class="login-logo" src="/web/assets/zb-logo.png" alt="ZBOM logo">
       <b>Create ZBOM Account</b>
       <p>Create a standard User account. Sub-Admin access requires Main Admin approval.</p>
+      <p class="module-access-note">Online account creation is not available on the website. Accounts are created by the Main Admin (Admin Panel) or in the office desktop app — ask the Main Admin for your account and temporary password, then sign in here with your Employee ID.</p>
       <div class="registration-grid">
         <div class="registration-section">Personal details</div>
         <label>Full Name *<input id="registerFullName"></label>

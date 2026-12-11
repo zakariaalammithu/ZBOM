@@ -28,7 +28,9 @@ const UPDATE_FILE_MAX_BYTES = 1024 * 1024; // 1 MB (plan §5.1)
 // while still rejecting anything absurd cleanly.
 const MASTER_UPDATE_FILE_MAX_BYTES = 5 * 1024 * 1024;
 const UPDATE_FILENAME_RE = /^ZBOM-(User|Master)-Update-.*\.json$/i;
-const PANEL_ROLES = ["standard_user", "power_user"];
+// Desktop role set minus guest/main_admin (widened 1.0.60, parity
+// Batch A — keep in sync with api/_admin.cjs PANEL_ROLES).
+const PANEL_ROLES = ["standard_user", "power_user", "master_user", "department_head", "admin"];
 const TEMP_PASSWORD_HOURS = 24;
 
 // Account fields an upsert-account op may set / a reverse export may

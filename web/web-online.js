@@ -41,7 +41,15 @@
     var mine = ++seq;
     var url = "/api/materials?q=" + encodeURIComponent(query) + "&limit=50";
     try {
-      var res = await fetch(url, { headers: { Accept: "application/json" } });
+      // Send the session token when signed in: Fabric Material Code
+      // is grant-locked for regular users (403 without the grant —
+      // previous rows stay, the Access Denied popup gates the view).
+      var headers = { Accept: "application/json" };
+      try {
+        var token = window.sessionStorage && window.sessionStorage.getItem("zbom-online-token");
+        if (token) headers.Authorization = "Bearer " + token;
+      } catch (e) {}
+      var res = await fetch(url, { headers: headers });
       if (!res.ok) return;
       var data = await res.json();
       if (mine !== seq) return; // a newer keystroke already fired

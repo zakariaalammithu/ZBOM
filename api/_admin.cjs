@@ -53,7 +53,22 @@ const GRANT_MODULE_IDS = [
   "manpowerSalaryFloorUnit3", "manpowerSalaryFloorFlat",
   "manpowerSalaryDeptKnitting", "manpowerSalaryDeptFlat",
 ];
-const PANEL_ROLES = ["standard_user", "power_user"];
+// Desktop role set (main.cjs ROLES minus guest/main_admin), widened
+// 1.0.60 (parity Batch A) from standard/power only. Sub-admin is not a
+// role: approval flips standard_user -> power_user + department.
+// Desktop apply (desktop-client/user-update.js PANEL_ROLES) accepts the
+// same set, so sealed-file ops carrying these roles apply cleanly.
+// Supabase needs supabase/zbom-roles-widening.sql before a widened role
+// can be SAVED (the profiles check constraint); reads/sign-in already
+// handle every role.
+const PANEL_ROLES = ["standard_user", "power_user", "master_user", "department_head", "admin"];
+const PANEL_ROLE_LABELS = {
+  standard_user: "Standard User", power_user: "Power User",
+  master_user: "Master User", department_head: "Department Head", admin: "Admin",
+};
+function panelRoleMessage() {
+  return "Role must be one of: " + PANEL_ROLES.map((r) => PANEL_ROLE_LABELS[r]).join(", ") + ".";
+}
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_IMPORT_BODY_BYTES = 1024 * 1024; // reverse state file (plan §4/§8)
 const ACTIVITY_KEEP = 2000;
@@ -379,7 +394,7 @@ function validateCreateInput(body) {
     return { ok: false, message: "Complete all required fields and select a valid department." };
   }
   if (!PANEL_ROLES.includes(input.role)) {
-    return { ok: false, message: "Role must be Standard User or Power User." };
+    return { ok: false, message: panelRoleMessage() };
   }
   return { ok: true, input };
 }
@@ -894,7 +909,7 @@ function createAdminHandlers(deps = {}) {
     const employeeId = normalizeId(body.employeeId);
     const role = String(body.role || "").trim();
     if (!PANEL_ROLES.includes(role)) {
-      sendJson(res, 400, { ok: false, message: "Role must be Standard User or Power User." });
+      sendJson(res, 400, { ok: false, message: panelRoleMessage() });
       return;
     }
     if (isMainAdminId(employeeId)) {
@@ -1504,6 +1519,246 @@ function normalizeTempCredential(temp) {
   };
 }
 
+
+// ---------------------------------------------------------------------------
+// Shared profile credential verification (Batch 5 desktop + 1.0.60 web).
+// Unknown ID, inactive account, no server credential, and wrong password
+// are indistinguishable (same 401 body, dummy PBKDF2 for timing). A
+// used/expired temp password is only named when the entered password
+// actually matches that temp hash; a live temp is marked used BEFORE
+// any token is issued (use-once). Returns { ok:true, profile,
+// mustChangePassword } or { ok:false, status, payload }.
+// ---------------------------------------------------------------------------
+async function verifyProfileCredential(db, employeeId, password, nowFn, logLabel) {
+  let profile = null;
+  try {
+    const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
+    profile = rows[0] || null;
+  } catch (error) {
+    console.log("ZBOM " + logLabel + " lookup failed: " + error.message);
+    return { ok: false, status: 503, payload: { ok: false, message: "Online sign-in is not available right now. Please try again." } };
+  }
+  if (!profile || profile.active === false
+    || (!profile.password_credential && !profile.temp_credential)) {
+    hashPassword(password, "00000000000000000000000000000000");
+    return { ok: false, status: 401, payload: DESKTOP_LOGIN_FAIL };
+  }
+  if (profile.password_credential && auth.verifyPassword(password, profile.password_credential)) {
+    return { ok: true, profile, mustChangePassword: false };
+  }
+  const temp = normalizeTempCredential(profile.temp_credential);
+  if (!temp || !auth.verifyPassword(password, temp)) {
+    return { ok: false, status: 401, payload: DESKTOP_LOGIN_FAIL };
+  }
+  if (temp.used) {
+    return { ok: false, status: 401, payload: { ok: false, message: "This temporary password has already been used. Please ask the Main Admin for a new one." } };
+  }
+  if (temp.expiresAt && Date.parse(temp.expiresAt) <= nowFn().getTime()) {
+    return { ok: false, status: 401, payload: { ok: false, message: "This temporary password has expired. Please ask the Main Admin for a new one." } };
+  }
+  const usedTemp = { ...temp, used: true, usedAt: nowFn().toISOString() };
+  try {
+    await db.update("profiles", { employee_id: employeeId }, {
+      temp_credential: usedTemp,
+      updated_at: nowFn().toISOString(),
+      updated_by: employeeId,
+    });
+  } catch (error) {
+    console.log("ZBOM " + logLabel + " temp mark-used failed: " + error.message);
+    return { ok: false, status: 503, payload: { ok: false, message: "Online sign-in is not available right now. Please try again." } };
+  }
+  return { ok: true, profile, mustChangePassword: true };
+}
+
+// Desktop validity view (validityForAccount shape, minus clock-rollback:
+// the server clock is the authority online). Expired users still sign
+// in; file/data work is gated, mirroring the office desktop.
+function validityViewFor(profile, nowFn) {
+  const validUntil = (profile && profile.valid_until) || "";
+  const expiresMs = Date.parse(String(validUntil || ""));
+  const expired = Number.isFinite(expiresMs) && nowFn().getTime() >= expiresMs;
+  return {
+    hasAccount: true,
+    valid: !expired,
+    expired,
+    validUntil: validUntil || "",
+    daysLeft: Number.isFinite(expiresMs)
+      ? Math.max(0, Math.ceil((expiresMs - nowFn().getTime()) / (24 * 60 * 60 * 1000)))
+      : 0,
+    isMainAdmin: false,
+  };
+}
+
+function departmentSlug(department) {
+  return String(department || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+// Desktop effectiveModuleAccess mirror: grant modules (materials,
+// diaWiseSummary) are default-locked, grant-only; every other module
+// is open unless denied for the user or their department (slug keys).
+// Main Admin is never denied. Salary grant ids are field-level and
+// have no web effect (salary never leaves the office) — they are not
+// part of this map, exactly as on desktop.
+const GRANT_LOCKED_MODULE_IDS = ["materials", "diaWiseSummary"];
+function effectiveModuleAccess(rules, grants, employeeId, department, isMainAdmin) {
+  const userDenies = (rules && rules.user_denies) || {};
+  const departmentDenies = (rules && rules.department_denies) || {};
+  const grantMap = (grants && grants.grants) || {};
+  const id = normalizeId(employeeId);
+  const slug = departmentSlug(department);
+  const map = {};
+  for (const moduleId of MODULE_ACCESS_MODULE_IDS) {
+    if (isMainAdmin) { map[moduleId] = true; continue; }
+    if (GRANT_LOCKED_MODULE_IDS.includes(moduleId)) {
+      const list = Array.isArray(grantMap[moduleId]) ? grantMap[moduleId].map(normalizeId) : [];
+      map[moduleId] = Boolean(id) && list.includes(id);
+    } else {
+      const deniedForUser = Array.isArray(userDenies[id]) && userDenies[id].includes(moduleId);
+      const deniedForDept = Boolean(slug) && Array.isArray(departmentDenies[slug])
+        && departmentDenies[slug].includes(moduleId);
+      map[moduleId] = !(deniedForUser || deniedForDept);
+    }
+  }
+  return map;
+}
+
+function heldGrants(grants, employeeId) {
+  const grantMap = (grants && grants.grants) || {};
+  const id = normalizeId(employeeId);
+  if (!id) return [];
+  // Only the two module grants: salary grant ids have no web effect
+  // and salary must never be referenced in a web response.
+  return GRANT_LOCKED_MODULE_IDS.filter((moduleId) =>
+    Array.isArray(grantMap[moduleId]) && grantMap[moduleId].map(normalizeId).includes(id));
+}
+
+// Web renderer access object for a signed-in regular user, mirroring
+// desktop getCurrentAccess + the parity Batch A extras (validity,
+// deniedModules, grants). departments: manage_all_data roles see all
+// departments, everyone else their own (desktop rule).
+function webAccessForProfile(profile, moduleAccess, grants, nowFn) {
+  const role = auth.normalizeRole(profile.role || "standard_user");
+  const department = profile.department || "";
+  const validity = validityViewFor(profile, nowFn);
+  return {
+    username: profile.employee_id,
+    employeeId: profile.employee_id,
+    fullName: profile.full_name || profile.employee_id,
+    designation: profile.designation || "",
+    department,
+    company: profile.company || "",
+    mobile: profile.mobile || "",
+    telephone: profile.telephone || "",
+    role,
+    departments: auth.permissionsForRole(role).includes("manage_all_data")
+      ? DEPARTMENTS.slice()
+      : (department ? [department] : []),
+    allDepartments: DEPARTMENTS.slice(),
+    subAdmins: [],
+    permissions: auth.permissionsForRole(role),
+    passwordSet: profile.password_set === true,
+    validUntil: validity.validUntil,
+    validity,
+    deniedModules: MODULE_ACCESS_MODULE_IDS.filter((id) => moduleAccess[id] === false
+      && !GRANT_LOCKED_MODULE_IDS.includes(id)),
+    grants: heldGrants(grants, profile.employee_id),
+    sessionTimeoutMinutes: auth.SESSION_TTL_MS / 60000,
+  };
+}
+
+async function loadAccessRules(db) {
+  const [accessRows, grantRows] = await Promise.all([
+    db.select("module_access", { eq: { id: 1 }, limit: 1 }),
+    db.select("module_grants", { eq: { id: 1 }, limit: 1 }),
+  ]);
+  return {
+    rules: accessRows[0] || { user_denies: {}, department_denies: {} },
+    grants: grantRows[0] || { grants: {} },
+  };
+}
+
+// Resolve the caller's web session for data endpoints (state, masters,
+// materials). Kinds: "main_admin" (env token), "web_user" (profile
+// token, profile re-read so removal/role/deny changes apply at once),
+// "guest" (no/invalid token, or profile gone/inactive — guest data is
+// public on the website today, so this never widens access beyond
+// what a guest already sees). Throws only on database failure; the
+// caller decides whether that is a 503 (signed-in) or guest fallback.
+async function resolveWebSession(db, req, nowFn = () => new Date()) {
+  const header = String((req.headers && req.headers.authorization) || "");
+  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  const config = auth.loadAdminConfig();
+  if (!token || !config.secret) return { kind: "guest" };
+  const adminUsername = auth.verifyToken(token, config.secret);
+  if (adminUsername && adminUsername.toLowerCase() === config.username) {
+    const moduleAccess = effectiveModuleAccess(null, null, "31001625", "", true);
+    return {
+      kind: "main_admin",
+      employeeId: "31001625",
+      access: auth.adminAccess(config.username),
+      moduleAccess,
+      lockedModules: [],
+      validity: { hasAccount: true, valid: true, expired: false, validUntil: "", daysLeft: 0, isMainAdmin: true },
+    };
+  }
+  const payload = auth.verifyWebToken(token, config.secret);
+  if (!payload) return { kind: "guest" };
+  const employeeId = normalizeId(payload.u);
+  const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
+  const profile = rows[0] || null;
+  if (!profile || profile.active === false) return { kind: "guest" };
+  const { rules, grants } = await loadAccessRules(db);
+  const moduleAccess = effectiveModuleAccess(rules, grants, employeeId, profile.department, false);
+  return {
+    kind: "web_user",
+    employeeId,
+    profile,
+    mustChangePassword: payload.mustChangePassword === true,
+    access: webAccessForProfile(profile, moduleAccess, grants, nowFn),
+    moduleAccess,
+    lockedModules: GRANT_LOCKED_MODULE_IDS.filter((id) => moduleAccess[id] === false),
+    validity: validityViewFor(profile, nowFn),
+  };
+}
+
+// Server-side data gate for a module, mirroring desktop IPC gates.
+// Returns null when allowed, or { status, payload } to send. Guests
+// keep today's public website access (parity decision pending with
+// the user — desktop guests are grant-locked); signed-in users get
+// the full desktop rule: expired validity blocks data work, grant
+// modules need a grant, denied modules are withheld.
+function moduleDataGate(session, moduleId, label) {
+  if (!session || session.kind === "guest" || session.kind === "main_admin") return null;
+  if (session.validity && session.validity.expired) {
+    return {
+      status: 403,
+      payload: {
+        ok: false, code: "account-expired", accountExpired: true,
+        message: "Your Account Validity Has Expired! Please request the Admin to renew your account access.",
+      },
+    };
+  }
+  if (session.moduleAccess && session.moduleAccess[moduleId] === false) {
+    if (GRANT_LOCKED_MODULE_IDS.includes(moduleId)) {
+      return {
+        status: 403,
+        payload: {
+          ok: false, code: "access-denied",
+          message: "Access Denied! You are not authorized to access this module. Please contact the Admin to request access.",
+        },
+      };
+    }
+    return {
+      status: 403,
+      payload: {
+        ok: false, code: "module-denied",
+        message: "Access to " + (label || moduleId) + " is disabled by the Admin.",
+      },
+    };
+  }
+  return null;
+}
+
 function createDesktopLoginHandlers(deps = {}) {
   const db = deps.db;
   const nowFn = deps.now || (() => new Date());
@@ -1584,53 +1839,15 @@ function createDesktopLoginHandlers(deps = {}) {
       return;
     }
 
-    let profile = null;
-    try {
-      const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
-      profile = rows[0] || null;
-    } catch (error) {
-      console.log("ZBOM desktop-login lookup failed: " + error.message);
-      sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again." });
+    if (!db) { fail(); return; }
+    const verified = await verifyProfileCredential(db, employeeId, password, nowFn, "desktop-login");
+    if (!verified.ok) {
+      if (verified.status === 401) fail(verified.payload);
+      else sendJson(res, verified.status, verified.payload);
       return;
     }
-    if (!profile || profile.active === false
-      || (!profile.password_credential && !profile.temp_credential)) {
-      // Dummy hash so unknown / no-credential IDs cost the same PBKDF2
-      // work as a wrong password.
-      hashPassword(password, "00000000000000000000000000000000");
-      fail();
-      return;
-    }
-
-    let mustChangePassword = false;
-    if (profile.password_credential && auth.verifyPassword(password, profile.password_credential)) {
-      mustChangePassword = false;
-    } else {
-      const temp = normalizeTempCredential(profile.temp_credential);
-      if (!temp || !auth.verifyPassword(password, temp)) { fail(); return; }
-      if (temp.used) {
-        fail({ ok: false, message: "This temporary password has already been used. Please ask the Main Admin for a new one." });
-        return;
-      }
-      if (temp.expiresAt && Date.parse(temp.expiresAt) <= nowFn().getTime()) {
-        fail({ ok: false, message: "This temporary password has expired. Please ask the Main Admin for a new one." });
-        return;
-      }
-      // Use-once: mark it used on the server before issuing the token.
-      const usedTemp = { ...temp, used: true, usedAt: nowFn().toISOString() };
-      try {
-        await db.update("profiles", { employee_id: employeeId }, {
-          temp_credential: usedTemp,
-          updated_at: nowFn().toISOString(),
-          updated_by: employeeId,
-        });
-      } catch (error) {
-        console.log("ZBOM desktop-login temp mark-used failed: " + error.message);
-        sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again." });
-        return;
-      }
-      mustChangePassword = true;
-    }
+    const profile = verified.profile;
+    const mustChangePassword = verified.mustChangePassword;
 
     const token = auth.issueDesktopToken(employeeId, config.secret, { mustChangePassword });
     if (!token) { fail(); return; }
@@ -1658,6 +1875,10 @@ function createDesktopLoginHandlers(deps = {}) {
     const payload = token && config.secret ? auth.verifyDesktopToken(token, config.secret) : null;
     if (!payload) {
       sendJson(res, 401, { ok: false, message: "Sign in before changing your password." });
+      return;
+    }
+    if (!db) {
+      sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again." });
       return;
     }
     const body = await readJsonBody(req, 8192);
@@ -1725,27 +1946,311 @@ function createDesktopLoginHandlers(deps = {}) {
   return { desktopLogin, desktopChangePassword };
 }
 
+
+// ---------------------------------------------------------------------------
+// Regular-user website sign-in (1.0.60, parity Batch A). POST
+// /api/web-login, /api/web-change-password and /api/web-recovery-request
+// route through the EXISTING api/login.js function (vercel.json
+// rewrites) — never a new api/ file (Vercel Hobby 12-function limit).
+//
+// Same credential store and rules as desktop online sign-in (shared
+// verifyProfileCredential): panel-created accounts + office accounts
+// after a one-time panel temp-password reset. The Main Admin signs in
+// with the admin email OR 31001625 + the panel password and receives
+// the usual main_admin token (panel + web app), exactly as /api/login.
+// Regular users receive a distinct web_user token that the panel and
+// desktop endpoints reject. Expired validity still signs in (popup +
+// recovery on the client, data gated server-side). Unknown / inactive
+// / no-credential / wrong password are byte-identical 401s.
+// ---------------------------------------------------------------------------
+function createWebLoginHandlers(deps = {}) {
+  const db = deps.db;
+  const nowFn = deps.now || (() => new Date());
+  const ipLimiter = deps.ipLimiter || createLoginLimiter({ maxFailures: 10, windowMs: 15 * 60 * 1000 });
+  const accountLimiter = deps.accountLimiter || createLoginLimiter({ maxFailures: 10, windowMs: 15 * 60 * 1000 });
+
+  async function logActivity(actor, action, targetEmployeeId, detail) {
+    if (!db) return;
+    try {
+      await db.insert("user_activity", {
+        actor, action, target_employee_id: targetEmployeeId || null,
+        detail: detail || {}, at: nowFn().toISOString(),
+      });
+    } catch (error) {
+      console.log("ZBOM web-login activity log failed: " + error.message);
+    }
+  }
+
+  const webLogin = async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" });
+      res.end("Method Not Allowed");
+      return;
+    }
+    const ip = clientIp(req);
+    const body = await readJsonBody(req, 8192);
+    if (!body) {
+      ipLimiter.recordFailure(ip);
+      sendJson(res, 401, DESKTOP_LOGIN_FAIL);
+      return;
+    }
+    const employeeId = normalizeId(body.employeeId || body.username);
+    const password = String(body.password || "");
+    if (ipLimiter.isBlocked(ip) || (employeeId && accountLimiter.isBlocked(employeeId))) {
+      sendJson(res, 429, { ok: false, message: "Too many sign-in attempts. Please wait 15 minutes and try again." });
+      return;
+    }
+    const fail = (payload = DESKTOP_LOGIN_FAIL) => {
+      ipLimiter.recordFailure(ip);
+      if (employeeId) accountLimiter.recordFailure(employeeId);
+      sendJson(res, 401, payload);
+    };
+    if (!employeeId || !password) { fail(); return; }
+    const config = auth.loadAdminConfig();
+    if (!config.secret) { fail(); return; }
+
+    // Main Admin: env-var credential, admin email or a Main Admin ID.
+    if (isMainAdminId(employeeId) || employeeId === config.username) {
+      if (!config.credential || !auth.verifyPassword(password, config.credential)) { fail(); return; }
+      const token = auth.issueToken(config.username, config.secret);
+      if (!token) { fail(); return; }
+      ipLimiter.recordSuccess(ip);
+      accountLimiter.recordSuccess(employeeId);
+      const moduleAccess = effectiveModuleAccess(null, null, "31001625", "", true);
+      sendJson(res, 200, {
+        ok: true,
+        token,
+        mustChangePassword: false,
+        access: auth.adminAccess(config.username),
+        moduleAccess,
+        lockedModules: [],
+        validity: { hasAccount: true, valid: true, expired: false, validUntil: "", daysLeft: 0, isMainAdmin: true },
+        message: "Signed in as Main Admin.",
+      });
+      return;
+    }
+
+    if (!db) { fail(); return; }
+    const verified = await verifyProfileCredential(db, employeeId, password, nowFn, "web-login");
+    if (!verified.ok) {
+      if (verified.status === 401) fail(verified.payload);
+      else sendJson(res, verified.status, verified.payload);
+      return;
+    }
+    const profile = verified.profile;
+    const token = auth.issueWebToken(employeeId, config.secret, {
+      mustChangePassword: verified.mustChangePassword,
+    });
+    if (!token) { fail(); return; }
+    let rules = { user_denies: {}, department_denies: {} };
+    let grants = { grants: {} };
+    try {
+      ({ rules, grants } = await loadAccessRules(db));
+    } catch (error) {
+      // Sign-in itself succeeded; access rules failing to load must not
+      // lock the user out of the sign-in response — /api/state re-reads
+      // them and data endpoints fail closed for signed-in users.
+      console.log("ZBOM web-login access rules failed: " + error.message);
+    }
+    const moduleAccess = effectiveModuleAccess(rules, grants, employeeId, profile.department, false);
+    ipLimiter.recordSuccess(ip);
+    accountLimiter.recordSuccess(employeeId);
+    await logActivity(employeeId, "web-online-login", employeeId, {
+      mustChangePassword: verified.mustChangePassword,
+    });
+    sendJson(res, 200, {
+      ok: true,
+      token,
+      mustChangePassword: verified.mustChangePassword,
+      access: webAccessForProfile(profile, moduleAccess, grants, nowFn),
+      moduleAccess,
+      lockedModules: GRANT_LOCKED_MODULE_IDS.filter((id) => moduleAccess[id] === false),
+      validity: validityViewFor(profile, nowFn),
+      message: "Signed in successfully.",
+    });
+  };
+
+  const webChangePassword = async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" });
+      res.end("Method Not Allowed");
+      return;
+    }
+    const header = String((req.headers && req.headers.authorization) || "");
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    const config = auth.loadAdminConfig();
+    if (token && config.secret && auth.verifyToken(token, config.secret)) {
+      sendJson(res, 400, {
+        ok: false,
+        message: "The Main Admin online password is the admin panel password and cannot be changed in the app.",
+      });
+      return;
+    }
+    const payload = token && config.secret ? auth.verifyWebToken(token, config.secret) : null;
+    if (!payload) {
+      sendJson(res, 401, { ok: false, message: "Sign in before changing your password." });
+      return;
+    }
+    const body = await readJsonBody(req, 8192);
+    const newPassword = String((body && body.newPassword) || "");
+    if (newPassword.length < 6) {
+      sendJson(res, 400, { ok: false, message: "New password must contain at least 6 characters." });
+      return;
+    }
+    const employeeId = normalizeId(payload.u);
+    let profile = null;
+    try {
+      const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
+      profile = rows[0] || null;
+    } catch (error) {
+      console.log("ZBOM web-change-password lookup failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again." });
+      return;
+    }
+    if (!profile || profile.active === false) {
+      sendJson(res, 401, { ok: false, message: "Sign in before changing your password." });
+      return;
+    }
+    if (!payload.mustChangePassword) {
+      const currentPassword = String((body && body.currentPassword) || "");
+      if (!profile.password_credential || !auth.verifyPassword(currentPassword, profile.password_credential)) {
+        sendJson(res, 401, { ok: false, message: "Current password is incorrect." });
+        return;
+      }
+    }
+    const credential = hashPassword(newPassword);
+    const nowIso = nowFn().toISOString();
+    try {
+      await db.update("profiles", { employee_id: employeeId }, {
+        password_credential: credential,
+        password_set: true,
+        temp_credential: null,
+        updated_at: nowIso,
+        updated_by: employeeId,
+      });
+      // Same set-password op as desktop change: the new password also
+      // works at the office once the next sealed update file applies.
+      await db.insert("pending_ops", {
+        op: { type: "set-password", employeeId, passwordCredential: credential },
+        created_at: nowIso,
+        created_by: employeeId,
+        exported_file_id: null,
+      });
+    } catch (error) {
+      console.log("ZBOM web-change-password save failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "The new password could not be saved online. Please try again." });
+      return;
+    }
+    await logActivity(employeeId, "web-online-password-changed", employeeId, {});
+    sendJson(res, 200, { ok: true, message: "Password updated. Use the new password for online and office sign-in." });
+  };
+
+  // Recovery request creation (desktop erp:request-account-recovery
+  // mirror): expired signed-in user asks the Main Admin to renew. The
+  // row lands in recovery_requests, which the panel already lists and
+  // responds to; approval renews validity + queues the office op.
+  const webRecoveryRequest = async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" });
+      res.end("Method Not Allowed");
+      return;
+    }
+    const header = String((req.headers && req.headers.authorization) || "");
+    const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+    const config = auth.loadAdminConfig();
+    const payload = token && config.secret ? auth.verifyWebToken(token, config.secret) : null;
+    if (!payload) {
+      sendJson(res, 401, { ok: false, message: "Sign in before requesting account recovery." });
+      return;
+    }
+    if (!db) {
+      sendJson(res, 503, { ok: false, message: "Account recovery is not available right now. Please try again." });
+      return;
+    }
+    const employeeId = normalizeId(payload.u);
+    let profile = null;
+    try {
+      const rows = await db.select("profiles", { eq: { employee_id: employeeId }, limit: 1 });
+      profile = rows[0] || null;
+    } catch (error) {
+      console.log("ZBOM web-recovery lookup failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "Account recovery is not available right now. Please try again." });
+      return;
+    }
+    if (!profile || profile.active === false) {
+      sendJson(res, 401, { ok: false, message: "Sign in before requesting account recovery." });
+      return;
+    }
+    const validity = validityViewFor(profile, nowFn);
+    if (!validity.expired) {
+      sendJson(res, 400, { ok: false, message: "Your account is still valid — no recovery is needed." });
+      return;
+    }
+    try {
+      const existing = await db.select("recovery_requests", {
+        eq: { employee_id: employeeId, status: "pending" }, limit: 1,
+      });
+      if (existing.length) {
+        sendJson(res, 200, {
+          ok: true, alreadyPending: true,
+          message: "Your recovery request is already waiting for the Admin.",
+        });
+        return;
+      }
+      await db.insert("recovery_requests", {
+        employee_id: employeeId,
+        requested_at: nowFn().toISOString(),
+        status: "pending",
+        note: "Requested from the website. Previous validity until " + (validity.validUntil || "unknown") + ".",
+      });
+    } catch (error) {
+      console.log("ZBOM web-recovery save failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "Your recovery request could not be sent. Please try again." });
+      return;
+    }
+    await logActivity(employeeId, "web-recovery-requested", employeeId, {});
+    sendJson(res, 200, {
+      ok: true,
+      message: "Your recovery request was sent to the Admin. Your access will return after the Admin renews your account.",
+    });
+  };
+
+  return { webLogin, webChangePassword, webRecoveryRequest };
+}
+
+let cachedWebHandlers = null;
+async function dispatchWebLogin(req, res, routeName) {
+  let handlers = cachedWebHandlers;
+  if (!handlers) {
+    let db = null;
+    try { db = createSupabaseDb(); } catch (error) { db = null; }
+    handlers = createWebLoginHandlers({ db });
+    // Only cache when the database is configured; a null-db handler
+    // still serves Main Admin env sign-in (as /api/login always has)
+    // and generic 401/503 for regular users.
+    if (db) cachedWebHandlers = handlers;
+  }
+  if (routeName === "web-change-password") return handlers.webChangePassword(req, res);
+  if (routeName === "web-recovery-request") return handlers.webRecoveryRequest(req, res);
+  return handlers.webLogin(req, res);
+}
+
 // Production entry via api/login.js rewrites. A missing database
 // config looks like a generic sign-in failure for login (no leak),
 // and a plain 503 for the already-authenticated change endpoint.
 let cachedDesktopHandlers = null;
 async function dispatchDesktopLogin(req, res, routeName) {
-  try {
-    if (!cachedDesktopHandlers) {
-      cachedDesktopHandlers = createDesktopLoginHandlers({ db: createSupabaseDb() });
-    }
-  } catch (error) {
-    if (routeName === "desktop-change-password") {
-      sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again." });
-    } else {
-      sendJson(res, 401, DESKTOP_LOGIN_FAIL);
-    }
-    return;
+  let handlers = cachedDesktopHandlers;
+  if (!handlers) {
+    let db = null;
+    try { db = createSupabaseDb(); } catch (error) { db = null; }
+    handlers = createDesktopLoginHandlers({ db });
+    if (db) cachedDesktopHandlers = handlers;
   }
   if (routeName === "desktop-change-password") {
-    return cachedDesktopHandlers.desktopChangePassword(req, res);
+    return handlers.desktopChangePassword(req, res);
   }
-  return cachedDesktopHandlers.desktopLogin(req, res);
+  return handlers.desktopLogin(req, res);
 }
 
 // ---------------------------------------------------------------------------
@@ -1895,6 +2400,15 @@ module.exports = {
   createAdminHandlers,
   createDesktopLoginHandlers,
   dispatchDesktopLogin,
+  createWebLoginHandlers,
+  dispatchWebLogin,
+  verifyProfileCredential,
+  validityViewFor,
+  effectiveModuleAccess,
+  webAccessForProfile,
+  resolveWebSession,
+  moduleDataGate,
+  PANEL_ROLES,
   createAdminDispatcher,
   dispatchAdmin,
   route,

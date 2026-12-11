@@ -9,6 +9,13 @@ const state = {
   usageAnalytics: [],
   viewStartedAt: Date.now(),
   authenticated: false,
+  // Module Access Control + grants + validity (1.0.60, parity Batch A):
+  // filled from /api/state for signed-in users; guests keep {} / []
+  // (guest website access unchanged — pending user decision).
+  moduleAccess: {},
+  lockedModules: [],
+  validity: null,
+  validityPopupShown: false,
   profileImageDataUrl: "",
   profileImagesByUser: {},
   codeRequirementPreview: { rows: [], file: "", sheetName: "" },
@@ -93,12 +100,96 @@ state.columnWidths.finishType ||= {};
 const previewMode = new URLSearchParams(window.location.search).get("preview") === "1";
 if (previewMode) $("#previewBadge")?.classList.remove("hidden");
 
-function showNotice(message, type = "info") {
+function showNotice(message, type = "info", action) {
   const element = $("#notice");
   element.textContent = message;
   element.className = `notice ${type}`;
   window.clearTimeout(showNotice.timer);
-  showNotice.timer = window.setTimeout(() => element.classList.add("hidden"), 7000);
+  // A notice with an action (for example "Change Password Now" after a
+  // temporary-password sign-in) stays longer and gets a button.
+  const hideAfter = action ? 20000 : 7000;
+  if (action && action.label) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "notice-action";
+    btn.textContent = action.label;
+    btn.addEventListener("click", () => {
+      element.classList.add("hidden");
+      window.clearTimeout(showNotice.timer);
+      if (typeof action.onClick === "function") action.onClick();
+    });
+    element.appendChild(btn);
+  }
+  showNotice.timer = window.setTimeout(() => element.classList.add("hidden"), hideAfter);
+}
+
+// ---- Account Validity (3-month default) + Recovery ----
+// A signed-in user whose account validity ended can still sign in, but
+// cannot do any file/data work until the Main Admin renews the
+// account (server-enforced). The Main Admin never expires.
+async function refreshValidityStatus(showExpiredPopup = false) {
+  try {
+    const validity = await window.erp.getMyValidity();
+    if (!validity) return null;
+    state.validity = validity;
+    renderValidityStatus();
+    if (showExpiredPopup && state.authenticated && validity.hasAccount && validity.expired && !state.validityPopupShown) {
+      state.validityPopupShown = true;
+      showValidityExpiredPopup();
+    }
+    return validity;
+  } catch {
+    return null;
+  }
+}
+
+function renderValidityStatus() {
+  const el = $("#validityStatus");
+  if (!el) return;
+  const v = state.validity;
+  if (!state.authenticated || !v || !v.hasAccount || v.isMainAdmin) {
+    el.textContent = "";
+    el.classList.add("hidden");
+    return;
+  }
+  el.classList.remove("hidden");
+  if (v.expired) {
+    el.textContent = "Account expired — request recovery to continue";
+  } else if (v.daysLeft <= 7) {
+    el.textContent = `Account validity — ${v.daysLeft} day${v.daysLeft === 1 ? "" : "s"} left (until ${formatDate(v.validUntil)})`;
+  } else {
+    el.textContent = `Account valid until ${formatDate(v.validUntil)}`;
+  }
+}
+
+function showValidityExpiredPopup() {
+  const btn = $("#validityRequestRecoveryBtn");
+  if (btn) { btn.disabled = false; btn.textContent = "Request Account Recovery"; }
+  $("#validityRecoveryNote")?.classList.add("hidden");
+  $("#validityExpiredOverlay")?.classList.remove("hidden");
+}
+
+function hideValidityExpiredPopup() {
+  $("#validityExpiredOverlay")?.classList.add("hidden");
+}
+
+async function requestAccountRecovery() {
+  const btn = $("#validityRequestRecoveryBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
+  try {
+    const result = await window.erp.requestAccountRecovery();
+    if (!result || !result.ok) {
+      showNotice(result?.message || "The recovery request could not be sent.", "warning");
+      return;
+    }
+    $("#validityRecoveryNote")?.classList.remove("hidden");
+    if (btn) btn.textContent = "Request Sent";
+    showNotice(result.message || "Your recovery request was sent to the Admin.", "success");
+  } catch (error) {
+    showNotice(`The recovery request could not be sent: ${error.message}`, "warning");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function formatDate(value) {
@@ -5582,6 +5673,33 @@ function showAccessRestricted() {
   else showNotice("Access Restricted. Please log in as Master User or Admin to access this module.", "warning");
 }
 
+// Module Access Control modules (desktop MODULE_ACCESS_MODULES mirror).
+const MODULE_ACCESS_MODULES = [
+  { id: "materials", label: "Fabric Material Code", section: "Fabric Material Code" },
+  { id: "finishType", label: "Finish Type Short Name", section: "Fabric Material Code" },
+  { id: "codeRequirement", label: "Code Requirement File", section: "Fabric Material Code" },
+  { id: "zkngMaterialUpload", label: "ZKNG Material Upload File", section: "Fabric Material Code" },
+  { id: "lsmwBomUpload", label: "LSMW BOM Upload File", section: "Fabric Material Code" },
+  { id: "routingUploadFormat", label: "ROUTING Upload File", section: "Fabric Material Code" },
+  { id: "characteristicsUpload", label: "Characteristics Upload File", section: "Fabric Material Code" },
+  { id: "sapAssistant", label: "SAP Assistant", section: "Fabric Material Code" },
+  { id: "summary", label: "Circular Knitting Summary", section: "Circular Knitting" },
+  { id: "diaWiseSummary", label: "Dia Wise Summary", section: "Circular Knitting" },
+  { id: "manpower", label: "Manpower", section: "Circular Knitting" },
+  { id: "machineProfile", label: "Machine Profile", section: "Circular Knitting" },
+  { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
+  { id: "ydStripeCalculator", label: "YD Stripe Calculator", section: "Circular Knitting" },
+  { id: "fleeceCalculation", label: "Yarn Calculation", section: "Circular Knitting" },
+];
+
+// Grant-restricted module (Fabric Material Code / Dia Wise Summary
+// without a grant): professional popup, never a Locked badge.
+function showAccessDenied() {
+  const overlay = $("#accessDeniedOverlay");
+  if (overlay) overlay.classList.remove("hidden");
+  else showNotice("Access Denied! You are not authorized to access this module. Please contact the Admin to request access.", "warning");
+}
+
 // Sidebar groups (1.0.39): ONE rule for every group — one click expands
 // (children below, arrow points down), next click collapses (arrow points
 // right). The arrow is the .nav-expand-arrow inside the toggle button; it
@@ -5607,6 +5725,17 @@ function changeView(view) {
   try {
     if (RESTRICTED_MODULES.has(view) && !canAccessRestrictedModule()) {
       showAccessRestricted();
+      return;
+    }
+    // BOM Check is part of LSMW: it follows the LSMW module-access flag.
+    const accessView = view === "bomCheck" ? "lsmwBomUpload" : view;
+    if (state.moduleAccess && state.moduleAccess[accessView] === false) {
+      const label = (MODULE_ACCESS_MODULES.find((m) => m.id === accessView) || {}).label || accessView;
+      if ((state.lockedModules || []).includes(accessView)) {
+        showAccessDenied();
+      } else {
+        showNotice(`Access to ${label} is disabled by the Admin.`, "warning");
+      }
       return;
     }
     const previousView = state.view;
@@ -6342,6 +6471,17 @@ function renderAccess() {
     : state.access.departments?.[0] || "Not signed in";
   if ($("#profileRole")) $("#profileRole").textContent = `${roleLabel} · ${departmentLabel}`;
   if ($("#overviewUserRole")) $("#overviewUserRole").textContent = roleLabel;
+  const employeeId = state.access.employeeId || "";
+  const employeeIdEl = $("#profileEmployeeId");
+  if (employeeIdEl) {
+    employeeIdEl.textContent = employeeId ? `Employee ID: ${employeeId}` : "";
+    employeeIdEl.classList.toggle("hidden", !employeeId);
+  }
+  // Admin Panel link: Main Admin only (hidden for guests and regular
+  // signed-in users — the panel API rejects their tokens anyway).
+  const adminPanelNav = $("#adminPanelNav");
+  if (adminPanelNav) adminPanelNav.style.display = isMainAdmin ? "" : "none";
+  renderValidityStatus();
   const logoutBtn = $("#logoutUser");
   if (logoutBtn) {
     logoutBtn.textContent = state.authenticated ? "Logout" : "Sign In / Create Account";
@@ -6368,12 +6508,59 @@ function renderAccess() {
   $("#sapAssistantNav")?.classList.remove("hidden");
   $("#primarySummaryNav")?.classList.toggle("hidden", !["summary", "diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"].some((id) => allowedFiles.includes(id)));
   $$('[data-view="department"]').forEach((button) => button.classList.toggle("hidden", !allowedFiles.includes("department")));
+  // Module Access Control: hide nav entries for denied modules, and a
+  // whole section group when every module inside it is denied.
+  // Grant-restricted modules are never hidden and never show a Locked
+  // badge: clicking one without a grant shows Access Denied instead.
+  const moduleAccess = state.moduleAccess || {};
+  const lockedModules = new Set(state.lockedModules || []);
+  $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
+    const view = button.dataset.view;
+    button.classList.remove("nav-locked");
+    button.querySelector(".nav-lock")?.remove();
+    if (moduleAccess[view] === false && lockedModules.has(view)) {
+      button.classList.remove("hidden");
+    } else if (moduleAccess[view] === false) {
+      button.classList.add("hidden");
+    }
+  });
+  if (moduleAccess.lsmwBomUpload === false && !lockedModules.has("lsmwBomUpload")) {
+    $("#bomCheckNav")?.classList.add("hidden");
+  }
+  const materialViews = ["materials", "codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload", "sapAssistant"];
+  const summaryViews = ["summary", "diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"];
+  if (materialViews.every((id) => moduleAccess[id] === false) && !materialViews.some((id) => lockedModules.has(id))) {
+    $("#materialModuleToggle")?.classList.add("hidden");
+    setNavGroupExpanded("materialModuleToggle", "materialSubmodules", false);
+  }
+  if (summaryViews.every((id) => moduleAccess[id] === false) && !summaryViews.some((id) => lockedModules.has(id))) {
+    $("#primarySummaryNav")?.classList.add("hidden");
+    setNavGroupExpanded("primarySummaryNav", "summarySubmodules", false);
+  }
   renderSubAdmins();
   renderDepartmentFiles();
   if (isFullAdmin) renderPasswordAccounts();
   if (isFullAdmin) renderAdminDashboard();
   renderProfileImage();
   renderOverviewStatus();
+}
+
+async function refreshSnapshot() {
+  try {
+    const latest = await window.erp.getState();
+    if (!latest) return;
+    state.snapshot = latest.snapshot || state.snapshot;
+    state.access = latest.access || state.access;
+    state.authenticated = latest.authenticated;
+    state.moduleAccess = latest.moduleAccess || {};
+    state.lockedModules = latest.lockedModules || [];
+    state.validity = latest.validity || null;
+    renderAccess();
+    renderState();
+    if (state.view === "diaWiseSummary") renderDiaWiseSummary();
+  } catch (error) {
+    console.warn("Snapshot refresh error:", error);
+  }
 }
 
 async function refreshAccess() {
@@ -6384,6 +6571,9 @@ async function refreshAccess() {
   state.departmentFiles = latest.departmentFiles || [];
   state.usageAnalytics = latest.usageAnalytics || [];
   state.authenticated = latest.authenticated;
+  state.moduleAccess = latest.moduleAccess || {};
+  state.lockedModules = latest.lockedModules || [];
+  state.validity = latest.validity || null;
   if (latest.profileImageDataUrl !== undefined) {
     state.profileImagesByUser[state.access.username] = latest.profileImageDataUrl || "";
   }
@@ -6561,6 +6751,13 @@ async function initialize() {
     state.departmentFiles = initial.departmentFiles || state.departmentFiles;
     state.usageAnalytics = initial.usageAnalytics || state.usageAnalytics;
     state.authenticated = initial.authenticated;
+    state.moduleAccess = initial.moduleAccess || {};
+    state.lockedModules = initial.lockedModules || [];
+    state.validity = initial.validity || null;
+    if (state.authenticated && state.validity?.hasAccount && state.validity.expired && !state.validityPopupShown) {
+      state.validityPopupShown = true;
+      showValidityExpiredPopup();
+    }
     state.profileImageDataUrl = initial.profileImageDataUrl || "";
     if (state.access?.username) state.profileImagesByUser[state.access.username] = state.profileImageDataUrl;
     state.codeRequirementPreview = initial.codeRequirementPreview || state.codeRequirementPreview;
@@ -6642,15 +6839,37 @@ async function confirmAdminLogin() {
   // Instant UI state update on the spot (0.00ms delay!)
   state.authenticated = true;
   if (result.access) state.access = result.access;
+  state.moduleAccess = result.moduleAccess || {};
+  state.lockedModules = result.lockedModules || [];
+  state.validity = result.validity || null;
+  state.validityPopupShown = false;
   $("#adminLoginOverlay").classList.add("hidden");
   $("#adminLoginError").classList.add("hidden");
   renderAccess();
   openAssignedDepartment();
   showNotice(result.message, "success");
+  // An expired account still signs in, but data work is gated until
+  // the Main Admin renews it — show the expiry notice now.
+  if (state.validity?.hasAccount && state.validity.expired) {
+    state.validityPopupShown = true;
+    showValidityExpiredPopup();
+  }
+  // A temporary-password sign-in is one-time: set a new password now.
+  if (result.mustChangePassword) {
+    showNotice("You signed in with a temporary password. Please set a new password now.", "warning", {
+      label: "Change Password Now",
+      onClick: () => {
+        changeView("settings");
+        document.querySelector(".my-password-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        $("#newOwnPassword")?.focus();
+      },
+    });
+  }
 
   refreshAccess().catch((error) => {
     console.warn("Post-login refresh error:", error);
   });
+  refreshSnapshot();
 }
 
 function openRegistration() {
@@ -6858,6 +7077,14 @@ document.addEventListener("click", async (event) => {
   if (btn.dataset.department) {
     state.department = btn.dataset.department;
     openDepartmentView(btn.dataset.department);
+    return;
+  }
+  if (btn.id === "materialModuleToggle"
+    && state.moduleAccess?.materials === false
+    && (state.lockedModules || []).includes("materials")) {
+    // Grant-locked: every click shows Access Denied (the group toggle
+    // would otherwise just collapse silently when already expanded).
+    showAccessDenied();
     return;
   }
   if (btn.id === "materialModuleToggle") {
@@ -7510,6 +7737,9 @@ $("#cancelRegistration")?.addEventListener("click", closeRegistration);
 $("#submitRegistration")?.addEventListener("click", submitRegistration);
 $("#cancelAdminLogin")?.addEventListener("click", () => $("#adminLoginOverlay").classList.add("hidden"));
 $("#cancelAccessRestricted")?.addEventListener("click", () => $("#accessRestrictedOverlay").classList.add("hidden"));
+$("#cancelAccessDenied")?.addEventListener("click", () => $("#accessDeniedOverlay").classList.add("hidden"));
+$("#validityCloseBtn")?.addEventListener("click", hideValidityExpiredPopup);
+$("#validityRequestRecoveryBtn")?.addEventListener("click", requestAccountRecovery);
 $("#goToLoginFromRestricted")?.addEventListener("click", () => {
   $("#accessRestrictedOverlay").classList.add("hidden");
   openAdminLogin();
@@ -7608,13 +7838,19 @@ async function performLogoutAndSwitchUser() {
     filePermissions: ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "productionCalculation", "ydStripeCalculator", "fleeceCalculation", "department"],
   };
   state.profileImageDataUrl = "";
+  state.moduleAccess = {};
+  state.lockedModules = [];
+  state.validity = null;
+  state.validityPopupShown = false;
   state.logoutCompletedAt = Date.now();
   renderAccess();
   changeView("dashboard");
   $("#adminLoginOverlay")?.classList.add("hidden");
   showNotice("Signed out successfully. You are now using Guest mode.", "success");
   if (window.erp && typeof window.erp.logout === "function") {
-    window.erp.logout().catch((err) => console.warn("Background logout error:", err));
+    window.erp.logout()
+      .then(() => refreshSnapshot())
+      .catch((err) => console.warn("Background logout error:", err));
   }
 }
 

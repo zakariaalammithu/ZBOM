@@ -21,9 +21,9 @@ const MASTER_DEFS = {
   manpower: { label: "Manpower", publicRead: true },
   machineProfile: { label: "Machine Profile", publicRead: true },
   sapAssistant: { label: "SAP Assistant", publicRead: true },
-  // Dia Wise data was never guest-visible as stored data on the web
-  // (empty snapshot; only your own session upload showed). Persisted
-  // Dia data therefore stays Main-Admin-only on read — no widening.
+  // Dia Wise stored data is grant-locked like desktop (1.0.60): the
+  // Main Admin and users with the diaWiseSummary grant may read it;
+  // guests and users without the grant may not.
   diaWiseSummary: { label: "Dia Wise Summary (Z Summary)", publicRead: false },
 };
 
@@ -114,8 +114,22 @@ function hasAdminToken(req) {
   return Boolean(token && config.secret && auth.verifyToken(token, config.secret));
 }
 
+// Master key -> module-access module id (same ids as desktop).
+const MASTER_MODULE_IDS = {
+  manpower: "manpower",
+  machineProfile: "machineProfile",
+  sapAssistant: "sapAssistant",
+  diaWiseSummary: "diaWiseSummary",
+};
+
 function createMasterHandlers(deps = {}) {
   const db = deps.db;
+  // Session resolution + data gate injected from api/_admin.cjs
+  // (resolveWebSession / moduleDataGate) to avoid a circular require.
+  // Without them (direct unit calls) only the Main Admin token counts,
+  // exactly as before 1.0.60.
+  const resolveSession = deps.resolveSession || null;
+  const moduleDataGate = deps.moduleDataGate || null;
   const nowFn = deps.now || (() => new Date());
   const logActivity = deps.logActivity || (async () => {});
   // Master sync bridge (1.0.59): signing helpers injected from
@@ -190,9 +204,36 @@ function createMasterHandlers(deps = {}) {
   };
 
   // GET /api/masters/<key> — website read path (via api/state.js).
+  // Enforcement (1.0.60): guests keep today's public read of the
+  // public masters and still cannot read stored Dia data; a signed-in
+  // regular user gets the desktop rule — denied module withheld (403),
+  // Dia needs the grant, expired validity blocks data work.
   const getMaster = async (req, res, key) => {
     if (!MASTER_DEFS[key]) { sendJson(res, 404, { ok: false, message: "Unknown master." }); return; }
-    if (!MASTER_DEFS[key].publicRead && !hasAdminToken(req)) {
+    let session = hasAdminToken(req) ? { kind: "main_admin" } : { kind: "guest" };
+    if (resolveSession && session.kind === "guest") {
+      try {
+        session = await resolveSession(req);
+      } catch (error) {
+        // A signed-in user's rules could not be loaded: fail closed
+        // rather than serving data the deny rules might withhold.
+        const header = String((req.headers && req.headers.authorization) || "");
+        if (header.startsWith("Bearer ")) {
+          console.log("ZBOM master session failed: " + error.message);
+          sendJson(res, 503, { ok: false, message: "Master storage is not available right now." });
+          return;
+        }
+        session = { kind: "guest" };
+      }
+    }
+    if (!MASTER_DEFS[key].publicRead && session.kind === "guest") {
+      sendJson(res, 401, { ok: false, message: "Sign in with Dia Wise Summary access to view this data." });
+      return;
+    }
+    if (moduleDataGate) {
+      const gate = moduleDataGate(session, MASTER_MODULE_IDS[key], MASTER_DEFS[key].label);
+      if (gate) { sendJson(res, gate.status, gate.payload); return; }
+    } else if (!MASTER_DEFS[key].publicRead && session.kind !== "main_admin") {
       sendJson(res, 401, { ok: false, message: "Main Admin sign-in is required." });
       return;
     }
@@ -414,6 +455,7 @@ function createMasterHandlers(deps = {}) {
 
 module.exports = {
   MASTER_DEFS,
+  MASTER_MODULE_IDS,
   MAX_MASTER_BYTES,
   stripSalaryKeys,
   masterRowCount,

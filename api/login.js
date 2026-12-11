@@ -1,4 +1,7 @@
 // POST /api/login — Phase 2-lite single-admin login for ZBOM online.
+// Regular-user website sign-in (1.0.60) routes through this same
+// function as __route=web-login / web-change-password /
+// web-recovery-request (see api/_admin.cjs createWebLoginHandlers).
 //
 // The ONE admin account is configured by Vercel environment variables
 // (see ONLINE_PLAN.md): ZBOM_ADMIN_USERNAME (default "31001625"),
@@ -59,6 +62,10 @@ module.exports = async (req, res) => {
   } catch (error) { routeName = ""; }
   if (routeName === "desktop-login" || routeName === "desktop-change-password") {
     return admin.dispatchDesktopLogin(req, res, routeName);
+  }
+  if (routeName === "web-login" || routeName === "web-change-password"
+    || routeName === "web-recovery-request") {
+    return admin.dispatchWebLogin(req, res, routeName);
   }
   if (req.method !== "POST") {
     res.writeHead(405, { Allow: "POST" });

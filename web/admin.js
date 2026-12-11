@@ -5,6 +5,17 @@
 // All data comes from /api/admin/*; the browser never talks to
 // Supabase directly and never sees any password hash.
 "use strict";
+  var PANEL_ROLES = [
+    { value: "standard_user", label: "Standard User" },
+    { value: "power_user", label: "Power User" },
+    { value: "master_user", label: "Master User" },
+    { value: "department_head", label: "Department Head" },
+    { value: "admin", label: "Admin" }
+  ];
+  function roleLabel(role) {
+    var found = PANEL_ROLES.find(function (r) { return r.value === role; });
+    return found ? found.label : "Standard User";
+  }
 
 (function () {
   var TOKEN_KEY = "zbom-online-token";
@@ -147,7 +158,7 @@
           + "<td>" + esc(user.employeeId) + "</td>"
           + "<td>" + esc(user.fullName) + "</td>"
           + "<td>" + esc(user.department) + "</td>"
-          + "<td>" + esc(user.role === "power_user" ? "Power User" : "Standard User") + "</td>"
+          + "<td>" + esc(roleLabel(user.role)) + "</td>"
           + "<td>" + esc(fmtDate(user.validUntil)) + "</td>"
           + "<td>" + validityPill(user)
           + (user.requestStatus === "pending" ? ' <span class="pill amber">Sub-Admin requested</span>' : "")
@@ -214,8 +225,9 @@
       + '<div><label>Or custom expiry date</label><input id="renewCustom" type="date"></div>'
       + '<div style="flex:0"><button id="renewBtn">Renew</button></div>'
       + '<div><label>Role</label><select id="roleSelect">'
-      + '<option value="standard_user"' + (user.role === "standard_user" ? " selected" : "") + ">Standard User</option>"
-      + '<option value="power_user"' + (user.role === "power_user" ? " selected" : "") + ">Power User</option>"
+      + PANEL_ROLES.map(function (r) {
+          return '<option value="' + r.value + '"' + (user.role === r.value ? " selected" : "") + ">" + r.label + "</option>";
+        }).join("")
       + "</select></div>"
       + '<div style="flex:0"><button id="roleBtn" class="secondary">Set Role</button></div>'
       + "</div>"

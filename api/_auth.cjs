@@ -4,7 +4,9 @@
 // function; it is required by api/login.js and api/state.js.
 //
 // Phase 2-lite: ONE admin account only, configured by environment
-// variables (see ONLINE_PLAN.md). There is no user database here.
+// variables (see ONLINE_PLAN.md). Regular-user web sign-in (1.0.60,
+// parity Batch A) lives in api/_admin.cjs against Supabase profiles;
+// this file only owns token issue/verify + the shared role model.
 //   ZBOM_ADMIN_USERNAME       — admin login email (e.g. mithusquare@gmail.com)
 //   ZBOM_ADMIN_PASSWORD_HASH  — JSON {"salt","hash"} (PBKDF2, see below)
 //   ZBOM_SESSION_SECRET       — long random string used to sign tokens
@@ -48,6 +50,33 @@ const MAIN_ADMIN_PERMISSIONS = [
   "user_management",
   "system_control",
 ];
+
+// Desktop role model (desktop-client/main.cjs ROLES / ROLE_PERMISSIONS /
+// normalizeRole), mirrored for the web session (1.0.60). "user" and
+// "sub_admin" are legacy desktop names; sub-admin is not a role —
+// approval flips standard_user to power_user (see api/_admin.cjs).
+const ROLES = ["guest", "standard_user", "power_user", "master_user", "department_head", "admin"];
+const ROLE_PERMISSIONS = {
+  guest: ["view"],
+  standard_user: ["view", "export"],
+  power_user: ["view", "export", "upload", "import", "manage_own_data"],
+  master_user: ["view", "export", "upload", "import", "manage_all_data"],
+  department_head: ["view", "export", "upload", "import", "manage_own_data", "approve", "review", "department_control"],
+  admin: ["view", "export", "upload", "import", "manage_all_data", "approve", "review", "department_control", "user_management", "system_control"],
+  main_admin: MAIN_ADMIN_PERMISSIONS,
+};
+
+function normalizeRole(role, isMainAdmin = false) {
+  if (isMainAdmin || role === "main_admin") return "main_admin";
+  if (role === "user") return "standard_user";
+  if (role === "sub_admin") return "power_user";
+  if (ROLES.includes(role)) return role;
+  return "standard_user";
+}
+
+function permissionsForRole(role) {
+  return (ROLE_PERMISSIONS[normalizeRole(role)] || ROLE_PERMISSIONS.standard_user).slice();
+}
 
 function adminAccess(username) {
   const loginId = String(username || "31001625").trim().toLowerCase();
@@ -117,17 +146,23 @@ function issueToken(username, secret) {
   return payloadPart + "." + base64urlEncode(signature);
 }
 
-// Desktop online sign-in tokens (Batch 5): same HMAC scheme, but the
-// role is desktop_user so a desktop token can never act as the Main
-// Admin panel token (verifyToken above rejects it), and a panel token
-// can never act as a desktop token. mustChangePassword is set only for
-// a temporary-password sign-in; it lets the change-password endpoint
-// skip the current-password check (the temp password is already used).
-function issueDesktopToken(employeeId, secret, opts = {}) {
+// Scoped session tokens. Same HMAC scheme, distinct role claims so a
+// token from one surface can never act on another:
+//   main_admin   — env-var Main Admin (panel + web app), issueToken
+//   desktop_user — desktop online sign-in (Batch 5), issueDesktopToken
+//   web_user     — regular-user website sign-in (1.0.60), issueWebToken
+// verifyToken accepts ONLY main_admin, verifyDesktopToken ONLY
+// desktop_user, verifyWebToken ONLY web_user. mustChangePassword is set
+// only for a temporary-password sign-in; it lets the change-password
+// endpoint skip the current-password check (the temp password is
+// already used). All tokens expire after SESSION_TTL_MS (30 minutes,
+// same as desktop); there is no sliding renewal and no server-side
+// revocation (stateless HMAC) — logout clears the browser copy.
+function issueScopedToken(employeeId, secret, role, opts = {}) {
   if (!secret) return null;
   const payload = {
     u: String(employeeId || "").trim().toLowerCase(),
-    role: "desktop_user",
+    role,
     mustChangePassword: opts.mustChangePassword === true,
     exp: Date.now() + SESSION_TTL_MS,
   };
@@ -136,7 +171,7 @@ function issueDesktopToken(employeeId, secret, opts = {}) {
   return payloadPart + "." + base64urlEncode(signature);
 }
 
-function verifyDesktopToken(token, secret) {
+function verifyScopedToken(token, secret, role) {
   if (!token || typeof token !== "string" || !secret) return null;
   const parts = token.split(".");
   if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
@@ -161,9 +196,25 @@ function verifyDesktopToken(token, secret) {
   } catch (error) {
     return null;
   }
-  if (!payload || payload.role !== "desktop_user" || typeof payload.u !== "string" || !payload.u) return null;
+  if (!payload || payload.role !== role || typeof payload.u !== "string" || !payload.u) return null;
   if (typeof payload.exp !== "number" || payload.exp <= Date.now()) return null;
   return payload;
+}
+
+function issueDesktopToken(employeeId, secret, opts = {}) {
+  return issueScopedToken(employeeId, secret, "desktop_user", opts);
+}
+
+function verifyDesktopToken(token, secret) {
+  return verifyScopedToken(token, secret, "desktop_user");
+}
+
+function issueWebToken(employeeId, secret, opts = {}) {
+  return issueScopedToken(employeeId, secret, "web_user", opts);
+}
+
+function verifyWebToken(token, secret) {
+  return verifyScopedToken(token, secret, "web_user");
 }
 
 function verifyToken(token, secret) {
@@ -207,4 +258,10 @@ module.exports = {
   verifyToken,
   issueDesktopToken,
   verifyDesktopToken,
+  issueWebToken,
+  verifyWebToken,
+  ROLES,
+  ROLE_PERMISSIONS,
+  normalizeRole,
+  permissionsForRole,
 };

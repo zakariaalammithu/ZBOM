@@ -10,9 +10,13 @@
 // Phase 2-lite: if the request carries a valid admin session token
 // (`Authorization: Bearer <token>`, issued by POST /api/login), the
 // response carries the main-admin access object and authenticated: true
-// instead of the guest response. Any other token (or none) gets exactly
-// the guest response. Plain Node req/res only — no framework, works on
-// Vercel and locally.
+// instead of the guest response. Regular-user web sign-in (1.0.60,
+// parity Batch A): a web_user token (POST /api/web-login) returns that
+// user's real access object + moduleAccess map + lockedModules +
+// validity, mirroring desktop erp:get-state; the profile and rules are
+// re-read from Supabase on every call so panel changes apply at once.
+// No/invalid token gets exactly the guest response (guest behaviour is
+// unchanged). Plain Node req/res only — no framework.
 "use strict";
 
 const auth = require("./_auth.cjs");
@@ -58,7 +62,11 @@ module.exports = async (req, res) => {
       let db;
       try { db = adminCore.createSupabaseDb(); }
       catch (error) { sendJson(res, 503, { ok: false, message: "Master storage is not available right now." }); return; }
-      await mastersModule.createMasterHandlers({ db }).getMaster(req, res, masterKey);
+      await mastersModule.createMasterHandlers({
+        db,
+        resolveSession: (r) => adminCore.resolveWebSession(db, r),
+        moduleDataGate: adminCore.moduleDataGate,
+      }).getMaster(req, res, masterKey);
       return;
     }
   } catch (error) { /* fall through to normal state */ }
@@ -67,11 +75,17 @@ module.exports = async (req, res) => {
     res.end("Method Not Allowed");
     return;
   }
-  // Phase 2-lite admin session: a valid Bearer token upgrades this
-  // response from guest to the main-admin access object. Anything else
-  // (no token, bad signature, expired) stays guest — silently.
+  // Session resolution: main_admin token -> Main Admin access;
+  // web_user token -> that user's access + moduleAccess/lockedModules/
+  // validity (profile re-read; a removed/inactive profile falls back
+  // to guest, never to wider access). Database failure with a
+  // web_user token also falls back to guest here — data endpoints
+  // (masters/materials) fail closed for signed-in users instead.
   let authenticated = false;
   let access = GUEST_ACCESS;
+  let moduleAccess = {};
+  let lockedModules = [];
+  let validity = null;
   const header = String((req.headers && req.headers.authorization) || "");
   const match = /^Bearer\s+(.+)$/.exec(header);
   if (match) {
@@ -80,10 +94,25 @@ module.exports = async (req, res) => {
     if (username && username.toLowerCase() === config.username) {
       authenticated = true;
       access = auth.adminAccess(config.username);
+      moduleAccess = adminCore.effectiveModuleAccess(null, null, "31001625", "", true);
+      validity = { hasAccount: true, valid: true, expired: false, validUntil: "", daysLeft: 0, isMainAdmin: true };
+    } else if (config.secret && auth.verifyWebToken(match[1].trim(), config.secret)) {
+      try {
+        const session = await adminCore.resolveWebSession(adminCore.createSupabaseDb(), req);
+        if (session.kind === "web_user") {
+          authenticated = true;
+          access = session.access;
+          moduleAccess = session.moduleAccess;
+          lockedModules = session.lockedModules;
+          validity = session.validity;
+        }
+      } catch (error) {
+        console.log("ZBOM state web session failed: " + error.message);
+      }
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.59",
+    appVersion: "1.0.60",
     phase: 1,
     online: true,
     config: { sharePath: "", autoUpdate: false },
@@ -105,6 +134,9 @@ module.exports = async (req, res) => {
       updatedAt: null,
     },
     access,
+    moduleAccess,
+    lockedModules,
+    validity,
     departments: DEPARTMENTS,
     departmentStatuses: {},
     departmentFiles: [],

@@ -9,12 +9,18 @@
 //   - getState / getAccessState / update — guest state from /api/state,
 //     plus the first 50 rows of the real Fabric Material master from
 //     /api/materials (full server-side search is wired by web-online.js).
-//   - adminLogin — REAL since Phase 2-lite (see ONLINE_PLAN.md): POST
-//     /api/login checks the ONE admin account configured by Vercel env
-//     vars (ZBOM_ADMIN_USERNAME / ZBOM_ADMIN_PASSWORD_HASH /
-//     ZBOM_SESSION_SECRET). On success the 30-minute session token is
-//     kept in sessionStorage and sent as `Authorization: Bearer <token>`;
-//     getState/getAccessState then return the main-admin access object.
+//   - adminLogin — REAL: POST /api/web-login (1.0.60, parity Batch A)
+//     signs in regular users by Employee ID + password against the
+//     Supabase profiles (temp password use-once + forced change,
+//     validity, module-access denies and grants enforced server-side),
+//     and the Main Admin by admin email or 31001625 + panel password.
+//     On success the 30-minute session token is kept in sessionStorage
+//     (per-tab; gone when the tab closes — the documented storage
+//     choice, same scope as desktop's 30-minute session) and sent as
+//     `Authorization: Bearer <token>`; getState/getAccessState then
+//     return that user's real access object + moduleAccess map.
+//     Logout clears the token; the token itself expires server-side
+//     after 30 minutes and cannot be revoked earlier (stateless HMAC).
 //   - getZkngState / getLsmwBomState / getRoutingState /
 //     getCharacteristicsState — live in-memory session states for the
 //     free upload modules (see below). masterReady, canManageMaster and
@@ -38,12 +44,15 @@
 //
 // What is HONESTLY NOT built (full Phase 2 needs a database — see
 // ONLINE_PLAN.md):
-//   - registerAccount / changeOwnPassword / setAdminPassword — the online
-//     admin password cannot be changed from inside the app: it lives in
-//     the Vercel env var ZBOM_ADMIN_PASSWORD_HASH, so it is changed in
-//     Vercel and redeployed. There are NO hardcoded passwords and NO
-//     invented accounts anywhere in this file, and only the single env-var
-//     admin account can sign in (no other users yet).
+//   - registerAccount — honestly not available online: accounts are
+//     admin-created (panel) or created in the office desktop app
+//     (office LAN registry). Open self-registration on the public
+//     website would create accounts outside that registry/approval
+//     flow, so the dialog explains this instead of faking creation.
+//   - changeOwnPassword — REAL for regular users (POST
+//     /api/web-change-password; the new password also queues for the
+//     office via the sealed update file). The Main Admin panel
+//     password still lives in Vercel env and cannot change in-app.
 //   - All master uploads (uploadZkngMaster, uploadLsmwBomMaster,
 //     uploadRoutingMaster, uploadCharacteristicsMaster, uploadMasterSection,
 //     clearMasterSection) — the bundled seed masters are fixed: replacing
@@ -59,8 +68,8 @@
 "use strict";
 
 (function () {
-  var PHASE2_LOGIN =
-    "অনলাইন লগইন Phase 2-এ আসছে (ডেটাবেস লাগবে)। আপাতত Guest হিসেবে দেখতে পারবেন।";
+  var REGISTER_MESSAGE =
+    "Online account creation is not available on the website. Accounts are created by the Main Admin (Admin Panel) or in the office desktop app — ask the Main Admin for your account and temporary password, then sign in here with your Employee ID.";
   var PHASE2_FEATURE =
     "এই কাজটি অনলাইনে এখনো আসেনি — Phase 2-এ আসছে (ডেটাবেস লাগবে)।";
   var DESKTOP_ONLY = "এই কাজটি শুধু ডেস্কটপ অ্যাপে হয়, অনলাইনে উপলব্ধ নয়।";
@@ -148,6 +157,12 @@
   async function fetchServerMaster(key) {
     try {
       var res = await fetch("/api/masters/" + key, { headers: authHeaders() });
+      if (res.status === 403) {
+        // Signed-in user denied this module (or expired validity):
+        // the bundled seed must NOT be substituted — data is withheld.
+        var denied = await res.json().catch(function () { return null; });
+        return { denied: true, code: denied && denied.code, message: denied && denied.message };
+      }
       if (!res.ok) return null;
       var data = await res.json().catch(function () { return null; });
       return data && data.ok && data.payload ? data : null;
@@ -223,7 +238,9 @@
 
   async function getState() {
     var meta = await apiJson("/api/state");
-    var materials = await loadMaterialWindow();
+    var materials = meta.moduleAccess && meta.moduleAccess.materials === false
+      ? []
+      : await loadMaterialWindow();
     var snapshot = emptySnapshot();
     snapshot.materials = materials;
     snapshot.sources = (meta.snapshot && meta.snapshot.sources) || snapshot.sources;
@@ -271,6 +288,9 @@
       snapshot: snapshot,
       appVersion: meta.appVersion || "1.0.1",
       access: authenticated && meta.access ? meta.access : guestAccess(),
+      moduleAccess: authenticated ? (meta.moduleAccess || {}) : {},
+      lockedModules: authenticated ? (meta.lockedModules || []) : [],
+      validity: authenticated ? (meta.validity || null) : null,
       departments: meta.departments || [],
       departmentStatuses: {},
       departmentFiles: [],
@@ -286,6 +306,9 @@
     var authenticated = Boolean(meta.authenticated);
     return {
       access: authenticated && meta.access ? meta.access : guestAccess(),
+      moduleAccess: authenticated ? (meta.moduleAccess || {}) : {},
+      lockedModules: authenticated ? (meta.lockedModules || []) : [],
+      validity: authenticated ? (meta.validity || null) : null,
       departments: meta.departments || [],
       departmentStatuses: {},
       departmentFiles: [],
@@ -3613,6 +3636,7 @@ async function ensureSapAssistantSeed() {
   sapAssistantSeedState.loading = (async function () {
     try {
       var serverMaster = await fetchServerMaster("sapAssistant");
+      if (serverMaster && serverMaster.denied) { sapAssistantSeedState.tried = true; return; }
       if (serverMaster && serverMaster.payload.tables) {
         sapAssistantSession.data = serverMaster.payload;
         sapAssistantSession.meta = { filename: serverMaster.master.sourceFilename || "SAP Assistant.xlsx", uploadedAt: serverMaster.master.updatedAt, size: 0 };
@@ -3799,6 +3823,7 @@ async function ensureSapAssistantSeed() {
     manpowerSeedState.loading = (async function () {
       try {
         var serverMaster = await fetchServerMaster("manpower");
+        if (serverMaster && serverMaster.denied) { manpowerSeedState.tried = true; return; }
         if (serverMaster && Array.isArray(serverMaster.payload.rows) && serverMaster.payload.rows.length
           && !serverMaster.payload.rows.some(function (r) { return Object.keys(r || {}).some(function (k) { return /salar|sellary/i.test(k); }); })) {
           manpowerSession.data = { rows: serverMaster.payload.rows, meta: { sourceFile: serverMaster.master.sourceFilename, updatedAt: serverMaster.master.updatedAt } };
@@ -3987,6 +4012,7 @@ async function ensureSapAssistantSeed() {
     machineProfileSeedState.loading = (async function () {
       try {
         var serverMaster = await fetchServerMaster("machineProfile");
+        if (serverMaster && serverMaster.denied) { machineProfileSeedState.tried = true; return; }
         if (serverMaster && Array.isArray(serverMaster.payload.rows) && serverMaster.payload.rows.length) {
           machineProfileSession.data = { rows: serverMaster.payload.rows, meta: { sourceFile: serverMaster.master.sourceFilename, updatedAt: serverMaster.master.updatedAt } };
           machineProfileSession.meta = { filename: serverMaster.master.sourceFilename || "Machine_profile.xls", uploadedAt: serverMaster.master.updatedAt, size: 0 };
@@ -4472,6 +4498,17 @@ async function ensureSapAssistantSeed() {
     return { ok: true, message: "Characteristics session cleared.", state: characteristicsSession.state };
   }
 
+  function resetMasterSessions() {
+    try {
+      sapAssistantSession = { data: emptySapData(), meta: null, lastUpload: null };
+      sapAssistantSeedState = { tried: false, loading: null };
+      manpowerSession = { data: emptyManpowerData(), meta: null, lastUpload: null };
+      manpowerSeedState = { tried: false, loading: null };
+      machineProfileSession = { data: emptyMachineProfileData(), meta: null, lastUpload: null };
+      machineProfileSeedState = { tried: false, loading: null };
+    } catch (error) { /* sessions not initialised yet */ }
+  }
+
   window.erp = {
     // ---- real in Phase 1 (API-backed) ----
     getState: getState,
@@ -4509,30 +4546,80 @@ async function ensureSapAssistantSeed() {
     recordUsage: async function () { return { ok: true }; },
     accountHeartbeat: async function () { return { ok: true }; },
 
-    // ---- auth: real single-admin login since Phase 2-lite ----
+    // ---- auth: regular-user + Main Admin sign-in (1.0.60) ----
     // renderer.js calls adminLogin({ username, password, remember }) and
-    // expects { ok, access, message } — same shape as the desktop handler.
-    // On success the session token is kept in sessionStorage; getState /
-    // getAccessState then return the main-admin access object.
+    // expects { ok, access, message } — same shape as the desktop
+    // handler, plus moduleAccess / lockedModules / validity /
+    // mustChangePassword. Employee ID for regular users; the Main
+    // Admin may use the admin email or 31001625 + panel password.
     adminLogin: async function (payload) {
       var result;
       try {
-        result = await apiPostJson("/api/login", {
-          username: (payload && payload.username) || "",
+        result = await apiPostJson("/api/web-login", {
+          employeeId: (payload && payload.username) || "",
           password: (payload && payload.password) || "",
         });
       } catch (error) {
         return { ok: false, message: "অনলাইনে সাইন ইন করা যায়নি — পরে আবার চেষ্টা করুন।" };
       }
-      if (result.ok && result.token) setToken(result.token);
+      if (result.ok && result.token) {
+        setToken(result.token);
+        resetMasterSessions();
+      }
       return result;
     },
-    registerAccount: async function () { return notAvailable(PHASE2_LOGIN); },
+    registerAccount: async function () { return { ok: false, message: REGISTER_MESSAGE }; },
     logout: async function () {
       clearToken();
+      resetMasterSessions();
       return { ok: true, message: "Signed out (Guest view)." };
     },
-    changeOwnPassword: async function () { return notAvailable(PASSWORD_CHANGE_MESSAGE); },
+    changeOwnPassword: async function (payload) {
+      var token = getToken();
+      if (!token) return { ok: false, message: "Sign in before changing your password." };
+      try {
+        var res = await fetch("/api/web-change-password", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
+          body: JSON.stringify({
+            currentPassword: (payload && payload.currentPassword) || "",
+            newPassword: (payload && payload.newPassword) || "",
+          }),
+        });
+        var data = await res.json().catch(function () { return null; });
+        return data && typeof data === "object"
+          ? data
+          : { ok: false, message: "Password could not be changed: " + res.status };
+      } catch (error) {
+        return { ok: false, message: "Password could not be changed online. Please try again." };
+      }
+    },
+    // Validity status for the signed-in user (desktop getMyValidity
+    // shape), from /api/state; guest shape when not signed in.
+    getMyValidity: async function () {
+      try {
+        var meta = await apiJson("/api/state");
+        if (meta.authenticated && meta.validity) return meta.validity;
+      } catch (error) { /* fall through to guest shape */ }
+      return { hasAccount: false, valid: true, guest: true, expired: false, validUntil: "", daysLeft: 0, clockRollback: false };
+    },
+    requestAccountRecovery: async function () {
+      var token = getToken();
+      if (!token) return { ok: false, message: "Sign in before requesting account recovery." };
+      try {
+        var res = await fetch("/api/web-recovery-request", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
+          body: "{}",
+        });
+        var data = await res.json().catch(function () { return null; });
+        return data && typeof data === "object"
+          ? data
+          : { ok: false, message: "Recovery request could not be sent: " + res.status };
+      } catch (error) {
+        return { ok: false, message: "Recovery request could not be sent. Please try again." };
+      }
+    },
     setAdminPassword: async function () { return notAvailable(PASSWORD_CHANGE_MESSAGE); },
 
     // ---- uploads / imports / generation / downloads ----

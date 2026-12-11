@@ -31,7 +31,7 @@ create table if not exists public.profiles (
   department text not null default '',
   company text not null default '',
   role text not null default 'standard_user'
-    check (role in ('standard_user', 'power_user')),
+    check (role in ('standard_user', 'power_user', 'master_user', 'department_head', 'admin')),
   active boolean not null default true,
   valid_until timestamptz,
   request_status text not null default 'none'

@@ -819,3 +819,9 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .yd-validation li{margin:2px 0}
 .yd-note{margin:10px 0 0;color:#6a6d70;font-size:9px}
 #ydTotalKgs{background:#fffbe6}
+
+/* Account validity status (sidebar) + recovery note + notice action
+   button — copied from desktop styles.css (1.0.60 parity Batch A). */
+.trial-status{margin:8px 10px 0;padding:8px 11px;border:1px solid #bcd6f5;background:#eef5fd;color:#0a4a8a;font-size:9px}
+.notice-action{margin-left:12px;height:26px;padding:0 10px;border:1px solid var(--blue);background:#fff;color:var(--blue);border-radius:3px;font-size:10px;font-weight:600;cursor:pointer}
+.validity-recovery-note{font-size:9px;color:#256f3a;background:#f1f9f3;border:1px solid #a9d3b8;padding:8px 10px;line-height:1.5}

@@ -42,6 +42,8 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const auth = require("./_auth.cjs");
+const adminCore = require("./_admin.cjs");
 
 const INDEX_DIR = path.join(__dirname, "materials-data");
 const CHUNK_FILE = /^materials-index-(\d+)\.json$/;
@@ -171,11 +173,33 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-module.exports = (req, res) => {
+module.exports = async (req, res) => {
   if (req.method !== "GET") {
     res.writeHead(405, { Allow: "GET" });
     res.end("Method Not Allowed");
     return;
+  }
+  // Fabric Material Code is grant-locked on desktop. Enforcement
+  // (1.0.60, parity Batch A): a signed-in regular user needs the
+  // materials grant (and unexpired validity) — otherwise 403, the
+  // Access Denied rule. Guests keep today's public search and the
+  // Main Admin is never gated; that guest difference from desktop is
+  // a pending user decision, not silently changed here. Only a
+  // web_user token triggers the profile/rules lookup.
+  const header = String((req.headers && req.headers.authorization) || "");
+  const bearer = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  const config = auth.loadAdminConfig();
+  if (bearer && config.secret && auth.verifyWebToken(bearer, config.secret)) {
+    let session;
+    try {
+      session = await adminCore.resolveWebSession(adminCore.createSupabaseDb(), req);
+    } catch (error) {
+      console.log("ZBOM materials session failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "Fabric Material Code search is not available right now. Please try again." });
+      return;
+    }
+    const gate = adminCore.moduleDataGate(session, "materials", "Fabric Material Code");
+    if (gate) { sendJson(res, gate.status, gate.payload); return; }
   }
   let index;
   try {
