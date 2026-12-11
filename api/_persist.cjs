@@ -318,6 +318,10 @@ function createPersistHandlers(deps = {}) {
       sendJson(res, 401, { ok: false, message: "Sign in before using department files." });
       return;
     }
+    if (sessionScope(session).isFree) {
+      sendJson(res, 403, { ok: false, code: "free-user", message: "Free accounts can use the calculators. Apply for a company workspace to access company data." });
+      return;
+    }
     let rows;
     try {
       const allRows = await companyModule.selectRows(db, "department_files", {
@@ -442,6 +446,10 @@ function createPersistHandlers(deps = {}) {
   async function deptDownload(req, res, session, body) {
     if (!session || session.kind === "guest") {
       sendJson(res, 401, { ok: false, message: "Sign in before using department files." });
+      return;
+    }
+    if (sessionScope(session).isFree) {
+      sendJson(res, 403, { ok: false, code: "free-user", message: "Free accounts can use the calculators. Apply for a company workspace to access company data." });
       return;
     }
     const id = capText(body && body.id, 100);

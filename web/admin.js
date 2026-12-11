@@ -14,6 +14,7 @@
     { value: "company_admin", label: "Company Admin" }
   ];
   function roleLabel(role) {
+    if (role === "free_user") return "Free User";
     var found = PANEL_ROLES.find(function (r) { return r.value === role; });
     return found ? found.label : "Standard User";
   }
@@ -284,6 +285,68 @@
     if (!state.actor || state.actor.isSuperAdmin) await refreshApplications();
     await refreshSupportAccess();
     await refreshAuditLog();
+    await refreshUserSummary();
+  }
+
+  // ---- User Summary (Batch B2) ----
+  async function refreshUserSummary() {
+    var body = $("userSummaryBody");
+    if (!body) return;
+    try {
+      var data = await apiJson("/api/admin/user-summary");
+      var card = function (label, value, sub) {
+        return '<div style="flex:1;min-width:140px;border:1px solid var(--line);border-radius:10px;padding:12px">'
+          + '<div class="muted">' + esc(label) + '</div>'
+          + '<div style="font-size:26px;font-weight:700">' + esc(value) + '</div>'
+          + '<div class="muted">' + esc(sub || "") + '</div></div>';
+      };
+      var reg = data.registered || {};
+      var free = data.freeUsers || {};
+      var comp = data.companyUsers || {};
+      var guest = data.guestUsage;
+      var html = '<div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px">'
+        + card("Today", reg.today || 0, "registered users active")
+        + card("This Week (last 7 days)", reg.week || 0, "registered users active")
+        + card("This Month (last 30 days)", reg.month || 0, "registered users active")
+        + card("Total Registered", reg.total || 0,
+            (free.total || 0) + " FREE · " + (comp.total || 0) + " company")
+        + "</div>";
+      html += '<p class="muted">FREE users active — today: ' + (free.today || 0)
+        + " · this week: " + (free.week || 0)
+        + " · this month: " + (free.month || 0)
+        + " · total FREE: " + (free.total || 0)
+        + "<br>Company users active — today: " + (comp.today || 0)
+        + " · this week: " + (comp.week || 0)
+        + " · this month: " + (comp.month || 0)
+        + " · total company: " + (comp.total || 0) + "</p>";
+      if (guest) {
+        html += '<p class="muted">Guest calculator use (anonymous) — today: ' + (guest.today || 0)
+          + " · this week: " + (guest.week || 0)
+          + " · this month: " + (guest.month || 0)
+          + " · total: " + (guest.total || 0) + "</p>";
+      } else if (data.guestUsageNote) {
+        html += '<p class="muted">' + esc(data.guestUsageNote) + "</p>";
+      }
+      var users = data.users || [];
+      html += '<div style="overflow-x:auto"><table><thead><tr>'
+        + "<th>Name</th><th>Email / ID</th><th>Company</th><th>Role</th><th>Last Active</th><th>Active</th>"
+        + "</tr></thead><tbody>"
+        + (users.length ? users.map(function (u) {
+            var active = u.activeToday ? "Today"
+              : u.activeThisWeek ? "This week"
+              : u.activeThisMonth ? "This month" : "Earlier";
+            return "<tr><td>" + esc(u.fullName) + "</td><td>" + esc(u.email || u.employeeId)
+              + "</td><td>" + esc(u.company) + "</td><td>" + esc(roleLabel(u.role))
+              + "</td><td>" + esc(u.lastActiveAt ? fmtDate(u.lastActiveAt) : "Never")
+              + "</td><td>" + esc(active) + "</td></tr>";
+          }).join("")
+          : '<tr><td colspan="6" class="muted">No registered users yet.</td></tr>')
+        + "</tbody></table></div>";
+      if (data.note) html += '<p class="muted">' + esc(data.note) + "</p>";
+      body.innerHTML = html;
+    } catch (error) {
+      body.innerHTML = '<p class="muted">' + esc(error.message || "User Summary could not be loaded.") + "</p>";
+    }
   }
 
   // ---- Companies / applications / support / audit (Batch B1) ----
@@ -1115,6 +1178,7 @@
   $("accessSaveBtn").addEventListener("click", saveModuleAccess);
   $("grantsSaveBtn").addEventListener("click", saveGrants);
   $("applyBtn").addEventListener("click", submitApplication);
+  $("userSummaryBtn").addEventListener("click", refreshUserSummary);
   $("createCompanyBtn").addEventListener("click", createCompany);
 
   // Existing session (shared with the main app) goes straight in.

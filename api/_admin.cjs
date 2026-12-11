@@ -2373,6 +2373,113 @@ function createAdminHandlers(deps = {}) {
     });
   }, { scope: false });
 
+  // User Summary (Batch B2): who used the site today / this week
+  // (last 7 days) / this month (last 30 days) / total, from
+  // profiles.last_active_at, plus the anonymous guest calculator
+  // counter. Super Admin sees everyone (free + all companies);
+  // a Company Admin sees only their own company's users and no
+  // guest counter. Salary is never online and never appears here.
+  const userSummary = handler("GET", async ({ res, panelActor }) => {
+    let profiles;
+    try {
+      // Direct select with the B1/B2 columns named: pre-migration
+      // this fails and the panel gets the honest 503 naming the
+      // SQL file instead of silently wrong counts.
+      profiles = await db.select("profiles", {
+        columns: "employee_id,full_name,email,phone,country,company,company_name,company_id,role,active,last_active_at,created_at",
+        order: { column: "last_active_at", ascending: false },
+        limit: 5000,
+      });
+    } catch (error) {
+      sendJson(res, 503, {
+        ok: false,
+        message: "User Summary is not available yet. Run supabase/zbom-company-foundation.sql and then supabase/zbom-free-users-summary.sql in the Supabase SQL editor first.",
+        ...supabaseDiag(error),
+      });
+      return;
+    }
+    const isSuper = panelActor.kind === "super_admin";
+    let rows = (profiles || []).filter((row) => row.active !== false);
+    if (!isSuper) {
+      rows = rows.filter((row) => companyModule.rowMatchesScope(row, panelActor.scope));
+    }
+    // Company names for the list (Super Admin platform view).
+    const companyNames = {};
+    if (isSuper) {
+      try {
+        const companies = await db.select("companies", { columns: "id,name,slug" });
+        for (const c of companies || []) companyNames[String(c.id)] = c.name || "";
+      } catch (error) { /* names fall back to the profile fields */ }
+    }
+    const starts = summaryPeriodStarts(nowFn());
+    const freeRows = rows.filter((row) => row.role === "free_user");
+    const companyRows = rows.filter((row) => row.role !== "free_user");
+    const periodCounts = (list) => ({
+      today: countActiveSince(list, starts.today),
+      week: countActiveSince(list, starts.week),
+      month: countActiveSince(list, starts.month),
+      total: list.length,
+    });
+    let guestUsage = null;
+    let guestUsageAvailable = false;
+    if (isSuper) {
+      try {
+        const guestRows = await db.select("guest_usage_daily", {
+          order: { column: "usage_date", ascending: false }, limit: 400,
+        });
+        guestUsage = guestUsageTotals(guestRows, nowFn());
+        guestUsageAvailable = true;
+      } catch (error) {
+        // Registered-user summary still works; the panel names the
+        // SQL file for the guest counter.
+        guestUsage = null;
+        guestUsageAvailable = false;
+      }
+    }
+    const users = rows
+      .slice()
+      .sort((a, b) => String(b.last_active_at || "").localeCompare(String(a.last_active_at || "")))
+      .slice(0, 200)
+      .map((row) => {
+        const lastMs = Date.parse(String(row.last_active_at || ""));
+        return {
+          fullName: row.full_name || row.employee_id,
+          email: row.email || (row.role === "free_user" ? row.employee_id : ""),
+          employeeId: row.employee_id,
+          company: row.role === "free_user"
+            ? (row.company_name || "Free account")
+            : (companyNames[String(row.company_id || "")]
+              || row.company_name || row.company || "Square Fashions"),
+          role: row.role || "standard_user",
+          lastActiveAt: row.last_active_at || "",
+          createdAt: row.created_at || "",
+          activeToday: Number.isFinite(lastMs) && lastMs >= starts.today,
+          activeThisWeek: Number.isFinite(lastMs) && lastMs >= starts.week,
+          activeThisMonth: Number.isFinite(lastMs) && lastMs >= starts.month,
+        };
+      });
+    sendJson(res, 200, {
+      ok: true,
+      scope: isSuper ? "all" : "company",
+      periods: {
+        today: "Today",
+        week: "This Week (last 7 days)",
+        month: "This Month (last 30 days)",
+        total: "Total Registered",
+      },
+      registered: periodCounts(rows),
+      freeUsers: periodCounts(freeRows),
+      companyUsers: periodCounts(companyRows),
+      guestUsage,
+      guestUsageAvailable,
+      guestUsageNote: isSuper && !guestUsageAvailable
+        ? "Guest calculator counter is not available yet. Run supabase/zbom-free-users-summary.sql in the Supabase SQL editor first."
+        : "",
+      users,
+      note: "Counts come from each account's last activity. Guest calculator use is counted anonymously per day — no guest identity is stored. The Main Admin sign-in itself is not counted here.",
+    });
+  }, { scope: false });
+
   return {
     getState,
     listUsers,
@@ -2407,6 +2514,7 @@ function createAdminHandlers(deps = {}) {
     respondSupportAccess,
     revokeSupportAccess,
     auditLog,
+    userSummary,
     // Website shared masters (1.0.58, api/_masters.cjs). The handler()
     // wrapper enforces Main-Admin auth + body cap; saveMaster receives
     // the already-parsed body. Master sync bridge (1.0.59): sealed
@@ -2596,6 +2704,17 @@ function departmentSlug(department) {
 // have no web effect (salary never leaves the office) — they are not
 // part of this map, exactly as on desktop.
 const GRANT_LOCKED_MODULE_IDS = ["materials", "diaWiseSummary"];
+// Public calculator modules (Batch B2): the only modules a guest
+// (7-day trial) or a free user (permanent) may open. The header
+// Calculator popup is client-side and needs no module id.
+const CALCULATOR_MODULE_IDS = [
+  "productionCalculation", "ydStripeCalculator", "fleeceCalculation",
+];
+function calculatorOnlyModuleAccess() {
+  return Object.fromEntries(MODULE_ACCESS_MODULE_IDS.map((id) => [
+    id, CALCULATOR_MODULE_IDS.includes(id),
+  ]));
+}
 function effectiveModuleAccess(rules, grants, employeeId, department, isMainAdmin) {
   const userDenies = (rules && rules.user_denies) || {};
   const departmentDenies = (rules && rules.department_denies) || {};
@@ -2643,6 +2762,10 @@ function webAccessForProfile(profile, moduleAccess, grants, nowFn, scope) {
     designation: profile.designation || "",
     department,
     company: profile.company || "",
+    email: profile.email || "",
+    phone: profile.phone || "",
+    country: profile.country || "",
+    companyName: profile.company_name || "",
     mobile: profile.mobile || "",
     telephone: profile.telephone || "",
     role,
@@ -2738,11 +2861,23 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
     ? { rules: { user_denies: {}, department_denies: {} }, grants: { grants: {} } }
     : await loadAccessRules(db, scope);
   let moduleAccess = effectiveModuleAccess(rules, grants, employeeId, profile.department, false);
-  if (scope.isFree || scope.closed) {
-    // Free users: calculators only. Closed company: no private
-    // module opens. The calculators are not in this map.
+  if (scope.isFree) {
+    // Free users (Batch B2): the public calculators stay open
+    // permanently; every private module is closed (moduleDataGate
+    // also refuses free users on every private API).
+    moduleAccess = calculatorOnlyModuleAccess();
+  } else if (scope.closed) {
+    // Closed company: no private module opens.
     moduleAccess = Object.fromEntries(
       MODULE_ACCESS_MODULE_IDS.map((id) => [id, false]));
+  }
+  // User Summary (Batch B2): stamp last_active_at on activity, at
+  // most once an hour per user so data calls stay cheap. Best
+  // effort — touchLastActive never throws.
+  const lastActiveMs = Date.parse(String(profile.last_active_at || ""));
+  if (!Number.isFinite(lastActiveMs)
+    || nowFn().getTime() - lastActiveMs > 60 * 60 * 1000) {
+    await touchLastActive(db, profile, nowFn);
   }
   return {
     // Temporary-password token (1.0.66): scoped to password change
@@ -3047,6 +3182,107 @@ function createDesktopLoginHandlers(deps = {}) {
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Free registration + guest usage + User Summary (1.0.68, Batch B2).
+//
+// Free account: profiles row with role 'free_user', company_id NULL,
+// employee_id = email. Calculators permanently, no company data
+// (moduleDataGate), Messages to the Main Admin only (directory in
+// api/_messages.cjs), company application link in the UI. There is
+// deliberately NO email verification (choice, stated in the UI):
+// the email is the sign-in ID and the password is PBKDF2-hashed
+// exactly like every other account. Every registration failure —
+// invalid field, weak password, duplicate email/ID, reserved admin
+// email — returns the SAME message, so the endpoint cannot be used
+// to probe whether an account exists. Rate-limited per IP.
+// ---------------------------------------------------------------------------
+const FREE_REGISTER_FAIL = {
+  ok: false,
+  message: "Registration could not be completed. Please check your name, email and password (at least 6 characters) — if you already have an account, sign in instead.",
+};
+const FREE_SCHEMA_MESSAGE = "Free registration is not available yet. Run supabase/zbom-company-foundation.sql and then supabase/zbom-free-users-summary.sql in the Supabase SQL editor first.";
+
+function validateFreeRegistration(body) {
+  const input = {
+    fullName: String((body && (body.fullName || body.name)) || "").trim().slice(0, 120),
+    email: normalizeId(body && body.email).slice(0, 200),
+    password: String((body && body.password) || ""),
+    phone: String((body && body.phone) || "").trim().slice(0, 40),
+    companyName: String((body && body.companyName) || "").trim().slice(0, 160),
+    country: String((body && body.country) || "").trim().slice(0, 80),
+  };
+  const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(input.email);
+  if (!input.fullName || !emailOk || input.password.length < 6
+    || input.password.length > 200) {
+    return { ok: false, message: FREE_REGISTER_FAIL.message };
+  }
+  return { ok: true, input };
+}
+
+// Guest trial day maths (web, Batch B2) — mirrored in
+// web/renderer.js. First-seen is stored in browser storage; the
+// honest limit is that clearing browser data restarts the trial.
+const GUEST_TRIAL_DAYS = 7;
+function guestTrialStatus(firstSeenIso, now = new Date()) {
+  const firstSeenMs = Date.parse(String(firstSeenIso || ""));
+  if (!Number.isFinite(firstSeenMs)) {
+    return { started: false, expired: false, daysLeft: GUEST_TRIAL_DAYS, trialDays: GUEST_TRIAL_DAYS };
+  }
+  const expiresMs = firstSeenMs + GUEST_TRIAL_DAYS * 24 * 60 * 60 * 1000;
+  const msLeft = expiresMs - now.getTime();
+  return {
+    started: true,
+    expired: msLeft <= 0,
+    daysLeft: Math.min(GUEST_TRIAL_DAYS,
+      Math.max(0, Math.ceil(msLeft / (24 * 60 * 60 * 1000)))),
+    trialDays: GUEST_TRIAL_DAYS,
+    startedAt: new Date(firstSeenMs).toISOString(),
+    expiresAt: new Date(expiresMs).toISOString(),
+  };
+}
+
+// User Summary periods. "Today" is the Asia/Dhaka calendar day
+// (UTC+6, no daylight saving); week/month are rolling last-7 /
+// last-30 days including today, labelled as such in the panel.
+const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+function dhakaDateString(now = new Date()) {
+  return new Date(now.getTime() + DHAKA_OFFSET_MS).toISOString().slice(0, 10);
+}
+function summaryPeriodStarts(now = new Date()) {
+  const dhaka = new Date(now.getTime() + DHAKA_OFFSET_MS);
+  const todayStart = Date.UTC(
+    dhaka.getUTCFullYear(), dhaka.getUTCMonth(), dhaka.getUTCDate())
+    - DHAKA_OFFSET_MS;
+  return {
+    today: todayStart,
+    week: todayStart - 6 * 24 * 60 * 60 * 1000,
+    month: todayStart - 29 * 24 * 60 * 60 * 1000,
+  };
+}
+function countActiveSince(rows, sinceMs) {
+  return (rows || []).filter((row) => {
+    const at = Date.parse(String(row.last_active_at || ""));
+    return Number.isFinite(at) && at >= sinceMs;
+  }).length;
+}
+function guestUsageTotals(rows, now = new Date()) {
+  const today = dhakaDateString(now);
+  const weekStart = dhakaDateString(new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000));
+  const monthStart = dhakaDateString(new Date(now.getTime() - 29 * 24 * 60 * 60 * 1000));
+  const totals = { today: 0, week: 0, month: 0, total: 0 };
+  for (const row of rows || []) {
+    const date = String(row.usage_date || "").slice(0, 10);
+    const count = Number(row.guest_count) || 0;
+    if (!date || count <= 0) continue;
+    totals.total += count;
+    if (date >= monthStart) totals.month += count;
+    if (date >= weekStart) totals.week += count;
+    if (date === today) totals.today += count;
+  }
+  return totals;
+}
+
 // ---------------------------------------------------------------------------
 // Regular-user website sign-in (1.0.60, parity Batch A). POST
 // /api/web-login, /api/web-change-password and /api/web-recovery-request
@@ -3068,6 +3304,10 @@ function createWebLoginHandlers(deps = {}) {
   const nowFn = deps.now || (() => new Date());
   const ipLimiter = deps.ipLimiter || createLoginLimiter({ maxFailures: 10, windowMs: 15 * 60 * 1000 });
   const accountLimiter = deps.accountLimiter || createLoginLimiter({ maxFailures: 10, windowMs: 15 * 60 * 1000 });
+  const registerLimiter = deps.registerLimiter
+    || companyModule.createRateLimiter({ max: 10, windowMs: 60 * 60 * 1000 });
+  const guestPingLimiter = deps.guestPingLimiter
+    || companyModule.createRateLimiter({ max: 30, windowMs: 60 * 60 * 1000 });
 
   async function logActivity(actor, action, targetEmployeeId, detail, scope) {
     if (!db) return;
@@ -3160,7 +3400,9 @@ function createWebLoginHandlers(deps = {}) {
       console.log("ZBOM web-login access rules failed: " + error.message);
     }
     let moduleAccess = effectiveModuleAccess(rules, grants, employeeId, profile.department, false);
-    if (scope.isFree || scope.closed) {
+    if (scope.isFree) {
+      moduleAccess = calculatorOnlyModuleAccess();
+    } else if (scope.closed) {
       moduleAccess = Object.fromEntries(
         MODULE_ACCESS_MODULE_IDS.map((id) => [id, false]));
     }
@@ -3351,7 +3593,169 @@ function createWebLoginHandlers(deps = {}) {
     });
   };
 
-  return { webLogin, webChangePassword, webRecoveryRequest };
+  // FREE registration (Batch B2). See the design note above
+  // validateFreeRegistration: identical failure message for every
+  // invalid/duplicate/reserved case, PBKDF2 password, employee_id =
+  // email, company_id NULL, auto sign-in on success.
+  const webRegister = async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" });
+      res.end("Method Not Allowed");
+      return;
+    }
+    const ip = clientIp(req);
+    if (registerLimiter.isBlocked(ip)) {
+      sendJson(res, 429, { ok: false, message: "Too many registration attempts. Please try again later." });
+      return;
+    }
+    const body = await readJsonBody(req, 8192);
+    const validated = validateFreeRegistration(body || {});
+    if (!validated.ok) {
+      registerLimiter.record(ip);
+      sendJson(res, 400, FREE_REGISTER_FAIL);
+      return;
+    }
+    registerLimiter.record(ip);
+    const input = validated.input;
+    const config = auth.loadAdminConfig();
+    if (!config.secret || !db) {
+      sendJson(res, 503, { ok: false, message: FREE_SCHEMA_MESSAGE });
+      return;
+    }
+    if (isMainAdminId(input.email) || input.email === config.username) {
+      hashPassword(input.password, "00000000000000000000000000000000");
+      sendJson(res, 400, FREE_REGISTER_FAIL);
+      return;
+    }
+    // Duplicate check across ALL companies: a Company Admin's
+    // employee_id is also their email, and a free account must
+    // never shadow (or be shadowed by) a company account at
+    // sign-in. Direct db.select (not the schema-tolerant wrapper)
+    // so a pre-migration database answers the honest 503 instead
+    // of silently dropping the email filter.
+    let existing = [];
+    try {
+      const byId = await db.select("profiles", {
+        eq: { employee_id: input.email }, limit: 5,
+      });
+      const byEmail = await db.select("profiles", {
+        eq: { email: input.email }, limit: 5,
+      });
+      existing = [...(byId || []), ...(byEmail || [])];
+    } catch (error) {
+      console.log("ZBOM web-register lookup failed: " + error.message);
+      sendJson(res, 503, {
+        ok: false, message: FREE_SCHEMA_MESSAGE, ...supabaseDiag(error),
+      });
+      return;
+    }
+    if (existing.length) {
+      // Dummy PBKDF2 keeps duplicate timing close to success.
+      hashPassword(input.password, "00000000000000000000000000000000");
+      sendJson(res, 400, FREE_REGISTER_FAIL);
+      return;
+    }
+    const nowIso = nowFn().toISOString();
+    const row = {
+      employee_id: input.email,
+      full_name: input.fullName,
+      mobile: input.phone,
+      telephone: "",
+      designation: "",
+      department: "",
+      company: input.companyName,
+      role: "free_user",
+      active: true,
+      valid_until: null,
+      request_status: "none",
+      sub_admin_requested: false,
+      requested_department: "",
+      password_set: true,
+      password_credential: hashPassword(input.password),
+      temp_credential: null,
+      created_at: nowIso,
+      updated_at: nowIso,
+      updated_by: input.email,
+      company_id: null,
+      email: input.email,
+      phone: input.phone,
+      country: input.country,
+      company_name: input.companyName,
+      last_active_at: nowIso,
+    };
+    let saved;
+    try {
+      // Direct insert: the schema-tolerant wrapper would strip the
+      // new columns pre-migration and create a broken account.
+      saved = await db.insert("profiles", row);
+    } catch (error) {
+      const code = String(error.upstreamCode || error.code || "");
+      if (code === "23505") {
+        // Unique-index race: same identical message as a duplicate.
+        sendJson(res, 400, FREE_REGISTER_FAIL);
+        return;
+      }
+      console.log("ZBOM web-register insert failed: " + error.message);
+      sendJson(res, 503, {
+        ok: false, message: FREE_SCHEMA_MESSAGE, ...supabaseDiag(error),
+      });
+      return;
+    }
+    const profile = saved && saved.employee_id ? saved : row;
+    const scope = companyModule.freeScope();
+    const moduleAccess = calculatorOnlyModuleAccess();
+    const token = auth.issueWebToken(input.email, config.secret, {
+      mustChangePassword: false, companyId: null, companySlug: null,
+    });
+    await logActivity(input.email, "web-free-register", input.email, {}, scope);
+    sendJson(res, 200, {
+      ok: true,
+      token,
+      mustChangePassword: false,
+      username: input.email,
+      access: webAccessForProfile(profile, moduleAccess, { grants: {} }, nowFn, scope),
+      moduleAccess,
+      lockedModules: GRANT_LOCKED_MODULE_IDS.slice(),
+      validity: validityViewFor(profile, nowFn),
+      message: "Your FREE account is ready. The calculators are yours permanently — apply for a company workspace any time for company data.",
+    });
+  };
+
+  // Anonymous guest calculator counter (Batch B2): the browser
+  // pings at most once per day; only date + count are stored — no
+  // IP, no identity. Any failure is invisible to the guest (the
+  // calculators are client-side and keep working pre-SQL).
+  const guestUsagePing = async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" });
+      res.end("Method Not Allowed");
+      return;
+    }
+    const ip = clientIp(req);
+    if (guestPingLimiter.isBlocked(ip) || !db) {
+      sendJson(res, 200, { ok: true, counted: false });
+      return;
+    }
+    guestPingLimiter.record(ip);
+    try {
+      const date = dhakaDateString(nowFn());
+      const rows = await db.select("guest_usage_daily", {
+        eq: { usage_date: date }, limit: 1,
+      });
+      const current = rows && rows[0] ? Number(rows[0].guest_count) || 0 : 0;
+      await db.upsert("guest_usage_daily", {
+        usage_date: date,
+        guest_count: current + 1,
+        updated_at: nowFn().toISOString(),
+      }, "usage_date");
+      sendJson(res, 200, { ok: true, counted: true });
+    } catch (error) {
+      console.log("ZBOM guest usage ping failed: " + error.message);
+      sendJson(res, 200, { ok: true, counted: false });
+    }
+  };
+
+  return { webLogin, webChangePassword, webRecoveryRequest, webRegister, guestUsagePing };
 }
 
 let cachedWebHandlers = null;
@@ -3368,6 +3772,8 @@ async function dispatchWebLogin(req, res, routeName) {
   }
   if (routeName === "web-change-password") return handlers.webChangePassword(req, res);
   if (routeName === "web-recovery-request") return handlers.webRecoveryRequest(req, res);
+  if (routeName === "web-register") return handlers.webRegister(req, res);
+  if (routeName === "guest-usage") return handlers.guestUsagePing(req, res);
   return handlers.webLogin(req, res);
 }
 
@@ -3427,6 +3833,7 @@ const ADMIN_ROUTE_HANDLERS = {
   "support-access/respond": "respondSupportAccess",
   "support-access/revoke": "revokeSupportAccess",
   "audit-log": "auditLog",
+  "user-summary": "userSummary",
 };
 
 const PUBLIC_ADMIN_ROUTES = new Set(["company-applications/apply"]);
@@ -3574,6 +3981,15 @@ module.exports = {
   PANEL_ROLES,
   loadAccessRules,
   touchLastActive,
+  CALCULATOR_MODULE_IDS,
+  calculatorOnlyModuleAccess,
+  validateFreeRegistration,
+  FREE_REGISTER_FAIL,
+  guestTrialStatus,
+  GUEST_TRIAL_DAYS,
+  dhakaDateString,
+  summaryPeriodStarts,
+  guestUsageTotals,
   createAdminDispatcher,
   dispatchAdmin,
   route,

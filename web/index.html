@@ -67,6 +67,7 @@
       </nav>
       <div class="side-status hidden" id="sideStatus"><i></i><span><b>Checking connection…</b><small id="sideUpdated">No update yet</small></span></div>
       <div class="trial-status hidden" id="validityStatus"></div>
+      <div class="trial-status hidden" id="trialStatus"></div>
     </aside>
 
     <main>
@@ -764,10 +765,10 @@
             </div>
           </div>
                     <div class="panel main-admin-only" id="trialManagementPanel">
-            <div class="panel-title"><div><h3>Free Trial Management</h3><p>The 7-day free trial is a desktop-app rule (per computer). The website has no guest trial — website guests are not gated by a trial. This panel does not change website guest access.</p></div><span class="role-chip">MAIN ADMIN ONLY</span></div>
+            <div class="panel-title"><div><h3>Free Trial Management</h3><p>Guests get the calculators free for 7 days — on the desktop per computer, and on the website per browser (first-seen date in browser storage; clearing browser data restarts it). After 7 days the calculators require sign-in. A FREE account keeps the calculators permanently.</p></div><span class="role-chip">MAIN ADMIN ONLY</span></div>
             <div class="admin-form">
-              <div id="trialManagementStatus"><p>Website: no trial is running. Desktop guests still get their 7-day trial on each office/home computer, managed in the desktop app.</p></div>
-              <p class="module-access-note">Reset / extend trial from the desktop app on that computer (Administration → Free Trial Management). Nothing here gates website guests.</p>
+              <div id="trialManagementStatus"><p>Website guests: 7-day calculator trial per browser, with a daily sign-in / FREE registration prompt. See User Summary in the Admin Panel for today / week / month / total users and anonymous guest calculator counts.</p></div>
+              <p class="module-access-note">Reset / extend the desktop trial from the desktop app on that computer (Administration → Free Trial Management). The website guest trial is tracked in each visitor browser storage and cannot be reset from here.</p>
             </div>
           </div>
           <div class="panel main-admin-only" id="validityManagementPanel">
@@ -918,13 +919,14 @@
     <div class="admin-login-card">
       <img class="login-logo" src="/web/assets/zb-logo.png" alt="ZBOM logo">
       <b>ZBOM Account Sign In</b>
-      <p>Sign in with an Admin, Sub-Admin or User account. Access will follow the assigned role.</p>
-      <label>Employee ID / Username<input id="adminLoginUsername" autocomplete="username" placeholder="Enter employee ID"></label>
+      <p>Sign in with your Employee ID, or with the email of your FREE account. Access will follow the assigned role.</p>
+      <label>Employee ID / Email<input id="adminLoginUsername" autocomplete="username" placeholder="Enter employee ID or FREE account email"></label>
       <label>Password<div class="password-input"><input type="password" id="adminLoginPassword" autocomplete="current-password" placeholder="Enter password"><button type="button" class="toggle-password" data-password-target="adminLoginPassword" title="Show password" aria-label="Show password">◉</button></div></label>
       <label class="remember-me"><input type="checkbox" id="rememberMeCheckbox"> Remember me on this computer</label>
       <small class="login-error hidden" id="adminLoginError"></small>
       <div style="margin-top:12px;"><button type="button" class="secondary" id="googleSignIn" style="width:100%;">Continue with Google</button></div>
-      <div><button class="secondary registration-link" id="openRegistration">Create Account</button><button class="secondary" id="cancelAdminLogin">Cancel</button><button class="primary" id="confirmAdminLogin">Sign In</button></div>
+      <p class="module-access-note">New here? Register FREE with just your name, email and password to keep the calculators permanently. Need company data? <a href="/web/admin.html">Apply for a company workspace</a>.</p>
+      <div><button class="secondary registration-link" id="openRegistration">Create FREE Account</button><button class="secondary" id="cancelAdminLogin">Cancel</button><button class="primary" id="confirmAdminLogin">Sign In</button></div>
     </div>
   </div>
   <div class="admin-login-overlay hidden" id="accessRestrictedOverlay">
@@ -958,28 +960,45 @@
       <div><button class="secondary" id="validityCloseBtn">Close</button><button class="primary" id="validityRequestRecoveryBtn">Request Account Recovery</button></div>
     </div>
   </div>
+  <div class="admin-login-overlay hidden" id="trialDailyOverlay">
+    <div class="admin-login-card">
+      <img class="login-logo" src="/web/assets/zb-logo.png" alt="ZBOM logo">
+      <b id="trialDailyTitle">Free days left</b>
+      <p id="trialDailyText">Sign in or register FREE with minimal info to keep using ZBOM.</p>
+      <p class="module-access-note">FREE account: calculators permanently, message the Admin, and apply for a company workspace any time. No email verification — your email is your sign-in ID, so please type it carefully.</p>
+      <div><button class="secondary" id="trialDailyContinue">Continue Free</button><button class="secondary" id="trialDailySignIn">Sign In</button><button class="primary" id="trialDailyCreateAccount">Create FREE Account</button></div>
+      <p class="module-access-note" style="margin-top:10px"><a href="/web/admin.html">Apply for a company workspace</a></p>
+    </div>
+  </div>
+  <div class="admin-login-overlay hidden" id="trialExpiredOverlay">
+    <div class="admin-login-card">
+      <img class="login-logo" src="/web/assets/zb-logo.png" alt="ZBOM logo">
+      <b>Your 7 free days have ended</b>
+      <p>The ZBOM calculators now need sign-in. Register FREE with just your name, email and password to keep using them permanently, or sign in with your existing account.</p>
+      <div><button class="secondary" id="trialExpiredClose">Close</button><button class="secondary" id="trialExpiredSignIn">Sign In</button><button class="primary" id="trialExpiredCreateAccount">Create FREE Account</button></div>
+      <p class="module-access-note" style="margin-top:10px"><a href="/web/admin.html">Apply for a company workspace</a></p>
+    </div>
+  </div>
   <div class="admin-login-overlay hidden" id="registrationOverlay">
     <div class="admin-login-card registration-card">
       <img class="login-logo" src="/web/assets/zb-logo.png" alt="ZBOM logo">
-      <b>Create ZBOM Account</b>
-      <p>Create a standard User account. Sub-Admin access requires Main Admin approval.</p>
-      <p class="module-access-note">Online account creation is not available on the website. Accounts are created by the Main Admin (Admin Panel) or in the office desktop app — ask the Main Admin for your account and temporary password, then sign in here with your Employee ID.</p>
+      <b>Create FREE ZBOM Account</b>
+      <p>Register FREE with minimal info. Your FREE account keeps the calculators (Calculator, Production Calculation, YD Stripe Calculator, Fabric Yarn Calculation) permanently, can message the Admin, and can apply for a company workspace later. Company data needs a company workspace.</p>
+      <p class="module-access-note">No email verification: your email is your sign-in ID, so please type it carefully and keep your password safe.</p>
       <div class="registration-grid">
-        <div class="registration-section">Personal details</div>
-        <label>Full Name *<input id="registerFullName"></label>
-        <label>Employee ID *<input id="registerEmployeeId"></label>
-        <label>Mobile Number *<input id="registerMobile"></label>
-        <label>Telephone Number<input id="registerTelephone"></label>
-        <label>Designation *<input id="registerDesignation"></label>
-        <div class="registration-section">Account &amp; access</div>
-        <label>Department *<select id="registerDepartment"></select></label>
-        <label>Company *<select id="registerCompany"><option value="SFL">SFL</option><option value="SFLFU">SFLFU</option></select></label>
-        <label>Password *<div class="password-input"><input type="password" id="registerPassword"><button type="button" class="toggle-password" data-password-target="registerPassword" title="Show password">◉</button></div></label>
-        <label>Confirm Password *<div class="password-input"><input type="password" id="registerConfirmPassword"><button type="button" class="toggle-password" data-password-target="registerConfirmPassword" title="Show password">◉</button></div></label>
+        <div class="registration-section">Required</div>
+        <label>Full Name *<input id="registerFullName" autocomplete="name"></label>
+        <label>Email *<input id="registerEmail" type="email" autocomplete="email" placeholder="you@example.com"></label>
+        <label>Password *<div class="password-input"><input type="password" id="registerPassword" autocomplete="new-password"><button type="button" class="toggle-password" data-password-target="registerPassword" title="Show password">◉</button></div></label>
+        <label>Confirm Password *<div class="password-input"><input type="password" id="registerConfirmPassword" autocomplete="new-password"><button type="button" class="toggle-password" data-password-target="registerConfirmPassword" title="Show password">◉</button></div></label>
+        <div class="registration-section">Optional</div>
+        <label>Phone<input id="registerPhone" autocomplete="tel"></label>
+        <label>Company Name<input id="registerCompanyName" autocomplete="organization"></label>
+        <label>Country<input id="registerCountry" autocomplete="country-name"></label>
       </div>
-      <label class="registration-request"><input type="checkbox" id="registerRequestSubAdmin"><span>Request Sub-Admin access for this department</span></label>
       <small class="login-error hidden" id="registrationError"></small>
-      <div><button class="secondary" id="cancelRegistration">Back to Sign In</button><button class="primary" id="submitRegistration">Create Account</button></div>
+      <div><button class="secondary" id="cancelRegistration">Back to Sign In</button><button class="primary" id="submitRegistration">Create FREE Account</button></div>
+      <p class="module-access-note" style="margin-top:10px">Already have a company? <a href="/web/admin.html">Apply for a company workspace</a></p>
     </div>
   </div>
   <div class="excel-filter-menu hidden" id="excelFilterMenu">

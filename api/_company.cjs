@@ -81,7 +81,7 @@ function isMissingSchemaError(error) {
   if (["42P01", "42703", "PGRST204", "PGRST205"].includes(code)) return true;
   const message = String(error.message || "");
   return /does not exist|schema cache|Could not find the .* column|relation .* does not exist/i.test(message)
-    && /company|companies|audit_log|support_access|company_applications|column|relation|table/i.test(message);
+    && /company|companies|audit_log|support_access|company_applications|guest_usage|column|relation|table/i.test(message);
 }
 
 function stripNewColumns(row) {

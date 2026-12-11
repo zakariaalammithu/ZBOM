@@ -58,11 +58,11 @@
 //     exactly like the desktop photo is per-machine local.
 //
 // What is HONESTLY NOT built online (see ONLINE_PLAN.md):
-//   - registerAccount — honestly not available online: accounts are
-//     admin-created (panel) or created in the office desktop app
-//     (office LAN registry). Open self-registration on the public
-//     website would create accounts outside that registry/approval
-//     flow, so the dialog explains this instead of faking creation.
+//   - registerAccount — REAL since 1.0.68 (Batch B2): FREE
+//     self-registration (name/email/password) creates a free_user
+//     account: calculators permanently, no company data, message
+//     the Admin, apply for a company workspace later. Company
+//     accounts are still admin-created / application-approved.
 //   - Messages (1.0.61, parity Batch B) — REAL: the window.erp
 //     message methods (listChatUsers, getUserConversations,
 //     getUserConversation, sendUserMessage, markUserConversationRead,
@@ -111,8 +111,8 @@
 "use strict";
 
 (function () {
-  var REGISTER_MESSAGE =
-    "Online account creation is not available on the website. Accounts are created by the Main Admin (Admin Panel) or in the office desktop app — ask the Main Admin for your account and temporary password, then sign in here with your Employee ID.";
+  // FREE registration (1.0.68, Batch B2) is real: POST
+  // /api/web-register. Company accounts remain admin-created.
   var PHASE2_FEATURE =
     "This cannot be done on the website — please use the desktop app.";
   var DESKTOP_ONLY = "This is available in the desktop app only, not online.";
@@ -485,12 +485,14 @@
     var jobs = [];
     // Department list is company structure (1.0.65): guests do not
     // fetch it; /api/masters/departments is 401 for them anyway.
-    if (meta && meta.authenticated) jobs.push(fetchServerMaster("departments").then(function (data) {
+    var isFree = Boolean(meta && meta.access
+      && (meta.access.isFreeUser || meta.access.role === "free_user"));
+    if (meta && meta.authenticated && !isFree) jobs.push(fetchServerMaster("departments").then(function (data) {
       if (data && data.payload && Array.isArray(data.payload.rows) && data.payload.rows.length) {
         out.departments = data.payload.rows.map(function (r) { return r.name; }).filter(Boolean);
       }
     }).catch(function () {}));
-    if (meta && meta.authenticated) {
+    if (meta && meta.authenticated && !isFree) {
       jobs.push(persistApi("dept-list", {}).then(function (data) {
         if (data && data.ok) {
           out.departmentFiles = data.files || [];
@@ -532,9 +534,14 @@
     // need none of it. Trust the server's authenticated answer —
     // never upgrade the role in the browser.
     var authenticated = Boolean(meta.authenticated);
+    var isFreeUser = Boolean(meta.access
+      && (meta.access.isFreeUser || meta.access.role === "free_user"));
     var snapshot = emptySnapshot();
     var codeRequirementPreview = { rows: [], file: "", sheetName: "" };
-    if (authenticated) {
+    // Free user (Batch B2): calculators + Messages only — never ask
+    // the server for private masters/seeds/materials (it would 403
+    // anyway; not asking keeps the free session clean).
+    if (authenticated && !isFreeUser) {
       var materials = meta.moduleAccess && meta.moduleAccess.materials === false
         ? []
         : await loadMaterialWindow();
@@ -5893,7 +5900,48 @@ async function ensureSapAssistantSeed() {
       }
       return result;
     },
-    registerAccount: async function () { return { ok: false, message: REGISTER_MESSAGE }; },
+    // FREE self-registration (Batch B2): name/email/password
+    // required, phone/company/country optional. The server returns
+    // a session token + free access object; store it exactly like a
+    // sign-in. Failure messages are identical for invalid/duplicate
+    // details by design (no account-existence leak).
+    registerAccount: async function (payload) {
+      var result;
+      try {
+        result = await apiPostJson("/api/web-register", {
+          fullName: (payload && payload.fullName) || "",
+          email: (payload && payload.email) || "",
+          password: (payload && payload.password) || "",
+          phone: (payload && payload.phone) || "",
+          companyName: (payload && payload.companyName) || "",
+          country: (payload && payload.country) || "",
+        });
+      } catch (error) {
+        return { ok: false, message: "Registration could not be completed right now. Please try again." };
+      }
+      if (result.ok && result.token) {
+        setToken(result.token, false,
+          (result.access && (result.access.employeeId || result.access.username))
+          || (payload && payload.email) || "");
+        noteIdentity(result.access, true);
+        invalidateAdminState();
+        resetMasterSessions();
+      }
+      return result;
+    },
+    // Anonymous guest calculator counter: at most one ping per
+    // browser per day (renderer tracks the date); the server stores
+    // only date + count. Fire-and-forget — never blocks the guest.
+    guestUsagePing: async function () {
+      try {
+        await fetch("/api/guest-usage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: "{}",
+        });
+      } catch (error) { /* guest calculators never depend on this */ }
+      return { ok: true };
+    },
     logout: async function () {
       // User Activity (1.0.63): record the logout before the token
       // is dropped (desktop logs logout the same way).

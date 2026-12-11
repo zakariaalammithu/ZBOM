@@ -64,7 +64,8 @@ module.exports = async (req, res) => {
     return admin.dispatchDesktopLogin(req, res, routeName);
   }
   if (routeName === "web-login" || routeName === "web-change-password"
-    || routeName === "web-recovery-request") {
+    || routeName === "web-recovery-request" || routeName === "web-register"
+    || routeName === "guest-usage") {
     return admin.dispatchWebLogin(req, res, routeName);
   }
   if (req.method !== "POST") {

@@ -173,6 +173,156 @@ function applyGuestNavLockdown() {
     $("#headerProfileSupportBtn")?.classList.remove("hidden");
   }
 }
+// ---- Web guest 7-day trial + FREE user (1.0.68, Batch B2) ----
+// Guest calculators are free for 7 days from the first visit in
+// this browser (first-seen date in browser storage — the honest
+// limit is that clearing browser data restarts the trial). Every
+// day a friendly prompt invites sign-in / FREE registration with
+// minimal info and shows the remaining free days; it can be
+// dismissed for that day. After 7 days the calculators require
+// login (sign-in/register, visible Reviews and the company
+// application link remain). Signed-in users are never trial-gated;
+// a FREE account keeps the calculators permanently.
+const GUEST_TRIAL_DAYS = 7;
+const GUEST_FIRST_SEEN_KEY = "zbom-web-guest-first-seen";
+const GUEST_PROMPT_DATE_KEY = "zbom-web-guest-prompt-date";
+const GUEST_PING_DATE_KEY = "zbom-web-guest-ping-date";
+function guestTrialToday() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+function guestFirstSeen() {
+  let value = "";
+  try { value = localStorage.getItem(GUEST_FIRST_SEEN_KEY) || ""; } catch (e) {}
+  if (!Number.isFinite(Date.parse(value))) {
+    value = new Date().toISOString();
+    try { localStorage.setItem(GUEST_FIRST_SEEN_KEY, value); } catch (e) {}
+  }
+  return value;
+}
+// Mirrors guestTrialStatus in api/_admin.cjs (unit-tested there).
+function guestTrialStatus() {
+  const firstSeenMs = Date.parse(guestFirstSeen());
+  const expiresMs = firstSeenMs + GUEST_TRIAL_DAYS * 24 * 60 * 60 * 1000;
+  const msLeft = expiresMs - Date.now();
+  return {
+    expired: msLeft <= 0,
+    daysLeft: Math.min(GUEST_TRIAL_DAYS,
+      Math.max(0, Math.ceil(msLeft / (24 * 60 * 60 * 1000)))),
+    trialDays: GUEST_TRIAL_DAYS,
+  };
+}
+function isFreeUser() {
+  return Boolean(state.authenticated && state.access
+    && (state.access.isFreeUser || state.access.role === "free_user"));
+}
+const FREE_USER_VIEWS = new Set([
+  "productionCalculation", "ydStripeCalculator", "fleeceCalculation",
+  "userMessages", "settings",
+]);
+function guestTrialExpired() {
+  return !state.authenticated && !hasStoredSessionToken()
+    && guestTrialStatus().expired;
+}
+// Post-expiry calculator lock: hide calculator nav + header
+// Calculator and the calculator views. Sign-in/register, Reviews
+// and the company application link stay available.
+function applyTrialLock() {
+  const locked = guestTrialExpired();
+  if (locked) {
+    $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
+      if (PUBLIC_GUEST_VIEWS.has(button.dataset.view)) button.classList.add("hidden");
+    });
+    $("#calculatorBtn")?.classList.add("hidden");
+    PUBLIC_GUEST_VIEWS.forEach((view) => document.getElementById(view)?.classList.add("hidden"));
+    if (typeof closeCalculator === "function") closeCalculator();
+  } else if (!state.authenticated || isFreeUser()) {
+    $("#calculatorBtn")?.classList.remove("hidden");
+    PUBLIC_GUEST_VIEWS.forEach((view) => document.getElementById(view)?.classList.remove("hidden"));
+  }
+  const el = $("#trialStatus");
+  if (el) {
+    if (state.authenticated) {
+      el.textContent = "";
+      el.classList.add("hidden");
+    } else {
+      const trial = guestTrialStatus();
+      el.classList.remove("hidden");
+      el.textContent = trial.expired
+        ? "Free Trial expired — sign in or register FREE to continue using the calculators"
+        : trial.daysLeft <= 1
+          ? "Free Trial — last day. Register FREE to keep the calculators."
+          : `Free Trial — ${trial.daysLeft} days left. Register FREE to keep the calculators.`;
+    }
+  }
+}
+function maybeShowTrialDailyPrompt() {
+  if (state.authenticated || hasStoredSessionToken()) return;
+  const trial = guestTrialStatus();
+  if (trial.expired) {
+    $("#trialExpiredOverlay")?.classList.remove("hidden");
+    return;
+  }
+  let shownDate = "";
+  try { shownDate = localStorage.getItem(GUEST_PROMPT_DATE_KEY) || ""; } catch (e) {}
+  if (shownDate === guestTrialToday()) return;
+  const title = $("#trialDailyTitle");
+  const text = $("#trialDailyText");
+  if (title) title.textContent = trial.daysLeft <= 1
+    ? "Last free day!"
+    : `${trial.daysLeft} free days left`;
+  if (text) text.textContent = `Enjoy the ZBOM calculators free — ${trial.daysLeft} day${trial.daysLeft === 1 ? "" : "s"} remaining. `
+    + "Sign in or register FREE with minimal info (name, email, password) to keep using ZBOM after the free days end.";
+  $("#trialDailyOverlay")?.classList.remove("hidden");
+}
+function dismissTrialDailyPrompt() {
+  try { localStorage.setItem(GUEST_PROMPT_DATE_KEY, guestTrialToday()); } catch (e) {}
+  $("#trialDailyOverlay")?.classList.add("hidden");
+}
+// Anonymous guest counter ping: at most once per browser per day;
+// the server stores only date + count (no identity).
+function maybePingGuestUsage() {
+  if (state.authenticated || hasStoredSessionToken()) return;
+  let pingDate = "";
+  try { pingDate = localStorage.getItem(GUEST_PING_DATE_KEY) || ""; } catch (e) {}
+  if (pingDate === guestTrialToday()) return;
+  try { localStorage.setItem(GUEST_PING_DATE_KEY, guestTrialToday()); } catch (e) {}
+  if (window.erp && typeof window.erp.guestUsagePing === "function") {
+    window.erp.guestUsagePing().catch(() => {});
+  }
+}
+// Called once the session is known (initial state, sign-in,
+// registration, sign-out): start/refresh the trial UI for guests,
+// clear it for signed-in users.
+function refreshGuestTrialUi(showPrompt = true) {
+  applyTrialLock();
+  if (state.authenticated) {
+    $("#trialDailyOverlay")?.classList.add("hidden");
+    $("#trialExpiredOverlay")?.classList.add("hidden");
+    return;
+  }
+  maybePingGuestUsage();
+  if (showPrompt) maybeShowTrialDailyPrompt();
+}
+// Free-user nav: calculators + Messages (+ Settings for password),
+// Reviews and the company application link. Everything else is
+// company data and stays hidden; the server 403s it regardless.
+function applyFreeNavLockdown() {
+  if (!isFreeUser()) return;
+  $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
+    if (!FREE_USER_VIEWS.has(button.dataset.view)) button.classList.add("hidden");
+  });
+  $$(".nav-group").forEach((el) => el.classList.add("hidden"));
+  $("#departmentNav")?.classList.add("hidden");
+  $("#summarySubmodules")?.classList.remove("hidden");
+  $("#materialSubmodules")?.classList.add("hidden");
+  $("#administrationSubmodules")?.classList.add("hidden");
+  const adminPanelNav = $("#adminPanelNav");
+  if (adminPanelNav) adminPanelNav.style.display = "none";
+  $("#userMessagesNav")?.classList.remove("hidden");
+  $("#headerProfileSupportBtn")?.classList.remove("hidden");
+  $("#calculatorBtn")?.classList.remove("hidden");
+}
 if (previewMode) $("#previewBadge")?.classList.remove("hidden");
 
 function showNotice(message, type = "info", action) {
@@ -5902,6 +6052,10 @@ function calcInput(key) {
   calcSetDisplay(calc.expr);
 }
 function toggleCalculator() {
+  if (guestTrialExpired()) {
+    $("#trialExpiredOverlay")?.classList.remove("hidden");
+    return;
+  }
   const panel = $("#calculatorPanel");
   if (!panel) return;
   const willOpen = panel.classList.contains("hidden");
@@ -7104,6 +7258,17 @@ function changeView(view) {
   if (isGuestPublicOnly() && !PUBLIC_GUEST_VIEWS.has(view)) {
     view = "productionCalculation";
   }
+  // Guest trial expired (Batch B2): calculators require login.
+  if (guestTrialExpired() && PUBLIC_GUEST_VIEWS.has(view)) {
+    applyTrialLock();
+    $("#trialExpiredOverlay")?.classList.remove("hidden");
+    return;
+  }
+  // Free user (Batch B2): calculators + Messages + Settings only.
+  if (isFreeUser() && !FREE_USER_VIEWS.has(view)) {
+    showNotice("Free accounts can use the calculators and message the Admin. Apply for a company workspace to access company data.", "warning");
+    view = "productionCalculation";
+  }
   try {
     if (RESTRICTED_MODULES.has(view) && !canAccessRestrictedModule()) {
       showAccessRestricted();
@@ -7111,7 +7276,8 @@ function changeView(view) {
     }
     // BOM Check is part of LSMW: it follows the LSMW module-access flag.
     const accessView = view === "bomCheck" ? "lsmwBomUpload" : view;
-    if (state.moduleAccess && state.moduleAccess[accessView] === false) {
+    if (state.moduleAccess && state.moduleAccess[accessView] === false
+      && !(PUBLIC_GUEST_VIEWS.has(accessView) && (isFreeUser() || !state.authenticated))) {
       const label = (MODULE_ACCESS_MODULES.find((m) => m.id === accessView) || {}).label || accessView;
       if ((state.lockedModules || []).includes(accessView)) {
         showAccessDenied();
@@ -7321,7 +7487,7 @@ function renderSubAdmins() {
 
 function renderAdminDashboard() {
   renderUsageAnalytics();
-  const accountRoleLabels = { guest: "Guest User", standard_user: "Standard User", power_user: "Power User", master_user: "Master User", department_head: "Department Head", admin: "Admin", main_admin: "Admin" };
+  const accountRoleLabels = { guest: "Guest User", standard_user: "Standard User", power_user: "Power User", master_user: "Master User", department_head: "Department Head", admin: "Admin", main_admin: "Admin", company_admin: "Company Admin", free_user: "Free User" };
   const subAdmins = state.access.subAdmins || [];
   $("#adminTotalUsers").textContent = String(1 + subAdmins.length);
   $("#adminActiveUsers").textContent = String(1 + subAdmins.filter((admin) => admin.active !== false).length);
@@ -7777,7 +7943,7 @@ function renderPasswordAccounts() {
   (state.access.subAdmins || []).forEach((admin) => {
     const option = document.createElement("option");
     option.value = admin.windowsUsername;
-    const roleLabel = ({ guest: "Guest User", standard_user: "Standard User", power_user: "Power User", master_user: "Master User", department_head: "Department Head", admin: "Admin" })[admin.role] || "Standard User";
+    const roleLabel = ({ guest: "Guest User", standard_user: "Standard User", power_user: "Power User", master_user: "Master User", department_head: "Department Head", admin: "Admin", company_admin: "Company Admin", free_user: "Free User" })[admin.role] || "Standard User";
     option.textContent = `${roleLabel} — ${admin.fullName} (${admin.department})`;
     select.appendChild(option);
   });
@@ -8046,6 +8212,8 @@ function renderAccess() {
     department_head: "Department Head",
     admin: "Admin",
     main_admin: "Admin",
+    company_admin: "Company Admin",
+    free_user: "Free User",
   };
   if ($("#profileName")) $("#profileName").textContent = state.access.fullName || state.access.username || "ZBOM User";
   if ($("#profileFullName")) $("#profileFullName").textContent = state.access.fullName || state.access.username || "ZBOM User";
@@ -8060,7 +8228,8 @@ function renderAccess() {
   const employeeId = state.access.employeeId || "";
   const employeeIdEl = $("#profileEmployeeId");
   if (employeeIdEl) {
-    employeeIdEl.textContent = employeeId ? `Employee ID: ${employeeId}` : "";
+    employeeIdEl.textContent = employeeId
+      ? (isFreeUser() ? employeeId : `Employee ID: ${employeeId}`) : "";
     employeeIdEl.classList.toggle("hidden", !employeeId);
   }
   // Admin Panel link: Main Admin only (hidden for guests and regular
@@ -8083,7 +8252,6 @@ function renderAccess() {
   if ($("#adminRoleChip")) $("#adminRoleChip").textContent = roleLabel.toUpperCase();
   fillDepartmentSelect($("#uploadDepartment"), state.access.departments || []);
   fillDepartmentSelect($("#subAdminDepartment"), state.departments || []);
-  fillDepartmentSelect($("#registerDepartment"), state.departments || []);
   fillDepartmentSelect($("#existingDepartment"), state.departments || []);
   renderDepartmentNavigation();
   const materialGroupAllowed = ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant"].some((id) => allowedFiles.includes(id));
@@ -8143,6 +8311,11 @@ function renderAccess() {
   // module for a guest (1.0.65). If the current view is private and
   // the session resolved as guest, move to a public calculator.
   applyGuestNavLockdown();
+  applyFreeNavLockdown();
+  applyTrialLock();
+  if (isFreeUser() && !FREE_USER_VIEWS.has(state.view)) {
+    changeView("productionCalculation");
+  }
   if (!state.authenticated && !hasStoredSessionToken()
     && !PUBLIC_GUEST_VIEWS.has(state.view)) {
     changeView("productionCalculation");
@@ -8254,7 +8427,7 @@ function renderUserActivityDetails() {
       ["Username", user.username || "—"],
       ["Department", user.department || "—"],
       ["Designation", user.designation || "—"],
-      ["Assigned Role", ({ guest: "Guest User", standard_user: "Standard User", power_user: "Power User", master_user: "Master User", department_head: "Department Head", admin: "Admin", main_admin: "Main Admin" })[user.role] || "Standard User"],
+      ["Assigned Role", ({ guest: "Guest User", standard_user: "Standard User", power_user: "Power User", master_user: "Master User", department_head: "Department Head", admin: "Admin", main_admin: "Main Admin", company_admin: "Company Admin", free_user: "Free User" })[user.role] || "Standard User"],
       ["Account Status", user.active ? "Active" : "Inactive"],
       ["Account Created", user.createdAt ? userActivityFormatDate(user.createdAt) : "Not recorded"],
       ["Last Login", user.lastLoginAt ? userActivityFormatDate(user.lastLoginAt) : "Never"],
@@ -8670,7 +8843,8 @@ async function initialize() {
     renderState();
     renderCodeRequirementPreview();
     refreshUserMessagesBadge().catch(() => {});
-  }).catch(() => {});
+    refreshGuestTrialUi(true);
+  }).catch(() => { refreshGuestTrialUi(true); });
   // Online Messages polling: open thread 5s, badge/list 15s.
   startUserMessagesPolling();
 
@@ -8713,6 +8887,10 @@ async function openAdminLogin() {
 }
 
 function openAssignedDepartment() {
+  if (isFreeUser()) {
+    changeView("productionCalculation");
+    return;
+  }
   const departments = Array.isArray(state.access.departments) ? state.access.departments.filter((name) => name && name !== "All Departments") : [];
   if (departments.length !== 1) {
     changeView("dashboard");
@@ -8758,6 +8936,7 @@ async function confirmAdminLogin() {
   $("#adminLoginOverlay").classList.add("hidden");
   $("#adminLoginError").classList.add("hidden");
   renderAccess();
+  refreshGuestTrialUi(false);
   openAssignedDepartment();
   showNotice(result.message, "success");
   // An expired account still signs in, but data work is gated until
@@ -8797,22 +8976,32 @@ function closeRegistration() {
 }
 
 async function submitRegistration() {
+  const fullName = $("#registerFullName").value.trim();
+  const email = $("#registerEmail").value.trim();
   const password = $("#registerPassword").value;
-  if (password !== $("#registerConfirmPassword").value) {
-    $("#registrationError").textContent = "Password confirmation does not match.";
+  const showError = (message) => {
+    $("#registrationError").textContent = message;
     $("#registrationError").classList.remove("hidden");
+  };
+  if (!fullName || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    showError("Please enter your full name and a valid email. Your email is your sign-in ID — there is no email verification, so please type it carefully.");
+    return;
+  }
+  if (password.length < 6) {
+    showError("Password must contain at least 6 characters.");
+    return;
+  }
+  if (password !== $("#registerConfirmPassword").value) {
+    showError("Password confirmation does not match.");
     return;
   }
   const record = {
-    fullName: $("#registerFullName").value.trim(),
-    employeeId: $("#registerEmployeeId").value.trim(),
-    mobile: $("#registerMobile").value.trim(),
-    telephone: $("#registerTelephone").value.trim(),
-    designation: $("#registerDesignation").value.trim(),
-    department: $("#registerDepartment").value,
-    company: $("#registerCompany").value,
+    fullName,
+    email,
     password,
-    requestSubAdmin: $("#registerRequestSubAdmin").checked,
+    phone: $("#registerPhone").value.trim(),
+    companyName: $("#registerCompanyName").value.trim(),
+    country: $("#registerCountry").value.trim(),
   };
   $("#submitRegistration").disabled = true;
   $("#submitRegistration").textContent = "Creating...";
@@ -8823,27 +9012,20 @@ async function submitRegistration() {
     result = { ok: false, message: `Account could not be created: ${error.message}` };
   } finally {
     $("#submitRegistration").disabled = false;
-    $("#submitRegistration").textContent = "Create Account";
+    $("#submitRegistration").textContent = "Create FREE Account";
   }
   if (!result.ok) {
-    $("#registrationError").textContent = result.message;
-    $("#registrationError").classList.remove("hidden");
+    showError(result.message);
     return;
   }
-  const login = await window.erp.adminLogin({ username: result.username, password, remember: false });
-  if (login.ok) {
-    await refreshAccess();
-    $("#registrationOverlay").classList.add("hidden");
-    $("#adminLoginOverlay").classList.add("hidden");
-    openAssignedDepartment();
-    showNotice(`${result.message} You are now signed in and can download files.`, "success");
-    return;
-  }
+  // Registration already signed the free user in (server token);
+  // refresh the full state so nav/access match the free account.
   $("#registrationOverlay").classList.add("hidden");
-  $("#adminLoginOverlay").classList.remove("hidden");
-  $("#adminLoginUsername").value = result.username;
-  showNotice(`${result.message} Please sign in to continue.`, "success");
-  $("#adminLoginUsername").focus();
+  $("#adminLoginOverlay").classList.add("hidden");
+  await refreshAccess();
+  refreshGuestTrialUi(false);
+  changeView("productionCalculation");
+  showNotice(result.message || "Your FREE account is ready.", "success");
 }
 
 async function downloadResource(resourceId) {
@@ -9633,6 +9815,12 @@ $("#googleSignIn")?.addEventListener("click", () => { window.location.href = "/a
 $("#openRegistration")?.addEventListener("click", openRegistration);
 $("#cancelRegistration")?.addEventListener("click", closeRegistration);
 $("#submitRegistration")?.addEventListener("click", submitRegistration);
+$("#trialDailyContinue")?.addEventListener("click", dismissTrialDailyPrompt);
+$("#trialDailySignIn")?.addEventListener("click", () => { dismissTrialDailyPrompt(); openAdminLogin(); });
+$("#trialDailyCreateAccount")?.addEventListener("click", () => { dismissTrialDailyPrompt(); openRegistration(); });
+$("#trialExpiredClose")?.addEventListener("click", () => $("#trialExpiredOverlay")?.classList.add("hidden"));
+$("#trialExpiredSignIn")?.addEventListener("click", () => { $("#trialExpiredOverlay")?.classList.add("hidden"); openAdminLogin(); });
+$("#trialExpiredCreateAccount")?.addEventListener("click", () => { $("#trialExpiredOverlay")?.classList.add("hidden"); openRegistration(); });
 $("#cancelAdminLogin")?.addEventListener("click", () => $("#adminLoginOverlay").classList.add("hidden"));
 $("#cancelAccessRestricted")?.addEventListener("click", () => $("#accessRestrictedOverlay").classList.add("hidden"));
 $("#cancelAccessDenied")?.addEventListener("click", () => $("#accessDeniedOverlay").classList.add("hidden"));
@@ -9811,6 +9999,7 @@ async function performLogoutAndSwitchUser() {
   state.logoutCompletedAt = Date.now();
   renderAccess();
   refreshUserMessagesBadge().catch(() => {});
+  refreshGuestTrialUi(true);
   changeView("productionCalculation");
   $("#adminLoginOverlay")?.classList.add("hidden");
   showNotice("Signed out successfully. You are now using Guest mode.", "success");
