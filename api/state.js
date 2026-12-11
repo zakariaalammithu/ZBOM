@@ -71,7 +71,7 @@ module.exports = async (req, res) => {
     if (masterKey) {
       let db;
       try { db = adminCore.createSupabaseDb(); }
-      catch (error) { sendJson(res, 503, { ok: false, message: "Master storage is not available right now." }); return; }
+      catch (error) { sendJson(res, 503, { ok: false, code: "not-configured", upstreamStatus: 0, upstreamCode: null, message: "Master storage is not available right now." }); return; }
       await mastersModule.createMasterHandlers({
         db,
         resolveSession: (r) => adminCore.resolveWebSession(db, r),
@@ -122,7 +122,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.61",
+    appVersion: "1.0.62",
     phase: 1,
     online: true,
     config: { sharePath: "", autoUpdate: false },

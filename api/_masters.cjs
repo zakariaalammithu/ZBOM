@@ -27,6 +27,18 @@ const MASTER_DEFS = {
   diaWiseSummary: { label: "Dia Wise Summary (Z Summary)", publicRead: false },
 };
 
+// Safe diagnostic for 503 bodies (1.0.62) -- duplicated 4-liner from
+// api/_admin.cjs supabaseDiag to avoid a circular require (_admin
+// requires this module). ONLY upstream status + sanitized code;
+// never upstream message/hint, URL, key, or payload.
+function supabaseDiag(error) {
+  const raw = error && error.upstreamCode != null ? String(error.upstreamCode) : "";
+  return {
+    upstreamStatus: error && Number.isInteger(error.upstreamStatus) ? error.upstreamStatus : null,
+    upstreamCode: /^[A-Za-z0-9_]{3,12}$/.test(raw) ? raw : null,
+  };
+}
+
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -145,7 +157,7 @@ function createMasterHandlers(deps = {}) {
     try {
       rows = await db.select("masters", {});
     } catch (error) {
-      sendJson(res, 503, { ok: false, message: "Master storage is not available yet. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor first." });
+      sendJson(res, 503, { ok: false, message: "Master storage is not available yet. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor first.", ...supabaseDiag(error) });
       return;
     }
     const byKey = {};
@@ -196,7 +208,7 @@ function createMasterHandlers(deps = {}) {
       }, "key");
     } catch (error) {
       console.log("ZBOM master save failed: " + error.message);
-      sendJson(res, 503, { ok: false, message: "Master could not be saved. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor if you have not yet, then try again." });
+      sendJson(res, 503, { ok: false, message: "Master could not be saved. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor if you have not yet, then try again.", ...supabaseDiag(error) });
       return;
     }
     await logActivity(actor || "", "master-upload", null, { key, rowCount: checked.rowCount, sourceFilename: String(body.sourceFilename || "") });
@@ -220,7 +232,7 @@ function createMasterHandlers(deps = {}) {
         const header = String((req.headers && req.headers.authorization) || "");
         if (header.startsWith("Bearer ")) {
           console.log("ZBOM master session failed: " + error.message);
-          sendJson(res, 503, { ok: false, message: "Master storage is not available right now." });
+          sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(error) });
           return;
         }
         session = { kind: "guest" };
@@ -241,7 +253,7 @@ function createMasterHandlers(deps = {}) {
     try {
       rows = await db.select("masters", { eq: { key }, limit: 1 });
     } catch (error) {
-      sendJson(res, 503, { ok: false, message: "Master storage is not available right now." });
+      sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(error) });
       return;
     }
     const row = rows[0] || null;
@@ -262,14 +274,14 @@ function createMasterHandlers(deps = {}) {
   const exportSealedMaster = (key) => async (req, res, actor) => {
     if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
     if (!signUpdateFile || !signingKeyPem()) {
-      sendJson(res, 503, { ok: false, message: "Update signing is not configured yet (ZBOM_UPDATE_SIGNING_PRIVATE_KEY)." });
+      sendJson(res, 503, { ok: false, message: "Update signing is not configured yet (ZBOM_UPDATE_SIGNING_PRIVATE_KEY).", ...supabaseDiag(null) });
       return;
     }
     let rows;
     try {
       rows = await db.select("masters", { eq: { key }, limit: 1 });
     } catch (error) {
-      sendJson(res, 503, { ok: false, message: "Master storage is not available yet. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor first." });
+      sendJson(res, 503, { ok: false, message: "Master storage is not available yet. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor first.", ...supabaseDiag(error) });
       return;
     }
     const row = rows[0] || null;
@@ -304,7 +316,7 @@ function createMasterHandlers(deps = {}) {
       signed = signUpdateFile(unsigned, signingKeyPem());
     } catch (error) {
       console.log("ZBOM master export signing failed: " + error.message);
-      sendJson(res, 503, { ok: false, message: "Update signing is not configured correctly." });
+      sendJson(res, 503, { ok: false, message: "Update signing is not configured correctly.", ...supabaseDiag(null) });
       return;
     }
     // Record in the same export log as user updates; the office
@@ -371,7 +383,7 @@ function createMasterHandlers(deps = {}) {
     try {
       rows = await db.select("masters", { eq: { key }, limit: 1 });
     } catch (error) {
-      return { ok: false, status: 503, message: "Master storage is not available yet. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor first." };
+      return { ok: false, status: 503, message: "Master storage is not available yet. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor first.", ...supabaseDiag(error) };
     }
     const row = rows[0] || null;
     const currentUpdatedAt = row ? (row.updated_at || null) : null;
@@ -409,7 +421,7 @@ function createMasterHandlers(deps = {}) {
   const importMasterDiff = (key) => async (req, res, actor, parsedBody) => {
     if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
     const result = await masterImportDiff(key, parsedBody && parsedBody.state);
-    if (!result.ok) { sendJson(res, result.status, { ok: false, message: result.message }); return; }
+    if (!result.ok) { sendJson(res, result.status, { ok: false, message: result.message, ...(result.status === 503 ? supabaseDiag(result) : {}) }); return; }
     sendJson(res, 200, { ok: true, diff: result.diff });
   };
 
@@ -421,7 +433,7 @@ function createMasterHandlers(deps = {}) {
       return;
     }
     const result = await masterImportDiff(key, parsedBody.state);
-    if (!result.ok) { sendJson(res, result.status, { ok: false, message: result.message }); return; }
+    if (!result.ok) { sendJson(res, result.status, { ok: false, message: result.message, ...(result.status === 503 ? supabaseDiag(result) : {}) }); return; }
     const nowIso = nowFn().toISOString();
     let saved;
     try {
@@ -435,7 +447,7 @@ function createMasterHandlers(deps = {}) {
       }, "key");
     } catch (error) {
       console.log("ZBOM master import failed: " + error.message);
-      sendJson(res, 503, { ok: false, message: "Master could not be saved. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor if you have not yet, then try again." });
+      sendJson(res, 503, { ok: false, message: "Master could not be saved. Run supabase/zbom-masters-schema.sql in the Supabase SQL editor if you have not yet, then try again.", ...supabaseDiag(error) });
       return;
     }
     await logActivity(actor || "", "master-import-office", null, {
@@ -462,4 +474,5 @@ module.exports = {
   validateMasterPayload,
   masterView,
   createMasterHandlers,
+  supabaseDiag,
 };

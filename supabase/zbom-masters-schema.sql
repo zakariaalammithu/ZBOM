@@ -24,3 +24,13 @@ create table if not exists public.masters (
 );
 
 alter table public.masters enable row level security;
+
+-- Table GRANTs (1.0.62): Supabase stopped auto-granting new public
+-- tables to Data API roles (new projects from 2026-05-30, all
+-- projects from 2026-10-30). Without these grants PostgREST returns
+-- 403 / code 42501 "permission denied for table ..." even for
+-- service_role (BYPASSRLS does not bypass table grants). Grant to
+-- service_role ONLY -- never anon/authenticated, which would defeat
+-- the RLS deny-all posture above. Idempotent: safe to run again.
+grant select, insert, update, delete on table public.masters to service_role;
+notify pgrst, 'reload schema';

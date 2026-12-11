@@ -104,3 +104,13 @@ alter table public.msg_members enable row level security;
 alter table public.msg_messages enable row level security;
 alter table public.msg_reads enable row level security;
 alter table public.msg_attachments enable row level security;
+
+-- Table GRANTs (1.0.62): Supabase stopped auto-granting new public
+-- tables to Data API roles (new projects from 2026-05-30, all
+-- projects from 2026-10-30). Without these grants PostgREST returns
+-- 403 / code 42501 "permission denied for table ..." even for
+-- service_role (BYPASSRLS does not bypass table grants). Grant to
+-- service_role ONLY -- never anon/authenticated, which would defeat
+-- the RLS deny-all posture above. Idempotent: safe to run again.
+grant select, insert, update, delete on table public.msg_conversations, public.msg_members, public.msg_messages, public.msg_reads, public.msg_attachments to service_role;
+notify pgrst, 'reload schema';

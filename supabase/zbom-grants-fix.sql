@@ -1,0 +1,33 @@
+-- ZBOM grants fix (1.0.62) -- RUN THIS ONE FILE to fix live Supabase.
+--
+-- WHY: Supabase stopped auto-granting new public tables to Data API
+-- roles (new projects from 2026-05-30, all projects from 2026-10-30).
+-- ZBOM's tables were created without GRANTs, so the server gets
+-- 403 / code 42501 "permission denied for table ..." and masters,
+-- regular-user sign-in and Messages all fail with 503. This file
+-- grants the 14 ZBOM tables to service_role ONLY (never
+-- anon/authenticated -- Row Level Security deny-all stays intact;
+-- only the server-side secret key can reach the data).
+--
+-- HOW TO RUN (Main Admin, one time):
+--   1. Open https://supabase.com/dashboard -> your ZBOM project
+--   2. Left sidebar -> SQL Editor -> New query
+--   3. Paste this whole file -> Run
+--   4. Success looks like: "Success. No rows returned"
+--   5. Wait about 10 seconds, then reload the ZBOM website.
+-- Safe to run again: grants are idempotent.
+--
+-- Note: every table below must already exist (the schema files
+-- zbom-remote-admin-schema.sql, zbom-masters-schema.sql and
+-- zbom-messages-schema.sql create them). If Run reports a missing
+-- table, run that table's schema file first, then this file again.
+
+-- Table GRANTs (1.0.62): Supabase stopped auto-granting new public
+-- tables to Data API roles (new projects from 2026-05-30, all
+-- projects from 2026-10-30). Without these grants PostgREST returns
+-- 403 / code 42501 "permission denied for table ..." even for
+-- service_role (BYPASSRLS does not bypass table grants). Grant to
+-- service_role ONLY -- never anon/authenticated, which would defeat
+-- the RLS deny-all posture above. Idempotent: safe to run again.
+grant select, insert, update, delete on table public.profiles, public.module_access, public.module_grants, public.recovery_requests, public.user_activity, public.pending_ops, public.update_files, public.sync_state, public.masters, public.msg_conversations, public.msg_members, public.msg_messages, public.msg_reads, public.msg_attachments to service_role;
+notify pgrst, 'reload schema';

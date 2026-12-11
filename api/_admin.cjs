@@ -258,11 +258,49 @@ function clientIp(req) {
 //   upsert(table, row, onConflict)-> row
 //   remove(table, eq)             -> removed rows
 // ---------------------------------------------------------------------------
+// Env values pasted into a dashboard often pick up surrounding
+// whitespace or quotes; strip both (1.0.62 hardening).
+function normalizeEnvValue(value) {
+  let out = String(value || "").trim();
+  for (let i = 0; i < 2; i += 1) {
+    if (out.length >= 2
+      && ((out.startsWith('"') && out.endsWith('"'))
+        || (out.startsWith("'") && out.endsWith("'")))) {
+      out = out.slice(1, -1).trim();
+    } else break;
+  }
+  return out;
+}
+
+// Safe diagnostic for 503 bodies (1.0.62): ONLY the upstream HTTP
+// status and a sanitized upstream error code. Never the upstream
+// message/hint, URL, key, or payload.
+function supabaseDiag(error) {
+  const status = error && Number.isInteger(error.upstreamStatus)
+    ? error.upstreamStatus : null;
+  const raw = error && error.upstreamCode != null
+    ? String(error.upstreamCode) : "";
+  return {
+    upstreamStatus: status,
+    upstreamCode: /^[A-Za-z0-9_]{3,12}$/.test(raw) ? raw : null,
+  };
+}
+
 function createSupabaseDb(env = process.env, fetchImpl = fetch) {
-  const url = String(env.SUPABASE_URL || "").replace(/\/+$/, "");
-  const key = String(env.SUPABASE_SERVICE_ROLE_KEY || "");
-  if (!url || !key) {
-    throw new Error("Supabase is not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).");
+  // Accept a pasted REST endpoint (…/rest/v1) or trailing slashes;
+  // the client appends /rest/v1/<table> itself.
+  const url = normalizeEnvValue(env.SUPABASE_URL)
+    .replace(/\/+$/, "")
+    .replace(/\/rest\/v1$/i, "")
+    .replace(/\/+$/, "");
+  const key = normalizeEnvValue(env.SUPABASE_SERVICE_ROLE_KEY)
+    || normalizeEnvValue(env.SUPABASE_SECRET_KEY);
+  if (!/^https:\/\/[^\/\s]+$/.test(url) || !key) {
+    const error = new Error("Supabase is not configured (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY).");
+    error.code = "not-configured";
+    error.upstreamStatus = 0;
+    error.upstreamCode = null;
+    throw error;
   }
   const headers = {
     apikey: key,
@@ -275,17 +313,31 @@ function createSupabaseDb(env = process.env, fetchImpl = fetch) {
   if (!key.startsWith("sb_")) headers.Authorization = "Bearer " + key;
 
   async function request(method, path, body, extraHeaders) {
-    const res = await fetchImpl(url + "/rest/v1/" + path, {
-      method,
-      headers: { ...headers, ...(extraHeaders || {}) },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const text = await res.text();
+    let res;
+    let text;
+    try {
+      res = await fetchImpl(url + "/rest/v1/" + path, {
+        method,
+        headers: { ...headers, ...(extraHeaders || {}) },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      text = await res.text();
+    } catch (cause) {
+      // Network failure: no URL, no cause -- safe diagnostic only.
+      const error = new Error(`Supabase ${method} ${path.split("?")[0]} failed (network).`);
+      error.upstreamStatus = 0;
+      error.upstreamCode = "network";
+      throw error;
+    }
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch (error) { data = null; }
     if (!res.ok) {
       const detail = data && (data.message || data.hint || data.code) ? String(data.message || data.hint || data.code) : text.slice(0, 200);
-      throw new Error(`Supabase ${method} ${path.split("?")[0]} failed (${res.status}): ${detail}`);
+      const error = new Error(`Supabase ${method} ${path.split("?")[0]} failed (${res.status}): ${detail}`);
+      error.upstreamStatus = res.status;
+      const rawCode = data && data.code != null ? String(data.code) : "";
+      error.upstreamCode = /^[A-Za-z0-9_]{3,12}$/.test(rawCode) ? rawCode : null;
+      throw error;
     }
     return data;
   }
@@ -1544,7 +1596,7 @@ async function verifyProfileCredential(db, employeeId, password, nowFn, logLabel
     profile = rows[0] || null;
   } catch (error) {
     console.log("ZBOM " + logLabel + " lookup failed: " + error.message);
-    return { ok: false, status: 503, payload: { ok: false, message: "Online sign-in is not available right now. Please try again." } };
+    return { ok: false, status: 503, payload: { ok: false, message: "Online sign-in is not available right now. Please try again.", ...supabaseDiag(error) } };
   }
   if (!profile || profile.active === false
     || (!profile.password_credential && !profile.temp_credential)) {
@@ -1573,7 +1625,7 @@ async function verifyProfileCredential(db, employeeId, password, nowFn, logLabel
     });
   } catch (error) {
     console.log("ZBOM " + logLabel + " temp mark-used failed: " + error.message);
-    return { ok: false, status: 503, payload: { ok: false, message: "Online sign-in is not available right now. Please try again." } };
+    return { ok: false, status: 503, payload: { ok: false, message: "Online sign-in is not available right now. Please try again.", ...supabaseDiag(error) } };
   }
   return { ok: true, profile, mustChangePassword: true };
 }
@@ -2398,6 +2450,7 @@ module.exports = {
   createLoginLimiter,
   clientIp,
   createSupabaseDb,
+  supabaseDiag,
   publicProfile,
   accountRecordFromProfile,
   validateCreateInput,
