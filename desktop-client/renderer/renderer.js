@@ -9827,17 +9827,33 @@ async function refreshAccess() {
   refreshUserMessagesBadge().catch(() => {});
 }
 
+let softwareUpdateSource = "lan";
+let softwareUpdateDismissed = false;
 async function checkSoftwareUpdate(silent = true) {
   try {
-    const result = await window.erp.checkSoftwareUpdate();
+    // LAN (office ZBOM-Updates) first — preferred where available.
+    let result = await window.erp.checkSoftwareUpdate();
+    softwareUpdateSource = "lan";
+    if (!result.available && typeof window.erp.checkOnlineUpdate === "function") {
+      // Online check (1.0.85): silent when there is no internet.
+      const online = await window.erp.checkOnlineUpdate().catch(() => null);
+      if (online && online.available) {
+        result = online;
+        softwareUpdateSource = "online";
+      } else if (!silent && online && online.ok) {
+        result = online;
+      }
+    }
     if (result.available) {
-      $("#softwareUpdateTitle").textContent = `Update required · ZBOM ${result.manifest.version}`;
-      $("#softwareUpdateText").textContent = `New features are ready. Click Update Now to install and restart · Published ${formatDate(result.manifest.publishedAt)}`;
-      $("#softwareUpdate").classList.remove("hidden");
+      $("#softwareUpdateTitle").textContent = `New version ${result.manifest.version} is available`;
+      $("#softwareUpdateText").textContent = softwareUpdateSource === "online"
+        ? `ZBOM ${result.manifest.version} is ready to download from zbom.b2bgdc.com. Click Update Now to download, verify and install · Published ${formatDate(result.manifest.publishedAt)}`
+        : `New features are ready. Click Update Now to install and restart · Published ${formatDate(result.manifest.publishedAt)}`;
+      if (!softwareUpdateDismissed || !silent) $("#softwareUpdate").classList.remove("hidden");
       if (!silent) showNotice(result.message, "success");
     } else {
       $("#softwareUpdate").classList.add("hidden");
-      if (!silent) showNotice(result.message, result.ok ? "success" : "warning");
+      if (!silent) showNotice(result.ok ? "ZBOM is up to date." : result.message, result.ok ? "success" : "warning");
     }
     return result;
   } catch (error) {
@@ -10864,12 +10880,26 @@ $("#openDownloadedFile")?.addEventListener("click", () => {
 });
 $("#closeDownloadNotice")?.addEventListener("click", () => $("#downloadComplete").classList.add("hidden"));
 $("#checkSoftwareUpdate")?.addEventListener("click", () => checkSoftwareUpdate(false));
+$("#dismissSoftwareUpdate")?.addEventListener("click", () => {
+  softwareUpdateDismissed = true;
+  $("#softwareUpdate").classList.add("hidden");
+});
+$("#checkOnlineUpdate")?.addEventListener("click", () => {
+  softwareUpdateDismissed = false;
+  checkSoftwareUpdate(false);
+});
 $("#installSoftwareUpdate")?.addEventListener("click", async () => {
   $("#installSoftwareUpdate").disabled = true;
-  $("#installSoftwareUpdate").textContent = "Verifying…";
-  const result = await window.erp.installSoftwareUpdate();
+  $("#installSoftwareUpdate").textContent = softwareUpdateSource === "online" ? "Downloading…" : "Verifying…";
+  const result = softwareUpdateSource === "online"
+    ? await window.erp.installOnlineUpdate()
+    : await window.erp.installSoftwareUpdate();
   if (!result.ok) {
     showNotice(result.message, "warning");
+    $("#installSoftwareUpdate").disabled = false;
+    $("#installSoftwareUpdate").textContent = "Update Now & Restart";
+  } else if (result.dryRun) {
+    showNotice(result.message, "success");
     $("#installSoftwareUpdate").disabled = false;
     $("#installSoftwareUpdate").textContent = "Update Now & Restart";
   }

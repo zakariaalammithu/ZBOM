@@ -4036,6 +4036,129 @@ async function installSoftwareUpdate() {
   return { ok: true, installing: true, message: "Installing verified update…" };
 }
 
+// ---------------------------------------------------------------------------
+// Online auto-update (1.0.85). Desktop checks the published version
+// info at <onlineApiBase>/web/update.json (repo file web/update.json,
+// updated each release: version + installer download URL + sha256).
+// Office PCs have no general internet: the check is time-bounded and
+// fails SILENTLY; the LAN ZBOM-Updates flow above is unchanged and
+// preferred there. Security: version info only from the configured
+// online base (https://zbom.b2bgdc.com by default), installer URL
+// must be https (http allowed only for a localhost test base), and
+// SHA-256 verification is mandatory before anything runs.
+// ---------------------------------------------------------------------------
+const ONLINE_UPDATE_TIMEOUT_MS = 5000;
+const ONLINE_UPDATE_MAX_BYTES = 400 * 1024 * 1024;
+
+function onlineUpdateUrlAllowed(url, base) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "https:") return true;
+    const baseHost = new URL(base).hostname;
+    return parsed.protocol === "http:"
+      && ["127.0.0.1", "localhost"].includes(parsed.hostname)
+      && ["127.0.0.1", "localhost"].includes(baseHost);
+  } catch { return false; }
+}
+
+async function checkOnlineUpdate() {
+  const config = await getConfig();
+  const base = onlineApiBase(config);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ONLINE_UPDATE_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${base}/web/update.json`, {
+      headers: { Accept: "application/json" }, signal: controller.signal,
+    });
+    if (!res.ok) return { ok: false, available: false, silent: true, currentVersion: app.getVersion(), message: "Online update check is not available." };
+    const manifest = await res.json().catch(() => null);
+    if (!manifest || !/^\d+\.\d+\.\d+$/.test(String(manifest.version || ""))
+      || !manifest.url || !/^[a-f0-9]{64}$/i.test(String(manifest.sha256 || ""))
+      || !onlineUpdateUrlAllowed(manifest.url, base)) {
+      return { ok: false, available: false, silent: true, currentVersion: app.getVersion(), message: "Online update info is incomplete." };
+    }
+    const available = compareVersions(manifest.version, app.getVersion()) > 0;
+    return {
+      ok: true, available, online: true,
+      currentVersion: app.getVersion(),
+      manifest: {
+        version: manifest.version,
+        file: path.basename(String(manifest.file || `ZBOM-Setup-${manifest.version}.exe`)),
+        url: manifest.url, sha256: manifest.sha256,
+        publishedAt: manifest.publishedAt || "",
+      },
+      message: available ? `ZBOM ${manifest.version} is available.` : "ZBOM is up to date.",
+    };
+  } catch {
+    // No internet (office PCs) or timeout: silent by design.
+    return { ok: false, available: false, silent: true, currentVersion: app.getVersion(), message: "Online update check is not available." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function installOnlineUpdate() {
+  const update = await checkOnlineUpdate();
+  if (!update.available) return update;
+  const localInstaller = path.join(app.getPath("userData"), path.basename(update.manifest.file));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10 * 60 * 1000);
+  try {
+    const res = await fetch(update.manifest.url, { signal: controller.signal });
+    if (!res.ok || !res.body) {
+      return { ok: false, available: true, message: "Update download failed. Please try again." };
+    }
+    const declared = Number(res.headers.get("content-length") || 0);
+    if (declared > ONLINE_UPDATE_MAX_BYTES) {
+      return { ok: false, available: true, message: "Update download is too large. The installer was not opened." };
+    }
+    const hash = crypto.createHash("sha256");
+    let received = 0;
+    const out = fs.createWriteStream(localInstaller);
+    try {
+      for await (const chunk of res.body) {
+        received += chunk.length;
+        if (received > ONLINE_UPDATE_MAX_BYTES) throw new Error("too-large");
+        hash.update(chunk);
+        if (!out.write(chunk)) await new Promise((r) => out.once("drain", r));
+      }
+    } finally {
+      out.end();
+      await new Promise((r) => out.once("close", r));
+    }
+    if (hash.digest("hex").toLowerCase() !== update.manifest.sha256.toLowerCase()) {
+      await fsp.unlink(localInstaller).catch(() => {});
+      return { ok: false, available: true, message: "Update verification failed. The installer was not opened." };
+    }
+  } catch {
+    await fsp.unlink(localInstaller).catch(() => {});
+    return { ok: false, available: true, message: "Update download failed. Please try again." };
+  } finally {
+    clearTimeout(timer);
+  }
+  // Verified. Back up shared data first (best-effort, as LAN update).
+  try {
+    const config = await getConfig();
+    await backupAllSharedData(config, `update-${app.getVersion()}-to-${update.manifest.version}`);
+  } catch {}
+  if (process.env.ZBOM_UPDATE_DRY_RUN === "1" || process.platform !== "win32") {
+    return { ok: true, available: true, verified: true, dryRun: true, message: `ZBOM ${update.manifest.version} downloaded and verified.` };
+  }
+  const updaterScript = path.join(app.getPath("temp"), `zbom-update-${Date.now()}.cmd`);
+  const installedExe = path.join(process.env.LOCALAPPDATA || "", "Programs", "ZBOM", "ZBOM.exe");
+  const script = [
+    "@echo off",
+    "timeout /t 3 /nobreak >nul",
+    `"${localInstaller}" /S`,
+    `if exist "${installedExe}" start "" "${installedExe}"`,
+    "del \"%~f0\"",
+  ].join("\r\n");
+  await fsp.writeFile(updaterScript, script, "utf8");
+  spawn("cmd.exe", ["/c", updaterScript], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+  setTimeout(() => app.quit(), 500);
+  return { ok: true, installing: true, message: "Installing verified update…" };
+}
+
 async function publishSoftwareUpdate(version, access) {
   access ||= await getCurrentAccess();
   if (access.role !== "main_admin") {
@@ -7091,7 +7214,8 @@ app.whenReady().then(async () => {
     "erp:register-account", "erp:try-remembered-login",
     "erp:has-remembered-login", "erp:forget-remembered-login",
     "erp:get-saved-signin", "erp:logout", "erp:get-reviews",
-    "erp:check-software-update", "erp:reload-app", "erp:record-usage",
+    "erp:check-software-update", "erp:check-online-update",
+    "erp:install-online-update", "erp:reload-app", "erp:record-usage",
     "erp:open-path", "erp:account-heartbeat",
   ]);
   const TEMP_ALLOWED_CHANNELS = new Set([
@@ -10557,6 +10681,8 @@ function summarizeUserActivity(events) {
   ipcMain.handle("erp:save-department-file", async () => ({ ok: true }));
   ipcMain.handle("erp:check-software-update", () => checkSoftwareUpdate());
   ipcMain.handle("erp:install-software-update", () => installSoftwareUpdate());
+  ipcMain.handle("erp:check-online-update", () => checkOnlineUpdate());
+  ipcMain.handle("erp:install-online-update", () => installOnlineUpdate());
   ipcMain.handle("erp:reload-app", (event) => {
     event.sender.reload();
     return { ok: true };

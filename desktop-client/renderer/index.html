@@ -92,6 +92,7 @@
       </div>
       <div class="software-update hidden" id="softwareUpdate">
         <div><b id="softwareUpdateTitle">New ZBOM version available</b><small id="softwareUpdateText"></small></div>
+        <button class="secondary" id="dismissSoftwareUpdate">Later</button>
         <button class="primary" id="installSoftwareUpdate">Update Now &amp; Restart</button>
       </div>
 
@@ -887,8 +888,8 @@
         </div>
         <div class="panel settings">
           <div class="panel-title"><div><h3>Update</h3><p>Download the latest data and install the newest ZBOM version.</p></div><span id="settingsCurrentVersion">Current version</span></div>
-          <p class="module-access-note">The Main Admin publishes approved versions to the office network (ZBOM-Updates). Update Now first downloads the latest data, then checks for a new version and installs it if one is available.</p>
-          <div class="settings-actions"><button class="primary" id="updateNow">Update Now</button></div>
+          <p class="module-access-note">The Main Admin publishes approved versions to the office network (ZBOM-Updates). Update Now first downloads the latest data, then checks for a new version and installs it if one is available. With internet, ZBOM also checks zbom.b2bgdc.com for a newer version and offers to download it (verified before installing).</p>
+          <div class="settings-actions"><button class="primary" id="updateNow">Update Now</button><button class="secondary" id="checkOnlineUpdate">Check for updates</button></div>
         </div>
         <div class="panel settings">
           <div class="panel-title"><div><h3>User Update File Watcher</h3><p>Signed user and master updates exported from the web admin panel are applied automatically when the file arrives in Downloads, WhatsApp, or the office ZBOM-Updates folder. Only files with a valid Main Admin seal are accepted.</p></div></div>

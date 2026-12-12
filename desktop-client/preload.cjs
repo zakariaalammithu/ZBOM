@@ -66,6 +66,8 @@ contextBridge.exposeInMainWorld("erp", {
   exportRows: (payload) => ipcRenderer.invoke("erp:export", payload),
   openPath: (target) => ipcRenderer.invoke("erp:open-path", target),
   checkSoftwareUpdate: () => ipcRenderer.invoke("erp:check-software-update"),
+  checkOnlineUpdate: () => ipcRenderer.invoke("erp:check-online-update"),
+  installOnlineUpdate: () => ipcRenderer.invoke("erp:install-online-update"),
   installSoftwareUpdate: () => ipcRenderer.invoke("erp:install-software-update"),
   publishSoftwareUpdate: (version) => ipcRenderer.invoke("erp:publish-software-update", version),
   saveSubAdmin: (record) => ipcRenderer.invoke("erp:save-sub-admin", record),
