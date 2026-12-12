@@ -438,6 +438,7 @@ function applicationView(row) {
     phone: row.phone || "",
     companyName: row.company_name || "",
     country: row.country || "",
+    department: row.department || "",
     message: row.message || "",
     status: row.status || "pending",
     reviewedBy: row.reviewed_by || null,
@@ -462,6 +463,7 @@ function validateApplicationInput(body) {
     phone: String((body && body.phone) || "").trim().slice(0, 40),
     companyName: String((body && body.companyName) || "").trim().slice(0, 160),
     country: String((body && body.country) || "").trim().slice(0, 80),
+    department: String((body && body.department) || "").trim().slice(0, 80),
     message: String((body && body.message) || "").trim().slice(0, 1000),
   };
   const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(input.email);

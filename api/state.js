@@ -45,6 +45,7 @@ const DEPARTMENTS = [
   "Fabric Finishing",
   "Fabric Quality",
   "Marketing Department",
+  "Others",
 ];
 
 const GUEST_ACCESS = {
@@ -195,7 +196,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.83",
+    appVersion: "1.0.84",
     phase: 1,
     online: true,
     config: { autoUpdate: false },
@@ -224,7 +225,10 @@ module.exports = async (req, res) => {
     modulePermissions,
     lockedModules,
     validity,
-    departments: !authenticated ? []
+    // Department NAMES are public (sidebar shows them locked and the
+    // account-creation form needs the list); statuses/files stay empty
+    // for guests. Emptying this broke department selection (1.0.84).
+    departments: !authenticated ? DEPARTMENTS.slice()
       : sessionScope && sessionScope.isSquare ? DEPARTMENTS
       : (access.departments || []),
     departmentStatuses: {},

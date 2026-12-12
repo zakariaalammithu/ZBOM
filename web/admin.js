@@ -518,6 +518,7 @@
         return '<div class="row" style="align-items:center;border-bottom:1px solid var(--line);padding:8px 0">'
           + "<div><strong>" + esc(a.companyName) + "</strong> (" + esc(a.country) + ")<br>"
           + '<span class="muted">' + esc(a.applicantName) + " · " + esc(a.email) + " · " + esc(a.phone)
+          + (a.department ? " · " + esc(a.department) : "")
           + (a.message ? "<br>" + esc(a.message) : "") + "</span></div>"
           + '<div style="flex:0"><button class="small" data-app-approve="' + esc(a.id) + '">Approve</button> '
           + '<button class="small secondary" data-app-reject="' + esc(a.id) + '">Reject</button></div></div>';
@@ -655,6 +656,7 @@
           phone: $("applyPhone").value.trim(),
           companyName: $("applyCompany").value.trim(),
           country: $("applyCountry").value.trim(),
+          department: $("applyDepartment").value,
           message: $("applyMessage").value.trim(),
         }),
       });

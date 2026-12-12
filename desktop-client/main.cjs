@@ -38,6 +38,7 @@ const DEFAULT_DEPARTMENTS = [
   "Fabric Finishing",
   "Fabric Quality",
   "Marketing Department",
+  "Others",
 ];
 const MAIN_ADMIN_USERS = new Set(["zakaria-sflfu", "zakaria", "31001625"]);
 
@@ -1405,6 +1406,17 @@ function migrateRegistryDepartments(registry) {
       else registry.departments.push("Marketing Department");
     }
     registry.departmentSchemaVersion = 3;
+  }
+  if (!registry.departmentSchemaVersion || registry.departmentSchemaVersion < 4) {
+    // Others (1.0.84): account-creation department for users who do
+    // not belong to a named department, so an "others user" is clear.
+    if (!registry.departments.includes("Marketing Department")) {
+      registry.departments.push("Marketing Department");
+    }
+    if (!registry.departments.includes("Others")) {
+      registry.departments.push("Others");
+    }
+    registry.departmentSchemaVersion = 4;
   }
 }
 
@@ -7118,7 +7130,10 @@ app.whenReady().then(async () => {
       snapshot: sanitizeSnapshotForAccess(snapshot, access, moduleAccess),
       appVersion: app.getVersion(),
       access,
-      departments: guestLike ? [] : access.allDepartments,
+      // Department NAMES only for guests (Create Account dropdown +
+      // locked sidebar); statuses/files stay empty. Emptying this
+      // broke department selection at account creation (1.0.84).
+      departments: access.allDepartments,
       departmentStatuses: guestLike ? {} : departmentStatuses,
       departmentFiles: guestLike ? [] : departmentFiles,
       authenticated: adminAuthorized(event, access),
@@ -7139,7 +7154,7 @@ app.whenReady().then(async () => {
     const guestLike = access.role === "guest" || access.mustChangePassword;
     return {
       access,
-      departments: guestLike ? [] : access.allDepartments,
+      departments: access.allDepartments,
       departmentStatuses: guestLike ? {} : await loadDepartmentStatuses(config, access.allDepartments),
       departmentFiles: guestLike ? [] : await loadDepartmentFiles(config, access.departments),
       authenticated: adminAuthorized(event, access),

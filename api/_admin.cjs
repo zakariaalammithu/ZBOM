@@ -2492,20 +2492,35 @@ function createAdminHandlers(deps = {}) {
     }
     applicationLimiter.record(ip);
     const input = validated.input;
+    if (input.department && !DEPARTMENTS.includes(input.department)) {
+      sendJson(res, 400, { ok: false, message: companyModule.APPLICATION_FAIL.message });
+      return;
+    }
+    const applicationRow = {
+      applicant_name: input.applicantName,
+      email: input.email,
+      phone: input.phone,
+      company_name: input.companyName,
+      country: input.country,
+      department: input.department || "Others",
+      message: input.message,
+      status: "pending",
+      created_at: nowFn().toISOString(),
+    };
     try {
-      await db.insert("company_applications", {
-        applicant_name: input.applicantName,
-        email: input.email,
-        phone: input.phone,
-        company_name: input.companyName,
-        country: input.country,
-        message: input.message,
-        status: "pending",
-        created_at: nowFn().toISOString(),
-      });
+      await db.insert("company_applications", applicationRow);
     } catch (error) {
-      if (companyModule.isMissingSchemaError(error)) { schemaNotReady(res, "Company applications"); return; }
-      throw error;
+      if (!companyModule.isMissingSchemaError(error)) throw error;
+      // department column not migrated yet
+      // (supabase/zbom-application-department.sql): save without it
+      // rather than losing the application.
+      const { department: _department, ...legacyRow } = applicationRow;
+      try {
+        await db.insert("company_applications", legacyRow);
+      } catch (retryError) {
+        if (companyModule.isMissingSchemaError(retryError)) { schemaNotReady(res, "Company applications"); return; }
+        throw retryError;
+      }
     }
     await companyModule.audit(db, {
       actor: input.email, action: "company-application-submitted",
@@ -2558,6 +2573,8 @@ function createAdminHandlers(deps = {}) {
       name: application.company_name,
       country: application.country,
       plan,
+      adminDepartment: DEPARTMENTS.includes(application.department)
+        ? application.department : undefined,
       adminEmail: application.email,
       adminName: application.applicant_name,
       adminPhone: application.phone,
@@ -3816,10 +3833,12 @@ function validateFreeRegistration(body) {
     phone: String((body && body.phone) || "").trim().slice(0, 40),
     companyName: String((body && body.companyName) || "").trim().slice(0, 160),
     country: String((body && body.country) || "").trim().slice(0, 80),
+    department: String((body && body.department) || "").trim().slice(0, 80),
   };
   const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(input.email);
   if (!input.fullName || !emailOk || input.password.length < 6
-    || input.password.length > 200) {
+    || input.password.length > 200
+    || (input.department && !DEPARTMENTS.includes(input.department))) {
     return { ok: false, message: FREE_REGISTER_FAIL.message };
   }
   return { ok: true, input };
@@ -4277,7 +4296,7 @@ function createWebLoginHandlers(deps = {}) {
       mobile: input.phone,
       telephone: "",
       designation: "",
-      department: "",
+      department: input.department || "Others",
       company: input.companyName,
       role: "free_user",
       active: true,

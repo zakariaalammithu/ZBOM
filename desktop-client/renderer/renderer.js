@@ -8348,6 +8348,40 @@ function initials(name) {
     .toUpperCase();
 }
 
+// Canonical department list (1.0.84): account-creation dropdowns must
+// NEVER be empty, even before state loads or offline. Marketing
+// Department + Others included; server/registry list wins when present.
+const FALLBACK_DEPARTMENTS = [
+  "Circular Knitting", "Flat Knitting", "Yarn Processing",
+  "Fabric Processing", "Fabric Finishing", "Fabric Quality",
+  "Marketing Department", "Others",
+];
+function departmentOptions() {
+  const list = Array.isArray(state.departments) && state.departments.length
+    ? state.departments.slice() : FALLBACK_DEPARTMENTS.slice();
+  for (const name of ["Marketing Department", "Others"]) {
+    if (!list.includes(name)) list.push(name);
+  }
+  return list;
+}
+function fillRegisterDepartmentSelect() {
+  const select = $("#registerDepartment");
+  if (!select) return;
+  const current = select.value;
+  select.innerHTML = "";
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "Select department";
+  select.appendChild(placeholder);
+  departmentOptions().forEach((department) => {
+    const option = document.createElement("option");
+    option.value = department;
+    option.textContent = department;
+    select.appendChild(option);
+  });
+  if (current) select.value = current;
+}
+
 function fillDepartmentSelect(select, departments) {
   select.innerHTML = "";
   departments.forEach((department) => {
@@ -9014,8 +9048,8 @@ function renderAccess() {
     element.classList.toggle("hidden", !isFullAdmin));
   if ($("#adminRoleChip")) $("#adminRoleChip").textContent = roleLabel.toUpperCase();
   fillDepartmentSelect($("#uploadDepartment"), state.access.departments || []);
-  fillDepartmentSelect($("#subAdminDepartment"), state.departments || []);
-  fillDepartmentSelect($("#registerDepartment"), state.departments || []);
+  fillDepartmentSelect($("#subAdminDepartment"), departmentOptions());
+  fillRegisterDepartmentSelect();
   fillDepartmentSelect($("#existingDepartment"), state.departments || []);
   renderDepartmentNavigation();
   const materialGroupAllowed = ["materials", "codeRequirement", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant"].some((id) => allowedFiles.includes(id));
@@ -10157,6 +10191,12 @@ function closeRegistration() {
 }
 
 async function submitRegistration() {
+  if (!$("#registerDepartment").value) {
+    $("#registrationError").textContent = "Please select your department. Choose Others if your department is not listed.";
+    $("#registrationError").classList.remove("hidden");
+    $("#registerDepartment").focus();
+    return;
+  }
   const password = $("#registerPassword").value;
   if (password !== $("#registerConfirmPassword").value) {
     $("#registrationError").textContent = "Password confirmation does not match.";
