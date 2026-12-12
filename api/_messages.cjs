@@ -459,11 +459,20 @@ function createMessageHandlers(deps = {}) {
     }
     const readBy = new Map();
     const readAt = new Map();
+    const deliveredBy = new Map();
     for (const r of reads) {
-      if (!readBy.has(r.message_id)) { readBy.set(r.message_id, []); readAt.set(r.message_id, {}); }
       const reader = normalizeId(r.employee_id);
+      // Delivered ticks (1.0.91): a msg_reads row with delivered_at
+      // and no read_at means the message reached that user's app
+      // (double grey check) but was not read yet (double blue).
+      // Before supabase/zbom-messages-delivered.sql runs there are
+      // no such rows, so delivered falls back to read — no break.
+      if (!deliveredBy.has(r.message_id)) deliveredBy.set(r.message_id, []);
+      deliveredBy.get(r.message_id).push(reader);
+      if (!r.read_at) continue;
+      if (!readBy.has(r.message_id)) { readBy.set(r.message_id, []); readAt.set(r.message_id, {}); }
       readBy.get(r.message_id).push(reader);
-      if (r.read_at) readAt.get(r.message_id)[reader] = r.read_at;
+      readAt.get(r.message_id)[reader] = r.read_at;
     }
     const attBy = new Map();
     for (const a of atts) {
@@ -518,6 +527,7 @@ function createMessageHandlers(deps = {}) {
         text: (deleted || hidden) ? "" : (r.body || ""),
         at: r.created_at,
         readBy: readBy.get(r.id) || [],
+        deliveredBy: deliveredBy.get(r.id) || [],
         readAt: readAt.get(r.id) || {},
         attachments: (deleted || hidden) ? [] : (attBy.get(r.id) || []),
         replyTo,
@@ -569,17 +579,23 @@ function createMessageHandlers(deps = {}) {
         && !deletedForList(r).includes(me));
     if (!others.length) return 0;
     const mine = await db.select("msg_reads", { eq: { employee_id: me } });
-    const readIds = new Set((mine || []).map((r) => r.message_id));
-    const unread = others.filter((r) => !readIds.has(r.id));
+    const myRows = new Map((mine || []).map((r) => [r.message_id, r]));
+    const unread = others.filter((r) => !(myRows.get(r.id) || {}).read_at);
     const at = nowFn().toISOString();
     const convRows = await companyModule.selectRows(db, "msg_conversations", {
       eq: { id: conversationId }, limit: 1,
     });
     const companyId = (convRows[0] && convRows[0].company_id) || null;
     for (const r of unread) {
-      await companyModule.insertRow(db, "msg_reads", {
-        message_id: r.id, employee_id: me, read_at: at, company_id: companyId,
-      });
+      if (myRows.has(r.id)) {
+        // Delivered-only row: stamp read_at on it.
+        await db.update("msg_reads",
+          { message_id: r.id, employee_id: me }, { read_at: at });
+      } else {
+        await companyModule.insertRow(db, "msg_reads", {
+          message_id: r.id, employee_id: me, read_at: at, company_id: companyId,
+        });
+      }
     }
     return unread.length;
   }
@@ -799,7 +815,45 @@ function createMessageHandlers(deps = {}) {
 
   async function myReadIdSet(me) {
     const rows = await db.select("msg_reads", { eq: { employee_id: me } });
-    return new Set((rows || []).map((r) => r.message_id));
+    return new Set((rows || []).filter((r) => r.read_at).map((r) => r.message_id));
+  }
+
+  // Delivered marking (1.0.91): fetching the conversation/group
+  // list means those messages reached this user's app. Inserts
+  // delivered-only msg_reads rows (read_at null) for recent
+  // messages from others. Before the delivered SQL runs the
+  // insert fails on the missing column and is skipped silently —
+  // ticks then show sent -> read directly, nothing breaks.
+  async function markDelivered(session, convs) {
+    const me = session.employeeId;
+    const ids = (convs || []).map((c) => c.id).filter(Boolean);
+    if (!ids.length) return;
+    try {
+      const rows = await db.select("msg_messages", {
+        in: { column: "conversation_id", values: ids },
+        order: { column: "created_at", ascending: false },
+        limit: 500,
+      });
+      const mine = await db.select("msg_reads", { eq: { employee_id: me } });
+      const have = new Set((mine || []).map((r) => r.message_id));
+      const companyByConv = new Map(
+        (convs || []).map((c) => [c.id, c.company_id || null]));
+      const at = nowFn().toISOString();
+      for (const r of rows || []) {
+        if (r.kind === "system" || normalizeId(r.sender_id) === me) continue;
+        if (have.has(r.id) || deletedForList(r).includes(me)) continue;
+        await companyModule.insertRow(db, "msg_reads", {
+          message_id: r.id, employee_id: me,
+          delivered_at: at, read_at: null,
+          company_id: companyByConv.get(r.conversation_id) || null,
+        });
+        have.add(r.id);
+      }
+    } catch (error) {
+      // Best-effort only: delivered ticks must never break the
+      // conversation list (missing column pre-SQL, constraint
+      // races, anything). Sent -> read still works without it.
+    }
   }
 
   // A group the caller is not a member of answers exactly like a
@@ -1092,6 +1146,7 @@ function createMessageHandlers(deps = {}) {
         });
       }
       out.sort((a, b) => String(b.lastMessageAt || "").localeCompare(String(a.lastMessageAt || "")));
+      await markDelivered(session, convs);
       return { status: 200, payload: { ok: true, conversations: out, totalUnread: out.reduce((s, c) => s + c.unread, 0) } };
     },
 
@@ -1186,6 +1241,7 @@ function createMessageHandlers(deps = {}) {
         out.push(await groupSummary(conv, byId, me, myReadIds, blockedIds));
       }
       out.sort((a, b) => String(b.lastMessageAt || "").localeCompare(String(a.lastMessageAt || "")));
+      await markDelivered(session, convs);
       return { status: 200, payload: { ok: true, groups: out, totalUnread: out.reduce((s, g) => s + g.unread, 0) } };
     },
 

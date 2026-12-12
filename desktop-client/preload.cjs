@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld("erp", {
   markUserConversationRead: (payload) => ipcRenderer.invoke("erp:mark-user-conversation-read", payload),
   getUserMessageAttachment: (payload) => ipcRenderer.invoke("erp:get-user-message-attachment", payload),
   openUserMessageAttachment: (payload) => ipcRenderer.invoke("erp:open-user-message-attachment", payload),
+  downloadUserMessageAttachment: (payload) => ipcRenderer.invoke("erp:download-user-message-attachment", payload),
   createUserGroup: (payload) => ipcRenderer.invoke("erp:create-user-group", payload),
   getUserGroups: () => ipcRenderer.invoke("erp:get-user-groups"),
   getUserGroup: (payload) => ipcRenderer.invoke("erp:get-user-group", payload),

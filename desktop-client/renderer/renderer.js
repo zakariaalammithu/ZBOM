@@ -1383,6 +1383,23 @@ function userMessageReactionsHtml(m) {
     `<button type="button" class="message-reaction-chip${ids.includes(me) ? " mine" : ""}" data-message-react-chip="${escapeHtml(m.id)}" data-message-react-emoji="${escapeHtml(emoji)}" title="${ids.length} reaction${ids.length === 1 ? "" : "s"}">${escapeHtml(emoji)}${ids.length > 1 ? ` ${ids.length}` : ""}</button>`).join("");
   return `<div class="message-reactions">${chips}</div>`;
 }
+// WhatsApp-style ticks on every own bubble (text, file, image):
+// single grey check = sent, double grey = delivered to the other
+// user's app, double blue = read (group: read by everyone else).
+function userMessageTicksHtml(m, others) {
+  const ids = (others || []).filter(Boolean);
+  if (!ids.length) return `<span class="message-ticks" title="Sent">✓</span>`;
+  const readCount = ids.filter((id) => (m.readBy || []).includes(id)).length;
+  const deliveredCount = ids.filter((id) =>
+    (m.deliveredBy || []).includes(id) || (m.readBy || []).includes(id)).length;
+  if (readCount === ids.length) {
+    return `<span class="message-ticks read" title="Read">✓✓</span>`;
+  }
+  if (deliveredCount > 0) {
+    return `<span class="message-ticks delivered" title="Delivered">✓✓</span>`;
+  }
+  return `<span class="message-ticks" title="Sent">✓</span>`;
+}
 // One bubble, shared by direct and group threads.
 function userMessageBubbleHtml(m, opts) {
   const mine = opts.mine;
@@ -1404,7 +1421,11 @@ function userMessageBubbleHtml(m, opts) {
   inner += userMessageReactionsHtml(m);
   const menuBtn = m.hiddenBlocked ? ""
     : `<button type="button" class="message-options-btn" data-message-options="${escapeHtml(m.id)}" title="Message options" aria-label="Message options">⌄</button>`;
-  return `<div class="message-row ${mine ? "mine" : "theirs"}" data-message-row="${escapeHtml(m.id)}"><div class="message-bubble ${mine ? "mine" : "theirs"}${deleted ? " deleted" : ""}">${menuBtn}${inner}</div></div>`;
+  const heartMine = (m.reactions || []).some(
+    (r) => r.employeeId === userMessagesMyId() && r.emoji === "❤️");
+  const heartBtn = (m.hiddenBlocked || deleted) ? ""
+    : `<button type="button" class="message-heart-btn${heartMine ? " active" : ""}" data-message-heart="${escapeHtml(m.id)}" data-message-emoji="❤️" title="${heartMine ? "Remove love reaction" : "Love this message"}" aria-label="Love this message">${heartMine ? "❤️" : "🤍"}</button>`;
+  return `<div class="message-row ${mine ? "mine" : "theirs"}" data-message-row="${escapeHtml(m.id)}"><div class="message-bubble ${mine ? "mine" : "theirs"}${deleted ? " deleted" : ""}">${menuBtn}${heartBtn}${inner}</div></div>`;
 }
 function renderUserMessagesPinnedBanner() {
   const banner = $("#userMessagesPinnedBanner");
@@ -1913,17 +1934,29 @@ async function loadUserMessagesConversation() {
 // paste to attach (1.0.49).
 // Limits: up to 5 files per message, 10 MB per file (enforced by
 // messageFilesFromInput on pick, and again in main).
-const USER_MESSAGE_EMOJIS = ["😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇", "🙂", "🙃", "😉", "😌", "😍", "🥰", "😘", "😗", "😙", "😚", "😋", "😛", "😝", "😜", "🤪", "🤨", "🧐", "🤓", "😎", "🤩", "🥳", "😏", "😒", "😞", "😔", "😟", "😕", "🙁", "☹️", "😣", "😖", "😫", "😩", "🥺", "😢", "😭", "😤", "😠", "😡", "🤯", "😳", "🥵", "🥶", "😱", "😨", "😰", "😥", "😓", "🤗", "🤔", "🤭", "🤫", "🤥", "😶", "😐", "😑", "😬", "🙄", "😯", "😦", "😧", "😮", "😲", "🥱", "😴", "🤤", "😪", "😷", "🤒", "🤕", "🤢", "🤮", "🤧", "🥴", "😵", "🤐", "🤠", "👍", "👎", "👏", "🙌", "🙏", "💪", "❤️", "💛", "💚", "💙", "💜", "💯", "✨", "🎉", "🎊", "🎁", "🌹", "🌸", "🌻", "🌞", "🌙", "⭐", "🔥", "👋", "✌️", "🤞", "👌"];
+// Categorized emoji picker (1.0.91): many more emojis, grouped
+// like WhatsApp. Plain data — insert path unchanged.
+const USER_MESSAGE_EMOJI_GROUPS = [
+  { label: "Smileys", emojis: ["😀","😃","😄","😁","😆","😅","😂","🤣","😊","😇","🙂","🙃","😉","😌","😍","🥰","😘","😗","😙","😚","😋","😛","😝","😜","🤪","🤨","🧐","🤓","😎","🥸","🤩","🥳","😏","😒","😞","😔","😟","😕","🙁","☹️","😣","😖","😫","😩","🥺","😢","😭","😤","😠","😡","🤬","🤯","😳","🥵","🥶","😱","😨","😰","😥","😓","🤗","🤔","🤭","🤫","🤥","😶","😐","😑","😬","🙄","😯","😦","😧","😮","😲","🥱","😴","🤤","😪","😵","🤐","🥴","🤢","🤮","🤧","😷","🤒","🤕","🤑","🤠","😈","👿","👹","👺","🤡","💩","👻","💀","☠️","👽","👾","🤖","🎃","😺","😸","😹","😻","😼","😽","🙀","😿","😾"] },
+  { label: "Gestures & People", emojis: ["👋","🤚","🖐️","✋","🖖","👌","🤌","🤏","✌️","🤞","🤟","🤘","🤙","👈","👉","👆","🖕","👇","☝️","👍","👎","✊","👊","🤛","🤜","👏","🙌","👐","🤲","🤝","🙏","✍️","💅","🤳","💪","🦾","🦿","🦵","🦶","👂","🦻","👃","🧠","🫀","🫁","🦷","🦴","👀","👁️","👅","👄","💋","🩸","👶","🧒","👦","👧","🧑","👱","👨","🧔","👩","🧓","👴","👵","🙍","🙎","🙅","🙆","💁","🙋","🧏","🙇","🤦","🤷","👮","🕵️","💂","🥷","👷","🤴","👸","👳","👲","🧕","🤵","👰","🤰","🤱","👼","🎅","🤶","🦸","🦹","🧙","🧚","🧛","🧜","🧝","🧞","🧟","💆","💇","🚶","🧍","🧎","🏃","💃","🕺","🕴️","👯","🧖","🧗","🤺","🏇","⛷️","🏂","🏌️","🏄","🚣","🏊","⛹️","🏋️","🚴","🚵","🤸","🤼","🤽","🤾","🤹","🧘","🛀","🛌"] },
+  { label: "Hearts & Symbols", emojis: ["❤️","🧡","💛","💚","💙","💜","🖤","🤍","🤎","💔","❣️","💕","💞","💓","💗","💖","💘","💝","💟","☮️","✝️","☪️","🕉️","☸️","✡️","🔯","🕎","☯️","☦️","🛐","⛎","♈","♉","♊","♋","♌","♍","♎","♏","♐","♑","♒","♓","🆔","⚛️","🉑","☢️","☣️","📴","📳","🈶","🈚","🈸","🈺","🈷️","✴️","🆚","💮","🉐","㊙️","㊗️","🈴","🈵","🈹","🈲","🅰️","🅱️","🆎","🆑","🅾️","🆘","❌","⭕","🛑","⛔","📛","🚫","💯","💢","♨️","🚷","🚯","🚳","🚱","🔞","📵","🚭","❗","❕","❓","❔","‼️","⁉️","🔅","🔆","〽️","⚠️","🚸","🔱","⚜️","🔰","♻️","✅","🈯","💹","❇️","✳️","❎","🌐","💠","Ⓜ️","🌀","💤","🏧","🚾","♿","🅿️","🛗","🈳","🈂️","🛂","🛃","🛄","🛅","🚹","🚺","🚼","🚻","🚮","🎦","📶","🈁","🔣","ℹ️","🔤","🔡","🔠","🆖","🆗","🆙","🆒","🆕","🆓","0️⃣","1️⃣","2️⃣","3️⃣","4️⃣","5️⃣","6️⃣","7️⃣","8️⃣","9️⃣","🔟","#️⃣","*️⃣","⏏️","▶️","⏸️","⏯️","⏹️","⏺️","⏭️","⏮️","⏩","⏪","⏫","⏬","◀️","🔼","🔽","➡️","⬅️","⬆️","⬇️","↗️","↘️","↙️","↖️","↕️","↔️","↪️","↩️","⤴️","⤵️","🔀","🔁","🔂","🔄","🔃","🎵","🎶","➕","➖","➗","✖️","♾️","💲","💱","™️","©️","®️","〰️","➰","➿","🔚","🔙","🔛","🔝","🔜","✔️","☑️","🔘","⚪","⚫","🔴","🔵","🟠","🟡","🟢","🟣","🟤","🔺","🔻","🔸","🔹","🔶","🔷","🔳","🔲","▪️","▫️","◾","◽","◼️","◻️","🟥","🟧","🟨","🟩","🟦","🟪","🟫","⬛","⬜","🔈","🔇","🔉","🔊","🔔","🔕","📣","📢","💬","💭","🗯️","♠️","♣️","♥️","♦️","🃏","🎴","🀄","🕐","🕑","🕒","🕓","🕔","🕕","🕖","🕗","🕘","🕙","🕚","🕛"] },
+  { label: "Animals & Nature", emojis: ["🐶","🐱","🐭","🐹","🐰","🦊","🐻","🐼","🐻‍❄️","🐨","🐯","🦁","🐮","🐷","🐽","🐸","🐵","🙈","🙉","🙊","🐒","🐔","🐧","🐦","🐤","🐣","🐥","🦆","🦅","🦉","🦇","🐺","🐗","🐴","🦄","🐝","🪱","🐛","🦋","🐌","🐞","🐜","🪰","🪲","🪳","🦟","🦗","🕷️","🕸️","🦂","🐢","🐍","🦎","🦖","🦕","🐙","🦑","🦐","🦞","🦀","🐡","🐠","🐟","🐬","🐳","🐋","🦈","🐊","🐅","🐆","🦓","🦍","🦧","🦣","🐘","🦛","🦏","🐪","🐫","🦒","🦘","🦬","🐃","🐂","🐄","🐎","🐖","🐏","🐑","🦙","🐐","🦌","🐕","🐩","🦮","🐕‍🦺","🐈","🐈‍⬛","🪶","🐓","🦃","🦤","🦚","🦜","🦢","🦩","🕊️","🐇","🦝","🦨","🦡","🦦","🦥","🐁","🐀","🐿️","🦔","🌵","🎄","🌲","🌳","🌴","🪵","🌱","🌿","☘️","🍀","🎍","🪴","🎋","🍃","🍂","🍁","🍄","🐚","🪨","🌾","💐","🌷","🌹","🥀","🌺","🌸","🌼","🌻","🌞","🌝","🌛","🌜","🌚","🌕","🌖","🌗","🌘","🌑","🌒","🌓","🌔","🌙","🌎","🌍","🌏","🪐","💫","⭐","🌟","✨","⚡","☄️","💥","🔥","🌪️","🌈","☀️","🌤️","⛅","🌥️","☁️","🌦️","🌧️","⛈️","🌩️","🌨️","❄️","☃️","⛄","🌬️","💨","💧","💦","☔","☂️","🌊","🌫️"] },
+  { label: "Food & Drink", emojis: ["🍏","🍎","🍐","🍊","🍋","🍌","🍉","🍇","🍓","🫐","🍈","🍒","🍑","🥭","🍍","🥥","🥝","🍅","🍆","🥑","🥦","🥬","🥒","🌶️","🫑","🌽","🥕","🫒","🧄","🧅","🥔","🍠","🥐","🥯","🍞","🥖","🥨","🧀","🥚","🍳","🧈","🥞","🧇","🥓","🥩","🍗","🍖","🦴","🌭","🍔","🍟","🍕","🫓","🥪","🥙","🧆","🌮","🌯","🫔","🥗","🥘","🫕","🥫","🍝","🍜","🍲","🍛","🍣","🍱","🥟","🦪","🍤","🍙","🍚","🍘","🍥","🥠","🥮","🍢","🍡","🍧","🍨","🍦","🥧","🧁","🍰","🎂","🍮","🍭","🍬","🍫","🍿","🍩","🍪","🌰","🥜","🍯","🥛","🍼","🫖","☕","🍵","🧃","🥤","🧋","🍶","🍺","🍻","🥂","🍷","🥃","🍸","🍹","🧉","🍾","🧊","🥄","🍴","🍽️","🥣","🥡","🥢","🧂"] },
+  { label: "Activities & Objects", emojis: ["⚽","🏀","🏈","⚾","🥎","🎾","🏐","🏉","🥏","🎱","🪀","🏓","🏸","🏒","🏑","🥍","🏏","🪃","🥅","⛳","🪁","🏹","🎣","🤿","🥊","🥋","🎽","🛹","🛼","🛷","⛸️","🥌","🎿","⛷️","🏂","🪂","🏋️","🤼","🤸","⛹️","🤺","🤾","🏌️","🏇","🧘","🏄","🏊","🤽","🚣","🧗","🚵","🚴","🏆","🥇","🥈","🥉","🏅","🎖️","🏵️","🎗️","🎫","🎟️","🎪","🤹","🎭","🩰","🎨","🎬","🎤","🎧","🎼","🎹","🥁","🪘","🎷","🎺","🪗","🎸","🪕","🎻","🎲","♟️","🎯","🎳","🎮","🎰","🧩","⌚","📱","📲","💻","⌨️","🖥️","🖨️","🖱️","🖲️","🕹️","🗜️","💽","💾","💿","📀","📼","📷","📸","📹","🎥","📽️","🎞️","📞","☎️","📟","📠","📺","📻","🎙️","🎚️","🎛️","🧭","⏱️","⏲️","⏰","🕰️","⌛","⏳","📡","🔋","🔌","💡","🔦","🕯️","🪔","🧯","🛢️","💸","💵","💴","💶","💷","🪙","💰","💳","💎","⚖️","🪜","🧰","🪛","🔧","🔨","⚒️","🛠️","⛏️","🪚","🔩","⚙️","🪤","🧱","⛓️","🧲","🔫","💣","🧨","🪓","🔪","🗡️","⚔️","🛡️","🚬","⚰️","🪦","⚱️","🏺","🔮","📿","🧿","💈","⚗️","🔭","🔬","🕳️","🩹","🩺","💊","💉","🩸","🧬","🦠","🧫","🧪","🌡️","🧹","🪠","🧺","🧻","🚽","🚰","🚿","🛁","🛀","🧼","🪥","🪒","🧽","🧴","🛎️","🔑","🗝️","🚪","🪑","🛏️","🛋️","🧸","🪆","🖼️","🪞","🪟","🛍️","🛒","🎁","🎈","🎏","🎀","🪄","🪅","🎊","🎉","🎎","🏮","🎐","🧧","✉️","📩","📨","📧","💌","📥","📤","📦","🏷️","📪","📫","📬","📭","📮","📯","📜","📃","📄","📑","🧾","📊","📈","📉","🗒️","🗓️","📆","📅","🗑️","📇","🗃️","🗳️","🗄️","📋","📁","📂","🗂️","🗞️","📰","📓","📔","📒","📕","📗","📘","📙","📚","📖","🔖","🧷","🔗","📎","🖇️","📐","📏","🧮","📌","📍","✂️","🖊️","🖋️","✒️","🖌️","🖍️","📝","✏️","🔍","🔎","🔏","🔐","🔒","🔓"] },
+  { label: "Travel & Places", emojis: ["🚗","🚕","🚙","🚌","🚎","🏎️","🚓","🚑","🚒","🚐","🛻","🚚","🚛","🚜","🏍️","🛵","🚲","🛴","🛹","🛼","🚏","🛣️","🛤️","🛢️","⛽","🚨","🚥","🚦","🛑","🚧","⚓","⛵","🛶","🚤","🛳️","⛴️","🛥️","🚢","✈️","🛩️","🛫","🛬","🪂","💺","🚁","🚟","🚠","🚡","🛰️","🚀","🛸","🧳","🏖️","🏝️","🏜️","🏔️","⛰️","🌋","🗻","🏕️","⛺","🏠","🏡","🏘️","🏚️","🏗️","🏭","🏢","🏬","🏣","🏤","🏥","🏦","🏨","🏪","🏫","🏩","💒","🏛️","⛪","🕌","🕍","🛕","🕋","⛲","⛺","🌁","🌃","🏙️","🌄","🌅","🌆","🌇","🌉","♨️","🎠","🎡","🎢","💈","🎪","🚂","🚃","🚄","🚅","🚆","🚇","🚈","🚉","🚊","🚝","🚞","🚋","🚌","🚍","🚘","🚖","🚡","🚠","🚟","🗺️","🗿","🗽","🗼","🏰","🏯","🏟️","🎡","🎢","🎠","⛲","⛱️","🏖️","🏝️","🏜️","🌋","⛰️","🏔️","🗻","🏕️"] },
+];
+const USER_MESSAGE_EMOJIS = USER_MESSAGE_EMOJI_GROUPS.flatMap((g) => g.emojis);
 function userMessagesAutoGrow() {
   const input = $("#userMessagesInput");
   if (!input) return;
   input.style.height = "auto";
-  input.style.height = `${Math.min(input.scrollHeight, 120)}px`;
+  input.style.height = `${Math.min(Math.max(input.scrollHeight, 48), 160)}px`;
 }
 function renderUserMessagesEmojiPanel() {
   const panel = $("#userMessagesEmojiPanel");
   if (!panel) return;
-  panel.innerHTML = USER_MESSAGE_EMOJIS.map((e) => `<button type="button" data-user-message-emoji="${e}">${e}</button>`).join("");
+  panel.innerHTML = USER_MESSAGE_EMOJI_GROUPS.map((g) =>
+    `<div class="user-messages-emoji-heading">${g.label}</div><div class="user-messages-emoji-grid">${g.emojis.map((e) => `<button type="button" data-user-message-emoji="${e}">${e}</button>`).join("")}</div>`).join("");
 }
 function toggleUserMessagesEmojiPanel(show) {
   const panel = $("#userMessagesEmojiPanel");
@@ -1946,21 +1979,184 @@ function insertUserMessageEmoji(emoji) {
 function userMessageIsImage(attachment) {
   return String(attachment?.mime || "").startsWith("image/") || /\.(png|jpe?g|gif|bmp|webp)$/i.test(attachment?.name || "");
 }
+
+// ---- Voice messages (1.0.91): record with MediaRecorder, send as
+// an audio attachment (same storage/limits as files), play back
+// in the bubble. Duration travels in the filename (voice-…-12s.webm)
+// so no schema change is needed on LAN or online.
+let userMessageRecorder = null;
+let userMessageRecordChunks = [];
+let userMessageRecordStream = null;
+let userMessageRecordStartedAt = 0;
+let userMessageRecordTimer = null;
+let userMessageRecordCancelled = false;
+const USER_MESSAGE_VOICE_MAX_SECONDS = 300;
+function userMessageVoiceDurationLabel(totalSeconds) {
+  const s = Math.max(0, Math.round(Number(totalSeconds) || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+function userMessageIsVoice(attachment) {
+  return String(attachment?.mime || "").startsWith("audio/")
+    || /^voice-.*\.(webm|ogg|mp3|m4a|wav)$/i.test(attachment?.name || "");
+}
+function userMessageVoiceSeconds(attachment) {
+  const m = String(attachment?.name || "").match(/-(\d+)s\.[^.]+$/i);
+  return m ? Number(m[1]) : 0;
+}
+function stopUserMessageRecordTimer() {
+  if (userMessageRecordTimer) clearInterval(userMessageRecordTimer);
+  userMessageRecordTimer = null;
+}
+function setUserMessageRecordingUi(recording) {
+  $("#userMessagesRecordingBar")?.classList.toggle("hidden", !recording);
+  $("#userMessagesMicBtn")?.classList.toggle("recording", recording);
+}
+async function startUserMessageRecording() {
+  if (userMessageRecorder) return;
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+    showNotice("Voice recording is not supported on this device.", "warning");
+    return;
+  }
+  if (!state.userMessagesSelectedId && !state.userMessagesSelectedGroupId) {
+    showNotice("Choose a user to message first.", "warning");
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch {
+    showNotice("Microphone permission was denied. Allow microphone access to send a voice message.", "warning");
+    return;
+  }
+  const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg"]
+    .find((type) => MediaRecorder.isTypeSupported(type)) || "";
+  userMessageRecordStream = stream;
+  userMessageRecordChunks = [];
+  userMessageRecordCancelled = false;
+  userMessageRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+  userMessageRecorder.ondataavailable = (event) => {
+    if (event.data && event.data.size) userMessageRecordChunks.push(event.data);
+  };
+  userMessageRecorder.onstop = () => {
+    stopUserMessageRecordTimer();
+    setUserMessageRecordingUi(false);
+    const seconds = Math.max(1, Math.round((Date.now() - userMessageRecordStartedAt) / 1000));
+    const type = userMessageRecorder?.mimeType || mimeType || "audio/webm";
+    const chunks = userMessageRecordChunks;
+    userMessageRecorder = null;
+    userMessageRecordChunks = [];
+    userMessageRecordStream?.getTracks().forEach((track) => track.stop());
+    userMessageRecordStream = null;
+    if (userMessageRecordCancelled) return;
+    const blob = new Blob(chunks, { type });
+    if (!blob.size) { showNotice("The voice message was empty.", "warning"); return; }
+    const ext = type.includes("mp4") ? "m4a" : type.includes("ogg") ? "ogg" : "webm";
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const data = String(reader.result || "").split(",")[1] || "";
+      state.userMessagesPendingFiles.push({
+        name: `voice-${Date.now()}-${seconds}s.${ext}`,
+        mime: type.split(";")[0], size: blob.size, data,
+      });
+      renderUserMessagesFileChips();
+      await sendUserMessage();
+    };
+    reader.readAsDataURL(blob);
+  };
+  userMessageRecordStartedAt = Date.now();
+  userMessageRecorder.start();
+  setUserMessageRecordingUi(true);
+  const timeEl = $("#userMessagesRecordingTime");
+  if (timeEl) timeEl.textContent = "0:00";
+  userMessageRecordTimer = setInterval(() => {
+    const elapsed = Math.floor((Date.now() - userMessageRecordStartedAt) / 1000);
+    if (timeEl) timeEl.textContent = userMessageVoiceDurationLabel(elapsed);
+    if (elapsed >= USER_MESSAGE_VOICE_MAX_SECONDS) stopUserMessageRecording(false);
+  }, 500);
+}
+function stopUserMessageRecording(cancelled) {
+  if (!userMessageRecorder) return;
+  userMessageRecordCancelled = Boolean(cancelled);
+  try { userMessageRecorder.stop(); } catch { setUserMessageRecordingUi(false); }
+}
+// Voice playback: one Audio element per attachment key, loaded
+// on first play through the normal attachment read path.
+const userMessageVoicePlayers = new Map();
+async function toggleUserMessageVoice(key, btn) {
+  const wrap = btn.closest(".message-voice");
+  const bar = wrap?.querySelector(".message-voice-progress-fill");
+  const timeEl = wrap?.querySelector(".message-voice-time");
+  let player = userMessageVoicePlayers.get(key);
+  if (player && !player.paused) {
+    player.pause();
+    btn.textContent = "▶";
+    return;
+  }
+  if (!player) {
+    let dataUrl = state.userMessageAttachmentUrls[key];
+    if (!dataUrl) {
+      const [peerId, attachmentId] = String(key || "").split("|");
+      try {
+        const result = await window.erp.getUserMessageAttachment({ with: peerId, attachmentId });
+        if (!result || !result.ok || !result.dataUrl) {
+          showNotice(result?.message || "The voice message could not be played.", "warning");
+          return;
+        }
+        dataUrl = result.dataUrl;
+        state.userMessageAttachmentUrls[key] = dataUrl;
+      } catch (error) {
+        showNotice(`The voice message could not be played: ${error.message}`, "warning");
+        return;
+      }
+    }
+    player = new Audio(dataUrl);
+    userMessageVoicePlayers.set(key, player);
+    player.addEventListener("timeupdate", () => {
+      const total = player.duration && isFinite(player.duration)
+        ? player.duration : Number(wrap?.dataset.voiceSeconds || 0);
+      if (bar && total > 0) bar.style.width = `${Math.min(100, (player.currentTime / total) * 100)}%`;
+      if (timeEl) timeEl.textContent = userMessageVoiceDurationLabel(player.currentTime);
+    });
+    player.addEventListener("ended", () => {
+      btn.textContent = "▶";
+      if (bar) bar.style.width = "0%";
+      if (timeEl) timeEl.textContent = userMessageVoiceDurationLabel(
+        Number(wrap?.dataset.voiceSeconds || 0));
+    });
+  }
+  for (const [otherKey, other] of userMessageVoicePlayers) {
+    if (otherKey !== key && !other.paused) other.pause();
+  }
+  document.querySelectorAll("[data-message-voice]").forEach((el) => {
+    if (el !== btn) el.textContent = "▶";
+  });
+  try {
+    await player.play();
+    btn.textContent = "⏸";
+  } catch {
+    showNotice("The voice message could not be played.", "warning");
+  }
+}
+
 function userMessageAttachmentsHtml(message, contextKey) {
   const attachments = Array.isArray(message.attachments) ? message.attachments : [];
   if (!attachments.length) return "";
   const context = String(contextKey || "").toLowerCase();
   return `<div class="message-attachments">` + attachments.map((a) => {
     const key = `${context}|${a.id}`;
+    if (userMessageIsVoice(a)) {
+      const seconds = userMessageVoiceSeconds(a);
+      return `<span class="message-voice" data-voice-seconds="${seconds}"><button type="button" class="message-voice-play" data-message-voice="${escapeHtml(key)}" title="Play voice message" aria-label="Play voice message">▶</button><span class="message-voice-main"><span class="message-voice-progress"><span class="message-voice-progress-fill"></span></span><span class="message-voice-time">${userMessageVoiceDurationLabel(seconds)}</span></span><button type="button" class="message-voice-download" data-message-download-file="${escapeHtml(key)}" title="Download voice message" aria-label="Download">⬇</button></span>`;
+    }
     if (userMessageIsImage(a)) {
       const cached = state.userMessageAttachmentUrls[key];
       if (cached) {
-        return `<button type="button" class="message-attachment-image-btn" data-message-open-file="${escapeHtml(key)}" title="${escapeHtml(a.name || "")} — click to open"><img class="message-attachment-image" src="${cached}" alt="${escapeHtml(a.name || "")}"></button>`;
+        return `<span class="message-attachment-image-wrap"><button type="button" class="message-attachment-image-btn" data-message-open-file="${escapeHtml(key)}" title="${escapeHtml(a.name || "")} — click to open"><img class="message-attachment-image" src="${cached}" alt="${escapeHtml(a.name || "")}"></button><button type="button" class="message-attachment-download-overlay" data-message-download-file="${escapeHtml(key)}" title="Download ${escapeHtml(a.name || "")}" aria-label="Download">⬇</button></span>`;
       }
       return `<button type="button" class="message-attachment-loading" data-message-attachment="${escapeHtml(key)}">📷 ${escapeHtml(a.name || "")} · ${messageFormatBytes(a.size)}</button>`;
     }
     const icon = /\.(xlsx?|csv)$/i.test(a.name || "") ? "📊" : /\.pdf$/i.test(a.name || "") ? "📄" : /\.(docx?|txt)$/i.test(a.name || "") ? "📝" : "📎";
-    return `<button type="button" class="message-attachment-file" data-message-open-file="${escapeHtml(key)}"><span class="message-attachment-icon">${icon}</span><span class="message-attachment-name">${escapeHtml(a.name || "")}</span><span class="message-attachment-size">${messageFormatBytes(a.size)}</span><span class="message-attachment-open">Open</span></button>`;
+    return `<span class="message-attachment-file-wrap"><button type="button" class="message-attachment-file" data-message-open-file="${escapeHtml(key)}" title="Open ${escapeHtml(a.name || "")}"><span class="message-attachment-icon">${icon}</span><span class="message-attachment-name">${escapeHtml(a.name || "")}</span><span class="message-attachment-size">${messageFormatBytes(a.size)}</span><span class="message-attachment-open">Open</span></button><button type="button" class="message-attachment-download" data-message-download-file="${escapeHtml(key)}" title="Download ${escapeHtml(a.name || "")}">⬇ Download</button></span>`;
   }).join("") + `</div>`;
 }
 async function loadUserMessageAttachmentImages(scope) {
@@ -1974,6 +2170,8 @@ async function loadUserMessageAttachmentImages(scope) {
       const result = await window.erp.getUserMessageAttachment({ with: peerId, attachmentId });
       if (result && result.ok && result.dataUrl) {
         state.userMessageAttachmentUrls[key] = result.dataUrl;
+        const wrap = document.createElement("span");
+        wrap.className = "message-attachment-image-wrap";
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "message-attachment-image-btn";
@@ -1984,7 +2182,16 @@ async function loadUserMessageAttachmentImages(scope) {
         img.src = result.dataUrl;
         img.alt = "";
         btn.appendChild(img);
-        el.replaceWith(btn);
+        const dl = document.createElement("button");
+        dl.type = "button";
+        dl.className = "message-attachment-download-overlay";
+        dl.dataset.messageDownloadFile = key;
+        dl.title = "Download";
+        dl.setAttribute("aria-label", "Download");
+        dl.textContent = "⬇";
+        wrap.appendChild(btn);
+        wrap.appendChild(dl);
+        el.replaceWith(wrap);
       } else {
         el.textContent = "📷 Attachment unavailable";
       }
@@ -2001,6 +2208,20 @@ async function openUserMessageAttachment(key) {
     if (!result || !result.ok) showNotice(result?.message || "The attachment could not be opened.", "warning");
   } catch (error) {
     showNotice(`The attachment could not be opened: ${error.message}`, "warning");
+  }
+}
+async function downloadUserMessageAttachment(key) {
+  const [peerId, attachmentId] = String(key || "").split("|");
+  if (!peerId || !attachmentId) return;
+  try {
+    const result = await window.erp.downloadUserMessageAttachment({ with: peerId, attachmentId });
+    if (!result || !result.ok) {
+      showNotice(result?.message || "The attachment could not be downloaded.", "warning");
+    } else {
+      showNotice(result.message || "Downloaded to your Downloads folder.", "success");
+    }
+  } catch (error) {
+    showNotice(`The attachment could not be downloaded: ${error.message}`, "warning");
   }
 }
 function renderUserMessagesFileChips() {
@@ -2085,8 +2306,7 @@ function renderUserMessagesThread() {
       lastDay = day;
     }
     const mine = m.from === me;
-    const read = mine && (m.readBy || []).includes(peerId);
-    const ticks = mine ? `<span class="message-ticks${read ? " read" : ""}">${read ? "✓✓" : "✓"}</span>` : "";
+    const ticks = mine ? userMessageTicksHtml(m, [peerId]) : "";
     html += userMessageBubbleHtml(m, { mine, ticks, contextKey: peerId });
   }
   thread.innerHTML = html;
@@ -2149,13 +2369,7 @@ function renderUserMessagesGroupThread() {
       continue;
     }
     const mine = m.from === me;
-    let ticks = "";
-    if (mine) {
-      const readCount = others.filter((id) => (m.readBy || []).includes(id)).length;
-      const readAll = others.length > 0 && readCount === others.length;
-      const readSome = readCount > 0;
-      ticks = `<span class="message-ticks${readAll ? " read" : ""}">${readSome ? "✓✓" : "✓"}</span>`;
-    }
+    const ticks = mine ? userMessageTicksHtml(m, others) : "";
     const sender = mine ? "" : `<div class="message-sender-name" style="color:${userMessageSenderColor(m.from)}">${escapeHtml(userMessagesFirstName(m.authorName || m.from))}</div>`;
     if (m.hiddenBlocked) {
       html += `<div class="message-row theirs"><div class="message-bubble theirs hidden-blocked">${sender}<div class="message-bubble-body">🚫 Message from a blocked user is hidden.</div><span class="message-bubble-meta">${escapeHtml(userMessageTime(m.at))}</span></div></div>`;
@@ -11353,7 +11567,31 @@ $("#userMessagesEmojiPanel")?.addEventListener("click", (event) => {
   const btn = event.target.closest("[data-user-message-emoji]");
   if (btn) insertUserMessageEmoji(btn.dataset.userMessageEmoji || "");
 });
-$("#userMessagesAttachBtn")?.addEventListener("click", () => $("#userMessagesFileInput")?.click());
+$("#userMessagesAttachBtn")?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  $("#userMessagesAttachMenu")?.classList.toggle("hidden");
+});
+$("#userMessagesAttachMenu")?.addEventListener("click", (event) => {
+  const option = event.target.closest("[data-attach-kind]");
+  if (!option) return;
+  $("#userMessagesAttachMenu")?.classList.add("hidden");
+  const input = $("#userMessagesFileInput");
+  if (!input) return;
+  input.accept = option.dataset.attachKind === "media" ? "image/*,video/*" : "";
+  input.click();
+});
+document.addEventListener("click", (event) => {
+  if (!event.target.closest("#userMessagesAttachMenu")
+    && !event.target.closest("#userMessagesAttachBtn")) {
+    $("#userMessagesAttachMenu")?.classList.add("hidden");
+  }
+});
+$("#userMessagesMicBtn")?.addEventListener("click", () => {
+  if (userMessageRecorder) stopUserMessageRecording(false);
+  else startUserMessageRecording();
+});
+$("#userMessagesRecordingSend")?.addEventListener("click", () => stopUserMessageRecording(false));
+$("#userMessagesRecordingCancel")?.addEventListener("click", () => stopUserMessageRecording(true));
 $("#userMessagesFileInput")?.addEventListener("change", (event) => messageFilesFromInput(event.target, "userMessagesPendingFiles", renderUserMessagesFileChips));
 $("#userMessagesFileChips")?.addEventListener("click", (event) => {
   const btn = event.target.closest("[data-user-message-remove-file]");
@@ -11366,6 +11604,12 @@ $("#userMessagesThread")?.addEventListener("click", (event) => {
   if (optionsBtn) {
     event.stopPropagation();
     openUserMessageOptionsMenu(optionsBtn.dataset.messageOptions, optionsBtn);
+    return;
+  }
+  const heartBtn = event.target.closest("[data-message-heart]");
+  if (heartBtn) {
+    const m = userMessageById(heartBtn.dataset.messageHeart);
+    if (m) handleUserMessageOption("react", m, heartBtn);
     return;
   }
   const chip = event.target.closest("[data-message-react-chip]");
@@ -11383,6 +11627,10 @@ $("#userMessagesThread")?.addEventListener("click", (event) => {
     setTimeout(() => row?.classList.remove("message-row-flash"), 1200);
     return;
   }
+  const voiceBtn = event.target.closest("[data-message-voice]");
+  if (voiceBtn) { toggleUserMessageVoice(voiceBtn.dataset.messageVoice, voiceBtn); return; }
+  const downloadBtn = event.target.closest("[data-message-download-file]");
+  if (downloadBtn) { downloadUserMessageAttachment(downloadBtn.dataset.messageDownloadFile); return; }
   const openBtn = event.target.closest("[data-message-open-file]");
   if (openBtn) openUserMessageAttachment(openBtn.dataset.messageOpenFile);
 });

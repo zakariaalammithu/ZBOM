@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, shell, safeStorage, nativeImage } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, safeStorage, nativeImage } = require("electron");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
@@ -7088,9 +7088,58 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      // Spelling correction while typing (1.0.91): red underline
+      // in the Messages composer + right-click suggestions below.
+      spellcheck: true,
     },
   });
   mainWindow.setMenuBarVisibility(false);
+  // Spellchecker languages: English always; Bengali too when the
+  // platform dictionary offers it (Windows ships bn; Linux may
+  // not). Only languages Electron reports as available are set.
+  try {
+    const ses = mainWindow.webContents.session;
+    const available = ses.availableSpellCheckerLanguages || [];
+    const wanted = ["en-US", "en-GB", "bn", "bn-BD"]
+      .filter((lang) => available.includes(lang));
+    const chosen = wanted.filter((lang) => lang.startsWith("en")).slice(0, 1)
+      .concat(wanted.filter((lang) => lang.startsWith("bn")).slice(0, 1));
+    if (chosen.length) ses.setSpellCheckerLanguages(chosen);
+  } catch {}
+  // Right-click menu: spelling suggestions + Add to dictionary on
+  // a misspelled word, standard edit actions in text fields.
+  // Voice messages (1.0.91): allow microphone capture in the app
+  // window; other permission requests keep Electron's default.
+  mainWindow.webContents.session.setPermissionRequestHandler(
+    (_webContents, permission, callback) => {
+      callback(["media", "notifications", "clipboard-read", "clipboard-sanitized-write"].includes(permission));
+    });
+  mainWindow.webContents.on("context-menu", (_event, params) => {
+    const template = [];
+    for (const suggestion of params.dictionarySuggestions || []) {
+      template.push({
+        label: suggestion,
+        click: () => mainWindow.webContents.replaceMisspelling(suggestion),
+      });
+    }
+    if (params.misspelledWord) {
+      if (template.length) template.push({ type: "separator" });
+      template.push({
+        label: "Add to dictionary",
+        click: () => mainWindow.webContents.session
+          .addWordToSpellCheckerDictionary(params.misspelledWord),
+      });
+      template.push({ type: "separator" });
+    }
+    if (params.isEditable) {
+      template.push(
+        { role: "cut" }, { role: "copy" }, { role: "paste" },
+        { type: "separator" }, { role: "selectAll" });
+    } else if (params.selectionText) {
+      template.push({ role: "copy" }, { type: "separator" }, { role: "selectAll" });
+    }
+    if (template.length) Menu.buildFromTemplate(template).popup();
+  });
   mainWindow.on("focus", () => { try { mainWindow.flashFrame(false); } catch {} });
   // Downloads go straight to the Downloads folder with no Save dialog:
   // clicking a download button (Example File, Download Excel, exports,
@@ -7623,6 +7672,8 @@ app.whenReady().then(async () => {
           const older = newer === m ? prev : m;
           const merged = { ...older, ...newer };
           merged.readBy = [...new Set([...(prev.readBy || []), ...(m.readBy || [])])];
+          merged.deliveredBy = [...new Set(
+            [...(prev.deliveredBy || []), ...(m.deliveredBy || []), ...merged.readBy])];
           merged.deletedFor = [...new Set(
             [...(prev.deletedFor || []), ...(m.deletedFor || [])])];
           // Stars merge per user with tombstones (starState), so
@@ -7657,7 +7708,8 @@ app.whenReady().then(async () => {
           merged.reactions = [...reactionBy.values()];
           byId.set(m.id, merged);
         } else {
-          byId.set(m.id, { ...m, readBy: [...(m.readBy || [])] });
+          byId.set(m.id, { ...m, readBy: [...(m.readBy || [])],
+            deliveredBy: [...new Set([...(m.deliveredBy || []), ...(m.readBy || [])])] });
         }
       }
       return [...byId.values()]
@@ -8011,6 +8063,30 @@ app.whenReady().then(async () => {
     const users = listChatUsersFromRegistry(registry).filter((u) => u.employeeId !== me);
     return { ok: true, users };
   });
+  // Delivered ticks (1.0.91): when a user's app fetches the
+  // conversation/group list (badge poll), messages addressed to
+  // them count as delivered to their app — WhatsApp double grey
+  // check. Read (opening the thread) still drives double blue.
+  function markUserMessagesDelivered(store, me) {
+    let changed = false;
+    const scan = (messages) => {
+      for (const m of messages || []) {
+        if (m.type === "system" || m.from === me) continue;
+        if (!userMessageVisibleFor(m, me)) continue;
+        if (!(m.deliveredBy || []).includes(me)) {
+          m.deliveredBy = [...(m.deliveredBy || []), me];
+          changed = true;
+        }
+      }
+    };
+    for (const conv of Object.values(store.conversations || {})) {
+      if ((conv.participants || []).includes(me)) scan(conv.messages);
+    }
+    for (const group of Object.values(store.groups || {})) {
+      if (userGroupIsMember(group, me)) scan(group.messages);
+    }
+    return changed;
+  }
   ipcMain.handle("erp:get-user-conversations", async (event) => {
     const access = await accessForEvent(event);
     const blocked = chatUserRequired(access);
@@ -8020,6 +8096,9 @@ app.whenReady().then(async () => {
     const registry = await loadAccessRegistry(config);
     const directory = new Map(listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
     const store = await loadUserMessages(config);
+    if (markUserMessagesDelivered(store, me)) {
+      await saveUserMessagesMerged(config, store);
+    }
     const blockedIds = userMessageBlockedIds(store, me);
     const conversations = [];
     for (const [key, conv] of Object.entries(store.conversations || {})) {
@@ -8068,6 +8147,9 @@ app.whenReady().then(async () => {
       if (m.from !== me && userMessageVisibleFor(m, me)
         && !(m.readBy || []).includes(me)) {
         m.readBy = [...(m.readBy || []), me];
+        if (!(m.deliveredBy || []).includes(me)) {
+          m.deliveredBy = [...(m.deliveredBy || []), me];
+        }
         m.readAt = { ...(m.readAt || {}), [me]: readNow };
         changed = true;
       }
@@ -8126,6 +8208,7 @@ app.whenReady().then(async () => {
       text,
       at: sentAt,
       readBy: [me],
+      deliveredBy: [me],
       readAt: { [me]: sentAt },
       attachments,
       ...(reply.id ? { replyToId: reply.id } : {}),
@@ -8153,6 +8236,9 @@ app.whenReady().then(async () => {
       if (m.from !== me && userMessageVisibleFor(m, me)
         && !(m.readBy || []).includes(me)) {
         m.readBy = [...(m.readBy || []), me];
+        if (!(m.deliveredBy || []).includes(me)) {
+          m.deliveredBy = [...(m.deliveredBy || []), me];
+        }
         m.readAt = { ...(m.readAt || {}), [me]: readNow };
         changed = true;
       }
@@ -8227,6 +8313,9 @@ app.whenReady().then(async () => {
       if (m.from !== me && userMessageVisibleFor(m, me)
         && !(m.readBy || []).includes(me)) {
         m.readBy = [...(m.readBy || []), me];
+        if (!(m.deliveredBy || []).includes(me)) {
+          m.deliveredBy = [...(m.deliveredBy || []), me];
+        }
         m.readAt = { ...(m.readAt || {}), [me]: readNow };
         changed = true;
       }
@@ -8281,6 +8370,7 @@ app.whenReady().then(async () => {
       text,
       at: sentAt,
       readBy: [me],
+      deliveredBy: [me],
       readAt: { [me]: sentAt },
       attachments,
       ...(reply.id ? { replyToId: reply.id } : {}),
@@ -8388,75 +8478,77 @@ app.whenReady().then(async () => {
     if (!conversation || !(conversation.participants || []).includes(me)) return null;
     return { key, container: conversation };
   }
-  ipcMain.handle("erp:get-user-message-attachment", async (event, payload) => {
+  // Shared attachment resolution for preview / open / download:
+  // participant-or-member only, deleted/blocked hidden, path guard
+  // inside readUserMessageAttachmentFile.
+  async function resolveUserMessageAttachment(event, payload) {
     const access = await accessForEvent(event);
     const blocked = chatUserRequired(access);
-    if (blocked) return blocked;
+    if (blocked) return { error: blocked };
     const me = String(access.employeeId).toLowerCase();
     const config = await getConfig();
     const store = await loadUserMessages(config);
     const found = userMessageAttachmentContainer(store, me, payload?.with);
     if (!found) {
-      return { ok: false, message: "This attachment is not available." };
+      return { error: { ok: false, message: "This attachment is not available." } };
     }
     const { key, container } = found;
     const attachment = (container.messages || [])
       .flatMap((m) => m.attachments || [])
       .find((a) => a.id === String(payload?.attachmentId || ""));
-    if (!attachment) return { ok: false, message: "This attachment is not available." };
+    if (!attachment) {
+      return { error: { ok: false, message: "This attachment is not available." } };
+    }
     const ownerMessage = (container.messages || []).find((m) =>
       (m.attachments || []).some((a) => a.id === attachment.id));
     if (!ownerMessage || ownerMessage.deletedForEveryone
       || !userMessageVisibleFor(ownerMessage, me)) {
-      return { ok: false, message: "This attachment is not available." };
+      return { error: { ok: false, message: "This attachment is not available." } };
     }
-    if (key.startsWith("ugrp-")) {
-      const owner = (container.messages || []).find((m) =>
-        (m.attachments || []).some((a) => a.id === attachment.id));
-      if (owner && owner.from !== me
-        && userMessageBlockedIds(store, me).has(owner.from)) {
-        return { ok: false, message: "This attachment is not available." };
-      }
+    if (key.startsWith("ugrp-") && ownerMessage.from !== me
+      && userMessageBlockedIds(store, me).has(ownerMessage.from)) {
+      return { error: { ok: false, message: "This attachment is not available." } };
     }
     const file = await readUserMessageAttachmentFile(config, key, attachment);
-    if (!file) return { ok: false, message: "The attachment file could not be found." };
+    if (!file) {
+      return { error: { ok: false, message: "The attachment file could not be found." } };
+    }
+    return { file, attachment };
+  }
+  ipcMain.handle("erp:get-user-message-attachment", async (event, payload) => {
+    const { file, error } = await resolveUserMessageAttachment(event, payload);
+    if (error) return error;
     return {
       ok: true, name: file.name, mime: file.mime, size: file.data.length,
       dataUrl: `data:${file.mime || "application/octet-stream"};base64,${file.data.toString("base64")}`,
     };
   });
+  // Download (1.0.91): copy the attachment into the user's
+  // Downloads folder with the original filename, de-duplicated
+  // as "name (1).ext" — never overwrites an existing file.
+  ipcMain.handle("erp:download-user-message-attachment", async (event, payload) => {
+    const { file, error } = await resolveUserMessageAttachment(event, payload);
+    if (error) return error;
+    const downloads = app.getPath("downloads");
+    await fsp.mkdir(downloads, { recursive: true });
+    const safeName = path.basename(String(file.name || "attachment"))
+      .replace(/[\\/:*?"<>|]/g, "_") || "attachment";
+    const ext = path.extname(safeName);
+    const stem = ext ? safeName.slice(0, -ext.length) : safeName;
+    let filename = safeName;
+    for (let n = 1; fs.existsSync(path.join(downloads, filename)); n += 1) {
+      filename = `${stem} (${n})${ext}`;
+    }
+    const target = path.join(downloads, filename);
+    await fsp.writeFile(target, file.data);
+    return {
+      ok: true, filename, path: target,
+      message: `Downloaded: ${filename} (Downloads folder)`,
+    };
+  });
   ipcMain.handle("erp:open-user-message-attachment", async (event, payload) => {
-    const access = await accessForEvent(event);
-    const blocked = chatUserRequired(access);
-    if (blocked) return blocked;
-    const me = String(access.employeeId).toLowerCase();
-    const config = await getConfig();
-    const store = await loadUserMessages(config);
-    const found = userMessageAttachmentContainer(store, me, payload?.with);
-    if (!found) {
-      return { ok: false, message: "This attachment is not available." };
-    }
-    const { key, container } = found;
-    const attachment = (container.messages || [])
-      .flatMap((m) => m.attachments || [])
-      .find((a) => a.id === String(payload?.attachmentId || ""));
-    if (!attachment) return { ok: false, message: "This attachment is not available." };
-    const ownerMessage = (container.messages || []).find((m) =>
-      (m.attachments || []).some((a) => a.id === attachment.id));
-    if (!ownerMessage || ownerMessage.deletedForEveryone
-      || !userMessageVisibleFor(ownerMessage, me)) {
-      return { ok: false, message: "This attachment is not available." };
-    }
-    if (key.startsWith("ugrp-")) {
-      const owner = (container.messages || []).find((m) =>
-        (m.attachments || []).some((a) => a.id === attachment.id));
-      if (owner && owner.from !== me
-        && userMessageBlockedIds(store, me).has(owner.from)) {
-        return { ok: false, message: "This attachment is not available." };
-      }
-    }
-    const file = await readUserMessageAttachmentFile(config, key, attachment);
-    if (!file) return { ok: false, message: "The attachment file could not be found." };
+    const { file, error } = await resolveUserMessageAttachment(event, payload);
+    if (error) return error;
     const opened = await shell.openPath(file.path);
     if (opened) return { ok: false, message: opened };
     return { ok: true };
@@ -8789,6 +8881,7 @@ app.whenReady().then(async () => {
         text: message.text || "",
         at: sentAt,
         readBy: [me],
+      deliveredBy: [me],
         readAt: { [me]: sentAt },
         attachments,
         forwarded: true,

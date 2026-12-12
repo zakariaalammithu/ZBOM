@@ -5849,6 +5849,13 @@ async function ensureSapAssistantSeed() {
     markUserConversationRead: function (payload) { return messageApi("mark-read", payload); },
     getUserMessageAttachment: function (payload) { return messageApi("attachment", payload); },
     openUserMessageAttachment: openMessageAttachment,
+    downloadUserMessageAttachment: async function (payload) {
+      var result = await openMessageAttachment(payload);
+      if (result && result.ok) {
+        return { ok: true, message: "Downloaded to your Downloads folder." };
+      }
+      return result;
+    },
     createUserGroup: function (payload) { return messageApi("group-create", payload); },
     getUserGroups: function () { return messageApi("groups", {}); },
     getUserGroup: function (payload) { return messageApi("group", payload); },
