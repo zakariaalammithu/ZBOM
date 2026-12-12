@@ -11434,7 +11434,7 @@ document.addEventListener("keydown", (event) => {
   else if (key.toLowerCase() === "c") { calcInput("C"); }
 });
 // User reviews: floating button, star choice, submit, Admin moderation.
-$("#reviewFab")?.addEventListener("click", toggleReviewPanel);
+$("#reviewNavBtn")?.addEventListener("click", () => { document.body.classList.remove("drawer-open"); toggleReviewPanel(); });
 $("#reviewCloseBtn")?.addEventListener("click", toggleReviewPanel);
 $("#reviewForm")?.addEventListener("click", (event) => {
   const starBtn = event.target.closest("[data-review-stars]");

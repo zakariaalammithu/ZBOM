@@ -1296,3 +1296,7 @@ nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11p
   .welcome h2,.overview-hero h2{font-size:18px}
   .department-module-grid{grid-template-columns:1fr}
 }
+
+/* Review in sidebar below Settings (1.0.87); panel opens beside sidebar. */
+.review-panel{left:12px;bottom:12px}
+#reviewNavBtn i{font-style:normal;color:var(--blue)}
