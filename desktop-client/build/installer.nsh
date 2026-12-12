@@ -18,18 +18,50 @@
 ; "Uninstall ZBOM.exe", so taskkill /IM ZBOM.exe can never kill the
 ; running installer/uninstaller. Failure is ignored on purpose: if
 ; nothing is running, taskkill simply exits non-zero.
+;
+; Round 2 (1.0.83): 1.0.82 still showed the dialog on a real upgrade.
+; Two template facts explain it (verified in app-builder-lib 26.0.12
+; templates): (a) installSection.nsh runs CHECK_APP_RUNNING only
+; ${ifNot} ${UAC_IsInnerInstance} — in the assisted installer the
+; elevated inner instance is the one that runs the install section,
+; so the check (and our kill) is skipped exactly when installing
+; for all users / elevated; (b) uninstallOldVersion itself shows
+; the same "cannot be closed" Retry dialog after the OLD version's
+; uninstaller returns non-zero 5 times — the old uninstaller still
+; has the old check logic and fails while ZBOM.exe is alive (e.g.
+; running elevated or under another Windows user, where a
+; non-elevated taskkill is denied). Fix: also force-close in
+; customInit, which .onInit inserts unconditionally in EVERY
+; installer instance (outer and elevated inner) before any page,
+; section or old-uninstaller invocation — by the time the old
+; uninstaller runs, no ZBOM process exists and its check passes
+; silently. customCheckAppRunning stays as the second line.
 !macro zbomForceCloseApp
   DetailPrint "Closing running ZBOM..."
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${APP_EXECUTABLE_FILENAME}" /T'
   Pop $0
-  Sleep 800
-  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${APP_EXECUTABLE_FILENAME}" /T'
-  Pop $0
-  Sleep 800
+  ${If} $0 == 0
+    ; Something was actually killed: give Electron helpers a moment
+    ; to die / respawn, then kill again so no file stays locked.
+    ; (taskkill exits 128 when nothing matched — then skip the
+    ; waits so a fresh install does not stall in .onInit.)
+    Sleep 800
+    nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${APP_EXECUTABLE_FILENAME}" /T'
+    Pop $0
+    Sleep 800
+  ${EndIf}
   ClearErrors
 !macroend
 
 !macro customCheckAppRunning
+  !insertmacro zbomForceCloseApp
+!macroend
+
+; Uninstaller earliest hook (un.onInit, after initMultiUser, before
+; the uninstall section): same force-close, so a manual uninstall
+; never trips over a running ZBOM either. Never inserted in the
+; installer build.
+!macro customUnInit
   !insertmacro zbomForceCloseApp
 !macroend
 
@@ -81,6 +113,14 @@ Var /GLOBAL zbomDesktopShortcutCheckbox
 !endif
 
 !macro customInit
+  ; Earliest runtime hook: .onInit inserts customInit in every
+  ; installer instance (outer + elevated inner), before pages, the
+  ; install section and uninstallOldVersion. Force-close ZBOM here
+  ; so the OLD uninstaller's own running-check finds nothing alive
+  ; (see round-2 note at the top of this file). customInit is never
+  ; inserted in the BUILD_UNINSTALLER build, so referencing the
+  ; installer-only shortcut variable below is safe.
+  !insertmacro zbomForceCloseApp
   ; Silent installs skip every page, so the checkbox never runs: the
   ; shortcut stays on by default, exactly as before.
   StrCpy $zbomCreateDesktopShortcut "1"
