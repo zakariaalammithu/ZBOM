@@ -1038,3 +1038,8 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .message-info-row small{color:#6a6d70}
 .message-info-head{margin:12px 0 4px;font-size:11px;color:#354a5f}
 .message-row-flash .message-bubble{outline:2px solid #00a884}
+
+/* Guest/free locked-but-visible sidebar (1.0.75) */
+nav button.guest-locked,.submodule-nav.guest-locked{opacity:.55}
+nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11px;opacity:.8}
+#adminPanelNav.guest-locked{opacity:.55}

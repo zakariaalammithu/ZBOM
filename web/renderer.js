@@ -161,25 +161,72 @@ function hasStoredSessionToken() {
 function isGuestPublicOnly() {
   return !state.authenticated && !hasStoredSessionToken();
 }
-function applyGuestNavLockdown() {
-  const guest = !state.authenticated;
+
+// Locked-but-visible sidebar (1.0.75): guests/free users SEE every
+// module, marked with a lock; only allowed views work. Clicking a
+// locked module shows the sign-in prompt and loads no data — the
+// server/IPC enforcement is unchanged, this is only visibility.
+function markLockedNav(allowedViews) {
   $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
-    if (guest && !PUBLIC_GUEST_VIEWS.has(button.dataset.view)) {
-      button.classList.add("hidden");
+    const locked = Boolean(allowedViews) && !allowedViews.has(button.dataset.view);
+    if (allowedViews) button.classList.remove("hidden");
+    button.classList.toggle("guest-locked", locked);
+    let badge = button.querySelector(".lock-badge");
+    if (locked && !badge) {
+      badge = document.createElement("span");
+      badge.className = "lock-badge";
+      badge.textContent = "\u{1F512}";
+      badge.title = "Sign in to access this module";
+      button.appendChild(badge);
+    } else if (!locked && badge) {
+      badge.remove();
     }
   });
-  $$(".nav-group").forEach((el) => el.classList.toggle("hidden", guest));
-  $("#departmentNav")?.classList.toggle("hidden", guest);
-  if (guest) {
-    // The three public calculators live inside the Circular Knitting
-    // group: keep the group open, hide its private toggle/children.
+  if (allowedViews) {
+    $$(".nav-group").forEach((el) => el.classList.remove("hidden"));
+    $("#departmentNav")?.classList.remove("hidden");
+    $("#materialSubmodules")?.classList.remove("hidden");
     $("#summarySubmodules")?.classList.remove("hidden");
-    $("#materialSubmodules")?.classList.add("hidden");
+  }
+  const adminNav = $("#administrationNav");
+  if (adminNav && allowedViews) adminNav.classList.remove("hidden");
+  const panelNav = $("#adminPanelNav");
+  if (panelNav && allowedViews) {
+    panelNav.style.display = "flex";
+    panelNav.classList.add("guest-locked");
+    if (!panelNav.querySelector(".lock-badge")) {
+      const badge = document.createElement("span");
+      badge.className = "lock-badge";
+      badge.textContent = "\u{1F512}";
+      badge.style.marginLeft = "auto";
+      panelNav.appendChild(badge);
+    }
+  } else if (panelNav) {
+    panelNav.classList.remove("guest-locked");
+    panelNav.querySelector(".lock-badge")?.remove();
+  }
+}
+function showGuestLockedPrompt(freeUser) {
+  const title = $("#guestLockedTitle");
+  const text = $("#guestLockedText");
+  const register = $("#guestLockedRegister");
+  if (title) title.textContent = "Sign in to access this module";
+  if (text) text.textContent = freeUser
+    ? "This module contains company data. Sign in with your company account to access it. FREE accounts can use the calculators and message the Admin."
+    : "This module contains company data. Sign in with your company account, or register FREE to keep using the calculators.";
+  if (register) register.classList.toggle("hidden", Boolean(freeUser));
+  const overlay = $("#guestLockedOverlay");
+  if (overlay) overlay.classList.remove("hidden");
+  else openAdminLogin();
+}
+function applyGuestNavLockdown() {
+  const guest = !state.authenticated;
+  if (guest) {
+    markLockedNav(PUBLIC_GUEST_VIEWS);
     $("#administrationSubmodules")?.classList.add("hidden");
-    const adminPanelNav = $("#adminPanelNav");
-    if (adminPanelNav) adminPanelNav.style.display = "none";
     $("#headerProfileSupportBtn")?.classList.add("hidden");
   } else {
+    markLockedNav(null);
     $("#headerProfileSupportBtn")?.classList.remove("hidden");
   }
 }
@@ -241,9 +288,18 @@ function applyTrialLock() {
   const locked = guestTrialExpired();
   if (locked) {
     $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
-      if (PUBLIC_GUEST_VIEWS.has(button.dataset.view)) button.classList.add("hidden");
+      if (PUBLIC_GUEST_VIEWS.has(button.dataset.view)) {
+        button.classList.remove("hidden");
+        button.classList.add("guest-locked");
+        if (!button.querySelector(".lock-badge")) {
+          const badge = document.createElement("span");
+          badge.className = "lock-badge";
+          badge.textContent = "\u{1F512}";
+          badge.title = "Sign in to access this module";
+          button.appendChild(badge);
+        }
+      }
     });
-    $("#calculatorBtn")?.classList.add("hidden");
     PUBLIC_GUEST_VIEWS.forEach((view) => document.getElementById(view)?.classList.add("hidden"));
     if (typeof closeCalculator === "function") closeCalculator();
   } else if (!state.authenticated || isFreeUser()) {
@@ -319,16 +375,8 @@ function refreshGuestTrialUi(showPrompt = true) {
 // company data and stays hidden; the server 403s it regardless.
 function applyFreeNavLockdown() {
   if (!isFreeUser()) return;
-  $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
-    if (!FREE_USER_VIEWS.has(button.dataset.view)) button.classList.add("hidden");
-  });
-  $$(".nav-group").forEach((el) => el.classList.add("hidden"));
-  $("#departmentNav")?.classList.add("hidden");
-  $("#summarySubmodules")?.classList.remove("hidden");
-  $("#materialSubmodules")?.classList.add("hidden");
+  markLockedNav(FREE_USER_VIEWS);
   $("#administrationSubmodules")?.classList.add("hidden");
-  const adminPanelNav = $("#adminPanelNav");
-  if (adminPanelNav) adminPanelNav.style.display = "none";
   $("#userMessagesNav")?.classList.remove("hidden");
   $("#headerProfileSupportBtn")?.classList.remove("hidden");
   $("#calculatorBtn")?.classList.remove("hidden");
@@ -8074,7 +8122,9 @@ function changeView(view) {
   // a denied/expired user who signs out — guest is narrower, never
   // wider, than any signed-in account.
   if (isGuestPublicOnly() && !PUBLIC_GUEST_VIEWS.has(view)) {
-    view = "productionCalculation";
+    if (!PUBLIC_GUEST_VIEWS.has(state.view)) changeView("productionCalculation");
+    else showGuestLockedPrompt(false);
+    return;
   }
   // Guest trial expired (Batch B2): calculators require login.
   if (guestTrialExpired() && PUBLIC_GUEST_VIEWS.has(view)) {
@@ -8084,8 +8134,9 @@ function changeView(view) {
   }
   // Free user (Batch B2): calculators + Messages + Settings only.
   if (isFreeUser() && !FREE_USER_VIEWS.has(view)) {
-    showNotice("Free accounts can use the calculators and message the Admin. Apply for a company workspace to access company data.", "warning");
-    view = "productionCalculation";
+    if (!FREE_USER_VIEWS.has(state.view)) changeView("productionCalculation");
+    else showGuestLockedPrompt(true);
+    return;
   }
   try {
     if (RESTRICTED_MODULES.has(view) && !canAccessRestrictedModule()) {
@@ -10641,6 +10692,15 @@ $("#trialExpiredSignIn")?.addEventListener("click", () => { $("#trialExpiredOver
 $("#trialExpiredCreateAccount")?.addEventListener("click", () => { $("#trialExpiredOverlay")?.classList.add("hidden"); openRegistration(); });
 $("#cancelAdminLogin")?.addEventListener("click", () => $("#adminLoginOverlay").classList.add("hidden"));
 $("#cancelAccessRestricted")?.addEventListener("click", () => $("#accessRestrictedOverlay").classList.add("hidden"));
+$("#guestLockedClose")?.addEventListener("click", () => $("#guestLockedOverlay").classList.add("hidden"));
+$("#guestLockedSignIn")?.addEventListener("click", () => { $("#guestLockedOverlay").classList.add("hidden"); openAdminLogin(); });
+$("#guestLockedRegister")?.addEventListener("click", () => { $("#guestLockedOverlay").classList.add("hidden"); openRegistration(); });
+$("#adminPanelNav")?.addEventListener("click", (event) => {
+  if (!state.authenticated || isFreeUser()) {
+    event.preventDefault();
+    showGuestLockedPrompt(isFreeUser());
+  }
+});
 $("#cancelAccessDenied")?.addEventListener("click", () => $("#accessDeniedOverlay").classList.add("hidden"));
 $("#validityCloseBtn")?.addEventListener("click", hideValidityExpiredPopup);
 $("#validityRequestRecoveryBtn")?.addEventListener("click", requestAccountRecovery);

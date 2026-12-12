@@ -968,6 +968,18 @@
       <div><button class="secondary registration-link" id="openRegistration">Create Account</button><button class="secondary" id="cancelAdminLogin">Cancel</button><button class="primary" id="confirmAdminLogin">Sign In</button></div>
     </div>
   </div>
+  <div class="admin-login-overlay hidden" id="guestLockedOverlay">
+    <div class="admin-login-card">
+      <img class="login-logo" src="assets/zb-logo.png" alt="ZBOM logo">
+      <b id="guestLockedTitle">Sign in to access this module</b>
+      <p id="guestLockedText">This module contains company data. Sign in with your company account, or register FREE to keep using the calculators.</p>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:15px;">
+        <button class="secondary" id="guestLockedClose">Close</button>
+        <button class="secondary" id="guestLockedRegister">Register FREE</button>
+        <button class="primary" id="guestLockedSignIn">Sign In</button>
+      </div>
+    </div>
+  </div>
   <div class="admin-login-overlay hidden" id="accessRestrictedOverlay">
     <div class="admin-login-card">
       <img class="login-logo" src="assets/zb-logo.png" alt="ZBOM logo">

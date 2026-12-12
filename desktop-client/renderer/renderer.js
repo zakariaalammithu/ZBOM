@@ -181,20 +181,45 @@ const PUBLIC_GUEST_VIEWS = new Set([
 function isGuestPublicOnly() {
   return !state.authenticated;
 }
-function applyGuestNavLockdown() {
-  const guest = !state.authenticated;
-  if (!guest) return;
+
+// Locked-but-visible sidebar (1.0.75): guests SEE every module,
+// marked with a lock; only the calculators work. Clicking a locked
+// module shows the sign-in prompt and loads no data — IPC
+// enforcement in the main process is unchanged.
+function markLockedNav(allowedViews) {
   $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
-    if (!PUBLIC_GUEST_VIEWS.has(button.dataset.view)) {
-      button.classList.add("hidden");
+    const locked = Boolean(allowedViews) && !allowedViews.has(button.dataset.view);
+    if (allowedViews) button.classList.remove("hidden");
+    button.classList.toggle("guest-locked", locked);
+    let badge = button.querySelector(".lock-badge");
+    if (locked && !badge) {
+      badge = document.createElement("span");
+      badge.className = "lock-badge";
+      badge.textContent = "\u{1F512}";
+      badge.title = "Sign in to access this module";
+      button.appendChild(badge);
+    } else if (!locked && badge) {
+      badge.remove();
     }
   });
-  $$(".nav-group").forEach((el) => el.classList.add("hidden"));
-  $("#departmentNav")?.classList.add("hidden");
-  // The three public calculators live inside the Circular Knitting
-  // group: keep the group open, hide its private toggle/children.
-  $("#summarySubmodules")?.classList.remove("hidden");
-  $("#materialSubmodules")?.classList.add("hidden");
+  if (allowedViews) {
+    $$(".nav-group").forEach((el) => el.classList.remove("hidden"));
+    $("#departmentNav")?.classList.remove("hidden");
+    $("#materialSubmodules")?.classList.remove("hidden");
+    $("#summarySubmodules")?.classList.remove("hidden");
+  }
+  const adminNav = $("#administrationNav");
+  if (adminNav && allowedViews) adminNav.classList.remove("hidden");
+}
+function showGuestLockedPrompt() {
+  const overlay = $("#guestLockedOverlay");
+  if (overlay) overlay.classList.remove("hidden");
+  else openAdminLogin();
+}
+function applyGuestNavLockdown() {
+  const guest = !state.authenticated;
+  if (!guest) { markLockedNav(null); return; }
+  markLockedNav(PUBLIC_GUEST_VIEWS);
   $("#administrationSubmodules")?.classList.add("hidden");
   $("#headerProfileSupportBtn")?.classList.add("hidden");
   $("#sideStatus")?.classList.add("hidden");
@@ -268,9 +293,18 @@ function applyTrialLock() {
   const locked = guestTrialExpired();
   if (locked) {
     $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
-      if (PUBLIC_GUEST_VIEWS.has(button.dataset.view)) button.classList.add("hidden");
+      if (PUBLIC_GUEST_VIEWS.has(button.dataset.view)) {
+        button.classList.remove("hidden");
+        button.classList.add("guest-locked");
+        if (!button.querySelector(".lock-badge")) {
+          const badge = document.createElement("span");
+          badge.className = "lock-badge";
+          badge.textContent = "\u{1F512}";
+          badge.title = "Sign in to access this module";
+          button.appendChild(badge);
+        }
+      }
     });
-    $("#calculatorBtn")?.classList.add("hidden");
     PUBLIC_GUEST_VIEWS.forEach((view) => document.getElementById(view)?.classList.add("hidden"));
     closeCalculator();
   } else {
@@ -8025,7 +8059,9 @@ function changeView(view, opts = {}) {
   // a denied/expired user who signs out — guest is narrower, never
   // wider, than any signed-in account.
   if (isGuestPublicOnly() && !PUBLIC_GUEST_VIEWS.has(view)) {
-    view = "productionCalculation";
+    if (!PUBLIC_GUEST_VIEWS.has(state.view)) changeView("productionCalculation");
+    if (!opts.silent) showGuestLockedPrompt();
+    return;
   }
   if (guestTrialExpired() && PUBLIC_GUEST_VIEWS.has(view)) {
     // No login, no calculator use after the 7 free days (1.0.66).
@@ -11197,6 +11233,9 @@ $("#reviewList")?.addEventListener("click", (event) => {
 });
 $("#cancelAdminLogin")?.addEventListener("click", () => $("#adminLoginOverlay").classList.add("hidden"));
 $("#cancelAccessRestricted")?.addEventListener("click", () => $("#accessRestrictedOverlay").classList.add("hidden"));
+$("#guestLockedClose")?.addEventListener("click", () => $("#guestLockedOverlay").classList.add("hidden"));
+$("#guestLockedSignIn")?.addEventListener("click", () => { $("#guestLockedOverlay").classList.add("hidden"); openAdminLogin(); });
+$("#guestLockedRegister")?.addEventListener("click", () => { $("#guestLockedOverlay").classList.add("hidden"); openRegistration(); });
 $("#cancelAccessDenied")?.addEventListener("click", () => $("#accessDeniedOverlay").classList.add("hidden"));
 $("#goToLoginFromRestricted")?.addEventListener("click", () => {
   $("#accessRestrictedOverlay").classList.add("hidden");
