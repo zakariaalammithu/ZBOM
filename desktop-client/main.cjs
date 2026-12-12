@@ -1147,7 +1147,8 @@ async function tryRememberedLogin(event) {
   logUserActivityByUser(access.employeeId || access.username, access.fullName, {
     action: "login", detail: `Signed in as ${access.fullName || access.username} (remembered login).`,
   }).catch(() => {});
-  return { ok: true, access, validity, remembered: true, message: `Signed in as ${access.fullName} (remembered login).` };
+  const moduleAccess = await effectiveModuleAccessForAccess(access);
+  return { ok: true, access, validity, remembered: true, moduleAccess, modulePermissions: await effectivePermissionsForAccess(access), lockedModules: GRANT_MODULES.filter((m) => moduleAccess[m.id] === false).map((m) => m.id), message: `Signed in as ${access.fullName} (remembered login).` };
 }
 
 // ---------------------------------------------------------------------------
@@ -10888,7 +10889,8 @@ function summarizeUserActivity(events) {
     // disabled), but cannot do file work until the Main Admin renews it.
     // The renderer shows the expiry notice from this validity status.
     const validity = await getAccountValidityFor(result.access.username);
-    return { ok: true, access: result.access, validity, tempPasswordUsed: result.tempPasswordUsed === true, message: `Signed in as ${result.access.fullName}.` };
+    const moduleAccess = await effectiveModuleAccessForAccess(result.access);
+    return { ok: true, access: result.access, validity, tempPasswordUsed: result.tempPasswordUsed === true, moduleAccess, modulePermissions: await effectivePermissionsForAccess(result.access), lockedModules: GRANT_MODULES.filter((m) => moduleAccess[m.id] === false).map((m) => m.id), message: `Signed in as ${result.access.fullName}.` };
   });
   ipcMain.handle("erp:try-remembered-login", async (event) => tryRememberedLogin(event));
   ipcMain.handle("erp:has-remembered-login", async () => ({ hasSavedLogin: await hasRememberedLogin() }));

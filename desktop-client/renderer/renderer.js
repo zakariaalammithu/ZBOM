@@ -211,6 +211,40 @@ function markLockedNav(allowedViews) {
   const adminNav = $("#administrationNav");
   if (adminNav && allowedViews) adminNav.classList.remove("hidden");
 }
+// Lock badges reflect ACTUAL permission (1.0.89): a user who can work
+// on a module never sees a lock on it. Guests/free users keep the
+// locked-but-visible sidebar; signed-in users get a lock ONLY on
+// modules their effective moduleAccess denies (deny rules and
+// ungranted grant modules such as Dia Wise Summary). Main Admin:
+// no locks anywhere. Clicking a genuinely locked module still opens
+// the Access Denied / Request Access flow in changeView.
+function setNavLockBadge(button, locked, title) {
+  button.classList.toggle("guest-locked", locked);
+  let badge = button.querySelector(".lock-badge");
+  if (locked && !badge) {
+    badge = document.createElement("span");
+    badge.className = "lock-badge";
+    badge.textContent = "\u{1F512}";
+    button.appendChild(badge);
+  } else if (!locked && badge) {
+    badge.remove();
+    badge = null;
+  }
+  if (badge && title) badge.title = title;
+}
+function applyNavAccessLocks() {
+  if (!state.authenticated) return; // guest/free handled by lockdown
+  const isMainAdmin = state.access && state.access.role === "main_admin";
+  const moduleAccess = state.moduleAccess || {};
+  $$("nav button[data-view], .submodule-nav[data-view]").forEach((button) => {
+    const view = button.dataset.view;
+    const accessView = view === "bomCheck" ? "lsmwBomUpload" : view;
+    const locked = !isMainAdmin && moduleAccess[accessView] === false;
+    if (locked) button.classList.remove("hidden");
+    setNavLockBadge(button, locked,
+      "You do not have access to this module yet — click to request access");
+  });
+}
 function showGuestLockedPrompt() {
   const overlay = $("#guestLockedOverlay");
   if (overlay) overlay.classList.remove("hidden");
@@ -9168,23 +9202,24 @@ function renderAccess() {
     const view = button.dataset.view;
     button.classList.remove("nav-locked");
     button.querySelector(".nav-lock")?.remove();
-    if (moduleAccess[view] === false && lockedModules.has(view)) {
+    if (moduleAccess[view] === false) {
+      // Denied/ungranted: visible with a lock badge (1.0.89) so the
+      // user can click and Request Access; never hidden for a
+      // signed-in user, never locked for a user who has access.
       button.classList.remove("hidden");
-    } else if (moduleAccess[view] === false) {
-      button.classList.add("hidden");
     }
   });
   // BOM Check is part of LSMW: it follows the LSMW module-access flag.
-  if (moduleAccess.lsmwBomUpload === false && !lockedModules.has("lsmwBomUpload")) {
-    $("#bomCheckNav")?.classList.add("hidden");
+  if (moduleAccess.lsmwBomUpload === false) {
+    $("#bomCheckNav")?.classList.remove("hidden");
   }
   const materialViews = ["materials", "codeRequirement", "zkngMaterialUpload", "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload", "sapAssistant"];
   const summaryViews = ["summary", "diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"];
-  if (materialViews.every((id) => moduleAccess[id] === false) && !materialViews.some((id) => lockedModules.has(id))) {
+  if (!state.authenticated && materialViews.every((id) => moduleAccess[id] === false) && !materialViews.some((id) => lockedModules.has(id))) {
     $("#materialModuleToggle")?.classList.add("hidden");
     setNavGroupExpanded("materialModuleToggle", "materialSubmodules", false);
   }
-  if (summaryViews.every((id) => moduleAccess[id] === false) && !summaryViews.some((id) => lockedModules.has(id))) {
+  if (!state.authenticated && summaryViews.every((id) => moduleAccess[id] === false) && !summaryViews.some((id) => lockedModules.has(id))) {
     $("#primarySummaryNav")?.classList.add("hidden");
     setNavGroupExpanded("primarySummaryNav", "summarySubmodules", false);
   }
@@ -9202,6 +9237,7 @@ function renderAccess() {
   // module for a guest (1.0.66). If the current view is private and
   // the session is guest, move to a public calculator.
   if (state.authenticated) {
+    applyNavAccessLocks();
     applyTrialLock();
     hideTrialExpiredPopup();
     $("#trialDailyOverlay")?.classList.add("hidden");
@@ -10156,6 +10192,9 @@ async function initialize() {
     if (remembered?.ok) {
       state.authenticated = true;
       if (remembered.access) state.access = remembered.access;
+      if (remembered.moduleAccess) state.moduleAccess = remembered.moduleAccess;
+      if (remembered.modulePermissions) state.modulePermissions = remembered.modulePermissions;
+      if (Array.isArray(remembered.lockedModules)) state.lockedModules = remembered.lockedModules;
       if (remembered.validity) {
         state.validity = remembered.validity;
         renderValidityStatus();
@@ -10256,6 +10295,9 @@ async function confirmAdminLogin() {
   // Instant UI state update on the spot (0.00ms delay!)
   state.authenticated = true;
   if (result.access) state.access = result.access;
+  if (result.moduleAccess) state.moduleAccess = result.moduleAccess;
+  if (result.modulePermissions) state.modulePermissions = result.modulePermissions;
+  if (Array.isArray(result.lockedModules)) state.lockedModules = result.lockedModules;
   // An expired account still signs in, but cannot do file work until
   // the Main Admin renews it — show the expiry notice now.
   if (result.validity) {
