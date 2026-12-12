@@ -22,6 +22,7 @@ const {
   setTempPasswordForAccount,
 } = require("./access.js");
 const userUpdate = require("./user-update.js");
+const messageBackup = require("./message-backup.js");
 
 const DEFAULT_SHARE = "\\\\squaregroup.com\\bigdata\\DATABANK\\SFLFU1\\Knitting\\sflfu-erplap-1\\ZBOM";
 const PREVIOUS_SHARE = "\\\\172.26.43.3\\ZKNG- Material code";
@@ -8668,6 +8669,179 @@ app.whenReady().then(async () => {
     }
     out.sort((a, b) => String(b.message.at || "").localeCompare(String(a.message.at || "")));
     return { ok: true, starred: out.slice(0, 200) };
+  });
+
+  // Message Backup (1.0.80): Excel/JSON export of LAN messages to
+  // Downloads. scope "own" = only conversations the signed-in user
+  // participates in (any signed-in user; delete-for-me messages are
+  // excluded and blocked group authors stay masked, exactly like
+  // the thread view). scope "all" = every LAN conversation, Main
+  // Admin only — enforced here in IPC, not just by hiding the menu
+  // item. Attachment files are listed by name/size only. Every
+  // download is written to the user-activity log.
+  ipcMain.handle("erp:export-message-backup", async (event, payload) => {
+    const access = await accessForEvent(event);
+    const blocked = chatUserRequired(access);
+    if (blocked) return blocked;
+    const me = String(access.employeeId).toLowerCase();
+    const scope = payload?.scope === "all" ? "all" : "own";
+    if (scope === "all" && access.role !== "main_admin") {
+      return { ok: false, message: "Only the Main Admin can download the full message backup. You can download your own message backup from the Messages menu." };
+    }
+    const options = messageBackup.parseBackupOptions(payload || {});
+    if (!options.ok) return { ok: false, message: options.message };
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const directory = new Map(
+      listChatUsersFromRegistry(registry).map((u) => [u.employeeId, u]));
+    const store = await loadUserMessages(config);
+    const blockedIds = userMessageBlockedIds(store, me);
+    const nameOf = (id) => directory.get(String(id || "").toLowerCase())?.fullName || "";
+    const normalizeMessage = (m, isGroup) => {
+      const from = String(m.from || "").toLowerCase();
+      const hidden = scope === "own" && isGroup && m.type !== "system"
+        && from !== me && blockedIds.has(from);
+      return {
+        id: m.id,
+        senderId: from,
+        authorName: hidden ? "" : (m.authorName || nameOf(from)),
+        kind: m.type === "system" ? "system" : "user",
+        body: hidden ? "" : (m.text || ""),
+        at: m.at || "",
+        replyToId: m.replyToId || "",
+        editedAt: m.editedAt || "",
+        deletedForEveryone: Boolean(m.deletedForEveryone),
+        deletedFor: m.deletedFor || [],
+        forwarded: Boolean(m.forwarded),
+        pinned: Boolean(m.pinned),
+        pinnedBy: m.pinnedBy || "",
+        pinnedAt: m.pinnedAt || "",
+        mentions: hidden ? [] : (m.mentions || []),
+        reactions: hidden ? [] : (m.reactions || []),
+        starredBy: m.starredBy || [],
+        readBy: m.readBy || [],
+        readAt: m.readAt || {},
+        attachments: hidden ? [] : (m.attachments || []).map((a) => ({
+          id: a.id || "", name: a.name || "", mime: a.mime || "",
+          sizeBytes: Number(a.size) || 0,
+        })),
+      };
+    };
+    const pickMessages = (messages, isGroup) => (messages || [])
+      .filter((m) => messageBackup.inRange(m.at, options))
+      .filter((m) => scope === "all" || userMessageVisibleFor(m, me))
+      .map((m) => normalizeMessage(m, isGroup));
+    const conversations = [];
+    for (const [key, conv] of Object.entries(store.conversations || {})) {
+      const parts = (Array.isArray(conv.participants) && conv.participants.length
+        ? conv.participants : key.split("|"))
+        .map((id) => String(id).toLowerCase());
+      if (scope === "own" && !parts.includes(me)) continue;
+      conversations.push({
+        id: `direct:${key}`,
+        kind: "direct",
+        name: "",
+        companyId: null,
+        companyName: "Square Fashions",
+        createdBy: "",
+        createdAt: "",
+        updatedAt: "",
+        members: parts.map((id) => ({
+          employeeId: id, fullName: nameOf(id),
+        })),
+        messages: pickMessages(conv.messages, false),
+      });
+    }
+    for (const group of Object.values(store.groups || {})) {
+      const members = (group.members || []).map((id) => String(id).toLowerCase());
+      if (scope === "own" && !members.includes(me)) continue;
+      conversations.push({
+        id: group.id,
+        kind: "group",
+        name: group.name || "",
+        companyId: null,
+        companyName: "Square Fashions",
+        createdBy: group.createdBy || "",
+        createdAt: group.createdAt || "",
+        updatedAt: group.updatedAt || "",
+        members: members.map((id) => ({
+          employeeId: id, fullName: nameOf(id),
+        })),
+        messages: pickMessages(group.messages, true),
+      });
+    }
+    // Cap honestly: keep the newest MAX_MESSAGES across the backup.
+    let total = conversations.reduce((sum, c) => sum + c.messages.length, 0);
+    let truncated = false;
+    if (total > messageBackup.MAX_MESSAGES) {
+      truncated = true;
+      const stamped = [];
+      for (const conv of conversations) {
+        for (const m of conv.messages) stamped.push({ at: m.at || "", conv, m });
+      }
+      stamped.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+      const keep = new Set(
+        stamped.slice(0, messageBackup.MAX_MESSAGES).map((x) => x.m));
+      for (const conv of conversations) {
+        conv.messages = conv.messages.filter((m) => keep.has(m));
+      }
+      total = messageBackup.MAX_MESSAGES;
+    }
+    const backup = messageBackup.buildBackup({
+      meta: {
+        source: "desktop",
+        scope,
+        scopeLabel: scope === "all"
+          ? "All office LAN conversations (Main Admin backup)"
+          : "My conversations only",
+        company: "Square Fashions",
+        exportedBy: access.fullName || access.username || me,
+        exportedById: me,
+      },
+      options,
+      conversations,
+      truncated,
+      scanTruncated: false,
+      optionsAvailable: true,
+    });
+    const file = await messageBackup.buildBackupFile(backup, options);
+    const downloads = app.getPath("downloads");
+    await fsp.mkdir(downloads, { recursive: true });
+    const baseName = messageBackup.backupFilename(
+      scope === "all" ? "ZBOM-Message-Backup" : "ZBOM-My-Message-Backup",
+      options.format);
+    const ext = path.extname(baseName);
+    const stem = path.basename(baseName, ext);
+    let filename = baseName;
+    let destPath = path.join(downloads, filename);
+    let n = 1;
+    while (fs.existsSync(destPath)) {
+      filename = `${stem}_${n}${ext}`;
+      destPath = path.join(downloads, filename);
+      n += 1;
+    }
+    await fsp.writeFile(destPath, file.buffer);
+    await appendUserActivity(config, userActivityEntry({
+      by: me,
+      byName: access.fullName || "",
+      action: "message-backup-download",
+      module: "Messages",
+      moduleLabel: "Messages",
+      file: filename,
+      detail: `Message backup downloaded: scope=${scope}, range=${options.range}, format=${options.format}, messages=${backup.counts.messages}, conversations=${backup.counts.conversations}${truncated ? ", truncated at cap" : ""}.`,
+    })).catch(() => {});
+    return {
+      ok: true,
+      filename,
+      path: destPath,
+      messageCount: backup.counts.messages,
+      conversationCount: backup.counts.conversations,
+      truncated,
+      message: `Message backup downloaded to Downloads: ${filename} (${backup.counts.messages.toLocaleString("en-US")} messages, ${backup.counts.conversations} conversations).`
+        + (truncated
+          ? ` It reached the ${messageBackup.MAX_MESSAGES.toLocaleString("en-US")}-message limit and holds the newest messages — choose a shorter date range for older messages.`
+          : ""),
+    };
   });
 
   // Genuine User Reviews: submit/update, list, and Admin moderation.

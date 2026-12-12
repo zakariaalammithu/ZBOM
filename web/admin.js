@@ -262,6 +262,87 @@
       $("whoAmI").textContent = (isSuper ? "Super Admin" : "Company Admin")
         + " · " + state.actor.company.name;
     }
+    renderMessageBackupScope();
+  }
+
+  // Message Backup (1.0.80): Super Admin chooses all companies or
+  // one company; a Company Admin only ever gets their own company
+  // (the server enforces it — the select is hidden for them).
+  function renderMessageBackupScope() {
+    var isSuper = !state.actor || state.actor.isSuperAdmin;
+    var wrap = $("messageBackupCompanyWrap");
+    if (wrap) wrap.classList.toggle("hidden", !isSuper);
+    var note = $("messageBackupScopeNote");
+    if (note) {
+      note.textContent = isSuper
+        ? "Download a backup of online Messages (direct chats and groups) for all companies, or for one company."
+        : "Download a backup of your company's online Messages (direct chats and groups). Other companies' messages are never included.";
+    }
+    var select = $("messageBackupCompany");
+    if (select && isSuper) {
+      var current = select.value;
+      select.innerHTML = '<option value="">All companies</option>'
+        + (state.companies || []).map(function (c) {
+          return '<option value="' + esc(c.id) + '">' + esc(c.name) + "</option>";
+        }).join("");
+      select.value = current;
+    }
+  }
+
+  async function downloadMessageBackup() {
+    var range = $("messageBackupRange").value;
+    var from = $("messageBackupFrom").value;
+    var to = $("messageBackupTo").value;
+    if (range === "custom" && (!from || !to)) {
+      panelMessage("Choose a From date and a To date for the custom range.", "err");
+      return;
+    }
+    if (range === "custom" && from > to) {
+      panelMessage("The From date must be on or before the To date.", "err");
+      return;
+    }
+    var btn = $("messageBackupBtn");
+    btn.disabled = true;
+    btn.textContent = "Preparing backup…";
+    try {
+      await guard(async function () {
+        var isSuper = !state.actor || state.actor.isSuperAdmin;
+        var res = await api("/api/admin/message-backup", {
+          method: "POST",
+          body: {
+            format: $("messageBackupFormat").value,
+            range: range, from: from, to: to,
+            companyId: isSuper ? $("messageBackupCompany").value : "",
+          },
+        });
+        if (!res.ok) {
+          var data = await res.json().catch(function () { return {}; });
+          throw new Error(data.message || "The message backup could not be downloaded.");
+        }
+        var disposition = res.headers.get("Content-Disposition") || "";
+        var match = disposition.match(/filename="([^"]+)"/);
+        var filename = match ? match[1] : "ZBOM-Message-Backup.xlsx";
+        var blob = await res.blob();
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        var truncated = res.headers.get("X-ZBOM-Backup-Truncated") === "1";
+        var text = "Message backup downloaded: " + filename + "."
+          + (truncated
+            ? " It reached the 10,000-message limit and holds the newest messages — choose a shorter date range for older messages."
+            : "");
+        $("messageBackupResult").textContent = text;
+        panelMessage(text, "ok");
+      });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Download Message Backup";
+    }
   }
 
   async function refreshAll() {
@@ -386,6 +467,7 @@
       body.querySelectorAll("[data-support-request]").forEach(function (btn) {
         btn.addEventListener("click", function () { requestSupportAccess(btn.dataset.supportRequest); });
       });
+      renderMessageBackupScope();
     } catch (error) {
       body.innerHTML = '<tr><td colspan="7" class="muted">' + esc(error.message) + "</td></tr>";
     }
@@ -1326,6 +1408,10 @@
   $("applyBtn").addEventListener("click", submitApplication);
   $("userSummaryBtn").addEventListener("click", refreshUserSummary);
   $("createCompanyBtn").addEventListener("click", createCompany);
+  $("messageBackupBtn").addEventListener("click", downloadMessageBackup);
+  $("messageBackupRange").addEventListener("change", function (e) {
+    $("messageBackupCustom").classList.toggle("hidden", e.target.value !== "custom");
+  });
 
   // Existing session (shared with the main app) goes straight in.
   if (getToken()) {

@@ -1024,6 +1024,7 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .message-blocked-banner{background:#fdecea;border:1px solid #f3c2bd;color:#7a1f16;padding:10px 12px;margin:10px;font-size:12px;display:flex;gap:10px;align-items:center;justify-content:space-between}
 .message-bubble.hidden-blocked{opacity:.75;font-style:italic}
 .user-messages-blocked-note{font-size:11px;color:#6a6d70;margin:0 0 8px}
+.message-backup-label{display:block;font-size:12px;font-weight:600;margin:10px 0 4px}.message-backup-label select,.message-backup-label input{display:block;width:100%;margin-top:4px;padding:8px;border:1px solid #d7e0ee;border-radius:8px;font-size:13px}.message-backup-custom{display:grid;grid-template-columns:1fr 1fr;gap:10px}.message-backup-download{margin-top:12px}
 
 /* Messages Batch C2 (1.0.70): message options, reactions, reply
    quote, pin banner, starred/info/forward panels, mentions */

@@ -30,6 +30,7 @@ const auth = require("./_auth.cjs");
 const mastersModule = require("./_masters.cjs");
 const companyModule = require("./_company.cjs");
 const permissionsModule = require("./_permissions.cjs");
+const messageBackup = require("./_message-backup.cjs");
 
 // ---------------------------------------------------------------------------
 // Constants mirrored from desktop-client/main.cjs (keep in sync by hand;
@@ -2895,6 +2896,112 @@ function createAdminHandlers(deps = {}) {
     });
   }, { scope: false });
 
+  // Message Backup (1.0.80): POST /api/admin/message-backup.
+  // Super/Main Admin exports ALL companies (or one named company);
+  // a Company Admin exports ONLY their own company — naming
+  // another company answers the same 404 as a missing one, and the
+  // conversation filter below is server-side, so cross-company
+  // messages can never enter a Company Admin backup. Standard,
+  // free and guest users never reach here (resolvePanelActor
+  // answers 401). Every download is audit-logged. Attachment files
+  // are listed by name/size only (see api/_message-backup.cjs).
+  const messageBackupDownload = handler("POST", async ({ res, panelActor, body }) => {
+    const options = messageBackup.parseBackupOptions(body, nowFn());
+    if (!options.ok) {
+      sendJson(res, 400, { ok: false, message: options.message });
+      return;
+    }
+    const requestedId = String((body && body.companyId) || "").trim();
+    const requestedSlug = normalizeId(body && body.companySlug);
+    let scope = null; // null = all companies (Super Admin only)
+    let scopeKind = "all";
+    let companyLabel = "All companies";
+    if (panelActor.kind === "company_admin") {
+      if ((requestedId && String(requestedId) !== String(panelActor.scope.companyId || ""))
+        || (requestedSlug && requestedSlug !== normalizeId(panelActor.scope.slug))) {
+        sendJson(res, 404, { ok: false, message: "Not found." });
+        return;
+      }
+      scope = panelActor.scope;
+      scopeKind = "company";
+      companyLabel = scope.name || "";
+    } else if (requestedId || requestedSlug) {
+      const row = await companyModule.loadCompany(db, {
+        id: requestedId || undefined,
+        slug: requestedSlug || undefined,
+      });
+      if (!row) {
+        sendJson(res, 404, { ok: false, message: "Not found." });
+        return;
+      }
+      scope = companyModule.scopeFromCompanyRow(row);
+      scopeKind = "company";
+      companyLabel = scope.name || row.name || "";
+    }
+    const loaded = await messageBackup.loadOnlineBackup(db, {
+      options,
+      selectConversations: async (allConvs) => {
+        if (!scope) return allConvs || [];
+        // Free-account chats (company_id NULL) must never enter a
+        // company backup — they look like legacy Square rows to a
+        // plain scope filter.
+        const freeConvs = await messageBackup
+          .freeAccountConversationIds(db, allConvs || []);
+        return (allConvs || []).filter(
+          (conv) => companyModule.rowMatchesScope(conv, scope)
+            && !freeConvs.has(conv.id));
+      },
+    });
+    const isSuper = panelActor.kind === "super_admin";
+    const backup = messageBackup.buildBackup({
+      meta: {
+        source: "online",
+        scope: scopeKind,
+        scopeLabel: scopeKind === "all"
+          ? "All companies (Super Admin backup)"
+          : `Company backup: ${companyLabel}`,
+        company: companyLabel,
+        exportedBy: isSuper
+          ? "Zakaria Alam Mithu (Super Admin)"
+          : ((panelActor.profile && panelActor.profile.full_name)
+            || panelActor.employeeId),
+        exportedById: panelActor.employeeId,
+      },
+      options,
+      conversations: loaded.conversations,
+      truncated: loaded.truncated,
+      scanTruncated: loaded.scanTruncated,
+      optionsAvailable: loaded.optionsAvailable,
+      now: nowFn(),
+    });
+    const file = await messageBackup.buildBackupFile(backup, options);
+    await messageBackup.auditBackup(db, {
+      actor: panelActor.actor,
+      targetEmployeeId: panelActor.employeeId,
+      companyId: scope ? scope.companyId : null,
+      now: nowFn(),
+      detail: {
+        scope: scopeKind,
+        company: companyLabel,
+        companyId: scope ? (scope.companyId || "") : "",
+        range: options.range,
+        from: options.fromIso || "",
+        to: options.toIso || "",
+        format: options.format,
+        messageCount: backup.counts.messages,
+        conversationCount: backup.counts.conversations,
+        truncated: backup.cap.truncated,
+      },
+    });
+    messageBackup.sendDownload(res, {
+      filename: messageBackup.backupFilename(
+        "ZBOM-Message-Backup", options.format, nowFn()),
+      contentType: file.contentType,
+      buffer: file.buffer,
+      truncated: backup.cap.truncated || backup.cap.scanTruncated,
+    });
+  }, { scope: false });
+
   async function panelMasterGate(res, panelActor, scope, masterKey, action) {
     if (panelActor.kind === "super_admin") return true;
     const moduleId = mastersModule.MASTER_MODULE_IDS[masterKey] || "administration";
@@ -2950,6 +3057,7 @@ function createAdminHandlers(deps = {}) {
     revokeSupportAccess,
     auditLog,
     userSummary,
+    messageBackup: messageBackupDownload,
     // Website shared masters (1.0.58, api/_masters.cjs). The handler()
     // wrapper enforces Main-Admin auth + body cap; saveMaster receives
     // the already-parsed body. Master sync bridge (1.0.59): sealed
@@ -4342,6 +4450,7 @@ const ADMIN_ROUTE_HANDLERS = {
   "support-access/revoke": "revokeSupportAccess",
   "audit-log": "auditLog",
   "user-summary": "userSummary",
+  "message-backup": "messageBackup",
 };
 
 const PUBLIC_ADMIN_ROUTES = new Set(["company-applications/apply"]);

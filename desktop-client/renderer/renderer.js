@@ -1281,7 +1281,12 @@ function toggleUserMessagesMenu(show) {
   if (!menu) return;
   const willShow = typeof show === "boolean" ? show : menu.classList.contains("hidden");
   menu.classList.toggle("hidden", !willShow);
-  if (willShow) renderUserMessageSoundButtons();
+  if (willShow) {
+    renderUserMessageSoundButtons();
+    // Full backup is Main Admin only (enforced server/IPC-side too).
+    $("#userMessagesMenuBackupAll")?.classList.toggle(
+      "hidden", state.access?.role !== "main_admin");
+  }
 }
 
 // ---- Message options (1.0.70, Batch C2) ----
@@ -1552,6 +1557,79 @@ async function openUserMessageInfo(m) {
       + (notReadRows ? `<h4 class="message-info-head">Not read yet</h4>${notReadRows}` : ""));
   } catch (error) {
     showNotice(`Message info is not available: ${error.message}`, "warning");
+  }
+}
+// Message Backup (1.0.80): own backup for every signed-in user,
+// full backup for the Main Admin (desktop LAN / online own scope;
+// the Admin Panel holds the all-companies online backup). The
+// server / desktop main process enforces the scope — this panel
+// only collects the date range and format.
+function openUserMessagesBackupPanel(scope) {
+  const isAll = scope === "all";
+  openUserMessagesOptionsPanel(
+    isAll ? "Download all message backup" : "Download my message backup",
+    `<p class="user-messages-blocked-note">${isAll
+      ? "Main Admin backup of every conversation. The download is recorded in the activity log."
+      : "Only conversations you take part in — your direct chats and your groups. Nobody else's conversations are included. The download is recorded in the activity log."}</p>`
+    + '<label class="message-backup-label">Date range'
+    + '<select id="userMessagesBackupRange">'
+    + '<option value="all">All time</option>'
+    + '<option value="last30">Last 30 days</option>'
+    + '<option value="custom">Custom dates</option></select></label>'
+    + '<div id="userMessagesBackupCustom" class="message-backup-custom hidden">'
+    + '<label class="message-backup-label">From<input type="date" id="userMessagesBackupFrom"></label>'
+    + '<label class="message-backup-label">To<input type="date" id="userMessagesBackupTo"></label></div>'
+    + '<label class="message-backup-label">Format'
+    + '<select id="userMessagesBackupFormat">'
+    + '<option value="xlsx">Excel (.xlsx) — readable</option>'
+    + '<option value="json">JSON — restore-grade copy</option></select></label>'
+    + '<p class="module-access-note">Attachment files themselves are not included — their names and sizes are listed. Maximum 10,000 messages per backup (the newest in the chosen range). The JSON file is the restore-grade copy; restore import is not available yet, so keep it as your backup.</p>'
+    + '<p class="module-access-note hidden" id="userMessagesBackupError"></p>'
+    + `<button type="button" class="primary message-backup-download" id="userMessagesBackupDownload" data-backup-scope="${isAll ? "all" : "own"}">Download backup</button>`);
+  $("#userMessagesBackupRange")?.addEventListener("change", (event) => {
+    $("#userMessagesBackupCustom")?.classList.toggle(
+      "hidden", event.target.value !== "custom");
+  });
+  $("#userMessagesBackupDownload")?.addEventListener("click", () => {
+    downloadUserMessagesBackup(isAll ? "all" : "own");
+  });
+}
+async function downloadUserMessagesBackup(scope) {
+  const range = $("#userMessagesBackupRange")?.value || "all";
+  const format = $("#userMessagesBackupFormat")?.value || "xlsx";
+  const from = $("#userMessagesBackupFrom")?.value || "";
+  const to = $("#userMessagesBackupTo")?.value || "";
+  const errorBox = $("#userMessagesBackupError");
+  const fail = (message) => {
+    if (errorBox) { errorBox.textContent = message; errorBox.classList.remove("hidden"); }
+    showNotice(message, "warning");
+  };
+  if (range === "custom" && (!from || !to)) {
+    fail("Choose a From date and a To date for the custom range.");
+    return;
+  }
+  if (range === "custom" && from > to) {
+    fail("The From date must be on or before the To date.");
+    return;
+  }
+  const btn = $("#userMessagesBackupDownload");
+  if (btn) { btn.disabled = true; btn.textContent = "Preparing backup…"; }
+  try {
+    const result = await window.erp.downloadMessageBackup(
+      { scope, format, range, from, to });
+    if (!result || !result.ok) {
+      fail(result?.message || "The message backup could not be downloaded.");
+      return;
+    }
+    showNotice(result.message || "Message backup downloaded.", "success");
+    closeUserMessagesOptionsPanel();
+  } catch (error) {
+    fail(`The message backup could not be downloaded: ${error.message}`);
+  } finally {
+    if (btn && document.body.contains(btn)) {
+      btn.disabled = false;
+      btn.textContent = "Download backup";
+    }
   }
 }
 async function openUserMessagesStarredPanel() {
@@ -11197,6 +11275,8 @@ $("#userMessagesMenuBtn")?.addEventListener("click", (event) => { event.stopProp
 $("#userMessagesMenuNewGroup")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesGroupPanel("create"); });
 $("#userMessagesMenuBlocked")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesBlockedPanel(); });
 $("#userMessagesMenuStarred")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesStarredPanel(); });
+$("#userMessagesMenuBackup")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesBackupPanel("own"); });
+$("#userMessagesMenuBackupAll")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesBackupPanel("all"); });
 $("#userMessagesMenuSound")?.addEventListener("click", () => { toggleUserMessageSound(); });
 document.addEventListener("click", (event) => {
   const menu = $("#userMessagesMenu");

@@ -88,11 +88,20 @@
 // answer an honest 503 — nothing is silently dropped or faked.
 // Voice messages, location, polls and disappearing messages are
 // NOT in this batch (see the C2 report for the reasons).
+//
+// Message Backup (1.0.80): POST /api/messages/backup exports ONLY
+// the signed-in user's own conversations (their 1:1 chats and the
+// groups they belong to) as Excel or JSON, with a date-range
+// choice. The participant + company-scope check runs server-side
+// on every conversation (api/_message-backup.cjs); the download is
+// audit-logged. The Admin Panel backup (all companies / own
+// company) lives in api/_admin.cjs.
 "use strict";
 
 const crypto = require("node:crypto");
 const auth = require("./_auth.cjs");
 const companyModule = require("./_company.cjs");
+const messageBackup = require("./_message-backup.cjs");
 
 const MAIN_ADMIN_ID = "31001625";
 const MESSAGE_MAX_CHARS = 2000;
@@ -110,6 +119,8 @@ const ROUTES = new Set([
   // Batch C2 message options (1.0.70).
   "react", "star", "pin", "edit", "delete", "forward", "info",
   "starred",
+  // Message Backup (1.0.80): own-conversations export.
+  "backup",
 ]);
 
 // Reaction picker allowlist (WhatsApp-style quick reactions). The
@@ -1818,6 +1829,88 @@ function createMessageHandlers(deps = {}) {
     },
 
 
+    // Own message backup (1.0.80): ONLY conversations the caller
+    // participates in. The member lookup finds candidate
+    // conversations, then every candidate must also pass the
+    // company-scope check (Employee IDs are only unique inside a
+    // company, so a same-ID member row in another company must
+    // never pull that company's conversation in). The Main Admin
+    // participates across companies and keeps those; a free
+    // account's conversations carry no company. Guests never reach
+    // here (dispatch answers 401 first).
+    async backup(session, body) {
+      const options = messageBackup.parseBackupOptions(body, nowFn());
+      if (!options.ok) {
+        return { status: 400, payload: { ok: false, message: options.message } };
+      }
+      const me = session.employeeId;
+      const scope = session.scope || companyModule.squareScope(null);
+      const loaded = await messageBackup.loadOnlineBackup(db, {
+        options,
+        selectConversations: async (allConvs) => {
+          const memberRows = [];
+          for (let offset = 0; offset < 5000; offset += 1000) {
+            const page = await db.select("msg_members", {
+              columns: "conversation_id,employee_id,company_id",
+              eq: { employee_id: me }, limit: 1000, offset,
+            });
+            memberRows.push(...(page || []));
+            if (!page || page.length < 1000) break;
+          }
+          const mine = new Set(memberRows.map((r) => r.conversation_id));
+          return (allConvs || []).filter((conv) => {
+            if (!mine.has(conv.id)) return false;
+            if (session.isMainAdmin) return true;
+            if (scope.isFree) return !conv.company_id;
+            return companyModule.rowMatchesScope(conv, scope);
+          });
+        },
+      });
+      const backup = messageBackup.buildBackup({
+        meta: {
+          source: "online",
+          scope: "own",
+          scopeLabel: "My conversations only",
+          company: scope.isFree ? "Free account" : (scope.name || ""),
+          exportedBy: session.fullName || me,
+          exportedById: me,
+        },
+        options,
+        conversations: loaded.conversations,
+        truncated: loaded.truncated,
+        scanTruncated: loaded.scanTruncated,
+        optionsAvailable: loaded.optionsAvailable,
+        now: nowFn(),
+      });
+      const file = await messageBackup.buildBackupFile(backup, options);
+      await messageBackup.auditBackup(db, {
+        actor: me,
+        targetEmployeeId: me,
+        companyId: scope.isFree ? null : scope.companyId,
+        now: nowFn(),
+        detail: {
+          scope: "own",
+          range: options.range,
+          from: options.fromIso || "",
+          to: options.toIso || "",
+          format: options.format,
+          messageCount: backup.counts.messages,
+          conversationCount: backup.counts.conversations,
+          truncated: backup.cap.truncated,
+        },
+      });
+      return {
+        status: 200,
+        download: {
+          filename: messageBackup.backupFilename(
+            "ZBOM-My-Message-Backup", options.format, nowFn()),
+          contentType: file.contentType,
+          buffer: file.buffer,
+          truncated: backup.cap.truncated || backup.cap.scanTruncated,
+        },
+      };
+    },
+
     // Desktop getUserMessageAttachment shape: { ok, name, mime, size,
     // dataUrl }. `with` is a peer employeeId (1:1) or a group id —
     // exactly the desktop container rule. Only a participant of that
@@ -1919,6 +2012,10 @@ async function dispatchMessages(req, res, routeName, deps = {}) {
   }
   try {
     const result = await createMessageHandlers({ db, now: deps.now })[routeName](session, body);
+    if (result.download) {
+      messageBackup.sendDownload(res, result.download);
+      return;
+    }
     sendJson(res, result.status, result.payload);
   } catch (error) {
     console.log("ZBOM messages " + routeName + " failed: " + error.message);

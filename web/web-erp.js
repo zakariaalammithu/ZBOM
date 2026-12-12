@@ -5371,6 +5371,58 @@ async function ensureSapAssistantSeed() {
     }
   }
 
+  // ---- Message Backup (1.0.80): own backup via the messages
+  // route (participant-only, server-enforced); the Main Admin
+  // "all" scope goes through the Admin Panel endpoint (all
+  // companies). The server returns the file itself; the browser
+  // saves it to Downloads.
+  async function downloadMessageBackup(payload) {
+    var token = getToken();
+    if (!token) return { ok: false, message: "Please sign in to download your message backup." };
+    var scope = payload && payload.scope === "all" ? "all" : "own";
+    var url = scope === "all" ? "/api/admin/message-backup" : "/api/messages/backup";
+    try {
+      var res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+        body: JSON.stringify({
+          format: (payload && payload.format) || "xlsx",
+          range: (payload && payload.range) || "all",
+          from: (payload && payload.from) || "",
+          to: (payload && payload.to) || "",
+        }),
+      });
+      if (!res.ok) {
+        var data = await res.json().catch(function () { return null; });
+        return { ok: false, message: (data && data.message)
+          || "The message backup could not be downloaded. Please try again." };
+      }
+      var disposition = res.headers.get("Content-Disposition") || "";
+      var match = disposition.match(/filename="([^"]+)"/);
+      var filename = match ? match[1]
+        : (scope === "all" ? "ZBOM-Message-Backup.xlsx" : "ZBOM-My-Message-Backup.xlsx");
+      var blob = await res.blob();
+      var objectUrl = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = objectUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(objectUrl); }, 5000);
+      var truncated = res.headers.get("X-ZBOM-Backup-Truncated") === "1";
+      return {
+        ok: true, filename: filename, truncated: truncated,
+        message: "Message backup downloaded: " + filename + "."
+          + (truncated
+            ? " It reached the 10,000-message limit and holds the newest messages — choose a shorter date range for older messages."
+            : ""),
+      };
+    } catch (error) {
+      return { ok: false, message: "The message backup could not be downloaded right now. Please try again later." };
+    }
+  }
+
   // ---- Reviews + User Activity (1.0.63): desktop window.erp shapes
   // backed by POST /api/reviews/<route> and /api/activity/<route>
   // (api/_parity.cjs through the api/state.js dispatcher).
@@ -5811,6 +5863,7 @@ async function ensureSapAssistantSeed() {
       return messageApi(route, payload);
     },
     getStarredMessages: function () { return messageApi("starred", {}); },
+    downloadMessageBackup: downloadMessageBackup,
 
     // ---- auth: regular-user + Main Admin sign-in (1.0.60) ----
     // renderer.js calls adminLogin({ username, password, remember }) and
