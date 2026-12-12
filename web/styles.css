@@ -1052,3 +1052,177 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 nav button.guest-locked,.submodule-nav.guest-locked{opacity:.55}
 nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11px;opacity:.8}
 #adminPanelNav.guest-locked{opacity:.55}
+
+/* ===== Responsive mobile / tablet layout (1.0.81) =====
+   Desktop (>1024px) is unchanged. At <=1024px the sidebar becomes an
+   off-canvas drawer opened by the header hamburger button (injected by
+   renderer.js) over a scrim; content is full width. At <=768px cards,
+   forms and dashboard boxes stack, Messages becomes single-pane
+   (list -> thread with a back button), dialogs fit the screen, and
+   touch targets grow. Tables always scroll inside their own container;
+   the page itself never scrolls sideways. */
+.nav-hamburger{display:none}
+.nav-scrim{display:none}
+.msg-back-btn{display:none}
+@media(max-width:1024px){
+  .app{grid-template-columns:minmax(0,1fr)}
+  main{grid-column:1;width:100%;max-width:100%;padding:76px 16px 20px}
+  header{left:0;padding:0 12px;gap:8px}
+  header>div:first-of-type{min-width:0}
+  h1{font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .nav-hamburger{display:grid;place-items:center;flex:none;width:40px;height:40px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--deep);font-size:19px;line-height:1;cursor:pointer}
+  aside{width:min(280px,85vw);z-index:300;transform:translateX(-105%);transition:transform .22s ease;box-shadow:4px 0 24px #22354833}
+  body.drawer-open aside{transform:translateX(0)}
+  body.drawer-open{overflow:hidden}
+  .nav-scrim{display:block;position:fixed;inset:0;z-index:290;background:#1d2d3e66;opacity:0;pointer-events:none;transition:opacity .22s ease}
+  body.drawer-open .nav-scrim{opacity:1;pointer-events:auto}
+  nav button{min-height:44px}
+  .submodule-nav{min-height:40px}
+  #adminPanelNav{min-height:44px}
+  .header-profile{gap:6px}
+  /* the <=1100px rule hides header .secondary buttons; Calculator must stay */
+  header .actions #calculatorBtn{display:inline-flex;align-items:center;min-height:40px}
+  .header-profile-name-btn{max-width:110px}
+  .header-profile-dropdown{width:min(250px,calc(100vw - 24px))}
+  .review-fab{left:12px;bottom:12px;min-height:40px;z-index:80}
+  .review-panel{left:12px;right:12px;width:auto}
+  .calculator-panel{right:8px;width:min(264px,calc(100vw - 16px))}
+  .download-complete{left:12px;right:12px;width:auto}
+  .excel-filter-menu{max-width:calc(100vw - 16px)}
+  .summary-multi-menu{width:min(330px,calc(100vw - 48px))}
+  .admin-login-overlay{padding:12px}
+  .admin-login-card{width:min(390px,100%);max-height:calc(100dvh - 24px);overflow-y:auto}
+  .registration-card{width:min(720px,100%);padding:20px}
+  .table-scroll,.sap-table-scroll,.z-summary-table-scroll,.admin-user-table-wrap,.resource-preview-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
+  .table-scroll th:first-child,.table-scroll td:first-child{position:sticky;left:0}
+  .table-scroll td:first-child{z-index:1;background:#fff}
+  .table-scroll tbody tr:nth-child(even) td:first-child{background:#fafafa}
+  .table-scroll tbody tr:hover td:first-child{background:#eaf3fc}
+  .table-scroll th:first-child{z-index:6}
+  .toolbar{flex-wrap:wrap}
+  .toolbar .search{flex:1 1 240px;min-width:0}
+  .panel{padding:14px}
+  .overview-hero,.welcome{grid-template-columns:1fr;padding:16px}
+  .metrics{grid-template-columns:1fr 1fr}
+  .summary-cards{grid-template-columns:1fr 1fr}
+  .summary-cards>div{border-bottom:1px solid var(--line)}
+  .admin-overview{grid-template-columns:1fr 1fr}
+  .department-module-grid{grid-template-columns:1fr 1fr}
+  .filter-grid,.summary-search-grid{grid-template-columns:1fr 1fr}
+  .dia-kpi-grid{grid-template-columns:repeat(3,1fr)}
+  .dia-summary-heading{flex-direction:column;align-items:stretch}
+  .dia-summary-search{width:100%}
+  .sap-hero{flex-direction:column;align-items:stretch;padding:16px}
+  .sap-meta{text-align:left;min-width:0}
+  .sap-actions{justify-content:flex-start}
+  .user-messages-layout{grid-template-columns:260px minmax(0,1fr)}
+  .message-bubble{max-width:85%}
+  .user-messages-emoji-panel{width:min(300px,calc(100vw - 40px))}
+  .user-messages-color-palette{width:min(264px,calc(100vw - 40px))}
+  .user-messages-mention-panel{width:min(280px,calc(100vw - 40px))}
+  .user-messages-menu{max-width:calc(100vw - 32px)}
+  .message-options-menu{max-width:calc(100vw - 16px)}
+  .prod-calc-filter-row label,.prod-calc-factor-row label{flex:1 1 140px;min-width:0}
+  .prod-calc-filter-row select,.prod-calc-filter-row input,.prod-calc-factor-row input{min-width:0;width:100%}
+  .prod-calc-add input,.prod-input-actions input{min-width:0;flex:1 1 180px}
+  .prod-machine-preset b{min-width:0}
+  .prod-machine-preset span{min-width:0;flex:1 1 160px}
+  .upload-box{flex-direction:column;align-items:stretch}
+  .source-list>div{grid-template-columns:1fr;gap:3px}
+  .mp-detail-grid{grid-template-columns:repeat(auto-fill,minmax(min(180px,100%),1fr))}
+  .mcp-groups,.mcp-form-grid{grid-template-columns:repeat(auto-fill,minmax(min(200px,100%),1fr))}
+  img{max-width:100%}
+}
+@media(max-width:768px){
+  main{padding:72px 10px 18px}
+  .header-last-updated{display:none}
+  #calculatorBtn{padding:0 8px}
+  .header-profile-name-btn{max-width:72px}
+  .primary,.secondary{min-height:40px;height:auto;padding-top:8px;padding-bottom:8px}
+  .toolbar button,.table-pagination button{min-height:38px}
+  .toolbar .search{flex-basis:100%;height:42px}
+  .search input,.sap-search input,.user-messages-search input{font-size:16px}
+  .admin-login-card input,.registration-grid input,.registration-grid select{font-size:16px;height:42px}
+  .filter-grid input,.summary-search-grid input,.summary-search-grid select{font-size:16px;height:40px}
+  .mp-filters{flex-wrap:wrap}
+  .mp-filters select{min-width:0;flex:1;font-size:16px;min-height:40px}
+  .mcp-filters label{flex:1 1 140px;min-width:0}
+  .mcp-filters select{min-width:0;width:100%;font-size:16px;min-height:40px}
+  .mcp-tab{min-height:40px}
+  .sap-sheet-btn{min-height:40px}
+  .quick{grid-template-columns:1fr}
+  .metrics{grid-template-columns:1fr 1fr}
+  .summary-cards{grid-template-columns:1fr 1fr}
+  .summary-quantity-cards{grid-template-columns:1fr}
+  .department-module-grid{grid-template-columns:1fr}
+  .filter-grid,.summary-search-grid{grid-template-columns:1fr}
+  .dia-kpi-grid{grid-template-columns:1fr 1fr}
+  .dia-balance-grid{grid-template-columns:1fr 1fr}
+  .z-summary-cards{grid-template-columns:1fr}
+  .admin-overview{grid-template-columns:1fr 1fr}
+  .role-policy-grid{grid-template-columns:1fr}
+  .registration-grid{grid-template-columns:1fr}
+  .department-management-form,.password-management-form,.subadmin-form,.self-password-form,.software-publish{grid-template-columns:1fr}
+  .department-management-form button,.password-management-form button,.subadmin-form button,.self-password-form .primary{grid-column:auto;width:100%}
+  .admin-form select,.admin-form input,.subadmin-form select,.subadmin-form input,.department-management-form select,.department-management-form input,.password-management-form select,.password-management-form input,.self-password-form input{font-size:16px;height:42px}
+  .path-input{flex-direction:column}
+  .path-input input{font-size:16px}
+  .settings-actions{flex-wrap:wrap}
+  .settings-actions button{flex:1}
+  .overview-status-row{grid-template-columns:minmax(0,1fr) 76px;padding:8px 10px}
+  .overview-status-row>span:nth-child(3){display:none}
+  .table-meta{height:auto;min-height:40px;flex-wrap:wrap;gap:4px;padding-top:8px;padding-bottom:8px}
+  .table-pagination{flex-wrap:wrap}
+  .panel-title{flex-wrap:wrap;gap:8px}
+  .filter-heading,.summary-search-heading{flex-direction:column;gap:8px}
+  .summary-export-actions{flex-wrap:wrap}
+  .summary-export-actions button{flex:1}
+  .prod-calc-actions{flex-wrap:wrap}
+  .prod-total{margin-left:0}
+  .prod-summary-table th,.prod-summary-table td{font-size:12px;padding:6px 8px}
+  .fleece-summary-table th,.fleece-summary-table td{font-size:10px;padding:5px 6px}
+  .fleece-custom-actions,.fleece-summary-actions,.prod-summary-actions{flex-wrap:wrap}
+  .yd-stripe-table input{height:38px;font-size:14px}
+  .fleece-yarn-table input{height:36px;font-size:14px}
+  #prodTable input{height:36px;font-size:14px}
+  /* Messages: single pane — conversation list, tap opens the thread */
+  .user-messages-layout{grid-template-columns:minmax(0,1fr)}
+  .user-messages-users{max-height:none;height:calc(100dvh - 150px)}
+  .user-messages-chat{display:none;height:calc(100dvh - 150px)}
+  .user-messages-layout.msg-thread-open .user-messages-users{display:none}
+  .user-messages-layout.msg-thread-open .user-messages-chat{display:flex}
+  .msg-back-btn{display:grid;place-items:center;flex:none;width:38px;height:38px;border:0;border-radius:50%;background:transparent;color:var(--deep);font-size:20px;line-height:1;cursor:pointer}
+  .msg-back-btn:hover{background:#e2e6ea}
+  .user-messages-user-row{min-height:56px}
+  .user-messages-composer textarea{font-size:16px;min-width:0}
+  body:has(#userMessages.active) .review-fab{display:none}
+  .user-messages-format-btn{width:38px;height:36px}
+  .user-messages-format-emoji-btn{width:38px;height:36px}
+  .user-messages-text-color-btn{min-height:36px}
+  .user-messages-send-btn{min-width:44px;min-height:44px}
+  .user-messages-icon-btn,.user-messages-menu-btn,.user-messages-sound-btn{min-width:38px;min-height:38px}
+  .message-head-btn{min-height:36px}
+  .user-messages-thread{padding:12px 10px}
+  .message-attachment-image{max-width:100%}
+  .admin-login-card{padding:18px 16px}
+  .admin-login-card>div{flex-wrap:wrap}
+  .admin-login-card>div button{flex:1}
+  .download-complete{grid-template-columns:1fr 1fr}
+  .download-complete>div{grid-column:1/-1}
+  .resource-card{grid-template-columns:1fr;text-align:center;padding:20px 14px}
+  .resource-card .excel-file-icon{margin:auto}
+  .resource-download-primary{grid-column:1}
+  .mp-profile-head{flex-wrap:wrap}
+  .notice{overflow-wrap:anywhere}
+}
+@media(max-width:480px){
+  h1{font-size:14px}
+  #calculatorBtn{padding:0 8px;font-size:9px}
+  .header-profile-name-btn{display:none}
+  .metrics{grid-template-columns:1fr}
+  .summary-cards{grid-template-columns:1fr}
+  .admin-overview{grid-template-columns:1fr}
+  .dia-kpi-grid{grid-template-columns:1fr 1fr}
+  .brand small{display:none}
+  .user-messages-users-head p{display:none}
+}

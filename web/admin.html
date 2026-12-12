@@ -51,6 +51,28 @@
     .password-input .toggle-password { position:absolute; right:1px; top:1px; width:36px; height:calc(100% - 2px); padding:0; border:0; border-left:1px solid var(--line); border-radius:0 8px 8px 0; background:#f7f9fa; color:#52616e; font-size:14px; display:grid; place-items:center; }
     .password-input .toggle-password:hover, .password-input .toggle-password.showing { background:#e5f0fa; color:#0a6ed1; }
     .ops { font-family:monospace; font-size:12.5px; white-space:pre-wrap; word-break:break-word; }
+
+    /* Responsive mobile / tablet (1.0.81) */
+    html, body { max-width:100%; overflow-x:hidden; }
+    img { max-width:100%; }
+    @media (max-width: 1024px) {
+      main { padding:0 12px 48px; margin-top:16px; }
+      .card { padding:16px 14px; }
+      header { padding:12px 14px; flex-wrap:wrap; }
+      #whoAmI { order:5; width:100%; }
+    }
+    @media (max-width: 768px) {
+      header h1 { font-size:16px; }
+      header img { height:28px; }
+      .grid { grid-template-columns:1fr; }
+      .row > div { flex:1 1 100%; min-width:0; }
+      input, select, textarea { font-size:16px; min-height:44px; }
+      button { min-height:44px; }
+      button.small { min-height:38px; }
+      #signInCard, #applyCard { margin:24px auto; }
+      table { font-size:12.5px; }
+      .temp-password { font-size:17px; letter-spacing:1px; overflow-wrap:anywhere; }
+    }
   </style>
 </head>
 <body>

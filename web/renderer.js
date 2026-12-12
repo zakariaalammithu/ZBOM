@@ -12012,3 +12012,86 @@ document.addEventListener("click", (event) => {
   if (event.target?.id === "permissionsSaveBtn") savePermissionsPanel();
 });
 
+/* ===== Responsive drawer + Messages single-pane (1.0.81) =====
+   Injects the header hamburger button, the drawer scrim and the
+   Messages back button so web and desktop share one implementation.
+   The matching CSS lives at the end of styles.css (<=1024px drawer,
+   <=768px single-pane Messages). Desktop layout is untouched: the
+   injected controls are display:none above those widths. */
+(function responsiveLayout() {
+  function init() {
+    var header = document.querySelector("main header");
+    if (!header || document.getElementById("navHamburger")) return;
+    var burger = document.createElement("button");
+    burger.type = "button";
+    burger.id = "navHamburger";
+    burger.className = "nav-hamburger";
+    burger.setAttribute("aria-label", "Open menu");
+    burger.setAttribute("aria-expanded", "false");
+    burger.textContent = "☰";
+    header.insertBefore(burger, header.firstChild);
+    var scrim = document.createElement("div");
+    scrim.className = "nav-scrim";
+    scrim.id = "navScrim";
+    document.body.appendChild(scrim);
+    function setDrawer(open) {
+      document.body.classList.toggle("drawer-open", open);
+      burger.setAttribute("aria-expanded", open ? "true" : "false");
+      burger.setAttribute("aria-label", open ? "Close menu" : "Open menu");
+    }
+    burger.addEventListener("click", function () {
+      setDrawer(!document.body.classList.contains("drawer-open"));
+    });
+    scrim.addEventListener("click", function () { setDrawer(false); });
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") setDrawer(false);
+    });
+    window.addEventListener("resize", function () {
+      if (window.innerWidth > 1024) setDrawer(false);
+    });
+    /* Choosing a module closes the drawer; group expand/collapse
+       toggles (aria-controls) keep it open so submodules stay reachable. */
+    var nav = document.querySelector("aside nav");
+    if (nav) {
+      nav.addEventListener("click", function (event) {
+        var item = event.target.closest("button, a");
+        if (!item || item.hasAttribute("aria-controls")) return;
+        setDrawer(false);
+      });
+    }
+    /* Messages single-pane: tapping a conversation opens the thread,
+       the back button returns to the list. The group / blocked /
+       starred panels live inside the thread pane, so opening them
+       from the list menu also switches panes. */
+    var layout = document.querySelector(".user-messages-layout");
+    var chatHead = document.querySelector(".user-messages-chat-head");
+    if (layout && chatHead && !document.getElementById("msgBackBtn")) {
+      var back = document.createElement("button");
+      back.type = "button";
+      back.id = "msgBackBtn";
+      back.className = "msg-back-btn";
+      back.setAttribute("aria-label", "Back to conversations");
+      back.textContent = "←";
+      chatHead.insertBefore(back, chatHead.firstChild);
+      back.addEventListener("click", function () {
+        layout.classList.remove("msg-thread-open");
+      });
+      document.addEventListener("click", function (event) {
+        if (event.target.closest(".user-messages-user-row")) {
+          layout.classList.add("msg-thread-open");
+        }
+        var id = event.target.id || "";
+        if (id === "userMessagesMenuNewGroup" ||
+            id === "userMessagesMenuBlocked" ||
+            id === "userMessagesMenuStarred") {
+          layout.classList.add("msg-thread-open");
+        }
+      });
+    }
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();
