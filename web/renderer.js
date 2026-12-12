@@ -7924,7 +7924,6 @@ document.addEventListener("click", (event) => {
   }
 });
 $("#userMessagesSearch")?.addEventListener("input", () => renderUserMessagesList());
-$("#userMessagesNewGroupBtn")?.addEventListener("click", () => openUserMessagesGroupPanel("create"));
 $("#userMessagesMenuBtn")?.addEventListener("click", (event) => { event.stopPropagation(); toggleUserMessagesMenu(); });
 $("#userMessagesMenuNewGroup")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesGroupPanel("create"); });
 $("#userMessagesMenuBlocked")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesBlockedPanel(); });
