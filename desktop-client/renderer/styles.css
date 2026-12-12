@@ -1250,3 +1250,49 @@ nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11p
   .brand small{display:none}
   .user-messages-users-head p{display:none}
 }
+
+}
+
+/* Mobile/tablet refinement (1.0.86): compact scale so content is visible
+   without endless scrolling; nothing hidden behind the Review button. */
+@media(max-width:768px){
+  main{padding:68px 10px 84px}
+  header{min-height:56px}
+  .notice{padding:8px 10px;font-size:11px;margin-bottom:10px}
+  .welcome,.overview-hero{padding:14px;gap:12px}
+  .welcome h2,.overview-hero h2{font-size:20px}
+  .welcome p,.overview-hero p{font-size:11px}
+  .panel{padding:12px;margin-bottom:10px}
+  .panel h2{font-size:16px}
+  .metrics{grid-template-columns:1fr 1fr;gap:8px}
+  .metrics article,.summary-cards>div{padding:10px;min-height:0}
+  .summary-cards{grid-template-columns:1fr 1fr;gap:8px}
+  .admin-overview{grid-template-columns:1fr 1fr}
+  .review-fab{left:auto;right:12px;bottom:12px;min-height:38px;min-width:0;padding:0 12px;font-size:11px}
+  body.drawer-open .review-fab{display:none}
+  nav button{min-height:42px;padding-top:6px;padding-bottom:6px}
+  .submodule-nav{min-height:38px}
+  aside .brand{padding:12px}
+  .admin-login-card{padding:16px 14px}
+  .admin-login-card img,.registration-card img{max-height:56px;width:auto}
+  .registration-card{padding:16px 14px;max-height:calc(100dvh - 24px);overflow-y:auto}
+  .admin-login-card input,.admin-login-card select,.registration-card input,.registration-card select{min-height:44px;font-size:16px}
+  .table-scroll th,.table-scroll td{padding:7px 8px;font-size:11px}
+  .yd-stripe-table th,.yd-stripe-table td,.fleece-yarn-table th,.fleece-yarn-table td{padding:6px}
+  .yd-stripe-table input,.fleece-yarn-table input,#prodTable input{height:40px;min-width:64px}
+  button{min-height:40px}
+  .toolbar .search input,.search input{font-size:16px;min-height:44px}
+  .sap-hero h2{font-size:20px}
+  .user-messages-users{height:calc(100dvh - 132px)}
+  .user-messages-chat{height:calc(100dvh - 132px)}
+}
+@media(max-width:480px){
+  .metrics{grid-template-columns:1fr 1fr}
+  .summary-cards{grid-template-columns:1fr 1fr}
+  .admin-overview{grid-template-columns:1fr 1fr}
+  h1{font-size:14px}
+  #calculatorBtn{padding:0 7px;font-size:10px;min-height:38px}
+  .nav-hamburger{width:38px;height:38px}
+  .welcome h2,.overview-hero h2{font-size:18px}
+  .department-module-grid{grid-template-columns:1fr}
+}
