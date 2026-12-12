@@ -1,5 +1,63 @@
-; ZBOM installer additions: a real "Create Desktop Shortcut" choice.
-; electron-builder's NSIS template has no shortcut checkbox — when
+; ZBOM installer additions:
+; 1. Force-close any running ZBOM before install/uninstall file work.
+; 2. A real "Create Desktop Shortcut" choice (below).
+;
+; 1. Force-close: the template's default checkAppRunning asks the app
+; to close, then taskkills only processes owned by the current user,
+; and if one still survives (hung window, a second copy left running
+; after its shortcut was deleted, Electron helper processes) it shows
+; "ZBOM cannot be closed. Please close it manually and click Retry"
+; and the old-version uninstall then hard-fails the whole install
+; ("Failed to uninstall old application files...: 2"). Defining
+; customCheckAppRunning replaces that check in BOTH the installer
+; (install section, before uninstallOldVersion) and the uninstaller
+; (un.checkAppRunning): force-terminate every ZBOM.exe process tree,
+; wait, repeat once for helpers that respawn, then always proceed —
+; never block the user with a Retry dialog. The installer itself is
+; ZBOM-Setup-<version>.exe and the uninstaller is
+; "Uninstall ZBOM.exe", so taskkill /IM ZBOM.exe can never kill the
+; running installer/uninstaller. Failure is ignored on purpose: if
+; nothing is running, taskkill simply exits non-zero.
+!macro zbomForceCloseApp
+  DetailPrint "Closing running ZBOM..."
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${APP_EXECUTABLE_FILENAME}" /T'
+  Pop $0
+  Sleep 800
+  nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /IM "${APP_EXECUTABLE_FILENAME}" /T'
+  Pop $0
+  Sleep 800
+  ClearErrors
+!macroend
+
+!macro customCheckAppRunning
+  !insertmacro zbomForceCloseApp
+!macroend
+
+; The old-version uninstall must never hard-fail the install. If the
+; old uninstaller returns an error (locked files from a process that
+; has just been force-closed, a half-deleted previous install), kill
+; ZBOM once more and carry on: the install section writes the new
+; files over the old ones and rewrites the registry entries, so the
+; result is a working install either way. Defining these macros
+; replaces the template's "Failed to uninstall old application
+; files" message + Quit in handleUninstallResult.
+!macro zbomIgnoreOldUninstallFailure
+  ${If} $R0 != 0
+    DetailPrint "Old ZBOM could not be removed cleanly (code $R0); continuing and overwriting its files."
+    !insertmacro zbomForceCloseApp
+  ${EndIf}
+  ClearErrors
+!macroend
+
+!macro customUnInstallCheck
+  !insertmacro zbomIgnoreOldUninstallFailure
+!macroend
+
+!macro customUnInstallCheckCurrentUser
+  !insertmacro zbomIgnoreOldUninstallFailure
+!macroend
+
+; 2. Desktop Shortcut choice: electron-builder's NSIS template has no shortcut checkbox — when
 ; createDesktopShortcut is true it always creates the Desktop shortcut.
 ; This file adds the choice as a page shown after the installation-
 ; directory page and before the install starts (the template's

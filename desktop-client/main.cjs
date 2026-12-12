@@ -7036,7 +7036,30 @@ function createWindow() {
   }
 }
 
+// Single instance (1.0.82): only one ZBOM may run at a time. Without
+// this, double-clicking the shortcut again (or a copy left running
+// after its shortcut was deleted) left extra ZBOM.exe processes
+// alive with no visible window; closing the window quit only that
+// copy, and the installer then failed with "ZBOM cannot be closed"
+// because a process still held the installed files. A second launch
+// now focuses the running window instead. There is no tray/background
+// mode: closing the main window quits the app completely
+// (window-all-closed below).
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+}
+
 app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) return;
   // Every app launch starts in Guest mode. The saved-accounts feature was
   // removed (2026-11-15): no login is ever saved on this computer, and any
   // saved-accounts.json left from an older version is deleted here.
