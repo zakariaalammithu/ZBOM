@@ -9886,6 +9886,8 @@ async function openAdminLogin() {
 
   const usernameInput = $("#adminLoginUsername");
   const passwordInput = $("#adminLoginPassword");
+  // Always start hidden, even if the eye toggle was left on Show.
+  if (passwordInput) passwordInput.type = "password";
   const errorMsg = $("#adminLoginError");
 
   if (errorMsg) errorMsg.classList.add("hidden");
@@ -9909,7 +9911,8 @@ async function openAdminLogin() {
     }
   } catch { /* no saved credentials — the fields stay blank */ }
   $("#forgetSavedLogin")?.classList.toggle("hidden", !state.hasSavedLogin);
-
+  // A prefilled saved password must not be revealable until edited.
+  protectSavedPassword(passwordInput);
 
   setTimeout(() => {
     if (usernameInput) (usernameInput.value ? passwordInput : usernameInput).focus();
@@ -11232,13 +11235,46 @@ $("#adminLoginPassword")?.addEventListener("keydown", (event) => {
 $("#adminLoginUsername")?.addEventListener("keydown", (event) => {
   if (event.key === "Enter") confirmAdminLogin();
 });
+// Saved-password protection (1.0.73): a prefilled saved password
+// (Remember Me) must not be revealable. The eye stays hidden while
+// the field holds the untouched saved value; once the user types or
+// edits (clearing and retyping counts), the eye becomes available.
+function protectSavedPassword(input) {
+  if (!input) return;
+  const button = document.querySelector(`.toggle-password[data-password-target="${input.id}"]`);
+  if (!input.value) {
+    delete input.dataset.savedPrefill;
+    if (button) { button.classList.remove("saved-hidden"); button.disabled = false; }
+    return;
+  }
+  input.dataset.savedPrefill = "1";
+  input.type = "password";
+  if (button) {
+    button.classList.add("saved-hidden");
+    button.classList.remove("showing");
+    button.disabled = true;
+    button.title = "Show password";
+    button.setAttribute("aria-label", "Show password");
+  }
+  if (!input.dataset.savedPrefillWatched) {
+    input.dataset.savedPrefillWatched = "1";
+    input.addEventListener("input", () => {
+      if (!input.dataset.savedPrefill) return;
+      delete input.dataset.savedPrefill;
+      const btn = document.querySelector(`.toggle-password[data-password-target="${input.id}"]`);
+      if (btn) { btn.classList.remove("saved-hidden"); btn.disabled = false; }
+    });
+  }
+}
 $$(".toggle-password").forEach((button) => button.addEventListener("click", () => {
   const input = document.getElementById(button.dataset.passwordTarget);
+  if (!input || input.dataset.savedPrefill) return;
   const showing = input.type === "text";
   input.type = showing ? "password" : "text";
   button.classList.toggle("showing", !showing);
   button.title = showing ? "Show password" : "Hide password";
   button.setAttribute("aria-label", button.title);
+  input.focus();
 }));
 $("#setAdminPassword")?.addEventListener("click", async () => {
   const password = $("#newAdminPassword").value;

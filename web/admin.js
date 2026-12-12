@@ -1289,6 +1289,18 @@
     }
   }
 
+  document.querySelectorAll(".toggle-password").forEach(function (button) {
+    button.addEventListener("click", function () {
+      var input = document.getElementById(button.dataset.passwordTarget);
+      if (!input) return;
+      var showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      button.classList.toggle("showing", !showing);
+      button.title = showing ? "Show password" : "Hide password";
+      button.setAttribute("aria-label", button.title);
+      input.focus();
+    });
+  });
   $("signInBtn").addEventListener("click", signIn);
   $("loginPassword").addEventListener("keydown", function (e) { if (e.key === "Enter") signIn(); });
   $("signOutBtn").addEventListener("click", function () {

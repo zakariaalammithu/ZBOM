@@ -46,6 +46,10 @@
     .temp-password { font-family:monospace; font-size:22px; letter-spacing:2px; background:#fff4d6; border:1px dashed #e3c878; border-radius:10px; padding:12px; text-align:center; }
     .hidden { display:none !important; }
     #signInCard { max-width:420px; margin:60px auto; }
+    .password-input { position:relative; }
+    .password-input input { padding-right:44px; }
+    .password-input .toggle-password { position:absolute; right:1px; top:1px; width:36px; height:calc(100% - 2px); padding:0; border:0; border-left:1px solid var(--line); border-radius:0 8px 8px 0; background:#f7f9fa; color:#52616e; font-size:14px; display:grid; place-items:center; }
+    .password-input .toggle-password:hover, .password-input .toggle-password.showing { background:#e5f0fa; color:#0a6ed1; }
     .ops { font-family:monospace; font-size:12.5px; white-space:pre-wrap; word-break:break-word; }
   </style>
 </head>
@@ -67,7 +71,7 @@
       <label for="loginEmail">Email or Employee ID</label>
       <input id="loginEmail" type="text" autocomplete="username" placeholder="mithusquare@gmail.com">
       <label for="loginPassword">Password</label>
-      <input id="loginPassword" type="password" autocomplete="current-password">
+      <div class="password-input"><input id="loginPassword" type="password" autocomplete="current-password"><button type="button" class="toggle-password" data-password-target="loginPassword" title="Show password" aria-label="Show password">◉</button></div>
       <div id="signInError" class="banner err hidden" style="margin-top:14px"></div>
       <button id="signInBtn" style="margin-top:16px;width:100%">Sign In</button>
     </section>

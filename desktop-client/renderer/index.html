@@ -969,7 +969,7 @@
       <b>ZBOM Account Sign In</b>
       <p>Sign in with an Admin, Sub-Admin or User account. Access will follow the assigned role.</p>
       <label>Employee ID / Username<input id="adminLoginUsername" autocomplete="username" placeholder="Enter employee ID"></label>
-      <label>Password<input type="password" id="adminLoginPassword" autocomplete="current-password" placeholder="Enter password"></label>
+      <label>Password<div class="password-input"><input type="password" id="adminLoginPassword" autocomplete="current-password" placeholder="Enter password"><button type="button" class="toggle-password" data-password-target="adminLoginPassword" title="Show password" aria-label="Show password">◉</button></div></label>
       <label class="remember-me"><input type="checkbox" id="rememberMeCheckbox"> Remember me on this computer</label>
       <button type="button" class="link-button hidden" id="forgetSavedLogin">Forget saved login</button>
       <small class="login-error hidden" id="adminLoginError"></small>
@@ -1013,8 +1013,8 @@
         <div class="registration-section">Account &amp; access</div>
         <label>Department *<select id="registerDepartment"></select></label>
         <label>Company *<select id="registerCompany"><option value="SFL">SFL</option><option value="SFLFU">SFLFU</option></select></label>
-        <label>Password *<div class="password-input"><input type="password" id="registerPassword"><button type="button" class="toggle-password" data-password-target="registerPassword" title="Show password">◉</button></div></label>
-        <label>Confirm Password *<div class="password-input"><input type="password" id="registerConfirmPassword"><button type="button" class="toggle-password" data-password-target="registerConfirmPassword" title="Show password">◉</button></div></label>
+        <label>Password *<div class="password-input"><input type="password" id="registerPassword"><button type="button" class="toggle-password" data-password-target="registerPassword" title="Show password" aria-label="Show password">◉</button></div></label>
+        <label>Confirm Password *<div class="password-input"><input type="password" id="registerConfirmPassword"><button type="button" class="toggle-password" data-password-target="registerConfirmPassword" title="Show password" aria-label="Show password">◉</button></div></label>
       </div>
       <label class="registration-request"><input type="checkbox" id="registerRequestSubAdmin"><span>Request Sub-Admin access for this department</span></label>
       <small class="login-error hidden" id="registrationError"></small>
