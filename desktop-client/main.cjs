@@ -171,7 +171,7 @@ function hasPermission(access, permission) {
 function sessionForEvent(event, touch = true) {
   const session = (event?.sender?.id ? authenticatedAdminSessions.get(event.sender.id) : null) || currentActiveSession;
   if (!session) return null;
-  // Remembered session (1.0.92): stays signed in until its 7-day
+  // Remembered session (1.0.92): stays signed in until its 30-day
   // expiry instead of the 30-minute idle timeout.
   const rememberedUntil = Number(session.rememberedUntil) || 0;
   if (rememberedUntil ? Date.now() > rememberedUntil
@@ -1057,7 +1057,7 @@ function accessFile(sharePath) {
 // safeStorage is unavailable, so the token is encrypted with AES-256-GCM
 // using a key derived from this computer's id — good enough for the
 // offline test computer, but the Windows DPAPI path is the secure one.
-// A remembered login is valid for 7 days (1.0.92). Restoring a session
+// A remembered login is valid for 30 days (1.0.92). Restoring a session
 // re-validates the account from the registry (must still exist and be
 // active) and its account validity (must not be expired); permissions
 // and module access are reloaded by the normal post-login refresh, so a
@@ -1066,7 +1066,7 @@ function accessFile(sharePath) {
 // required next time), as do unchecking Remember Me, a password
 // change, account disable, and validity expiry. Signing in as
 // another user replaces it.
-const REMEMBER_ME_DAYS = 7;
+const REMEMBER_ME_DAYS = 30;
 function credentialFingerprint(credential) {
   if (!credential?.salt || !credential?.hash) return "";
   return crypto.createHash("sha256")
@@ -1152,11 +1152,16 @@ async function hasRememberedLogin() {
 // Signing in with Remember Me off, forgetting the saved login, or
 // changing the password clears this file.
 const savedSigninFile = () => userFile("saved-signin.json");
-async function saveSavedSignin(username, password) {
+async function saveSavedSignin(username) {
+  // The raw password is NEVER stored (1.0.92): staying signed in uses the
+  // revocable remember-me session token above; here only the username is
+  // kept, encrypted, so the ID field can be prefilled. After the 30-day
+  // remembered session ends the user types the password once — nobody,
+  // including an Admin on this computer, can view a saved password.
   const record = {
-    version: 1,
+    version: 2,
     username: String(username).trim().toLowerCase(),
-    credentials: encryptRememberToken(JSON.stringify({ username: String(username).trim(), password: String(password || "") })),
+    credentials: encryptRememberToken(JSON.stringify({ username: String(username).trim() })),
     savedAt: new Date().toISOString(),
   };
   await writeJsonAtomic(savedSigninFile(), record);
@@ -1177,8 +1182,11 @@ async function getSavedSignin() {
   if (!plain) return { hasSaved: false };
   try {
     const creds = JSON.parse(plain);
-    if (creds && typeof creds.username === "string" && typeof creds.password === "string") {
-      return { hasSaved: true, username: creds.username, password: creds.password };
+    if (creds && typeof creds.username === "string") {
+      // Old records also held the password: never return it, and rewrite
+      // the record without it so no raw password stays on disk.
+      if (typeof creds.password === "string") saveSavedSignin(creds.username).catch(() => {});
+      return { hasSaved: true, username: creds.username };
     }
   } catch { /* corrupted record — treat as no saved sign-in */ }
   return { hasSaved: false };
@@ -11187,7 +11195,7 @@ function summarizeUserActivity(events) {
     // set a new password first.
     if (payload?.rememberMe === true && !result.tempPasswordUsed) {
       await saveRememberMe(result.access.username).catch(() => {});
-      await saveSavedSignin(result.access.username, payload?.password).catch(() => {});
+      await saveSavedSignin(result.access.username).catch(() => {});
     } else {
       await clearRememberMe().catch(() => {});
       await clearSavedSignin().catch(() => {});

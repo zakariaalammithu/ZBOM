@@ -3658,7 +3658,7 @@ function validityViewFor(profile, nowFn) {
   };
 }
 
-// Remembered-session invalidation (1.0.92): a 7-day remembered token
+// Remembered-session invalidation (1.0.92): a 30-day remembered token
 // dies when the password changed/was reset after it was issued, the
 // account is disabled (checked by callers), or validity expired.
 function rememberedSessionInvalid(payload, profile, nowFn) {

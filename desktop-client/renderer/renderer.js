@@ -10456,7 +10456,8 @@ async function openAdminLogin() {
     const creds = await window.erp.getSavedSignin();
     if (creds?.hasSaved) {
       if (usernameInput && creds.username) usernameInput.value = creds.username;
-      if (passwordInput && creds.password) passwordInput.value = creds.password;
+      // The password is never saved or prefilled — only the revocable
+      // remembered-session token keeps the user signed in.
       const rememberBox = $("#rememberMeCheckbox");
       if (rememberBox) rememberBox.checked = true;
       state.hasSavedLogin = true;

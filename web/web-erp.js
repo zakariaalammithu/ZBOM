@@ -157,7 +157,7 @@
   // Session token storage + Remember Me (1.0.64, desktop parity).
   // Default: sessionStorage (per-tab, gone when the tab closes).
   // Remember Me CHECKED at sign-in: the token goes to localStorage
-  // so the session survives tab close for 7 days (server-validated
+  // so the session survives tab close for 30 days (server-validated
   // token expiry; logout/password change/disable/validity expiry
   // invalidate it), and the Employee ID is
   // remembered for prefill. The PASSWORD IS NEVER STORED online:

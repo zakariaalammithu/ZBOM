@@ -25,9 +25,9 @@
 const crypto = require("node:crypto");
 
 const SESSION_TTL_MS = 30 * 60 * 1000;
-// Remember Me (1.0.92): checked at sign-in = stay signed in 7 days
+// Remember Me (1.0.92): checked at sign-in = stay signed in 30 days
 // (server-validated token expiry); unchecked = 30-minute session.
-const REMEMBER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const REMEMBER_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 function credentialFingerprint(credential) {
   if (!credential || !credential.salt || !credential.hash) return "";
   return crypto.createHash("sha256")
