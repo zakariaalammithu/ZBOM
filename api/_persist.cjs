@@ -73,9 +73,17 @@ function readJsonBody(req) {
 
 function supabaseDiag(error) {
   const raw = error && error.upstreamCode != null ? String(error.upstreamCode) : "";
+  const host = error && /^[a-z0-9.-]{1,80}$/.test(String(error.upstreamHost || ""))
+    ? String(error.upstreamHost) : null;
   return {
     upstreamStatus: error && Number.isInteger(error.upstreamStatus) ? error.upstreamStatus : null,
     upstreamCode: /^[A-Za-z0-9_]{3,12}$/.test(raw) ? raw : null,
+    upstreamHost: host,
+    serviceKeyPresent: Boolean(error && error.serviceKeyPresent),
+    serviceKeyFormat: ["sb_secret", "sb_publishable", "sb_other", "jwt", "other", "missing"]
+      .includes(error && error.serviceKeyFormat) ? error.serviceKeyFormat : "missing",
+    serviceKeyLengthBucket: ["0", "1-20", "21-50", "51-100", "101-200", "201+"]
+      .includes(error && error.serviceKeyLengthBucket) ? error.serviceKeyLengthBucket : "0",
   };
 }
 

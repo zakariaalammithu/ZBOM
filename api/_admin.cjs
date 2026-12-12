@@ -284,7 +284,10 @@ function clientIp(req) {
 // Env values pasted into a dashboard often pick up surrounding
 // whitespace or quotes; strip both (1.0.62 hardening).
 function normalizeEnvValue(value) {
-  let out = String(value || "").trim();
+  // Strip ALL whitespace + invisible chars (zero-width, BOM): a pasted
+  // URL/key never legitimately contains them, and one invisible char
+  // in the host makes fetch throw a network error (1.0.90 hardening).
+  let out = String(value || "").replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
   for (let i = 0; i < 2; i += 1) {
     if (out.length >= 2
       && ((out.startsWith('"') && out.endsWith('"'))
@@ -295,17 +298,59 @@ function normalizeEnvValue(value) {
   return out;
 }
 
-// Safe diagnostic for 503 bodies (1.0.62): ONLY the upstream HTTP
-// status and a sanitized upstream error code. Never the upstream
-// message/hint, URL, key, or payload.
+// Safe diagnostic for 503 bodies (1.0.62, extended 1.0.90): upstream
+// HTTP status, sanitized upstream error code, the configured
+// hostname ONLY (no scheme/path), and the service key's presence +
+// format class + length bucket. Never the key itself, full URL,
+// upstream message/hint, or payload. Lets the owner verify from the
+// response alone that Vercel's SUPABASE_URL host is the intended
+// project and the key is the secret (not publishable) one.
+function supabaseEnvDiag(env = process.env) {
+  const url = normalizeEnvValue(env.SUPABASE_URL)
+    .replace(/\/+$/, "").replace(/\/rest\/v1$/i, "").replace(/\/+$/, "");
+  let host = null;
+  try { host = new URL(url).hostname.toLowerCase(); } catch (e) { host = null; }
+  if (!host || !/^[a-z0-9.-]{1,80}$/.test(host)) host = null;
+  const key = normalizeEnvValue(env.SUPABASE_SERVICE_ROLE_KEY)
+    || normalizeEnvValue(env.SUPABASE_SECRET_KEY);
+  let format = "missing";
+  if (key.startsWith("sb_secret_")) format = "sb_secret";
+  else if (key.startsWith("sb_publishable_")) format = "sb_publishable";
+  else if (key.startsWith("sb_")) format = "sb_other";
+  else if (/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(key)) format = "jwt";
+  else if (key) format = "other";
+  const len = key.length;
+  const bucket = len === 0 ? "0" : len <= 20 ? "1-20" : len <= 50 ? "21-50"
+    : len <= 100 ? "51-100" : len <= 200 ? "101-200" : "201+";
+  return {
+    upstreamHost: host,
+    serviceKeyPresent: Boolean(key),
+    serviceKeyFormat: format,
+    serviceKeyLengthBucket: bucket,
+  };
+}
+
 function supabaseDiag(error) {
   const status = error && Number.isInteger(error.upstreamStatus)
     ? error.upstreamStatus : null;
   const raw = error && error.upstreamCode != null
     ? String(error.upstreamCode) : "";
+  // Prefer the diag captured when the error was thrown (the env the
+  // client actually used); fall back to current env for errors that
+  // carry none (e.g. not-configured paths).
+  const envDiag = error && "upstreamHost" in error ? {
+    upstreamHost: /^[a-z0-9.-]{1,80}$/.test(String(error.upstreamHost || ""))
+      ? String(error.upstreamHost) : null,
+    serviceKeyPresent: Boolean(error.serviceKeyPresent),
+    serviceKeyFormat: ["sb_secret", "sb_publishable", "sb_other", "jwt", "other", "missing"]
+      .includes(error.serviceKeyFormat) ? error.serviceKeyFormat : "missing",
+    serviceKeyLengthBucket: ["0", "1-20", "21-50", "51-100", "101-200", "201+"]
+      .includes(error.serviceKeyLengthBucket) ? error.serviceKeyLengthBucket : "0",
+  } : supabaseEnvDiag();
   return {
     upstreamStatus: status,
     upstreamCode: /^[A-Za-z0-9_]{3,12}$/.test(raw) ? raw : null,
+    ...envDiag,
   };
 }
 
@@ -324,6 +369,7 @@ function createSupabaseDb(env = process.env, fetchImpl = fetch) {
     error.code = "not-configured";
     error.upstreamStatus = 0;
     error.upstreamCode = null;
+    Object.assign(error, supabaseEnvDiag(env));
     throw error;
   }
   const headers = {
@@ -351,6 +397,7 @@ function createSupabaseDb(env = process.env, fetchImpl = fetch) {
       const error = new Error(`Supabase ${method} ${path.split("?")[0]} failed (network).`);
       error.upstreamStatus = 0;
       error.upstreamCode = "network";
+      Object.assign(error, supabaseEnvDiag(env));
       throw error;
     }
     let data = null;
@@ -361,6 +408,7 @@ function createSupabaseDb(env = process.env, fetchImpl = fetch) {
       error.upstreamStatus = res.status;
       const rawCode = data && data.code != null ? String(data.code) : "";
       error.upstreamCode = /^[A-Za-z0-9_]{3,12}$/.test(rawCode) ? rawCode : null;
+      Object.assign(error, supabaseEnvDiag(env));
       throw error;
     }
     return data;
@@ -4608,6 +4656,7 @@ module.exports = {
   clientIp,
   createSupabaseDb,
   supabaseDiag,
+  supabaseEnvDiag,
   publicProfile,
   accountRecordFromProfile,
   validateCreateInput,

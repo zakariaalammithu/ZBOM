@@ -674,8 +674,7 @@ function unavailable(res, error, what) {
   sendJson(res, 503, {
     ok: false,
     code: "not-available",
-    upstreamStatus: diag.upstreamStatus,
-    upstreamCode: diag.upstreamCode,
+    ...diag,
     message: `${what} are not available right now. Please try again later.`,
   });
 }
