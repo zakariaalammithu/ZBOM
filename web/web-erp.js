@@ -547,21 +547,10 @@
         : await loadMaterialWindow();
       snapshot.materials = materials;
       snapshot.sources = (meta.snapshot && meta.snapshot.sources) || snapshot.sources;
-      // Finish Type + Code Requirement seed data comes from the
+      // Code Requirement seed data comes from the
       // authenticated /api/seed/* route (api/_seeds.cjs); a denied
       // module (403) leaves that view empty — the seed is never
       // substituted for a user the server withheld it from.
-      if (!meta.moduleAccess || meta.moduleAccess.finishType !== false) {
-        try {
-          var finishTypeData = await fetchMasterJson("/api/seed/finish-type.json");
-          snapshot.finishType = (finishTypeData.rows || []).map(function (row) {
-            var obj = {};
-            (finishTypeData.columns || []).forEach(function (column, i) { obj[column] = row[i] ?? ""; });
-            return obj;
-          });
-          snapshot.sources.finishType = { filename: "Finsih Type Short Name.xlsx", sheet: "Sheet1", modifiedAt: null };
-        } catch (error) { /* leave the Finish Type page empty */ }
-      }
       if (!meta.moduleAccess || meta.moduleAccess.codeRequirement !== false) {
         try {
           var previewData = await fetchMasterJson("/api/seed/code-requirement-preview.json");
@@ -596,22 +585,10 @@
       // A denied master clears any seed copy instead of keeping it.
       try {
         var serverMasters = await Promise.all([
-          fetchServerMaster("finishType"), fetchServerMaster("summary"),
+          fetchServerMaster("summary"),
           fetchServerMaster("codeRequirement"),
         ]);
-        var finishMaster = serverMasters[0];
-        if (finishMaster && finishMaster.denied) {
-          snapshot.finishType = [];
-          delete snapshot.sources.finishType;
-        } else if (finishMaster && finishMaster.payload && Array.isArray(finishMaster.payload.rows)
-          && finishMaster.payload.rows.length) {
-          snapshot.finishType = finishMaster.payload.rows;
-          snapshot.sources.finishType = {
-            filename: finishMaster.master.sourceFilename || "Finish Type Short Name.xlsx",
-            sheet: "Sheet1", modifiedAt: finishMaster.master.updatedAt,
-          };
-        }
-        var summaryMaster = serverMasters[1];
+        var summaryMaster = serverMasters[0];
         if (summaryMaster && summaryMaster.denied) {
           snapshot.summary = [];
         } else if (summaryMaster && summaryMaster.payload && Array.isArray(summaryMaster.payload.rows)
@@ -623,7 +600,7 @@
             modifiedAt: summaryMaster.master.updatedAt,
           };
         }
-        var codeMaster = serverMasters[2];
+        var codeMaster = serverMasters[1];
         if (codeMaster && codeMaster.denied) {
           codeRequirementPreview = { rows: [], file: "", sheetName: "" };
         } else if (codeMaster && codeMaster.payload && Array.isArray(codeMaster.payload.rows)
@@ -5020,7 +4997,7 @@ async function ensureSapAssistantSeed() {
             + " (" + fabricRows.length.toLocaleString() + " rows). Search now uses the new master.",
         };
       }
-      if (section === "finishType" || section === "summary" || section === "codeRequirement") {
+      if (section === "summary" || section === "codeRequirement") {
         var sheetName = section === "summary"
           ? (wb.SheetNames.filter(function (n) { return /mastar\s*file/i.test(n); })[0] || wb.SheetNames[0])
           : wb.SheetNames[0];
@@ -5047,8 +5024,7 @@ async function ensureSapAssistantSeed() {
           });
         }
         if (!rows.length) return { ok: false, message: "No data rows were found in this file." };
-        var label = section === "finishType" ? "Finish Type Short Name"
-          : section === "summary" ? "Circular Knitting Summary" : "Code Requirement File";
+        var label = section === "summary" ? "Circular Knitting Summary" : "Code Requirement File";
         var payload = section === "codeRequirement"
           ? { rows: grid.slice(0, 200), sheetName: sheetName, worksheetRange: "", columnWidths: [] }
           : { rows: rows, columns: headers, sheetName: sheetName };
@@ -5069,7 +5045,6 @@ async function ensureSapAssistantSeed() {
   async function clearMasterSection(section) {
     var map = {
       materials: ["fabricMaster", "Fabric Master"],
-      finishType: ["finishType", "Finish Type Short Name"],
       summary: ["summary", "Circular Knitting Summary"],
       diaWiseSummary: ["diaWiseSummary", "Dia Wise Summary"],
       codeRequirement: ["codeRequirement", "Code Requirement File"],
@@ -5623,7 +5598,6 @@ async function ensureSapAssistantSeed() {
         var slot = pending.fileSlot.toLowerCase();
         var masterResult = null;
         if (slot.indexOf("fabric material") >= 0) masterResult = await uploadMasterSection("materials", pending.file);
-        else if (slot.indexOf("finish type") >= 0) masterResult = await uploadMasterSection("finishType", pending.file);
         else if (slot.indexOf("zkng") >= 0) masterResult = await uploadZkngMaster(pending.file);
         else if (slot.indexOf("lsmw") >= 0) masterResult = await uploadLsmwBomMaster(pending.file);
         else if (slot.indexOf("routing") >= 0) masterResult = await uploadRoutingMaster(pending.file);

@@ -43,7 +43,7 @@ const TEMP_PASSWORD_HOURS = 24;
 const TEMP_PASSWORD_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const TEMP_PASSWORD_LENGTH = 10;
 const MODULE_ACCESS_MODULE_IDS = [
-  "materials", "finishType", "codeRequirement", "zkngMaterialUpload",
+  "materials", "codeRequirement", "zkngMaterialUpload",
   "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload",
   "sapAssistant", "summary", "diaWiseSummary", "manpower",
   "machineProfile", "productionCalculation", "ydStripeCalculator",

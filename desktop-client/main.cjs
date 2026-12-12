@@ -54,7 +54,6 @@ const MAIN_ADMIN_USERS = new Set(["zakaria-sflfu", "zakaria", "31001625"]);
 // (ZBOM-Admin/module-access-audit.json).
 const MODULE_ACCESS_MODULES = [
   { id: "materials", label: "Fabric Material Code", section: "Fabric Material Code" },
-  { id: "finishType", label: "Finish Type Short Name", section: "Fabric Material Code" },
   { id: "codeRequirement", label: "Code Requirement File", section: "Fabric Material Code" },
   { id: "zkngMaterialUpload", label: "ZKNG Material Upload File", section: "Fabric Material Code" },
   { id: "lsmwBomUpload", label: "LSMW BOM Upload File", section: "Fabric Material Code" },
@@ -3011,7 +3010,7 @@ async function getCurrentAccess(usernameOverride = "") {
     permissions: [...(ROLE_PERMISSIONS[accountRole] || [])],
     filePermissions: Array.isArray(subAdmin?.filePermissions)
       ? subAdmin.filePermissions
-      : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "department"],
+      : ["materials", "codeRequirement", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "department"],
     sessionTimeoutMinutes: SESSION_TIMEOUT_MS / 60000,
     subAdmins: hasPermission({ role: accountRole }, "user_management") ? (registry.subAdmins || []).map(publicSubAdmin) : [],
   };

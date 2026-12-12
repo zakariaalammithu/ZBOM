@@ -58,7 +58,6 @@ const ACTION_LABELS = {
 // department files and administration as file/admin surfaces.
 const PERMISSION_MODULES = [
   { id: "materials", label: "Fabric Material Code", grantLocked: true },
-  { id: "finishType", label: "Finish Type Short Name" },
   { id: "codeRequirement", label: "Code Requirement File" },
   { id: "zkngMaterialUpload", label: "ZKNG Material Upload File" },
   { id: "lsmwBomUpload", label: "LSMW BOM Upload File" },

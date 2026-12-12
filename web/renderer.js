@@ -5800,7 +5800,6 @@ function renderState() {
   state.selectedRows.summary.clear();
   state.selectedRows.finishType.clear();
   $("#materialCount").textContent = (snapshot.materials || []).length.toLocaleString();
-  $("#finishTypeCount").textContent = (snapshot.finishType || []).length.toLocaleString();
   $("#summaryCount").textContent = (snapshot.summary || []).length.toLocaleString();
   state.summaryOptionsReady = false;
   $("#lastUpdate").textContent = formatDate(snapshot.updatedAt);
@@ -5812,9 +5811,6 @@ function renderState() {
   $("#summarySource").textContent = snapshot.sources?.summary
     ? `${snapshot.sources.summary.filename} · ${formatDate(snapshot.sources.summary.modifiedAt)}`
     : "Waiting for first update";
-  $("#finishTypeSource").textContent = snapshot.sources?.finishType
-    ? `${snapshot.sources.finishType.filename} · ${formatDate(snapshot.sources.finishType.modifiedAt)}`
-    : "Waiting for first update";
   $("#materialFileUpdated").textContent = snapshot.sources?.materials
     ? formatDate(snapshot.sources.materials.modifiedAt)
     : "Not updated yet";
@@ -5823,10 +5819,6 @@ function renderState() {
     ? formatDate(snapshot.sources.summary.modifiedAt)
     : "Not updated yet";
   $("#summaryFileName").textContent = snapshot.sources?.summary?.filename || "No source file";
-  $("#finishTypeFileUpdated").textContent = snapshot.sources?.finishType
-    ? formatDate(snapshot.sources.finishType.modifiedAt)
-    : "Not updated yet";
-  $("#finishTypeFileName").textContent = snapshot.sources?.finishType?.filename || "No source file";
   if (state.view === "materials") renderMaterials();
   if (state.view === "summary") {
     populateSummarySearchOptions();
@@ -5836,7 +5828,6 @@ function renderState() {
   if (state.view === "diaWiseSummary") renderDiaWiseSummary();
   if (state.view === "manpower") refreshManpowerState();
   if (state.view === "machineProfile") refreshMachineProfileState();
-  if (state.view === "finishType") renderFinishType();
   renderOverviewStatus();
   updateHeaderLastUpdated();
 }
@@ -5851,12 +5842,6 @@ function renderOverviewStatus() {
       file: state.snapshot.sources?.materials?.filename,
       updatedAt: state.snapshot.sources?.materials?.modifiedAt,
       view: "materials",
-    },
-    {
-      name: "Finish Type Short Name",
-      file: state.snapshot.sources?.finishType?.filename,
-      updatedAt: state.snapshot.sources?.finishType?.modifiedAt,
-      view: "finishType",
     },
   ];
   const departmentRows = (state.departments || []).map((department, index) => {
@@ -6103,7 +6088,6 @@ function showAccessRestricted() {
 // Module Access Control modules (desktop MODULE_ACCESS_MODULES mirror).
 const MODULE_ACCESS_MODULES = [
   { id: "materials", label: "Fabric Material Code", section: "Fabric Material Code" },
-  { id: "finishType", label: "Finish Type Short Name", section: "Fabric Material Code" },
   { id: "codeRequirement", label: "Code Requirement File", section: "Fabric Material Code" },
   { id: "zkngMaterialUpload", label: "ZKNG Material Upload File", section: "Fabric Material Code" },
   { id: "lsmwBomUpload", label: "LSMW BOM Upload File", section: "Fabric Material Code" },
@@ -8124,7 +8108,7 @@ function changeView(view) {
     const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
     const previousLabel = {
       dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File",
-      routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", finishType: "Finish Type Short Name",
+      routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant",
       summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fabric Yarn Calculation", department: state.department || "Department Workspace",
       administration: "Administration", settings: "Settings", userMessages: "Messages",
     }[previousView] || previousView;
@@ -8135,7 +8119,7 @@ function changeView(view) {
     }
     state.view = view;
     state.viewStartedAt = Date.now();
-    const materialChildViews = new Set(["codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "bomCheck", "routingUploadFormat", "characteristicsUpload", "sapAssistant"]);
+    const materialChildViews = new Set(["codeRequirement", "zkngMaterialUpload", "lsmwBomUpload", "bomCheck", "routingUploadFormat", "characteristicsUpload", "sapAssistant"]);
     if (materialChildViews.has(view) || view === "materials") setMaterialMenuExpanded(true);
     const summaryChildViews = new Set(["diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"]);
     if (summaryChildViews.has(view) || view === "summary") setNavGroupExpanded("primarySummaryNav", "summarySubmodules", true);
@@ -8157,7 +8141,6 @@ function changeView(view) {
         bomCheck: "BOM Check",
         characteristicsUpload: "Characteristics Upload File",
         sapAssistant: "SAP Assistant",
-        finishType: "Finish Type Short Name",
         summary: state.departments[0] || "Circular Knitting",
         diaWiseSummary: "Dia Wise Summary",
         manpower: "Manpower", machineProfile: "Machine Profile",
@@ -8191,7 +8174,6 @@ function changeView(view) {
     if (view === "productionCalculation") renderProductionCalculation();
     if (view === "ydStripeCalculator") renderYdStripeCalculator();
     if (view === "fleeceCalculation") renderFleeceCalculation();
-    if (view === "finishType") renderFinishType();
     if (view === "routingUploadFormat") refreshRoutingState();
     if (view === "zkngMaterialUpload") refreshZkngState();
     if (view === "lsmwBomUpload") refreshLsmwBomState();
@@ -8212,7 +8194,6 @@ function updateHeaderLastUpdated(view = state.view) {
     zkngMaterialUpload: "materialFileUpdated",
     lsmwBomUpload: "materialFileUpdated",
     bomCheck: "materialFileUpdated",
-    finishType: "finishTypeFileUpdated",
     summary: "summaryFileUpdated",
     diaWiseSummary: "summaryFileUpdated",
     department: "departmentFileUpdated",
@@ -8449,7 +8430,7 @@ function renderAdminDashboard() {
         $("#subAdminDepartment").value = account.department || "";
         $("#subAdminDepartment").disabled = ["admin", "master_user"].includes(account.role || "standard_user");
         $("#subAdminPassword").value = "";
-        const allowed = Array.isArray(account.filePermissions) ? account.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "department"];
+        const allowed = Array.isArray(account.filePermissions) ? account.filePermissions : ["materials", "codeRequirement", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "department"];
         $$("#subAdminFilePermissions input").forEach((input) => { input.checked = allowed.includes(input.value); });
         $("#subAdminName").scrollIntoView({ behavior: "smooth", block: "center" });
       });
@@ -8564,7 +8545,7 @@ function renderUploadFileSlots() {
   const previous = select.value;
   const isAdmin = Boolean(state.access?.permissions?.includes("system_control"));
   const fixed = scope === "material"
-    ? ["LSMW BOM Upload File", "ZKNG Material Upload File", "Routing Upload File", "Fabric Material Code", "Finish Type Short Name", "Code Requirement File"]
+    ? ["LSMW BOM Upload File", "ZKNG Material Upload File", "Routing Upload File", "Fabric Material Code", "Code Requirement File"]
     : ["Department File"];
   const area = scope === "material" ? "Material Related Files" : department;
   const automatic = state.departmentFiles
@@ -8797,7 +8778,6 @@ function ensureMasterFileControls() {
   const sections = {
     materials: "Fabric Material Code",
     codeRequirement: "Code Requirement File",
-    finishType: "Finish Type Short Name",
     routingUploadFormat: "ROUTING Upload File",
     zkngMaterialUpload: "ZKNG Material Upload File",
     lsmwBomUpload: "LSMW BOM Upload File",
@@ -9016,7 +8996,7 @@ function renderAccess() {
   const isFullAdmin = isMainAdmin || state.access.role === "admin";
   const isAuthorizedUploadRole = ["power_user", "master_user", "department_head", "admin", "main_admin"].includes(state.access.role) || (state.access.permissions || []).includes("upload");
   const canUpload = isAuthorizedUploadRole;
-  const allowedFiles = Array.isArray(state.access.filePermissions) ? state.access.filePermissions : ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation", "department"];
+  const allowedFiles = Array.isArray(state.access.filePermissions) ? state.access.filePermissions : ["materials", "codeRequirement", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation", "department"];
 
   $$(".admin-upload-btn, [data-admin-upload]").forEach((button) => {
     button.classList.toggle("hidden", !isAuthorizedUploadRole);
@@ -9088,7 +9068,7 @@ function renderAccess() {
   fillDepartmentSelect($("#subAdminDepartment"), state.departments || []);
   fillDepartmentSelect($("#existingDepartment"), state.departments || []);
   renderDepartmentNavigation();
-  const materialGroupAllowed = ["materials", "codeRequirement", "finishType", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant"].some((id) => allowedFiles.includes(id));
+  const materialGroupAllowed = ["materials", "codeRequirement", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant"].some((id) => allowedFiles.includes(id));
   $("#materialModuleToggle")?.classList.toggle("hidden", !materialGroupAllowed);
   $("#zkngMaterialUploadNav")?.classList.remove("hidden");
   $("#lsmwBomUploadNav")?.classList.remove("hidden");
@@ -9115,7 +9095,7 @@ function renderAccess() {
   if (moduleAccess.lsmwBomUpload === false && !lockedModules.has("lsmwBomUpload")) {
     $("#bomCheckNav")?.classList.add("hidden");
   }
-  const materialViews = ["materials", "codeRequirement", "finishType", "zkngMaterialUpload", "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload", "sapAssistant"];
+  const materialViews = ["materials", "codeRequirement", "zkngMaterialUpload", "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload", "sapAssistant"];
   const summaryViews = ["summary", "diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"];
   if (materialViews.every((id) => moduleAccess[id] === false) && !materialViews.some((id) => lockedModules.has(id))) {
     $("#materialModuleToggle")?.classList.add("hidden");
@@ -10348,13 +10328,6 @@ $("#clearAllSummaryFilters")?.addEventListener("click", () => {
   closeExcelFilter();
   refreshFilteredTable("summary");
   showNotice(`All ${state.departments[0] || "Circular Knitting"} filters cleared.`, "success");
-});
-$("#clearFinishTypeFilters")?.addEventListener("click", () => {
-  $("#finishTypeSearch").value = "";
-  state.excelFilters.finishType.clear();
-  closeExcelFilter();
-  refreshFilteredTable("finishType");
-  showNotice("All Finish Type Short Name filters cleared.", "success");
 });
 document.addEventListener("click", (event) => {
   const filterButton = event.target.closest(".table-filter-button");
@@ -11681,7 +11654,7 @@ $$(".export").forEach((button) => button.addEventListener("click", () => exportC
 initialize().catch((error) => showNotice(`Software could not start: ${error.message}`, "warning"));
 window.setInterval(async () => {
   const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
-  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", finishType: "Finish Type Short Name", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fabric Yarn Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
+  const currentLabel = { dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File", routingUploadFormat: "ROUTING Upload File", characteristicsUpload: "Characteristics Upload File", sapAssistant: "SAP Assistant", zkngMaterialUpload: "ZKNG Material Upload File", lsmwBomUpload: "LSMW BOM Upload File", summary: "Circular Knitting", diaWiseSummary: "Dia Wise Summary", manpower: "Manpower", machineProfile: "Machine Profile", productionCalculation: "Production Calculation", ydStripeCalculator: "YD Stripe Calculator", fleeceCalculation: "Fabric Yarn Calculation", department: state.department || "Department Workspace", administration: "Administration", settings: "Settings", userMessages: "Messages" }[state.view] || state.view;
   window.erp.recordUsage({ module: currentLabel, seconds, count: false, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
   state.viewStartedAt = Date.now();
   const result = await window.erp.accountHeartbeat();
