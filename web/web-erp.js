@@ -5835,6 +5835,12 @@ async function ensureSapAssistantSeed() {
     submitReview: function (payload) { return parityApi("reviews", "submit", payload); },
     moderateReview: function (payload) { return parityApi("reviews", "moderate", payload); },
 
+    // ---- Access Requests (1.0.88) ----
+    submitAccessRequest: function (payload) { return parityApi("access-requests", "submit", payload); },
+    getMyAccessRequests: function () { return parityApi("access-requests", "mine", {}); },
+    listAccessRequests: function () { return parityApi("access-requests", "list", {}); },
+    decideAccessRequest: function (payload) { return parityApi("access-requests", "decide", payload); },
+
     // ---- Messages (1.0.61): same names/shapes as desktop preload ----
     listChatUsers: function () { return messageApi("directory", {}); },
     getUserConversations: function () { return messageApi("conversations", {}); },

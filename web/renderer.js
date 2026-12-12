@@ -6153,10 +6153,110 @@ const MODULE_ACCESS_MODULES = [
 
 // Grant-restricted module (Fabric Material Code / Dia Wise Summary
 // without a grant): professional popup, never a Locked badge.
-function showAccessDenied() {
+// ---- Access Requests admin list (1.0.88) ----
+async function loadAccessRequestsAdmin() {
+  const box = $("#accessRequestsAdminList");
+  if (!box || !window.erp || typeof window.erp.listAccessRequests !== "function") return;
+  box.innerHTML = '<p class="module-access-note">Loading…</p>';
+  let result;
+  try { result = await window.erp.listAccessRequests(); }
+  catch (error) { result = { ok: false, message: error.message }; }
+  if (!result || !result.ok) {
+    box.innerHTML = `<p class="module-access-note">${escapeHtml((result && result.message) || "Access requests are not available.")}</p>`;
+    return;
+  }
+  const requests = result.requests || [];
+  if (!requests.length) {
+    box.innerHTML = '<p class="module-access-note">No access requests yet.</p>';
+    return;
+  }
+  box.innerHTML = requests.map((r) => {
+    const head = `<b>${escapeHtml(r.userName || r.userId)}</b> (${escapeHtml(r.userId)})`
+      + `${r.department ? " · " + escapeHtml(r.department) : ""}`
+      + `${r.companyName ? " · " + escapeHtml(r.companyName) : ""}`
+      + `<br>Module: <b>${escapeHtml(r.moduleLabel || r.moduleId)}</b>`
+      + `<br><small>Requested ${escapeHtml(formatDate(r.createdAt))}${r.note ? " · Note: " + escapeHtml(r.note) : ""}</small>`;
+    if (r.status !== "pending") {
+      return `<div style="border-bottom:1px solid var(--line);padding:8px 0">${head}<br><b>${escapeHtml(r.status)}</b>${r.rejectReason ? " · " + escapeHtml(r.rejectReason) : ""}</div>`;
+    }
+    return `<div style="border-bottom:1px solid var(--line);padding:8px 0">${head}`
+      + `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;align-items:center">`
+      + `<input data-access-reason="${escapeHtml(r.id)}" placeholder="Reject reason (optional)" style="flex:1;min-width:160px">`
+      + `<button type="button" class="primary" data-access-approve="${escapeHtml(r.id)}">Approve</button>`
+      + `<button type="button" class="secondary" data-access-reject="${escapeHtml(r.id)}">Reject</button></div></div>`;
+  }).join("");
+  box.querySelectorAll("[data-access-approve]").forEach((btn) => {
+    btn.addEventListener("click", () => decideAccessRequestAdmin(btn.dataset.accessApprove, "approved"));
+  });
+  box.querySelectorAll("[data-access-reject]").forEach((btn) => {
+    btn.addEventListener("click", () => decideAccessRequestAdmin(btn.dataset.accessReject, "rejected"));
+  });
+}
+async function decideAccessRequestAdmin(id, decision) {
+  const reason = document.querySelector(`[data-access-reason="${id}"]`)?.value || "";
+  const result = await window.erp.decideAccessRequest({ id, decision, reason });
+  showNotice((result && result.message) || "Done.", result && result.ok ? "success" : "warning");
+  await loadAccessRequestsAdmin();
+}
+
+// ---- Access Requests (1.0.88): locked module -> Request Access ----
+let accessRequestModule = null;
+async function showAccessDenied(moduleId, label) {
   const overlay = $("#accessDeniedOverlay");
+  const moduleLabel = label
+    || (typeof MODULE_ACCESS_MODULES !== "undefined"
+      ? (MODULE_ACCESS_MODULES.find((m) => m.id === moduleId) || {}).label : "")
+    || "this module";
+  accessRequestModule = moduleId || null;
+  const text = $("#accessDeniedText");
+  if (text) text.textContent = `You do not have access to ${moduleLabel} yet. You can request access from the Admin below.`;
+  const note = $("#accessRequestNote");
+  if (note) note.value = "";
+  const status = $("#accessRequestStatus");
+  if (status) status.textContent = "";
+  const btn = $("#submitAccessRequestBtn");
+  if (btn) { btn.disabled = !moduleId; btn.textContent = "Request Access"; }
   if (overlay) overlay.classList.remove("hidden");
-  else showNotice("Access Denied! You are not authorized to access this module. Please contact the Admin to request access.", "warning");
+  else showNotice("Access Denied! You are not authorized to access this module.", "warning");
+  // Show own existing request status for this module, if any.
+  if (moduleId && window.erp && typeof window.erp.getMyAccessRequests === "function") {
+    try {
+      const result = await window.erp.getMyAccessRequests();
+      const mine = result && result.ok
+        ? (result.requests || []).find((r) => r.moduleId === moduleId) : null;
+      if (mine && status) {
+        status.textContent = mine.status === "pending"
+          ? "Your request for this module is Pending — the Admin will review it. You can update the note and send again."
+          : mine.status === "approved"
+            ? "Your request was Approved. If the module still does not open, sign out and sign in again."
+            : `Your last request was Rejected${mine.rejectReason ? `: ${mine.rejectReason}` : ""}. You can send a new request.`;
+        if (note && mine.note) note.value = mine.note;
+      }
+    } catch (e) {}
+  }
+}
+async function submitAccessRequest() {
+  if (!accessRequestModule) return;
+  const btn = $("#submitAccessRequestBtn");
+  const status = $("#accessRequestStatus");
+  if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
+  try {
+    const result = await window.erp.submitAccessRequest({
+      moduleId: accessRequestModule,
+      note: ($("#accessRequestNote")?.value || "").trim(),
+    });
+    if (result && result.ok) {
+      showNotice(result.message || "Access request sent.", "success");
+      if (status) status.textContent = "Status: Pending — the Admin will review your request.";
+      if (btn) btn.textContent = "Request Sent";
+    } else {
+      showNotice((result && result.message) || "The request could not be sent.", "warning");
+      if (btn) { btn.disabled = false; btn.textContent = "Request Access"; }
+    }
+  } catch (error) {
+    showNotice(`The request could not be sent: ${error.message}`, "warning");
+    if (btn) { btn.disabled = false; btn.textContent = "Request Access"; }
+  }
 }
 
 // Sidebar groups (1.0.39): ONE rule for every group — one click expands
@@ -8306,11 +8406,7 @@ function changeView(view) {
     if (state.moduleAccess && state.moduleAccess[accessView] === false
       && !(PUBLIC_GUEST_VIEWS.has(accessView) && (isFreeUser() || !state.authenticated))) {
       const label = (MODULE_ACCESS_MODULES.find((m) => m.id === accessView) || {}).label || accessView;
-      if ((state.lockedModules || []).includes(accessView)) {
-        showAccessDenied();
-      } else {
-        showNotice(`Access to ${label} is disabled by the Admin.`, "warning");
-      }
+      showAccessDenied(accessView, label);
       return;
     }
     const previousView = state.view;
@@ -9791,7 +9887,7 @@ async function exportCurrent(format) {
   // of stored or locally uploaded Dia data. Main Admin always may.
   if (state.view === "diaWiseSummary" && state.access.role !== "main_admin"
     && (!state.authenticated || (state.moduleAccess || {}).diaWiseSummary !== true)) {
-    showAccessDenied();
+    showAccessDenied("diaWiseSummary", "Dia Wise Summary");
     return;
   }
   if (!state.authenticated) {
@@ -10254,7 +10350,7 @@ document.addEventListener("click", async (event) => {
     && (state.lockedModules || []).includes("materials")) {
     // Grant-locked: every click shows Access Denied (the group toggle
     // would otherwise just collapse silently when already expanded).
-    showAccessDenied();
+    showAccessDenied("materials", "Fabric Material Code");
     return;
   }
   if (btn.id === "materialModuleToggle") {
@@ -10902,6 +10998,8 @@ $("#adminPanelNav")?.addEventListener("click", (event) => {
   }
 });
 $("#cancelAccessDenied")?.addEventListener("click", () => $("#accessDeniedOverlay").classList.add("hidden"));
+$("#submitAccessRequestBtn")?.addEventListener("click", submitAccessRequest);
+$("#accessRequestsRefreshBtn")?.addEventListener("click", loadAccessRequestsAdmin);
 $("#validityCloseBtn")?.addEventListener("click", hideValidityExpiredPopup);
 $("#validityRequestRecoveryBtn")?.addEventListener("click", requestAccountRecovery);
 $("#goToLoginFromRestricted")?.addEventListener("click", () => {

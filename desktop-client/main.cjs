@@ -650,6 +650,18 @@ async function saveReviews(config, store) {
   store.version = 1;
   return saveSharedJson(config, REVIEWS_FILE, store);
 }
+// Access Requests (1.0.88): ZBOM-Admin/access-requests.json on the LAN
+// share (local cache fallback via loadSharedJson), same shape as web.
+const ACCESS_REQUESTS_FILE = "access-requests.json";
+async function loadAccessRequests(config) {
+  const raw = await loadSharedJson(config, ACCESS_REQUESTS_FILE, { version: 1, requests: [] });
+  if (raw && Array.isArray(raw.requests)) return raw;
+  return { version: 1, requests: [] };
+}
+async function saveAccessRequests(config, store) {
+  store.version = 1;
+  return saveSharedJson(config, ACCESS_REQUESTS_FILE, store);
+}
 function reviewSummary(reviews) {
   const visible = reviews.filter((r) => !r.hidden && !r.removed);
   const four = visible.filter((r) => r.stars === 4).length;
@@ -9097,6 +9109,114 @@ app.whenReady().then(async () => {
     await saveReviews(config, store);
     return { ok: true, review, summary: reviewSummary(store.reviews), message: `The review was ${action === "remove" ? "removed" : action === "hide" ? "hidden" : "shown again"}.` };
   });
+  // Access Requests (1.0.88): submit / mine / list / decide.
+  // Salary can never be requested. Approve grants View: grant-locked
+  // modules via module-grants.json, deny-locked by removing the user
+  // deny in module-access.json. Audit via module-access audit log.
+  ipcMain.handle("erp:submit-access-request", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (!access || access.role === "guest" || !access.employeeId) {
+      return { ok: false, message: "Sign in with your company account first, then request access." };
+    }
+    if (access.role === "free_user") {
+      return { ok: false, message: "A company account is needed to request module access." };
+    }
+    const moduleId = String(payload?.moduleId || "").trim();
+    if (/salar|sellary/i.test(moduleId)) return { ok: false, message: "Salary access cannot be requested." };
+    const mod = MODULE_ACCESS_MODULES.find((m) => m.id === moduleId);
+    if (!mod) return { ok: false, message: "Unknown module." };
+    const note = String(payload?.note || "").trim().slice(0, 500);
+    const userId = String(access.employeeId).toLowerCase();
+    const config = await getConfig();
+    const store = await loadAccessRequests(config);
+    const now = new Date().toISOString();
+    let request = store.requests.find((r) => r.userId === userId && r.moduleId === moduleId && r.status === "pending");
+    if (request) {
+      request.note = note;
+      request.updatedAt = now;
+      await saveAccessRequests(config, store);
+      return { ok: true, request, message: "Your access request is already pending — the note was updated." };
+    }
+    request = {
+      id: `ar-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+      userId, userName: access.fullName || access.username || "",
+      companyName: "Square Fashions", department: access.department || "",
+      moduleId, moduleLabel: mod.label, note, status: "pending",
+      rejectReason: "", createdAt: now, updatedAt: now, decidedBy: "", decidedAt: null,
+    };
+    store.requests.unshift(request);
+    await saveAccessRequests(config, store);
+    return { ok: true, request, message: "Access request sent. The Admin will review it." };
+  });
+  ipcMain.handle("erp:get-my-access-requests", async (event) => {
+    const access = await accessForEvent(event);
+    if (!access || !access.employeeId) return { ok: false, message: "Sign in first." };
+    const config = await getConfig();
+    const store = await loadAccessRequests(config);
+    const userId = String(access.employeeId).toLowerCase();
+    return { ok: true, requests: store.requests.filter((r) => r.userId === userId) };
+  });
+  ipcMain.handle("erp:list-access-requests", async (event) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin" && access.role !== "admin") {
+      return { ok: false, message: "Only an Admin can review access requests." };
+    }
+    const config = await getConfig();
+    const store = await loadAccessRequests(config);
+    return { ok: true, requests: store.requests };
+  });
+  ipcMain.handle("erp:decide-access-request", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin" && access.role !== "admin") {
+      return { ok: false, message: "Only an Admin can review access requests." };
+    }
+    const decision = String(payload?.decision || "");
+    if (!["approved", "rejected"].includes(decision)) {
+      return { ok: false, message: "Decision must be approved or rejected." };
+    }
+    const config = await getConfig();
+    const store = await loadAccessRequests(config);
+    const request = store.requests.find((r) => r.id === String(payload?.id || ""));
+    if (!request) return { ok: false, message: "Request not found." };
+    if (request.status !== "pending") return { ok: false, message: `This request was already ${request.status}.` };
+    const actor = String(access.employeeId || access.username || "admin").toLowerCase();
+    if (decision === "approved") {
+      if (GRANT_MODULES.some((m) => m.id === request.moduleId)) {
+        const grants = await loadModuleGrants(config, true);
+        const ids = new Set((grants.grants[request.moduleId] || []).map((v) => String(v).toLowerCase()));
+        ids.add(request.userId);
+        grants.grants[request.moduleId] = [...ids];
+        grants.updatedBy = actor;
+        await saveModuleGrants(config, grants);
+      }
+      const rules = await loadModuleAccess(config, true);
+      const denied = rules.userDenies?.[request.userId];
+      if (Array.isArray(denied) && denied.includes(request.moduleId)) {
+        rules.userDenies[request.userId] = denied.filter((m) => m !== request.moduleId);
+        if (!rules.userDenies[request.userId].length) delete rules.userDenies[request.userId];
+        rules.updatedBy = actor;
+        await saveModuleAccess(config, rules, { removedIds: [request.userId] });
+      }
+    }
+    const now = new Date().toISOString();
+    request.status = decision;
+    request.rejectReason = decision === "rejected" ? String(payload?.reason || "").trim().slice(0, 500) : "";
+    request.decidedBy = actor;
+    request.decidedAt = now;
+    request.updatedAt = now;
+    await saveAccessRequests(config, store);
+    await appendModuleAccessAudit(config, {
+      at: now, by: actor, action: `access-request-${decision}`,
+      moduleId: request.moduleId, userId: request.userId,
+    }).catch(() => {});
+    return {
+      ok: true, request,
+      message: decision === "approved"
+        ? `Access approved — ${request.userName || request.userId} can now view ${request.moduleLabel || request.moduleId}.`
+        : "Access request rejected.",
+    };
+  });
+
 function rolePermissionFlags(role) {
   const perms = ROLE_PERMISSIONS[normalizeRole(role)] || new Set();
   const manage = perms.has("manage_own_data") || perms.has("manage_all_data");

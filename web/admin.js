@@ -359,6 +359,7 @@
     renderPendingOps();
     await refreshExportLog();
     await refreshRecovery();
+    await refreshAccessRequests().catch(function () {});
     await refreshAccessAndGrants();
     await refreshActivity();
     await refreshMasters();
@@ -1107,6 +1108,64 @@
         ? "Recovery approved and validity renewed. Export the update file to apply it in the office."
         : "Recovery request rejected. Export the update file to apply it in the office.", "ok");
       await refreshAll();
+    });
+  }
+
+
+  // ---- Access Requests (1.0.88) ----
+  async function refreshAccessRequests() {
+    var box = $("accessRequestsList");
+    if (!box) return;
+    var data;
+    try {
+      data = await apiJson("/api/access-requests/list", { method: "POST", body: {} });
+    } catch (error) {
+      box.innerHTML = '<p class="muted">' + esc(error.message || "Access requests are not available.") + "</p>";
+      return;
+    }
+    var requests = data.requests || [];
+    if (!requests.length) {
+      box.innerHTML = '<p class="muted">No access requests yet.</p>';
+      return;
+    }
+    box.innerHTML = requests.map(function (r) {
+      var head = "<strong>" + esc(r.userName || r.userId) + "</strong> (" + esc(r.userId) + ")"
+        + (r.department ? " · " + esc(r.department) : "")
+        + (r.companyName ? " · " + esc(r.companyName) : "")
+        + "<br>Module: <strong>" + esc(r.moduleLabel || r.moduleId) + "</strong>"
+        + '<br><span class="muted">Requested ' + esc(fmtDate(r.createdAt))
+        + (r.note ? " · Note: " + esc(r.note) : "") + "</span>";
+      if (r.status !== "pending") {
+        return '<div class="row" style="align-items:center;border-bottom:1px solid var(--line);padding:8px 0"><div>'
+          + head + '<br><span class="pill ' + (r.status === "approved" ? "green" : "grey") + '">'
+          + esc(r.status) + "</span>"
+          + (r.rejectReason ? ' <span class="muted">' + esc(r.rejectReason) + "</span>" : "")
+          + "</div></div>";
+      }
+      return '<div class="row" style="align-items:center;border-bottom:1px solid var(--line);padding:8px 0"><div>'
+        + head + "</div>"
+        + '<div style="flex:1;min-width:160px"><label>Reject reason (optional)</label>'
+        + '<input data-access-reason="' + esc(r.id) + '" placeholder="Reason if rejecting"></div>'
+        + '<div style="flex:0"><button class="small" data-access-approve="' + esc(r.id) + '">Approve</button> '
+        + '<button class="small secondary" data-access-reject="' + esc(r.id) + '">Reject</button></div></div>';
+    }).join("");
+    box.querySelectorAll("[data-access-approve]").forEach(function (btn) {
+      btn.addEventListener("click", function () { decideAccessRequest(btn.dataset.accessApprove, "approved"); });
+    });
+    box.querySelectorAll("[data-access-reject]").forEach(function (btn) {
+      btn.addEventListener("click", function () { decideAccessRequest(btn.dataset.accessReject, "rejected"); });
+    });
+  }
+
+  async function decideAccessRequest(id, decision) {
+    await guard(async function () {
+      var reasonInput = document.querySelector('[data-access-reason="' + id + '"]');
+      var data = await apiJson("/api/access-requests/decide", {
+        method: "POST",
+        body: { id: id, decision: decision, reason: reasonInput ? reasonInput.value : "" },
+      });
+      panelMessage(data.message || "Done.", "ok");
+      await refreshAccessRequests();
     });
   }
 

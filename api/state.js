@@ -34,6 +34,7 @@ const adminCore = require("./_admin.cjs");
 const mastersModule = require("./_masters.cjs");
 const messagesModule = require("./_messages.cjs");
 const parityModule = require("./_parity.cjs");
+const accessRequestsModule = require("./_access-requests.cjs");
 const persistModule = require("./_persist.cjs");
 const seedsModule = require("./_seeds.cjs");
 
@@ -86,6 +87,11 @@ module.exports = async (req, res) => {
     const actRoute = params.get("__act");
     if (actRoute) {
       await parityModule.dispatchParity(req, res, "activity", actRoute);
+      return;
+    }
+    const arRoute = params.get("__ar");
+    if (arRoute) {
+      await accessRequestsModule.dispatchAccessRequests(req, res, arRoute);
       return;
     }
     const pdRoute = params.get("__pd");
@@ -196,7 +202,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.87",
+    appVersion: "1.0.88",
     phase: 1,
     online: true,
     config: { autoUpdate: false },
