@@ -9043,6 +9043,7 @@ function renderAdminDashboard() {
       edit.addEventListener("click", () => {
         $("#subAdminName").value = account.fullName || "";
         $("#subAdminEmployeeId").value = account.employeeId || "";
+        if ($("#subAdminUsername")) $("#subAdminUsername").value = account.username || "";
         $("#subAdminMobile").value = account.mobile || "";
         $("#subAdminTelephone").value = account.telephone || "";
         $("#subAdminDesignation").value = account.designation || "";
@@ -10453,6 +10454,7 @@ async function submitRegistration() {
   const record = {
     fullName,
     email,
+    username: $("#registerUsername")?.value.trim() || "",
     password,
     department,
     phone: $("#registerPhone").value.trim(),
@@ -11183,6 +11185,7 @@ $("#saveSubAdmin")?.addEventListener("click", async (event) => {
   const record = {
     fullName: $("#subAdminName").value.trim(),
     employeeId: $("#subAdminEmployeeId").value.trim(),
+    username: $("#subAdminUsername")?.value.trim() || "",
     mobile: $("#subAdminMobile").value.trim(),
     telephone: $("#subAdminTelephone").value.trim(),
     designation: $("#subAdminDesignation").value.trim(),
@@ -11205,7 +11208,7 @@ $("#saveSubAdmin")?.addEventListener("click", async (event) => {
     if (!result.ok) return;
     state.access.subAdmins = result.subAdmins;
     $$("#subAdminFilePermissions input").forEach((input) => { input.checked = true; });
-    ["subAdminName", "subAdminEmployeeId", "subAdminMobile", "subAdminTelephone", "subAdminDesignation", "subAdminPassword"].forEach((id) => {
+    ["subAdminName", "subAdminEmployeeId", "subAdminUsername", "subAdminMobile", "subAdminTelephone", "subAdminDesignation", "subAdminPassword"].forEach((id) => {
       $(`#${id}`).value = "";
     });
     renderAccess();
@@ -11262,6 +11265,22 @@ $("#renameDepartment")?.addEventListener("click", () => submitDepartmentChange("
 $("#confirmAdminLogin")?.addEventListener("click", confirmAdminLogin);
 $("#googleSignIn")?.addEventListener("click", () => { window.location.href = "/api/auth/google"; });
 $("#openRegistration")?.addEventListener("click", openRegistration);
+$("#forgotPasswordBtn")?.addEventListener("click", async () => {
+  const identifier = $("#adminLoginUsername").value.trim()
+    || window.prompt("Enter your Employee ID, username, or email:");
+  if (!identifier) return;
+  try {
+    const res = await fetch("/api/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ identifier }),
+    });
+    const data = await res.json().catch(() => ({}));
+    showNotice(data.message || "If an account matches, your password reset request was sent to the Admin.", "info");
+  } catch {
+    showNotice("Password reset request could not be sent. Please contact the Main Admin.", "warning");
+  }
+});
 $("#cancelRegistration")?.addEventListener("click", closeRegistration);
 $("#submitRegistration")?.addEventListener("click", submitRegistration);
 $("#trialDailyContinue")?.addEventListener("click", dismissTrialDailyPrompt);

@@ -42,6 +42,43 @@ const DEFAULT_DEPARTMENTS = [
 ];
 const MAIN_ADMIN_USERS = new Set(["zakaria-sflfu", "zakaria", "31001625"]);
 
+// Text usernames (1.0.92, mirror of api/_admin.cjs): optional text
+// sign-in name beside the Employee ID. One username = one user,
+// case-insensitive, never colliding with another account's Employee
+// ID or email. Sign-in accepts Employee ID, username, or email.
+const RESERVED_USERNAMES = new Set([
+  "admin", "main_admin", "guest", "zakaria", "zakaria-sflfu",
+  "31001625", "support", "zbom", "system", "root", "superadmin",
+]);
+function validateUsername(value) {
+  const username = String(value || "").trim().toLowerCase();
+  if (!username) return { ok: true, username: "" };
+  if (!/^[a-z0-9][a-z0-9._-]{2,31}$/.test(username) || /^\d+$/.test(username)
+    || RESERVED_USERNAMES.has(username)) {
+    return {
+      ok: false,
+      message: "Username must be 3-32 characters using letters, numbers, dot, underscore or hyphen, must contain a letter, and must not be a reserved name.",
+    };
+  }
+  return { ok: true, username };
+}
+function accountIdentifiers(account) {
+  return [account?.employeeId, account?.windowsUsername, account?.username, account?.email]
+    .map((v) => String(v || "").trim().toLowerCase()).filter(Boolean);
+}
+function findAccountByIdentifier(registry, identifier, { activeOnly = false } = {}) {
+  const id = String(identifier || "").trim().toLowerCase();
+  if (!id) return null;
+  return (registry?.subAdmins || []).find((account) =>
+    (!activeOnly || account.active !== false)
+    && accountIdentifiers(account).includes(id)) || null;
+}
+function usernameConflictInRegistry(registry, username, exceptAccount = null) {
+  if (!username) return false;
+  return (registry?.subAdmins || []).some((account) =>
+    account !== exceptAccount && accountIdentifiers(account).includes(username));
+}
+
 // ---------------------------------------------------------------------------
 // Module Access Control (Admin — Department & File Access)
 // ---------------------------------------------------------------------------
@@ -134,7 +171,11 @@ function hasPermission(access, permission) {
 function sessionForEvent(event, touch = true) {
   const session = (event?.sender?.id ? authenticatedAdminSessions.get(event.sender.id) : null) || currentActiveSession;
   if (!session) return null;
-  if (Date.now() - session.lastActivityAt > SESSION_TIMEOUT_MS) {
+  // Remembered session (1.0.92): stays signed in until its 7-day
+  // expiry instead of the 30-minute idle timeout.
+  const rememberedUntil = Number(session.rememberedUntil) || 0;
+  if (rememberedUntil ? Date.now() > rememberedUntil
+    : Date.now() - session.lastActivityAt > SESSION_TIMEOUT_MS) {
     authenticatedAdminSessions.clear();
     accountActivitySessions.clear();
     currentActiveSession = null;
@@ -555,6 +596,19 @@ async function loadRecoveryRequests(config) {
 }
 async function saveRecoveryRequests(config, list) {
   return saveSharedJson(config, RECOVERY_REQUESTS_FILE, list);
+}
+
+// Forgot-password requests (1.0.92): from the sign-in screen, stored
+// on the LAN share for the Admin (Administration -> Password Reset
+// Requests) and also sent online when internet is available, so the
+// Admin Panel sees them too. Answer is always generic.
+const PASSWORD_RESET_REQUESTS_FILE = "password-reset-requests.json";
+async function loadPasswordResetRequests(config) {
+  const raw = await loadSharedJson(config, PASSWORD_RESET_REQUESTS_FILE, []);
+  return Array.isArray(raw) ? raw : [];
+}
+async function savePasswordResetRequests(config, list) {
+  return saveSharedJson(config, PASSWORD_RESET_REQUESTS_FILE, list);
 }
 async function loadValidityAudit(config) {
   const raw = await loadSharedJson(config, VALIDITY_AUDIT_FILE, []);
@@ -1003,15 +1057,31 @@ function accessFile(sharePath) {
 // safeStorage is unavailable, so the token is encrypted with AES-256-GCM
 // using a key derived from this computer's id — good enough for the
 // offline test computer, but the Windows DPAPI path is the secure one.
-// A remembered login is valid for 30 days. Restoring a session
+// A remembered login is valid for 7 days (1.0.92). Restoring a session
 // re-validates the account from the registry (must still exist and be
 // active) and its account validity (must not be expired); permissions
 // and module access are reloaded by the normal post-login refresh, so a
 // remembered login can never bypass an expiry or a permission change.
-// Logging out ends the session but keeps the saved login, so the next
-// launch restores it; unchecking Remember Me (or signing in with it off)
-// deletes the saved login. Signing in as another user replaces it.
-const REMEMBER_ME_DAYS = 30;
+// Logging out clears the remembered login immediately (password
+// required next time), as do unchecking Remember Me, a password
+// change, account disable, and validity expiry. Signing in as
+// another user replaces it.
+const REMEMBER_ME_DAYS = 7;
+function credentialFingerprint(credential) {
+  if (!credential?.salt || !credential?.hash) return "";
+  return crypto.createHash("sha256")
+    .update(`${credential.salt}|${credential.hash}`).digest("hex").slice(0, 24);
+}
+async function currentCredentialFingerprint(username) {
+  const config = await getConfig();
+  const registry = await loadAccessRegistry(config, true);
+  const id = String(username || "").trim().toLowerCase();
+  if (MAIN_ADMIN_USERS.has(id) || id === "31001625") {
+    return credentialFingerprint(registry.mainAdminPasswordCredential);
+  }
+  const account = findAccountByIdentifier(registry, id);
+  return credentialFingerprint(account?.passwordCredential);
+}
 const rememberMeFile = () => userFile("remember-me.json");
 function rememberMeKey() {
   return crypto.createHash("sha256").update(`zbom-remember-me-v1|${trialMachineId()}`).digest();
@@ -1046,7 +1116,7 @@ function decryptRememberToken(record) {
   } catch { return null; }
   return null;
 }
-async function saveRememberMe(username) {
+async function saveRememberMe(username, fingerprint = "") {
   const token = crypto.randomBytes(32).toString("hex");
   const now = Date.now();
   const record = {
@@ -1054,6 +1124,7 @@ async function saveRememberMe(username) {
     username: String(username).trim().toLowerCase(),
     tokenHash: crypto.createHash("sha256").update(token).digest("hex"),
     encrypted: encryptRememberToken(token),
+    credentialFingerprint: fingerprint || await currentCredentialFingerprint(username),
     createdAt: new Date(now).toISOString(),
     expiresAt: new Date(now + REMEMBER_ME_DAYS * 24 * 60 * 60 * 1000).toISOString(),
   };
@@ -1136,9 +1207,24 @@ async function tryRememberedLogin(event) {
   }
   const validity = await getAccountValidityFor(access.username);
   if (validity.expired) {
+    await clearRememberMe();
+    await clearSavedSignin(access.username);
     return { ok: false, accountExpired: true, message: "Your account validity has expired. Please request the Admin to renew your account access." };
   }
-  currentActiveSession = { username: access.username, lastActivityAt: Date.now() };
+  // Password changed/reset since the remembered login was saved:
+  // the remembered session is invalidated.
+  if (record.credentialFingerprint) {
+    const current = await currentCredentialFingerprint(access.username);
+    if (current && current !== record.credentialFingerprint) {
+      await clearRememberMe();
+      await clearSavedSignin(access.username);
+      return { ok: false, message: "Your password was changed. Please sign in again." };
+    }
+  }
+  currentActiveSession = {
+    username: access.username, lastActivityAt: Date.now(),
+    rememberedUntil: Date.parse(record.expiresAt) || (Date.now() + REMEMBER_ME_DAYS * 86400000),
+  };
   authenticatedAdminSessions.set(event.sender.id, currentActiveSession);
   accountActivitySessions.set(event.sender.id, { username: access.username, lastHeartbeat: Date.now() });
   recordAccountActivity(access.username, { login: true }).catch((error) => {
@@ -1174,9 +1260,7 @@ async function generateTempPassword(targetUsername, access) {
   const registry = await loadAccessRegistry(config, true);
   const normalizedTarget = String(targetUsername || "").trim().toLowerCase();
   const isMainTarget = MAIN_ADMIN_USERS.has(normalizedTarget) || normalizedTarget === "admin" || normalizedTarget === "main_admin" || normalizedTarget === "31001625";
-  const account = isMainTarget ? null : (registry.subAdmins || []).find((item) => [item.windowsUsername, item.employeeId]
-    .map((value) => String(value || "").trim().toLowerCase())
-    .includes(normalizedTarget));
+  const account = isMainTarget ? null : findAccountByIdentifier(registry, normalizedTarget);
   if (!isMainTarget && !account) return { ok: false, message: "Select a valid account first." };
   const tempPassword = generateTempPasswordValue();
   const credential = buildTempCredential(tempPassword, access.username || "31001625");
@@ -1197,7 +1281,7 @@ async function generateTempPassword(targetUsername, access) {
 }
 
 function publicSubAdmin(admin) {
-  const { passwordCredential, ...safeAdmin } = admin;
+  const { passwordCredential, tempPasswordCredential, ...safeAdmin } = admin;
   return { ...safeAdmin, role: normalizeRole(admin.role), passwordSet: Boolean(passwordCredential?.hash) };
 }
 
@@ -1236,6 +1320,7 @@ const SHARED_DATA_FILES = [
   "module-access-audit.json", "user-activity.json", "support-messages.json",
   "user-messages.json", "bom-check-history.json",
   "reviews.json", "account-recovery-requests.json", "account-validity-audit.json",
+  "password-reset-requests.json",
   "user-update-log.json",
 ];
 function backupTimestamp(date = new Date()) {
@@ -3009,10 +3094,10 @@ async function getCurrentAccess(usernameOverride = "") {
   const username = rawUsername.toLowerCase();
   const registry = await loadAccessRegistry(config);
   const isMainAdmin = MAIN_ADMIN_USERS.has(username) || username === "admin" || username === "main_admin" || username === "31001625" || username === "zakaria" || username === "zakaria-sflfu";
-  const accountUsername = isMainAdmin ? "31001625" : (username || "guest");
-  const subAdmin = (registry.subAdmins || []).find(
-    (item) => (String(item.windowsUsername || "").trim().toLowerCase() === username || String(item.employeeId || "").trim().toLowerCase() === username) && item.active !== false,
-  );
+  const subAdmin = isMainAdmin ? null
+    : findAccountByIdentifier(registry, username, { activeOnly: true });
+  const accountUsername = isMainAdmin ? "31001625"
+    : (subAdmin?.employeeId || subAdmin?.windowsUsername || username || "guest");
   const accountRole = normalizeRole(subAdmin?.role || "standard_user", isMainAdmin);
   const activity = isMainAdmin ? registry.mainAdminActivity || {} : subAdmin || {};
   return {
@@ -3020,6 +3105,8 @@ async function getCurrentAccess(usernameOverride = "") {
     role: accountRole,
     fullName: isMainAdmin ? "Zakaria Alam Mithu" : subAdmin?.fullName || username,
     employeeId: isMainAdmin ? "31001625" : subAdmin?.employeeId || "",
+    textUsername: subAdmin?.username || "",
+    email: subAdmin?.email || "",
     designation: isMainAdmin ? "CTM" : subAdmin?.designation || "",
     lastLoginAt: activity.lastLoginAt || "",
     lastSeenAt: activity.lastSeenAt || "",
@@ -3054,12 +3141,8 @@ async function verifyAdminPassword(usernameInput, password) {
   const registryMeta = {};
   const registry = await loadAccessRegistry(config, true, registryMeta);
   const access = await getCurrentAccess(username);
-  const registeredAccount = (registry.subAdmins || []).find(
-    (admin) => String(admin.windowsUsername || "").toLowerCase() === access.username
-      || String(admin.employeeId || "").trim().toLowerCase() === access.username
-      || String(admin.windowsUsername || "").toLowerCase() === String(username).toLowerCase()
-      || String(admin.employeeId || "").trim().toLowerCase() === String(username).toLowerCase(),
-  );
+  const registeredAccount = findAccountByIdentifier(registry, access.username)
+    || findAccountByIdentifier(registry, username);
   const credential = access.role === "main_admin"
     ? registry.mainAdminPasswordCredential
     : registeredAccount?.passwordCredential;
@@ -3184,6 +3267,8 @@ async function cacheOnlineAccount(profile, password, mustChangePassword) {
     const account = {
       ...(existing || {}),
       windowsUsername: employeeId,
+      username: String(profile.username || existing?.username || ""),
+      email: String(profile.email || existing?.email || ""),
       fullName: String(profile.fullName || existing?.fullName || employeeId),
       employeeId,
       mobile: String(profile.mobile || existing?.mobile || ""),
@@ -3372,9 +3457,17 @@ async function saveSubAdmin(record, access) {
       || String(item.employeeId || "").trim().toLowerCase() === employeeId,
   );
   const existing = existingIndex >= 0 ? subAdmins[existingIndex] : null;
+  const usernameCheck = validateUsername(
+    record.username !== undefined ? record.username : (existing?.username || ""));
+  if (!usernameCheck.ok) return { ok: false, message: usernameCheck.message };
+  if (usernameConflictInRegistry(registry, usernameCheck.username, existing)) {
+    return { ok: false, message: "That username is already taken. Please choose another username." };
+  }
   const role = normalizeRole(record.role || existing?.role || "standard_user");
   const account = {
     windowsUsername: employeeId,
+    username: usernameCheck.username,
+    email: String(record.email || existing?.email || "").trim().toLowerCase(),
     fullName: String(record.fullName).trim(),
     employeeId,
     mobile: String(record.mobile || "").trim(),
@@ -3409,6 +3502,8 @@ async function saveSubAdmin(record, access) {
 
 async function registerUserAccount(record) {
   const employeeId = String(record.employeeId || "").trim().toLowerCase();
+  const usernameCheck = validateUsername(record.username);
+  if (!usernameCheck.ok) return { ok: false, message: usernameCheck.message };
   const department = String(record.department || "").trim();
   const password = String(record.password || "");
   const config = await getConfig();
@@ -3417,19 +3512,26 @@ async function registerUserAccount(record) {
     || !record.company || !registry.departments.includes(department) || password.length < 6) {
     return { ok: false, message: "Complete all required fields and use a password of at least 6 characters." };
   }
-  const duplicateActiveAccount = (registry.subAdmins || []).some((account) => {
-    if (account.active === false) return false;
-    const accountIds = [account.employeeId, account.windowsUsername]
-      .map((value) => String(value || "").trim().toLowerCase())
-      .filter(Boolean);
-    return accountIds.includes(employeeId);
-  });
-  if (MAIN_ADMIN_USERS.has(employeeId) || duplicateActiveAccount) {
-    return { ok: false, message: "An account already exists for this Employee ID." };
+  // 1.0.92 stuck-account repair: an INACTIVE record with this ID
+  // (e.g. created in the old software, then deactivated/removed) is
+  // reactivated in place below instead of pushing a duplicate
+  // record; an ACTIVE record blocks with a clear next step.
+  const existingAccount = findAccountByIdentifier(registry, employeeId);
+  if (MAIN_ADMIN_USERS.has(employeeId) || (existingAccount && existingAccount.active !== false)) {
+    return {
+      ok: false,
+      message: "An account already exists for this Employee ID. Please sign in, or use \"Forgot password?\" on the sign-in screen if you cannot sign in.",
+    };
+  }
+  if (usernameConflictInRegistry(registry, usernameCheck.username, existingAccount)) {
+    return { ok: false, message: "That username is already taken. Please choose another username." };
   }
   const now = new Date().toISOString();
   const account = {
+    ...(existingAccount || {}),
     windowsUsername: employeeId,
+    username: usernameCheck.username || existingAccount?.username || "",
+    email: String(record.email || existingAccount?.email || "").trim().toLowerCase(),
     fullName: String(record.fullName).trim(),
     employeeId,
     mobile: String(record.mobile).trim(),
@@ -3443,14 +3545,18 @@ async function registerUserAccount(record) {
     subAdminRequested: Boolean(record.requestSubAdmin),
     requestedDepartment: Boolean(record.requestSubAdmin) ? department : "",
     requestStatus: record.requestSubAdmin ? "pending" : "none",
-    createdAt: now,
-    // A new account is valid for 3 months from creation.
+    createdAt: existingAccount?.createdAt || now,
+    // A new (or reactivated) account is valid for 3 months.
     validUntil: addMonthsToDate(new Date(now), VALIDITY_DEFAULT_MONTHS).toISOString(),
     updatedAt: now,
     updatedBy: employeeId,
   };
   registry.subAdmins ||= [];
-  registry.subAdmins.push(account);
+  if (existingAccount) {
+    registry.subAdmins[registry.subAdmins.indexOf(existingAccount)] = account;
+  } else {
+    registry.subAdmins.push(account);
+  }
   registry.version = Date.now();
   // The account must be saved on the LAN share, so check reachability
   // first: an offline PC must be told to connect to the LAN, not told
@@ -3482,7 +3588,9 @@ async function registerUserAccount(record) {
   return {
     ok: true,
     username: employeeId,
-    message: record.requestSubAdmin
+    message: existingAccount
+      ? "Your previous account was found and reactivated with your new password. Please sign in."
+      : record.requestSubAdmin
       ? "User account created. Sub-Admin access is waiting for Main Admin approval."
       : "User account created successfully.",
   };
@@ -7273,7 +7381,8 @@ app.whenReady().then(async () => {
   const GUEST_ALLOWED_CHANNELS = new Set([
     "erp:get-state", "erp:get-access", "erp:get-trial-status",
     "erp:get-my-validity", "erp:get-network-status", "erp:admin-login",
-    "erp:register-account", "erp:try-remembered-login",
+    "erp:register-account", "erp:request-password-reset",
+    "erp:try-remembered-login",
     "erp:has-remembered-login", "erp:forget-remembered-login",
     "erp:get-saved-signin", "erp:logout", "erp:get-reviews",
     "erp:check-software-update", "erp:check-online-update",
@@ -7439,6 +7548,117 @@ app.whenReady().then(async () => {
       detail: "Account recovery requested.",
     });
     return { ok: true, request, message: "Your recovery request was sent to the Admin. Your access will return after the Admin renews your account." };
+  });
+  // Forgot password (1.0.92): public, from the sign-in screen.
+  ipcMain.handle("erp:request-password-reset", async (_event, payload) => {
+    const identifier = String(payload?.identifier || "").trim().toLowerCase();
+    const generic = {
+      ok: true,
+      message: "If an account matches, your password reset request was sent to the Admin. The Admin will give you a temporary password — sign in with it and set a new password.",
+    };
+    if (!identifier || MAIN_ADMIN_USERS.has(identifier)
+      || identifier === "admin" || identifier === "main_admin") return generic;
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config, true);
+    const account = findAccountByIdentifier(registry, identifier, { activeOnly: true });
+    if (account) {
+      const requests = await loadPasswordResetRequests(config);
+      const key = String(account.employeeId || account.windowsUsername).toLowerCase();
+      if (!requests.some((r) => String(r.employeeId || "").toLowerCase() === key && r.status === "pending")) {
+        requests.unshift({
+          id: `pwr-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+          employeeId: key,
+          username: account.username || "",
+          identifier,
+          fullName: account.fullName || "",
+          note: String(payload?.note || "").trim().slice(0, 300),
+          requestedAt: new Date().toISOString(),
+          status: "pending",
+          handledBy: "",
+          handledAt: "",
+        });
+        await savePasswordResetRequests(config, requests).catch(() => {});
+      }
+    }
+    // Also send online (best effort) so the Admin Panel sees it.
+    onlineApiPost(config, "/api/forgot-password", { identifier }).catch(() => {});
+    return generic;
+  });
+  ipcMain.handle("erp:get-password-reset-requests", async (event) => {
+    const access = await accessForEvent(event);
+    if (!(access.role === "main_admin" || access.role === "admin") || !adminAuthorized(event, access)) {
+      return { ok: false, message: "Admin authentication is required." };
+    }
+    const config = await getConfig();
+    return { ok: true, requests: await loadPasswordResetRequests(config) };
+  });
+  ipcMain.handle("erp:respond-password-reset", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (!(access.role === "main_admin" || access.role === "admin") || !adminAuthorized(event, access)) {
+      return { ok: false, message: "Admin authentication is required." };
+    }
+    const config = await getConfig();
+    const requests = await loadPasswordResetRequests(config);
+    const request = requests.find((r) => r.id === String(payload?.requestId || ""));
+    if (!request || request.status !== "pending") {
+      return { ok: false, message: "No pending password reset request was found." };
+    }
+    if (payload?.action === "reject") {
+      request.status = "rejected";
+      request.handledBy = access.username;
+      request.handledAt = new Date().toISOString();
+      await savePasswordResetRequests(config, requests);
+      return { ok: true, message: "Password reset request rejected.", requests };
+    }
+    const result = await generateTempPassword(request.employeeId, access);
+    if (!result.ok) return result;
+    request.status = "done";
+    request.handledBy = access.username;
+    request.handledAt = new Date().toISOString();
+    await savePasswordResetRequests(config, requests);
+    return { ...result, requests };
+  });
+  // Duplicate-record repair (1.0.92): older versions could push a
+  // second record for the same ID when an inactive account
+  // re-registered. Merge: keep the active/newest record, archive the
+  // extras into registry.archivedAccounts (never deleted).
+  ipcMain.handle("erp:repair-duplicate-accounts", async (event) => {
+    const access = await accessForEvent(event);
+    if (!(access.role === "main_admin" || access.role === "admin") || !adminAuthorized(event, access)) {
+      return { ok: false, message: "Admin authentication is required." };
+    }
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config, true);
+    const byId = new Map();
+    for (const account of registry.subAdmins || []) {
+      const key = String(account.employeeId || account.windowsUsername || "").trim().toLowerCase();
+      if (!key) continue;
+      if (!byId.has(key)) byId.set(key, []);
+      byId.get(key).push(account);
+    }
+    const archived = [];
+    const kept = [];
+    for (const account of registry.subAdmins || []) {
+      const key = String(account.employeeId || account.windowsUsername || "").trim().toLowerCase();
+      const group = byId.get(key) || [account];
+      if (group.length < 2) { kept.push(account); continue; }
+      const winner = group.slice().sort((a, b) =>
+        (Number(b.active !== false) - Number(a.active !== false))
+        || String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")))[0];
+      if (account === winner) kept.push(account);
+      else archived.push({ ...account, archivedAt: new Date().toISOString(), archivedBy: access.username, archiveReason: "duplicate-record-repair" });
+    }
+    if (!archived.length) return { ok: true, archived: 0, message: "No duplicate account records were found." };
+    registry.subAdmins = kept;
+    registry.archivedAccounts = [...(registry.archivedAccounts || []), ...archived];
+    await saveAccessRegistry(config, registry, {
+      removedIds: archived.map((a) => String(a.employeeId || a.windowsUsername).toLowerCase()),
+    });
+    return {
+      ok: true, archived: archived.length,
+      message: `${archived.length} duplicate record(s) archived. The active account for each ID was kept.`,
+      subAdmins: kept.map(publicSubAdmin),
+    };
   });
   ipcMain.handle("erp:get-account-validity", async (event) => {
     const access = await accessForEvent(event);
@@ -10950,6 +11170,9 @@ function summarizeUserActivity(events) {
       return { ok: false, message };
     }
     currentActiveSession = { username: result.access.username, lastActivityAt: Date.now() };
+    if (payload?.rememberMe === true && !result.tempPasswordUsed) {
+      currentActiveSession.rememberedUntil = Date.now() + REMEMBER_ME_DAYS * 24 * 60 * 60 * 1000;
+    }
     authenticatedAdminSessions.set(event.sender.id, currentActiveSession);
     accountActivitySessions.set(event.sender.id, { username: result.access.username, lastHeartbeat: Date.now() });
     // A temporary-password sign-in must set a new password right away:
@@ -11023,6 +11246,10 @@ function summarizeUserActivity(events) {
     currentActiveSession = null;
     authenticatedAdminSessions.clear();
     accountActivitySessions.clear();
+    // Logout immediately clears Remember Me (1.0.92): the password
+    // is required at the next sign-in.
+    await clearRememberMe().catch(() => {});
+    await clearSavedSignin().catch(() => {});
     const activityFlush = flushAccountActivity(event).catch((error) => {
       console.warn("Logout activity could not be flushed:", error.message);
     });
@@ -11078,6 +11305,7 @@ function summarizeUserActivity(events) {
       session.mustChangePassword = false;
       delete session.onlineToken;
       await clearSavedSignin(username).catch(() => {});
+      await clearRememberMe().catch(() => {});
       return { ok: true, message: "Password updated. Use the new password for online and office sign-in." };
     }
     if (!session?.mustChangePassword) {
@@ -11089,7 +11317,10 @@ function summarizeUserActivity(events) {
     // The saved password is now stale — clear it so the next sign-in
     // does not prefill a password that no longer works. (Only this
     // user's saved record is cleared; another user's is untouched.)
-    if (result.ok) await clearSavedSignin(username).catch(() => {});
+    if (result.ok) {
+      await clearSavedSignin(username).catch(() => {});
+      await clearRememberMe().catch(() => {});
+    }
     return result;
   });
   ipcMain.handle("erp:set-admin-password", async (event, payload) => {

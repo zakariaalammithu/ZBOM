@@ -60,7 +60,7 @@ function checkCompanyIdentity(file) {
 // carry. passwordCredential and tempPasswordCredential are NEVER in
 // this list: credentials are preserved on upsert and never exported.
 const ACCOUNT_FIELDS = [
-  "windowsUsername", "fullName", "employeeId", "mobile", "telephone",
+  "windowsUsername", "username", "email", "fullName", "employeeId", "mobile", "telephone",
   "designation", "department", "company", "role", "active",
   "validUntil", "requestStatus", "subAdminRequested",
   "requestedDepartment", "createdAt", "updatedAt", "updatedBy",

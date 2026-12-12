@@ -65,7 +65,7 @@ module.exports = async (req, res) => {
   }
   if (routeName === "web-login" || routeName === "web-change-password"
     || routeName === "web-recovery-request" || routeName === "web-register"
-    || routeName === "guest-usage") {
+    || routeName === "guest-usage" || routeName === "forgot-password") {
     return admin.dispatchWebLogin(req, res, routeName);
   }
   if (req.method !== "POST") {
@@ -109,7 +109,9 @@ module.exports = async (req, res) => {
     sendJson(res, 401, FAIL);
     return;
   }
-  const token = auth.issueToken(config.username, config.secret);
+  const token = auth.issueToken(config.username, config.secret, {
+    remember: body.rememberMe === true, credential: config.credential,
+  });
   if (!token) {
     loginLimiter.recordFailure(ip);
     sendJson(res, 401, FAIL);

@@ -157,8 +157,9 @@
   // Session token storage + Remember Me (1.0.64, desktop parity).
   // Default: sessionStorage (per-tab, gone when the tab closes).
   // Remember Me CHECKED at sign-in: the token goes to localStorage
-  // so the session survives tab close — still bounded by the
-  // server-side 30-minute token expiry, and the Employee ID is
+  // so the session survives tab close for 7 days (server-validated
+  // token expiry; logout/password change/disable/validity expiry
+  // invalidate it), and the Employee ID is
   // remembered for prefill. The PASSWORD IS NEVER STORED online:
   // desktop encrypts it with DPAPI/machine key; a browser has no
   // equivalent secret store, so saving it would be plain-text
@@ -5627,6 +5628,7 @@ async function ensureSapAssistantSeed() {
         employeeId: employeeId, fullName: record.fullName, mobile: record.mobile,
         telephone: record.telephone, designation: record.designation,
         department: record.department, company: record.company, active: true,
+        username: record.username || "",
       });
       if (!updated.ok) return updated;
       if (record.role && record.role !== existing.role) {
@@ -5644,6 +5646,7 @@ async function ensureSapAssistantSeed() {
       fullName: record.fullName, employeeId: employeeId, mobile: record.mobile,
       telephone: record.telephone, designation: record.designation,
       department: record.department, company: record.company || "SFL",
+      username: record.username || "",
       role: record.role || "standard_user",
     });
     if (!created.ok) return created;
@@ -5889,6 +5892,7 @@ async function ensureSapAssistantSeed() {
       try {
         result = await apiPostJson("/api/web-login", {
           employeeId: (payload && payload.username) || "",
+          rememberMe: Boolean(payload && (payload.rememberMe || payload.remember)),
           password: (payload && payload.password) || "",
         });
       } catch (error) {
@@ -5918,6 +5922,8 @@ async function ensureSapAssistantSeed() {
           email: (payload && payload.email) || "",
           password: (payload && payload.password) || "",
           phone: (payload && payload.phone) || "",
+          username: (payload && payload.username) || "",
+          department: (payload && payload.department) || "",
           companyName: (payload && payload.companyName) || "",
           country: (payload && payload.country) || "",
         });
@@ -5954,6 +5960,9 @@ async function ensureSapAssistantSeed() {
         await recordUsage({ action: "logout", module: "ZBOM Website", seconds: 0, detail: "Signed out from the website." });
       } catch (error) { /* logout must never block on logging */ }
       clearToken();
+      try {
+        if (window.localStorage) window.localStorage.removeItem(REMEMBER_ID_KEY);
+      } catch (error) { /* logout must never block on storage */ }
       currentUsername = "";
       invalidateAdminState();
       resetMasterSessions();

@@ -25,6 +25,15 @@
 const crypto = require("node:crypto");
 
 const SESSION_TTL_MS = 30 * 60 * 1000;
+// Remember Me (1.0.92): checked at sign-in = stay signed in 7 days
+// (server-validated token expiry); unchecked = 30-minute session.
+const REMEMBER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+function credentialFingerprint(credential) {
+  if (!credential || !credential.salt || !credential.hash) return "";
+  return crypto.createHash("sha256")
+    .update(String(credential.salt) + "|" + String(credential.hash))
+    .digest("hex").slice(0, 24);
+}
 
 const DEPARTMENTS = [
   "Circular Knitting",
@@ -154,9 +163,17 @@ function base64urlEncode(buffer) {
   return Buffer.from(buffer).toString("base64url");
 }
 
-function issueToken(username, secret) {
+function issueToken(username, secret, opts = {}) {
   if (!secret) return null;
-  const payload = { u: username, role: "main_admin", exp: Date.now() + SESSION_TTL_MS };
+  const now = Date.now();
+  const remember = opts.remember === true;
+  const payload = {
+    u: username, role: "main_admin", iat: now, rem: remember,
+    // Password-change invalidation: changing the panel password hash
+    // in Vercel changes this fingerprint and kills remembered tokens.
+    pwd: credentialFingerprint(opts.credential),
+    exp: now + (remember ? REMEMBER_TTL_MS : SESSION_TTL_MS),
+  };
   const payloadPart = base64urlEncode(JSON.stringify(payload));
   const signature = crypto.createHmac("sha256", secret).update(payloadPart).digest();
   return payloadPart + "." + base64urlEncode(signature);
@@ -186,7 +203,10 @@ function issueScopedToken(employeeId, secret, role, opts = {}) {
     // every request and never trusts a client-sent company_id.
     cid: opts.companyId || null,
     cslug: opts.companySlug || null,
-    exp: Date.now() + SESSION_TTL_MS,
+    iat: Date.now(),
+    rem: opts.remember === true && opts.mustChangePassword !== true,
+    exp: Date.now() + (opts.remember === true && opts.mustChangePassword !== true
+      ? REMEMBER_TTL_MS : SESSION_TTL_MS),
   };
   const payloadPart = base64urlEncode(JSON.stringify(payload));
   const signature = crypto.createHmac("sha256", secret).update(payloadPart).digest();
@@ -239,7 +259,7 @@ function verifyWebToken(token, secret) {
   return verifyScopedToken(token, secret, "web_user");
 }
 
-function verifyToken(token, secret) {
+function verifyTokenPayload(token, secret) {
   if (!token || typeof token !== "string" || !secret) return null;
   const parts = token.split(".");
   if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
@@ -266,11 +286,18 @@ function verifyToken(token, secret) {
   }
   if (!payload || payload.role !== "main_admin" || typeof payload.u !== "string") return null;
   if (typeof payload.exp !== "number" || payload.exp <= Date.now()) return null;
-  return payload.u;
+  return payload;
+}
+
+function verifyToken(token, secret) {
+  const payload = verifyTokenPayload(token, secret);
+  return payload ? payload.u : null;
 }
 
 module.exports = {
   SESSION_TTL_MS,
+  REMEMBER_TTL_MS,
+  credentialFingerprint,
   DEPARTMENTS,
   MAIN_ADMIN_PERMISSIONS,
   adminAccess,
@@ -278,6 +305,7 @@ module.exports = {
   verifyPassword,
   issueToken,
   verifyToken,
+  verifyTokenPayload,
   issueDesktopToken,
   verifyDesktopToken,
   issueWebToken,

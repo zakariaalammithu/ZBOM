@@ -95,12 +95,13 @@
     <section id="signInCard" class="card">
       <h2>Admin Sign In</h2>
       <p class="muted">Super Admin: sign in with the Main Admin email and password. Company Admin: sign in with your Employee ID (or email) and password — you will see only your own company. The session lasts 30 minutes. Do not leave this panel signed in on a shared computer.</p>
-      <label for="loginEmail">Email or Employee ID</label>
+      <label for="loginEmail">Email, Employee ID or Username</label>
       <input id="loginEmail" type="text" autocomplete="username" placeholder="mithusquare@gmail.com">
       <label for="loginPassword">Password</label>
       <div class="password-input"><input id="loginPassword" type="password" autocomplete="current-password"><button type="button" class="toggle-password" data-password-target="loginPassword" title="Show password" aria-label="Show password">◉</button></div>
       <div id="signInError" class="banner err hidden" style="margin-top:14px"></div>
       <button id="signInBtn" style="margin-top:16px;width:100%">Sign In</button>
+      <p class="muted" style="margin-top:12px">Forgot the Main Admin panel password? It is stored only as a hash in Vercel (ZBOM_ADMIN_PASSWORD_HASH). Generate a new hash with <code>node scripts/make-admin-hash.cjs</code>, replace that environment variable in the Vercel project, and redeploy. The office desktop Main Admin password is separate.</p>
     </section>
 
     <!-- Public company application (Batch B1) -->
@@ -136,7 +137,7 @@
       <section class="card">
         <h2>Users</h2>
         <div class="row">
-          <div><label for="userSearch">Search by ID or name</label><input id="userSearch" type="search" placeholder="e.g. 31001625 or Zakaria"></div>
+          <div><label for="userSearch">Search by ID, username, email or name</label><input id="userSearch" type="search" placeholder="e.g. 32002278 or zakariaalammithu"></div>
           <div><label for="userDepartment">Department</label><select id="userDepartment"><option value="">All departments</option></select></div>
           <div><label for="userValidity">Validity</label>
             <select id="userValidity">
@@ -147,10 +148,11 @@
         </div>
         <div style="overflow-x:auto;margin-top:12px">
           <table>
-            <thead><tr><th>Employee ID</th><th>Name</th><th>Department</th><th>Role</th><th>Valid until</th><th>Status</th></tr></thead>
-            <tbody id="usersBody"><tr><td colspan="6" class="muted">Loading…</td></tr></tbody>
+            <thead><tr><th>Employee ID</th><th>Username</th><th>Name</th><th>Department</th><th>Role</th><th>Valid until</th><th>Status</th></tr></thead>
+            <tbody id="usersBody"><tr><td colspan="7" class="muted">Loading…</td></tr></tbody>
           </table>
         </div>
+        <div id="blockingRecords"></div>
         <div id="userDetail" class="hidden" style="margin-top:16px;border-top:1px solid var(--line);padding-top:14px"></div>
       </section>
 
@@ -165,6 +167,7 @@
         <div class="grid">
           <div><label for="addFullName">Full name *</label><input id="addFullName"></div>
           <div><label for="addEmployeeId">Employee ID *</label><input id="addEmployeeId"></div>
+          <div><label for="addUsername">Username (optional)</label><input id="addUsername" placeholder="e.g. zakariaalammithu"></div>
           <div><label for="addMobile">Mobile *</label><input id="addMobile"></div>
           <div><label for="addTelephone">Telephone</label><input id="addTelephone"></div>
           <div><label for="addDesignation">Designation *</label><input id="addDesignation"></div>
@@ -220,7 +223,13 @@
         </div>
       </section>
 
-      <section class="card" id="recoveryCard">
+            <section class="card" id="passwordResetCard">
+        <h2>Password Reset Requests</h2>
+        <p class="muted">Users who pressed "Forgot password?" on the sign-in screen. Reset gives a one-time temporary password (shown once); the user must set a new password at sign-in.</p>
+        <div id="passwordResetList"><p class="muted">Loading…</p></div>
+      </section>
+
+<section class="card" id="recoveryCard">
         <h2>Account Recovery Requests</h2>
         <div id="recoveryList"><p class="muted">Loading…</p></div>
       </section>

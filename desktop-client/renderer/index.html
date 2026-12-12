@@ -754,10 +754,11 @@
             </div>
           </div>
           <div class="panel main-admin-only" id="accountManagementPanel">
-            <div class="panel-title"><div><h3>Account Management</h3><p>Create or update an Admin, Sub-Admin or User account. Employee ID is the login username.</p></div></div>
+            <div class="panel-title"><div><h3>Account Management</h3><p>Create or update an Admin, Sub-Admin or User account. Sign-in accepts Employee ID, username, or email. One username belongs to one user only.</p></div></div>
             <div class="subadmin-form">
               <label>Full name<input id="subAdminName" placeholder="Employee full name"></label>
               <label>Employee ID<input id="subAdminEmployeeId" placeholder="Employee ID"></label>
+              <label>Username (optional)<input id="subAdminUsername" placeholder="e.g. zakariaalammithu"></label>
               <label>Mobile<input id="subAdminMobile" placeholder="Mobile number"></label>
               <label>Telephone<input id="subAdminTelephone" placeholder="Telephone number"></label>
               <label>Designation<input id="subAdminDesignation" placeholder="Example: Officer"></label>
@@ -769,12 +770,23 @@
               <button type="button" class="primary" id="saveSubAdmin">Add / Update Account</button>
             </div>
             <div class="subadmin-list" id="subAdminList"></div>
+            <div class="admin-form" style="margin-top:14px">
+              <button type="button" id="repairDuplicatesBtn">Repair Duplicate Account Records</button>
+              <p class="module-access-note">If an old account blocks an Employee ID, it is listed in the user table above (including inactive records). Duplicate records for one ID are merged here — extras are archived, never deleted.</p>
+            </div>
           </div>
           <div class="panel main-admin-only" id="accessRequestsPanel">
             <div class="panel-title"><div><h3>Access Requests</h3><p>Users who clicked a locked module and pressed Request Access. Approve gives View access to that module; Reject can include a reason. Salary can never be requested.</p></div><span class="role-chip">ADMIN</span></div>
             <div class="admin-form">
               <button type="button" id="accessRequestsRefreshBtn">Refresh Requests</button>
               <div id="accessRequestsAdminList"><p class="module-access-note">Press Refresh Requests to load.</p></div>
+            </div>
+          </div>
+          <div class="panel main-admin-only" id="passwordResetPanel">
+            <div class="panel-title"><div><h3>Password Reset Requests</h3><p>Users who pressed "Forgot password?" on the sign-in screen. Reset gives a one-time temporary password; the user must set a new password at sign-in.</p></div><span class="role-chip">ADMIN</span></div>
+            <div class="admin-form">
+              <button type="button" id="passwordResetsRefreshBtn">Refresh Requests</button>
+              <div id="passwordResetsAdminList"><p class="module-access-note">Press Refresh Requests to load.</p></div>
             </div>
           </div>
           <div class="panel main-admin-only" id="moduleAccessPanel">
@@ -968,10 +980,11 @@
       <img class="login-logo" src="assets/zb-logo.png" alt="ZBOM logo">
       <b>ZBOM Account Sign In</b>
       <p>Sign in with an Admin, Sub-Admin or User account. Access will follow the assigned role.</p>
-      <label>Employee ID / Username<input id="adminLoginUsername" autocomplete="username" placeholder="Enter employee ID"></label>
+      <label>Employee ID / Username / Email<input id="adminLoginUsername" autocomplete="username" placeholder="Enter employee ID, username or email"></label>
       <label>Password<div class="password-input"><input type="password" id="adminLoginPassword" autocomplete="current-password" placeholder="Enter password"><button type="button" class="toggle-password" data-password-target="adminLoginPassword" title="Show password" aria-label="Show password">◉</button></div></label>
-      <label class="remember-me"><input type="checkbox" id="rememberMeCheckbox"> Remember me on this computer</label>
+      <label class="remember-me"><input type="checkbox" id="rememberMeCheckbox"> Remember me for 7 days on this computer</label>
       <button type="button" class="link-button hidden" id="forgetSavedLogin">Forget saved login</button>
+      <button type="button" class="link-button" id="forgotPasswordBtn">Forgot password?</button>
       <small class="login-error hidden" id="adminLoginError"></small>
       <div><button class="secondary registration-link" id="openRegistration">Create Account</button><button class="secondary" id="cancelAdminLogin">Cancel</button><button class="primary" id="confirmAdminLogin">Sign In</button></div>
     </div>
@@ -1026,6 +1039,7 @@
         <div class="registration-section">Personal details</div>
         <label>Full Name *<input id="registerFullName"></label>
         <label>Employee ID *<input id="registerEmployeeId"></label>
+        <label>Username (optional)<input id="registerUsername" placeholder="e.g. zakariaalammithu"></label>
         <label>Mobile Number *<input id="registerMobile"></label>
         <label>Telephone Number<input id="registerTelephone"></label>
         <label>Designation *<input id="registerDesignation"></label>

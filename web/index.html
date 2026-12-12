@@ -720,6 +720,7 @@
             <div class="subadmin-form">
               <label>Full name<input id="subAdminName" placeholder="Employee full name"></label>
               <label>Employee ID<input id="subAdminEmployeeId" placeholder="Employee ID"></label>
+              <label>Username (optional)<input id="subAdminUsername" placeholder="e.g. zakariaalammithu"></label>
               <label>Mobile<input id="subAdminMobile" placeholder="Mobile number"></label>
               <label>Telephone<input id="subAdminTelephone" placeholder="Telephone number"></label>
               <label>Designation<input id="subAdminDesignation" placeholder="Example: Officer"></label>
@@ -940,10 +941,11 @@
     <div class="admin-login-card">
       <img class="login-logo" src="/web/assets/zb-logo.png" alt="ZBOM logo">
       <b>ZBOM Account Sign In</b>
-      <p>Sign in with your Employee ID, or with the email of your FREE account. Access will follow the assigned role.</p>
-      <label>Employee ID / Email<input id="adminLoginUsername" autocomplete="username" placeholder="Enter employee ID or FREE account email"></label>
+      <p>Sign in with your Employee ID, username, or email. Access will follow the assigned role.</p>
+      <label>Employee ID / Username / Email<input id="adminLoginUsername" autocomplete="username" placeholder="Enter employee ID, username or email"></label>
       <label>Password<div class="password-input"><input type="password" id="adminLoginPassword" autocomplete="current-password" placeholder="Enter password"><button type="button" class="toggle-password" data-password-target="adminLoginPassword" title="Show password" aria-label="Show password">◉</button></div></label>
-      <label class="remember-me"><input type="checkbox" id="rememberMeCheckbox"> Remember me on this computer</label>
+      <label class="remember-me"><input type="checkbox" id="rememberMeCheckbox"> Remember me for 7 days on this computer</label>
+      <button type="button" class="link-button" id="forgotPasswordBtn">Forgot password?</button>
       <small class="login-error hidden" id="adminLoginError"></small>
       <div style="margin-top:12px;"><button type="button" class="secondary" id="googleSignIn" style="width:100%;">Continue with Google</button></div>
       <p class="module-access-note">New here? Register FREE with just your name, email and password to keep the calculators permanently. Need company data? <a href="/web/admin.html">Apply for a company workspace</a>.</p>
@@ -1029,6 +1031,7 @@
         <div class="registration-section">Required</div>
         <label>Full Name *<input id="registerFullName" autocomplete="name"></label>
         <label>Email *<input id="registerEmail" type="email" autocomplete="email" placeholder="you@example.com"></label>
+        <label>Username (optional)<input id="registerUsername" placeholder="e.g. zakariaalammithu"></label>
         <label>Password *<div class="password-input"><input type="password" id="registerPassword" autocomplete="new-password"><button type="button" class="toggle-password" data-password-target="registerPassword" title="Show password" aria-label="Show password">◉</button></div></label>
         <label>Confirm Password *<div class="password-input"><input type="password" id="registerConfirmPassword" autocomplete="new-password"><button type="button" class="toggle-password" data-password-target="registerConfirmPassword" title="Show password" aria-label="Show password">◉</button></div></label>
         <label>Department *<select id="registerDepartment"></select></label>

@@ -138,6 +138,79 @@ function isMainAdminId(employeeId) {
   return MAIN_ADMIN_USERS.has(id) || id === "admin" || id === "main_admin";
 }
 
+// ---------------------------------------------------------------------------
+// Text usernames (1.0.92). An account may carry an optional text
+// username (e.g. "zakariaalammithu") beside its Employee ID; sign-in
+// accepts Employee ID, username, or email. One username = one user,
+// case-insensitive (stored lowercase; partial unique index on
+// lower(username) in supabase/zbom-username-password-reset.sql), and
+// a username may never collide with another account's Employee ID or
+// email, so an identifier always resolves to at most one account.
+// Existing numeric Employee IDs are unchanged.
+// ---------------------------------------------------------------------------
+const RESERVED_USERNAMES = new Set([
+  "admin", "main_admin", "guest", "zakaria", "zakaria-sflfu",
+  "31001625", "support", "zbom", "system", "root", "superadmin",
+]);
+const USERNAME_PATTERN = /^[a-z0-9][a-z0-9._-]{2,31}$/;
+function validateUsername(value) {
+  const username = normalizeId(value);
+  if (!username) return { ok: true, username: "" };
+  if (!USERNAME_PATTERN.test(username) || /^\d+$/.test(username)
+    || RESERVED_USERNAMES.has(username)) {
+    return {
+      ok: false,
+      message: "Username must be 3-32 characters using letters, numbers, dot, underscore or hyphen, must contain a letter, and must not be a reserved name.",
+    };
+  }
+  return { ok: true, username };
+}
+function profileIdentifiers(row) {
+  return [row && row.employee_id, row && row.username, row && row.email]
+    .map(normalizeId).filter(Boolean);
+}
+// Every profile whose Employee ID, username, or email equals the
+// identifier. Username/email lookups use direct selects: pre-SQL the
+// username column does not exist, and that must mean "no match",
+// never an unfiltered select (selectRows strips unknown eq columns).
+async function findProfilesByIdentifier(db, identifier) {
+  const id = normalizeId(identifier);
+  if (!db || !id) return [];
+  const found = new Map();
+  const add = (rows) => {
+    for (const row of rows || []) {
+      if (row) found.set(row.id || normalizeId(row.employee_id), row);
+    }
+  };
+  add(await companyModule.selectRows(db, "profiles", { eq: { employee_id: id } }));
+  for (const column of ["username", "email"]) {
+    try {
+      add(await db.select("profiles", { eq: { [column]: id } }));
+    } catch (error) {
+      if (!companyModule.isMissingSchemaError(error)) throw error;
+    }
+  }
+  return [...found.values()];
+}
+// Returns a plain-words conflict message when `username` (or a new
+// Employee ID) would collide with a DIFFERENT account's identifiers.
+async function identifierConflict(db, { username = "", employeeId = "", exceptProfileId = null } = {}) {
+  const checks = [];
+  if (username) checks.push(["username", username]);
+  if (employeeId) checks.push(["employeeId", employeeId]);
+  for (const [kind, value] of checks) {
+    const rows = await findProfilesByIdentifier(db, value);
+    const clash = rows.find((row) => !exceptProfileId
+      || String(row.id || "") !== String(exceptProfileId));
+    if (clash) {
+      return kind === "username"
+        ? "That username is already taken. Please choose another username."
+        : "An account already exists for this Employee ID.";
+    }
+  }
+  return "";
+}
+
 // Desktop hashPassword (access.js): PBKDF2-SHA256, 150,000 iterations,
 // 32-byte key, 16-byte hex salt (the hex string itself is the salt).
 function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
@@ -467,6 +540,7 @@ function publicProfile(row) {
   if (!row) return null;
   return {
     employeeId: row.employee_id,
+    username: row.username || "",
     fullName: row.full_name || "",
     mobile: row.mobile || "",
     telephone: row.telephone || "",
@@ -496,6 +570,8 @@ function publicProfile(row) {
 function accountRecordFromProfile(row, extra = {}) {
   return {
     windowsUsername: row.employee_id,
+    username: row.username || "",
+    email: row.email || "",
     fullName: row.full_name || "",
     employeeId: row.employee_id,
     mobile: row.mobile || "",
@@ -525,6 +601,7 @@ function validateCreateInput(body, scope) {
   const input = {
     fullName: String(body.fullName || "").trim(),
     employeeId: normalizeId(body.employeeId),
+    username: normalizeId(body.username),
     mobile: String(body.mobile || "").trim(),
     telephone: String(body.telephone || "").trim(),
     designation: String(body.designation || "").trim(),
@@ -545,6 +622,9 @@ function validateCreateInput(body, scope) {
   if (!PANEL_ROLES.includes(input.role)) {
     return { ok: false, message: panelRoleMessage() };
   }
+  const usernameCheck = validateUsername(input.username);
+  if (!usernameCheck.ok) return { ok: false, message: usernameCheck.message };
+  input.username = usernameCheck.username;
   return { ok: true, input };
 }
 
@@ -577,7 +657,7 @@ function validateRuleMap(map, validIds, label) {
 // a hand-edited or truncated file is rejected before any diff/confirm.
 // ---------------------------------------------------------------------------
 const STATE_ACCOUNT_FIELDS = [
-  "windowsUsername", "fullName", "employeeId", "mobile", "telephone",
+  "windowsUsername", "username", "email", "fullName", "employeeId", "mobile", "telephone",
   "designation", "department", "company", "role", "active",
   "validUntil", "requestStatus", "subAdminRequested",
   "requestedDepartment", "createdAt", "updatedAt", "updatedBy",
@@ -880,7 +960,9 @@ function createAdminHandlers(deps = {}) {
     const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
     const config = auth.loadAdminConfig();
     if (!token || !config.secret) return null;
-    const adminUsername = auth.verifyToken(token, config.secret);
+    const adminPayload = auth.verifyTokenPayload(token, config.secret);
+    const adminUsername = adminPayload && !mainAdminTokenInvalid(adminPayload, config)
+      ? adminPayload.u : null;
     if (adminUsername && adminUsername.toLowerCase() === config.username) {
       const square = db ? await companyModule.loadSquareCompany(db) : null;
       return {
@@ -899,6 +981,7 @@ function createAdminHandlers(deps = {}) {
     });
     const profile = companyModule.pickProfileCandidate(rows, payload.cid);
     if (!profile || profile.active === false || profile.role !== "company_admin") return null;
+    if (rememberedSessionInvalid(payload, profile, nowFn)) return null;
     const scope = await companyModule.scopeForProfile(db, profile);
     return {
       kind: "company_admin",
@@ -1174,10 +1257,14 @@ function createAdminHandlers(deps = {}) {
     const allRows = await companyModule.selectRows(db, "profiles", { order: { column: "full_name", ascending: true } });
     // Company scope: another company's users (and free users) are
     // never listed here.
-    const rows = (allRows || []).filter((row) => companyModule.rowMatchesScope(row, scope));
+    // Free accounts are not company users (User Summary counts
+    // them); a free row blocking an ID surfaces via blockingRecords.
+    const rows = (allRows || []).filter((row) => row.role !== "free_user"
+      && companyModule.rowMatchesScope(row, scope));
     const now = nowFn().getTime();
     const users = rows.map(publicProfile).filter((user) => {
-      if (q && !(user.employeeId.includes(q) || user.fullName.toLowerCase().includes(q))) return false;
+      if (q && !(user.employeeId.includes(q) || (user.username || "").includes(q)
+        || (user.email || "").includes(q) || user.fullName.toLowerCase().includes(q))) return false;
       if (department && user.department !== department) return false;
       if (validity) {
         const until = Date.parse(user.validUntil || "");
@@ -1189,9 +1276,126 @@ function createAdminHandlers(deps = {}) {
       }
       return true;
     });
+    // 1.0.92 stuck-record visibility: an old account can block an ID
+    // while staying invisible here (free account, legacy record with
+    // no company, or another company's row — e.g. an account created
+    // in the old desktop software that never reached this panel).
+    // For an exact-ID/username/email search, surface those blocking
+    // records masked (category only, no personal details) so the
+    // Admin can repair them instead of hitting "already exists".
+    let blockingRecords = [];
+    if (q) {
+      blockingRecords = (allRows || [])
+        .filter((row) => (row.role === "free_user"
+            || !companyModule.rowMatchesScope(row, scope))
+          && profileIdentifiers(row).includes(q))
+        .map((row) => blockingRecordView(row, scope));
+    }
     const sync = await getSyncState(scope);
-    sendJson(res, 200, { ok: true, users, sync: syncView(sync), company: companyModule.companyView(scope) });
+    sendJson(res, 200, {
+      ok: true, users, blockingRecords,
+      sync: syncView(sync), company: companyModule.companyView(scope),
+    });
   });
+
+  // Masked view of a record that blocks an identifier but is outside
+  // this scope. Category only — another company's personal data is
+  // never shown. Repair (bring-in/archive) is Super-Admin only and
+  // only for free/legacy records, never another company's account.
+  function blockingRecordView(row, scope) {
+    const category = row.role === "free_user" ? "free"
+      : !row.company_id ? "legacy" : "other-company";
+    return {
+      employeeId: row.employee_id,
+      username: row.username || "",
+      category,
+      categoryLabel: category === "free" ? "Free account"
+        : category === "legacy" ? "Legacy record (no company)"
+          : "Another company's account",
+      active: row.active !== false,
+      role: row.role || "standard_user",
+      createdAt: row.created_at || "",
+      canRepair: category !== "other-company",
+    };
+  }
+
+  // Repair a stuck/blocking record (1.0.92). "bring-in": a free or
+  // legacy record becomes a normal account of this company, keeping
+  // its password — the person can sign in at once. "archive": the
+  // record is deactivated and its identifiers are released
+  // (employee_id suffixed, username/email cleared) so a fresh
+  // account can be created; the row itself is NEVER deleted and the
+  // original identifiers are kept in the activity log.
+  const repairUser = handler("POST", async ({ res, actor, body, scope }) => {
+    const identifier = normalizeId(body.employeeId || body.identifier);
+    const action = String(body.action || "").trim();
+    if (!identifier || !["bring-in", "archive"].includes(action)) {
+      sendJson(res, 400, { ok: false, message: "Employee ID and a repair action are required." });
+      return;
+    }
+    if (isMainAdminId(identifier)) {
+      sendJson(res, 400, { ok: false, message: "The Main Admin account cannot be repaired." });
+      return;
+    }
+    const rows = await findProfilesByIdentifier(db, identifier);
+    const row = rows.find((r) => !companyModule.rowMatchesScope(r, scope)) || rows[0];
+    if (!row) {
+      sendJson(res, 404, { ok: false, message: "No account record was found for this ID." });
+      return;
+    }
+    const view = blockingRecordView(row, scope);
+    if (!view.canRepair && !companyModule.rowMatchesScope(row, scope)) {
+      sendJson(res, 403, { ok: false, message: "This record belongs to another company and cannot be changed here." });
+      return;
+    }
+    const now = nowFn();
+    if (action === "bring-in") {
+      const validMs = Date.parse(String(row.valid_until || ""));
+      const patch = {
+        company_id: scope.companyId,
+        company_name: scope.name || row.company_name || "",
+        role: row.role === "free_user" ? "standard_user" : (row.role || "standard_user"),
+        active: true,
+        valid_until: Number.isFinite(validMs) && validMs > now.getTime()
+          ? row.valid_until
+          : addMonthsToDate(now, VALIDITY_DEFAULT_MONTHS).toISOString(),
+        updated_at: now.toISOString(),
+        updated_by: actor,
+      };
+      const [saved] = await companyModule.updateRows(db, "profiles", profileEq(row), patch);
+      const merged = saved || { ...row, ...patch };
+      await appendOp({ type: "upsert-account", account: accountRecordFromProfile(merged) }, actor, scope);
+      await logActivity(actor, "account-repaired-bring-in", merged.employee_id,
+        { category: view.category }, scope);
+      sendJson(res, 200, {
+        ok: true, user: publicProfile(merged),
+        message: "Account repaired and brought into " + (scope.name || "this company")
+          + ". The user can now sign in with their existing password, or use Forgot password.",
+      });
+      return;
+    }
+    const archivedId = normalizeId(row.employee_id) + "#archived-" + now.getTime().toString(36);
+    const patch = {
+      employee_id: archivedId,
+      username: "",
+      email: "",
+      active: false,
+      updated_at: now.toISOString(),
+      updated_by: actor,
+    };
+    await companyModule.updateRows(db, "profiles", profileEq(row), patch);
+    await logActivity(actor, "account-repaired-archive", normalizeId(row.employee_id), {
+      category: view.category,
+      originalEmployeeId: row.employee_id,
+      originalUsername: row.username || "",
+      originalEmail: row.email || "",
+      archivedEmployeeId: archivedId,
+    }, scope);
+    sendJson(res, 200, {
+      ok: true,
+      message: "Blocking record archived (not deleted). The ID/username is now free — create the account again.",
+    });
+  }, { superOnly: true });
 
   const createUser = handler("POST", async ({ res, actor, body, scope }) => {
     const validated = validateCreateInput(body, scope);
@@ -1204,9 +1408,29 @@ function createAdminHandlers(deps = {}) {
       sendJson(res, 400, { ok: false, message: "An account already exists for this Employee ID." });
       return;
     }
-    const existing = await getProfile(input.employeeId, scope);
+    const found = await getProfile(input.employeeId, scope);
+    // A free account with this ID is a blocking record, not this
+    // company's account: it must go through repair, not reactivation.
+    const existing = found && found.role !== "free_user" ? found : null;
     if (existing && existing.active !== false) {
       sendJson(res, 400, { ok: false, message: "An account already exists for this Employee ID." });
+      return;
+    }
+    // 1.0.92: a record outside this scope (free/legacy/other
+    // company) or a taken username must say so plainly and point at
+    // the repair path, not fail as a generic duplicate or a 500.
+    const conflict = await identifierConflict(db, {
+      username: input.username,
+      employeeId: existing ? "" : input.employeeId,
+      exceptProfileId: existing ? existing.id : null,
+    });
+    if (conflict) {
+      sendJson(res, 400, {
+        ok: false,
+        message: conflict + (conflict.includes("Employee ID")
+          ? " It is not in this company's user list — search the exact ID above to see the blocking record and repair it."
+          : ""),
+      });
       return;
     }
     const now = nowFn();
@@ -1214,6 +1438,7 @@ function createAdminHandlers(deps = {}) {
     const tempCredential = buildTempCredential(tempPassword, actor, now);
     const row = {
       employee_id: input.employeeId,
+      username: input.username || (existing && existing.username) || "",
       full_name: input.fullName,
       mobile: input.mobile,
       telephone: input.telephone,
@@ -1890,6 +2115,7 @@ function createAdminHandlers(deps = {}) {
     const tempCredential = buildTempCredential(tempPassword, actor, now);
     await companyModule.updateRows(db, "profiles", profileEq(existing), {
       temp_credential: tempCredential,
+      password_changed_at: now.toISOString(),
       updated_at: now.toISOString(),
       updated_by: actor,
     });
@@ -1903,6 +2129,108 @@ function createAdminHandlers(deps = {}) {
       message: scope.isSquare
         ? "Temporary password created. Give it to the user — it is shown only once. It starts working in the office once the update file is applied there."
         : "Temporary password created. Give it to the user — it is shown only once.",
+    });
+  });
+
+  // Forgot-password requests (1.0.92): created from the sign-in
+  // screen (POST /api/forgot-password), listed here for the Admin,
+  // answered with a one-time temporary password (forced change at
+  // next sign-in) or rejected. Pre-SQL the table does not exist and
+  // the panel says so honestly instead of pretending.
+  const PASSWORD_RESET_SCHEMA_MESSAGE = "Password reset requests are not available yet. Run supabase/zbom-username-password-reset.sql in the Supabase SQL editor first.";
+  const listPasswordResets = handler("GET", async ({ res, scope }) => {
+    let allRows;
+    try {
+      allRows = await db.select("password_reset_requests", {
+        order: { column: "requested_at", ascending: false }, limit: 500,
+      });
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) {
+        sendJson(res, 200, { ok: true, requests: [], schemaReady: false, message: PASSWORD_RESET_SCHEMA_MESSAGE });
+        return;
+      }
+      throw error;
+    }
+    const rows = (allRows || [])
+      .filter((row) => companyModule.rowMatchesScope(row, scope))
+      .slice(0, 200);
+    sendJson(res, 200, {
+      ok: true, schemaReady: true,
+      requests: rows.map((row) => ({
+        id: row.id,
+        employeeId: row.employee_id || "",
+        username: row.username || "",
+        identifier: row.identifier || "",
+        fullName: row.full_name || "",
+        status: row.status,
+        note: row.note || "",
+        requestedAt: row.requested_at,
+        handledBy: row.handled_by || "",
+        handledAt: row.handled_at || null,
+      })),
+    });
+  });
+
+  const respondPasswordReset = handler("POST", async ({ res, actor, body, scope }) => {
+    const requestId = String(body.requestId || "").trim();
+    const action = String(body.action || "").trim();
+    if (!requestId || !["reset", "reject"].includes(action)) {
+      sendJson(res, 400, { ok: false, message: "Choose a request and an action." });
+      return;
+    }
+    let rows;
+    try {
+      rows = await db.select("password_reset_requests", { eq: { id: requestId }, limit: 1 });
+    } catch (error) {
+      if (companyModule.isMissingSchemaError(error)) {
+        sendJson(res, 503, { ok: false, message: PASSWORD_RESET_SCHEMA_MESSAGE });
+        return;
+      }
+      throw error;
+    }
+    const request = rows && rows[0];
+    if (!request || request.status !== "pending"
+      || !companyModule.rowMatchesScope(request, scope)) {
+      sendJson(res, 404, { ok: false, message: "No pending password reset request was found." });
+      return;
+    }
+    const now = nowFn();
+    if (action === "reject") {
+      await db.update("password_reset_requests", { id: requestId }, {
+        status: "rejected", handled_by: actor, handled_at: now.toISOString(),
+      });
+      await logActivity(actor, "password-reset-rejected", request.employee_id || "", { requestId }, scope);
+      sendJson(res, 200, { ok: true, requestId, message: "Password reset request rejected." });
+      return;
+    }
+    const profile = await getProfile(request.employee_id, scope)
+      || (await findProfilesByIdentifier(db, request.identifier))
+        .find((row) => companyModule.rowMatchesScope(row, scope)
+          || row.role === "free_user");
+    if (!profile || profile.active === false || isMainAdminId(profile.employee_id)) {
+      sendJson(res, 404, { ok: false, message: "No active account was found for this request." });
+      return;
+    }
+    const tempPassword = generateTempPasswordValue();
+    const tempCredential = buildTempCredential(tempPassword, actor, now);
+    await companyModule.updateRows(db, "profiles", profileEq(profile), {
+      temp_credential: tempCredential,
+      password_changed_at: now.toISOString(),
+      updated_at: now.toISOString(),
+      updated_by: actor,
+    });
+    await appendOp({
+      type: "reset-password", employeeId: profile.employee_id,
+      tempPasswordCredential: tempCredential,
+    }, actor, scope);
+    await db.update("password_reset_requests", { id: requestId }, {
+      status: "done", handled_by: actor, handled_at: now.toISOString(),
+    });
+    await logActivity(actor, "password-reset-approved", profile.employee_id, { requestId }, scope);
+    sendJson(res, 200, {
+      ok: true, requestId, employeeId: profile.employee_id,
+      tempPassword, tempExpiresAt: tempCredential.expiresAt,
+      message: "Temporary password created. Give it to the user — it is shown only once. They must set a new password at sign-in.",
     });
   });
 
@@ -1978,6 +2306,10 @@ function createAdminHandlers(deps = {}) {
       const existing = panelById.get(account.employeeId);
       const profileRow = {
         employee_id: account.employeeId,
+        // Username/email from the office registry; never erase a
+        // panel-set username with a blank from an older export.
+        username: normalizeId(account.username) || (existing && existing.username) || "",
+        email: normalizeId(account.email) || (existing && existing.email) || "",
         full_name: account.fullName || "",
         mobile: account.mobile || "",
         telephone: account.telephone || "",
@@ -2273,6 +2605,21 @@ function createAdminHandlers(deps = {}) {
     if (body.department !== undefined) patch.department = text(body.department, 120) || existing.department;
     if (body.company !== undefined) patch.company = text(body.company, 40) || existing.company;
     if (body.active !== undefined) patch.active = body.active !== false;
+    if (body.username !== undefined) {
+      const usernameCheck = validateUsername(body.username);
+      if (!usernameCheck.ok) {
+        sendJson(res, 400, { ok: false, message: usernameCheck.message });
+        return;
+      }
+      const conflict = await identifierConflict(db, {
+        username: usernameCheck.username, exceptProfileId: existing.id,
+      });
+      if (conflict) {
+        sendJson(res, 400, { ok: false, message: conflict });
+        return;
+      }
+      patch.username = usernameCheck.username;
+    }
     const [saved] = await companyModule.updateRows(db, "profiles", profileEq(existing), patch);
     const merged = saved || { ...existing, ...patch };
     await appendOp({ type: "upsert-account", account: accountRecordFromProfile(merged) }, actor, scope);
@@ -3083,6 +3430,7 @@ function createAdminHandlers(deps = {}) {
   return {
     getState,
     listUsers,
+    repairUser,
     createUser,
     removeUser,
     renewUser,
@@ -3101,6 +3449,8 @@ function createAdminHandlers(deps = {}) {
     setCompanyModules,
     listRecoveryRequests,
     respondRecovery,
+    listPasswordResets,
+    respondPasswordReset,
     resetPassword,
     updateUser,
     renameDepartment,
@@ -3228,9 +3578,9 @@ async function verifyProfileCredential(db, employeeId, password, nowFn, logLabel
     // decides which company the session belongs to. Unknown ID,
     // inactive, no credential and wrong password stay
     // indistinguishable (same 401, dummy PBKDF2 for timing).
-    const rows = await companyModule.selectRows(db, "profiles", {
-      eq: { employee_id: employeeId },
-    });
+    // 1.0.92: the identifier may be the Employee ID, the text
+    // username, or the email — all resolve to the same account.
+    const rows = await findProfilesByIdentifier(db, employeeId);
     candidates = (rows || []).filter((row) => row && row.active !== false
       && (row.password_credential || row.temp_credential));
   } catch (error) {
@@ -3259,7 +3609,7 @@ async function verifyProfileCredential(db, employeeId, password, nowFn, logLabel
     try {
       await companyModule.updateRows(
         db, "profiles",
-        profile.id ? { id: profile.id } : { employee_id: employeeId },
+        profile.id ? { id: profile.id } : { employee_id: profile.employee_id },
         {
           temp_credential: usedTemp,
           updated_at: nowFn().toISOString(),
@@ -3306,6 +3656,25 @@ function validityViewFor(profile, nowFn) {
       : 0,
     isMainAdmin: false,
   };
+}
+
+// Remembered-session invalidation (1.0.92): a 7-day remembered token
+// dies when the password changed/was reset after it was issued, the
+// account is disabled (checked by callers), or validity expired.
+function rememberedSessionInvalid(payload, profile, nowFn) {
+  if (!payload || payload.rem !== true) return false;
+  const changedMs = Date.parse(String((profile && profile.password_changed_at) || ""));
+  if (Number.isFinite(changedMs) && typeof payload.iat === "number"
+    && payload.iat < changedMs) return true;
+  if (profile && profile.role !== "free_user") {
+    const validity = validityViewFor(profile, nowFn || (() => new Date()));
+    if (validity.expired) return true;
+  }
+  return false;
+}
+function mainAdminTokenInvalid(payload, config) {
+  return Boolean(payload && payload.pwd && config && config.credential
+    && payload.pwd !== auth.credentialFingerprint(config.credential));
 }
 
 function departmentSlug(department) {
@@ -3372,6 +3741,7 @@ function webAccessForProfile(profile, moduleAccess, grants, nowFn, scope, module
   const validity = validityViewFor(profile, nowFn);
   return {
     username: profile.employee_id,
+    textUsername: profile.username || "",
     employeeId: profile.employee_id,
     fullName: profile.full_name || profile.employee_id,
     designation: profile.designation || "",
@@ -3410,6 +3780,7 @@ function webAccessForProfile(profile, moduleAccess, grants, nowFn, scope, module
       && !GRANT_LOCKED_MODULE_IDS.includes(id)),
     grants: heldGrants(grants, profile.employee_id),
     sessionTimeoutMinutes: auth.SESSION_TTL_MS / 60000,
+    rememberDays: 7,
   };
 }
 
@@ -3477,7 +3848,9 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
   const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
   const config = auth.loadAdminConfig();
   if (!token || !config.secret) return { kind: "guest" };
-  const adminUsername = auth.verifyToken(token, config.secret);
+  const adminPayload = auth.verifyTokenPayload(token, config.secret);
+  const adminUsername = adminPayload && !mainAdminTokenInvalid(adminPayload, config)
+    ? adminPayload.u : null;
   if (adminUsername && adminUsername.toLowerCase() === config.username) {
     const moduleAccess = effectiveModuleAccess(null, null, "31001625", "", true);
     // Super Admin session scope is Square Fashions. Other
@@ -3511,6 +3884,7 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
   });
   const profile = companyModule.pickProfileCandidate(rows, payload.cid);
   if (!profile || profile.active === false) return { kind: "guest" };
+  if (rememberedSessionInvalid(payload, profile, nowFn)) return { kind: "guest" };
   const scope = await companyModule.scopeForProfile(db, profile);
   const { rules, grants } = scope.isFree
     ? { rules: { user_denies: {}, department_denies: {} }, grants: { grants: {} } }
@@ -3703,7 +4077,9 @@ function createDesktopLoginHandlers(deps = {}) {
     // to the server and is never checked here.
     if (isMainAdminId(employeeId) || employeeId === config.username) {
       if (!config.credential || !auth.verifyPassword(password, config.credential)) { fail(); return; }
-      const token = auth.issueDesktopToken("31001625", config.secret);
+      const token = auth.issueDesktopToken("31001625", config.secret, {
+        remember: body.rememberMe === true,
+      });
       if (!token) { fail(); return; }
       ipLimiter.recordSuccess(ip);
       accountLimiter.recordSuccess(employeeId);
@@ -3740,8 +4116,9 @@ function createDesktopLoginHandlers(deps = {}) {
     // to it online — indistinguishable from a wrong password.
     if (!scope.isSquare) { fail(); return; }
 
-    const token = auth.issueDesktopToken(employeeId, config.secret, {
+    const token = auth.issueDesktopToken(profile.employee_id, config.secret, {
       mustChangePassword,
+      remember: body.rememberMe === true,
       companyId: scope.companyId,
       companySlug: scope.slug,
     });
@@ -3820,6 +4197,7 @@ function createDesktopLoginHandlers(deps = {}) {
         profile.id ? { id: profile.id } : { employee_id: employeeId },
         {
           password_credential: credential,
+          password_changed_at: nowIso,
           password_set: true,
           temp_credential: null,
           updated_at: nowIso,
@@ -3882,11 +4260,13 @@ function validateFreeRegistration(body) {
     companyName: String((body && body.companyName) || "").trim().slice(0, 160),
     country: String((body && body.country) || "").trim().slice(0, 80),
     department: String((body && body.department) || "").trim().slice(0, 80),
+    username: normalizeId(body && body.username),
   };
   const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(input.email);
   if (!input.fullName || !emailOk || input.password.length < 6
     || input.password.length > 200
-    || (input.department && !DEPARTMENTS.includes(input.department))) {
+    || (input.department && !DEPARTMENTS.includes(input.department))
+    || !validateUsername(input.username).ok) {
     return { ok: false, message: FREE_REGISTER_FAIL.message };
   }
   return { ok: true, input };
@@ -4025,7 +4405,9 @@ function createWebLoginHandlers(deps = {}) {
     // Main Admin: env-var credential, admin email or a Main Admin ID.
     if (isMainAdminId(employeeId) || employeeId === config.username) {
       if (!config.credential || !auth.verifyPassword(password, config.credential)) { fail(); return; }
-      const token = auth.issueToken(config.username, config.secret);
+      const token = auth.issueToken(config.username, config.secret, {
+        remember: body.rememberMe === true, credential: config.credential,
+      });
       if (!token) { fail(); return; }
       ipLimiter.recordSuccess(ip);
       accountLimiter.recordSuccess(employeeId);
@@ -4056,8 +4438,9 @@ function createWebLoginHandlers(deps = {}) {
     }
     const profile = verified.profile;
     const scope = await companyModule.scopeForProfile(db, profile);
-    const token = auth.issueWebToken(employeeId, config.secret, {
+    const token = auth.issueWebToken(profile.employee_id, config.secret, {
       mustChangePassword: verified.mustChangePassword,
+      remember: body.rememberMe === true,
       companyId: scope.companyId,
       companySlug: scope.slug,
     });
@@ -4163,6 +4546,7 @@ function createWebLoginHandlers(deps = {}) {
         profile.id ? { id: profile.id } : { employee_id: employeeId },
         {
           password_credential: credential,
+          password_changed_at: nowIso,
           password_set: true,
           temp_credential: null,
           updated_at: nowIso,
@@ -4191,6 +4575,7 @@ function createWebLoginHandlers(deps = {}) {
     // again (the old temporary-scoped token stays scoped).
     const freshToken = auth.issueWebToken(employeeId, config.secret, {
       mustChangePassword: false,
+      remember: payload.rem === true,
       companyId: scope.companyId,
       companySlug: scope.slug,
     });
@@ -4337,9 +4722,18 @@ function createWebLoginHandlers(deps = {}) {
       sendJson(res, 400, FREE_REGISTER_FAIL);
       return;
     }
+    if (input.username) {
+      const conflict = await identifierConflict(db, { username: input.username });
+      if (conflict) {
+        hashPassword(input.password, "00000000000000000000000000000000");
+        sendJson(res, 400, FREE_REGISTER_FAIL);
+        return;
+      }
+    }
     const nowIso = nowFn().toISOString();
     const row = {
       employee_id: input.email,
+      username: input.username || "",
       full_name: input.fullName,
       mobile: input.phone,
       telephone: "",
@@ -4404,6 +4798,67 @@ function createWebLoginHandlers(deps = {}) {
     });
   };
 
+  // Forgot password (1.0.92): from the sign-in screen, identifier =
+  // Employee ID, username, or email. The answer is ALWAYS the same
+  // generic message (no account probing); when an active account
+  // matches, a pending request lands in password_reset_requests for
+  // the Admin, who resets with a one-time temporary password. No
+  // email is sent — no mail service is configured. Rate-limited.
+  const FORGOT_PASSWORD_MESSAGE = "If an account matches, your password reset request was sent to the Admin. The Admin will give you a temporary password — sign in with it and set a new password.";
+  const forgotPassword = async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" });
+      res.end("Method Not Allowed");
+      return;
+    }
+    const ip = clientIp(req);
+    if (registerLimiter.isBlocked(ip)) {
+      sendJson(res, 429, { ok: false, message: "Too many requests. Please try again later." });
+      return;
+    }
+    registerLimiter.record(ip);
+    const body = await readJsonBody(req, 8192);
+    const identifier = normalizeId(body && (body.identifier || body.employeeId || body.username || body.email));
+    const note = String((body && body.note) || "").trim().slice(0, 300);
+    if (!identifier || isMainAdminId(identifier) || !db) {
+      // Main Admin recovery is documented in the panel (env-var hash
+      // reset); never create a request for it here.
+      sendJson(res, 200, { ok: true, message: FORGOT_PASSWORD_MESSAGE });
+      return;
+    }
+    try {
+      const rows = await findProfilesByIdentifier(db, identifier);
+      const profile = rows.find((row) => row.active !== false);
+      if (profile) {
+        const pending = await db.select("password_reset_requests", {
+          eq: { employee_id: profile.employee_id, status: "pending" }, limit: 1,
+        });
+        if (!pending || !pending.length) {
+          await db.insert("password_reset_requests", {
+            employee_id: profile.employee_id,
+            username: profile.username || "",
+            identifier,
+            full_name: profile.full_name || "",
+            company_id: profile.company_id || null,
+            status: "pending",
+            note,
+            requested_at: nowFn().toISOString(),
+          });
+        }
+      }
+    } catch (error) {
+      console.log("ZBOM forgot-password failed: " + error.message);
+      if (companyModule.isMissingSchemaError(error)) {
+        sendJson(res, 503, {
+          ok: false,
+          message: "Password reset requests are not available yet. Please contact the Main Admin.",
+        });
+        return;
+      }
+    }
+    sendJson(res, 200, { ok: true, message: FORGOT_PASSWORD_MESSAGE });
+  };
+
   // Anonymous guest calculator counter (Batch B2): the browser
   // pings at most once per day; only date + count are stored — no
   // IP, no identity. Any failure is invisible to the guest (the
@@ -4438,7 +4893,7 @@ function createWebLoginHandlers(deps = {}) {
     }
   };
 
-  return { webLogin, webChangePassword, webRecoveryRequest, webRegister, guestUsagePing };
+  return { webLogin, webChangePassword, webRecoveryRequest, webRegister, guestUsagePing, forgotPassword };
 }
 
 let cachedWebHandlers = null;
@@ -4457,6 +4912,7 @@ async function dispatchWebLogin(req, res, routeName) {
   if (routeName === "web-recovery-request") return handlers.webRecoveryRequest(req, res);
   if (routeName === "web-register") return handlers.webRegister(req, res);
   if (routeName === "guest-usage") return handlers.guestUsagePing(req, res);
+  if (routeName === "forgot-password") return handlers.forgotPassword(req, res);
   return handlers.webLogin(req, res);
 }
 
@@ -4488,6 +4944,7 @@ const ADMIN_ROUTE_HANDLERS = {
   "state": "getState",
   "users": "listUsers",
   "users/create": "createUser",
+  "users/repair": "repairUser",
   "users/remove": "removeUser",
   "users/renew": "renewUser",
   "users/role": "setRole",
@@ -4499,6 +4956,8 @@ const ADMIN_ROUTE_HANDLERS = {
   "subadmin-review": "subadminReview",
   "recovery-requests": "listRecoveryRequests",
   "recovery-requests/respond": "respondRecovery",
+  "password-resets": "listPasswordResets",
+  "password-resets/respond": "respondPasswordReset",
   "export": "exportUpdate",
   "export-log": "exportLog",
   "activity": "activity",
@@ -4595,7 +5054,8 @@ function hasValidAdminToken(req) {
   const token = header.startsWith("Bearer ") ? header.slice(7) : "";
   const config = auth.loadAdminConfig();
   if (!token || !config.secret) return false;
-  if (auth.verifyToken(token, config.secret)) return true;
+  const adminPayload = auth.verifyTokenPayload(token, config.secret);
+  if (adminPayload && !mainAdminTokenInvalid(adminPayload, config)) return true;
   // Batch B1: a Company Admin's web_user token may enter the panel
   // dispatcher; the handler re-reads the profile and refuses anyone
   // who is not a company_admin (401), and every query is scoped to
@@ -4684,6 +5144,9 @@ module.exports = {
   CALCULATOR_MODULE_IDS,
   calculatorOnlyModuleAccess,
   validateFreeRegistration,
+  validateUsername,
+  findProfilesByIdentifier,
+  identifierConflict,
   FREE_REGISTER_FAIL,
   guestTrialStatus,
   GUEST_TRIAL_DAYS,

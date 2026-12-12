@@ -8921,6 +8921,7 @@ function renderAdminDashboard() {
       edit.addEventListener("click", () => {
         $("#subAdminName").value = account.fullName || "";
         $("#subAdminEmployeeId").value = account.employeeId || "";
+        if ($("#subAdminUsername")) $("#subAdminUsername").value = account.username || "";
         $("#subAdminMobile").value = account.mobile || "";
         $("#subAdminTelephone").value = account.telephone || "";
         $("#subAdminDesignation").value = account.designation || "";
@@ -10573,6 +10574,7 @@ async function submitRegistration() {
   const record = {
     fullName: $("#registerFullName").value.trim(),
     employeeId: $("#registerEmployeeId").value.trim(),
+    username: $("#registerUsername")?.value.trim() || "",
     mobile: $("#registerMobile").value.trim(),
     telephone: $("#registerTelephone").value.trim(),
     designation: $("#registerDesignation").value.trim(),
@@ -11404,6 +11406,7 @@ $("#saveSubAdmin")?.addEventListener("click", async (event) => {
   const record = {
     fullName: $("#subAdminName").value.trim(),
     employeeId: $("#subAdminEmployeeId").value.trim(),
+    username: $("#subAdminUsername")?.value.trim() || "",
     mobile: $("#subAdminMobile").value.trim(),
     telephone: $("#subAdminTelephone").value.trim(),
     designation: $("#subAdminDesignation").value.trim(),
@@ -11426,7 +11429,7 @@ $("#saveSubAdmin")?.addEventListener("click", async (event) => {
     if (!result.ok) return;
     state.access.subAdmins = result.subAdmins;
     $$("#subAdminFilePermissions input").forEach((input) => { input.checked = true; });
-    ["subAdminName", "subAdminEmployeeId", "subAdminMobile", "subAdminTelephone", "subAdminDesignation", "subAdminPassword"].forEach((id) => {
+    ["subAdminName", "subAdminEmployeeId", "subAdminUsername", "subAdminMobile", "subAdminTelephone", "subAdminDesignation", "subAdminPassword"].forEach((id) => {
       $(`#${id}`).value = "";
     });
     renderAccess();
@@ -11847,6 +11850,54 @@ $("#guestLockedRegister")?.addEventListener("click", () => { $("#guestLockedOver
 $("#cancelAccessDenied")?.addEventListener("click", () => $("#accessDeniedOverlay").classList.add("hidden"));
 $("#submitAccessRequestBtn")?.addEventListener("click", submitAccessRequest);
 $("#accessRequestsRefreshBtn")?.addEventListener("click", loadAccessRequestsAdmin);
+// Forgot password (1.0.92) + password reset requests + duplicate repair.
+$("#forgotPasswordBtn")?.addEventListener("click", async () => {
+  const identifier = $("#adminLoginUsername").value.trim()
+    || window.prompt("Enter your Employee ID, username, or email:");
+  if (!identifier) return;
+  const result = await window.erp.requestPasswordReset({ identifier });
+  showNotice(result.message, "info");
+});
+async function loadPasswordResetsAdmin() {
+  const box = $("#passwordResetsAdminList");
+  if (!box) return;
+  const result = await window.erp.getPasswordResetRequests();
+  if (!result.ok) { box.innerHTML = `<p class="module-access-note">${result.message}</p>`; return; }
+  const pending = (result.requests || []).filter((r) => r.status === "pending");
+  if (!pending.length) { box.innerHTML = '<p class="module-access-note">No pending password reset requests.</p>'; return; }
+  box.innerHTML = "";
+  pending.forEach((r) => {
+    const row = document.createElement("div");
+    row.className = "access-request-row";
+    const label = document.createElement("span");
+    label.textContent = `${r.fullName || r.employeeId} (${r.employeeId}${r.username ? " · @" + r.username : ""}) — ${new Date(r.requestedAt).toLocaleString()}`;
+    const reset = document.createElement("button");
+    reset.type = "button"; reset.textContent = "Reset Password";
+    reset.addEventListener("click", async () => {
+      const res = await window.erp.respondPasswordReset({ requestId: r.id, action: "reset" });
+      if (res.ok && res.tempPassword) {
+        window.prompt(`Temporary password for ${r.fullName || r.employeeId} (shown once, works 24 hours):`, res.tempPassword);
+      } else showNotice(res.message, res.ok ? "success" : "warning");
+      loadPasswordResetsAdmin();
+    });
+    const reject = document.createElement("button");
+    reject.type = "button"; reject.textContent = "Reject";
+    reject.addEventListener("click", async () => {
+      const res = await window.erp.respondPasswordReset({ requestId: r.id, action: "reject" });
+      showNotice(res.message, res.ok ? "success" : "warning");
+      loadPasswordResetsAdmin();
+    });
+    row.append(label, reset, reject);
+    box.appendChild(row);
+  });
+}
+$("#passwordResetsRefreshBtn")?.addEventListener("click", loadPasswordResetsAdmin);
+$("#repairDuplicatesBtn")?.addEventListener("click", async () => {
+  if (!window.confirm("Merge duplicate account records? The active account for each ID is kept; extras are archived, never deleted.")) return;
+  const result = await window.erp.repairDuplicateAccounts();
+  showNotice(result.message, result.ok ? "success" : "warning");
+  if (result.ok && result.subAdmins) { state.access.subAdmins = result.subAdmins; renderAccess(); }
+});
 $("#goToLoginFromRestricted")?.addEventListener("click", () => {
   $("#accessRestrictedOverlay").classList.add("hidden");
   openAdminLogin();

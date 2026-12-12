@@ -151,7 +151,7 @@
   function renderUsers() {
     var body = $("usersBody");
     if (!state.users.length) {
-      body.innerHTML = '<tr><td colspan="6" class="muted">No users found. '
+      body.innerHTML = '<tr><td colspan="7" class="muted">No users found. '
         + (state.sync && !state.sync.synced
           ? "Office accounts appear here after the first state import; accounts you add below appear immediately."
           : "")
@@ -161,6 +161,7 @@
         return '<tr class="clickable' + (user.employeeId === state.selectedId ? " selected" : "")
           + '" data-employee-id="' + esc(user.employeeId) + '">'
           + "<td>" + esc(user.employeeId) + "</td>"
+          + "<td>" + esc(user.username || "—") + "</td>"
           + "<td>" + esc(user.fullName) + "</td>"
           + "<td>" + esc(user.department) + "</td>"
           + "<td>" + esc(roleLabel(user.role)) + "</td>"
@@ -359,6 +360,7 @@
     renderPendingOps();
     await refreshExportLog();
     await refreshRecovery();
+    await refreshPasswordResets().catch(function () {});
     await refreshAccessRequests().catch(function () {});
     await refreshAccessAndGrants();
     await refreshActivity();
@@ -808,6 +810,8 @@
     if ($("userValidity").value) params.set("validity", $("userValidity").value);
     var data = await apiJson("/api/admin/users?" + params.toString());
     state.users = data.users || [];
+    state.blockingRecords = data.blockingRecords || [];
+    renderBlockingRecords();
     if (data.sync) state.sync = data.sync;
     renderUsers();
     renderSync();
@@ -921,6 +925,7 @@
         body: {
           fullName: $("addFullName").value,
           employeeId: $("addEmployeeId").value,
+          username: $("addUsername") ? $("addUsername").value : "",
           mobile: $("addMobile").value,
           telephone: $("addTelephone").value,
           designation: $("addDesignation").value,
@@ -1065,6 +1070,92 @@
       $("importDiffBox").innerHTML = "";
       $("importFile").value = "";
       panelMessage(data.message || "Office state imported.", "ok");
+      await refreshAll();
+    });
+  }
+
+  // ---- Stuck/blocking records + password resets (1.0.92) ----
+  function renderBlockingRecords() {
+    var box = $("blockingRecords");
+    if (!box) return;
+    var records = state.blockingRecords || [];
+    if (!records.length) { box.innerHTML = ""; return; }
+    box.innerHTML = '<p style="margin:14px 0 4px"><strong>Blocking record found</strong> — this ID/username exists but is not in this company\'s user list, so a new account cannot be created with it:</p>'
+      + records.map(function (r) {
+        return '<div class="row" style="align-items:center;border:1px solid var(--line);border-radius:8px;padding:10px;margin:8px 0">'
+          + "<div><strong>" + esc(r.employeeId) + "</strong>"
+          + (r.username ? " · @" + esc(r.username) : "")
+          + '<br><span class="muted">' + esc(r.categoryLabel) + " · "
+          + (r.active ? "Active" : "Inactive") + " · Created " + esc(fmtDate(r.createdAt)) + "</span></div>"
+          + (r.canRepair
+            ? '<div style="flex:0"><button class="small" data-repair-bring="' + esc(r.employeeId) + '">Bring Into This Company</button> '
+              + '<button class="small secondary" data-repair-archive="' + esc(r.employeeId) + '">Archive &amp; Free The ID</button></div>'
+            : '<div style="flex:0"><span class="muted">Cannot be changed here.</span></div>')
+          + "</div>";
+      }).join("");
+    box.querySelectorAll("[data-repair-bring]").forEach(function (btn) {
+      btn.addEventListener("click", function () { repairRecord(btn.dataset.repairBring, "bring-in"); });
+    });
+    box.querySelectorAll("[data-repair-archive]").forEach(function (btn) {
+      btn.addEventListener("click", function () { repairRecord(btn.dataset.repairArchive, "archive"); });
+    });
+  }
+  async function repairRecord(employeeId, action) {
+    var text = action === "bring-in"
+      ? "Bring this account into this company? The user keeps their existing password and can sign in at once."
+      : "Archive this blocking record? It is NOT deleted — its ID/username is released so a fresh account can be created.";
+    if (!window.confirm(text)) return;
+    await guard(async function () {
+      var data = await apiJson("/api/admin/users/repair", {
+        method: "POST", body: { employeeId: employeeId, action: action },
+      });
+      panelMessage(data.message, "ok");
+      await refreshAll();
+    });
+  }
+  async function refreshPasswordResets() {
+    var box = $("passwordResetList");
+    if (!box) return;
+    var data = await apiJson("/api/admin/password-resets");
+    if (data.schemaReady === false) {
+      box.innerHTML = '<p class="muted">' + esc(data.message) + "</p>";
+      return;
+    }
+    var pending = (data.requests || []).filter(function (r) { return r.status === "pending"; });
+    if (!pending.length) {
+      box.innerHTML = '<p class="muted">No pending password reset requests.</p>';
+      return;
+    }
+    box.innerHTML = pending.map(function (r) {
+      return '<div class="row" style="align-items:center;border-bottom:1px solid var(--line);padding:8px 0">'
+        + "<div><strong>" + esc(r.fullName || r.employeeId) + "</strong> (" + esc(r.employeeId)
+        + (r.username ? " · @" + esc(r.username) : "") + ")<br>"
+        + '<span class="muted">Requested ' + esc(fmtDate(r.requestedAt))
+        + (r.note ? " · " + esc(r.note) : "") + "</span></div>"
+        + '<div style="flex:0"><button class="small" data-pwr-reset="' + esc(r.id) + '">Reset Password</button> '
+        + '<button class="small secondary" data-pwr-reject="' + esc(r.id) + '">Reject</button></div></div>';
+    }).join("");
+    box.querySelectorAll("[data-pwr-reset]").forEach(function (btn) {
+      btn.addEventListener("click", function () { respondPasswordReset(btn.dataset.pwrReset, "reset"); });
+    });
+    box.querySelectorAll("[data-pwr-reject]").forEach(function (btn) {
+      btn.addEventListener("click", function () { respondPasswordReset(btn.dataset.pwrReject, "reject"); });
+    });
+  }
+  async function respondPasswordReset(requestId, action) {
+    await guard(async function () {
+      var data = await apiJson("/api/admin/password-resets/respond", {
+        method: "POST", body: { requestId: requestId, action: action },
+      });
+      if (data.tempPassword) {
+        $("tempPasswordNote").textContent = "Temporary password for " + data.employeeId
+          + " — shown only once. It works once and expires " + fmtDate(data.tempExpiresAt)
+          + ". The user must set a new password at sign-in.";
+        $("tempPasswordValue").textContent = data.tempPassword;
+        $("tempPasswordBox").classList.remove("hidden");
+        $("tempPasswordBox").scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      panelMessage(data.message, "ok");
       await refreshAll();
     });
   }
