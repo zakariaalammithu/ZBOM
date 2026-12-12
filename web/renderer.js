@@ -7417,6 +7417,35 @@ function renderUserMessagesGroupThread() {
   loadUserMessageAttachmentImages(thread);
   thread.scrollTop = thread.scrollHeight;
 }
+
+// Unread badge (1.0.77): document title count prefix + favicon badge.
+const ZBOM_BASE_TITLE = document.title || "ZBOM";
+let zbomFaviconOriginal = null;
+function drawUnreadBadgeDataUrl(total) {
+  const label = total > 99 ? "99+" : String(total);
+  const canvas = document.createElement("canvas");
+  canvas.width = 32; canvas.height = 32;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#e53935";
+  ctx.beginPath(); ctx.arc(16, 16, 15, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.font = `bold ${label.length > 2 ? 13 : label.length > 1 ? 16 : 19}px Arial, sans-serif`;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(label, 16, 17);
+  return canvas.toDataURL("image/png");
+}
+let lastTitleBadgeTotal = null;
+function updateTitleBadge(total) {
+  if (total === lastTitleBadgeTotal) return;
+  lastTitleBadgeTotal = total;
+  document.title = total > 0 ? `(${total > 99 ? "99+" : total}) ${ZBOM_BASE_TITLE}` : ZBOM_BASE_TITLE;
+  try {
+    let link = document.querySelector('link[rel="icon"]');
+    if (!link) { link = document.createElement("link"); link.rel = "icon"; document.head.appendChild(link); }
+    if (zbomFaviconOriginal === null) zbomFaviconOriginal = link.getAttribute("href") || "";
+    link.setAttribute("href", total > 0 ? drawUnreadBadgeDataUrl(total) : zbomFaviconOriginal);
+  } catch {}
+}
 function renderUserMessagesBadge() {
   const total = state.userMessagesTotalUnread || 0;
   const navBadge = $("#userMessagesNavBadge");
@@ -7429,6 +7458,7 @@ function renderUserMessagesBadge() {
     totalBadge.textContent = total > 0 ? String(total) : "";
     totalBadge.classList.toggle("hidden", total <= 0);
   }
+  updateTitleBadge(total);
 }
 async function refreshUserMessagesBadge(refreshList = false) {
   if (!userMessagesCanChat()) {

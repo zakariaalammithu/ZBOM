@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, shell, safeStorage } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, shell, safeStorage, nativeImage } = require("electron");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
@@ -92,6 +92,7 @@ const LEGACY_SALARY_GRANT_IDS = new Set([
 ]);
 
 let mainWindow;
+let lastUnreadBadgeCount = 0;
 let previewWatcher;
 let currentActiveSession = null;
 const authenticatedAdminSessions = new Map();
@@ -6941,6 +6942,7 @@ function createWindow() {
     },
   });
   mainWindow.setMenuBarVisibility(false);
+  mainWindow.on("focus", () => { try { mainWindow.flashFrame(false); } catch {} });
   // Downloads go straight to the Downloads folder with no Save dialog:
   // clicking a download button (Example File, Download Excel, exports,
   // ZKNG / LSMW / Routing ready files, ...) saves the file directly.
@@ -7131,6 +7133,33 @@ app.whenReady().then(async () => {
   });
   // 7-Day Free Trial: status for this computer, and Main-Admin controls.
   ipcMain.handle("erp:get-trial-status", () => getTrialStatus());
+  // Taskbar unread badge (1.0.77, WhatsApp-style): the renderer draws
+  // the count badge (canvas PNG, capped 99+) and sends it here; main
+  // sets it as the Windows taskbar overlay icon, clears it at zero,
+  // and flashes the taskbar button briefly when the count grows while
+  // the window is unfocused. setOverlayIcon is Windows-only — guarded
+  // so other platforms simply skip it.
+  ipcMain.handle("erp:set-unread-badge", (_event, payload) => {
+    const count = Math.max(0, Math.floor(Number(payload?.count) || 0));
+    const dataUrl = typeof payload?.dataUrl === "string" ? payload.dataUrl : "";
+    if (!mainWindow || mainWindow.isDestroyed()) return { ok: false };
+    try {
+      if (count > 0 && dataUrl.startsWith("data:image/png;base64,") && dataUrl.length < 200000) {
+        const image = nativeImage.createFromDataURL(dataUrl);
+        if (!image.isEmpty() && typeof mainWindow.setOverlayIcon === "function") {
+          mainWindow.setOverlayIcon(image, `${count} unread message${count === 1 ? "" : "s"}`);
+        }
+      } else if (typeof mainWindow.setOverlayIcon === "function") {
+        mainWindow.setOverlayIcon(null, "");
+      }
+      if (count > lastUnreadBadgeCount && lastUnreadBadgeCount >= 0 && !mainWindow.isFocused()) {
+        mainWindow.flashFrame(true);
+      }
+    } catch {}
+    lastUnreadBadgeCount = count;
+    return { ok: true, count };
+  });
+
   ipcMain.handle("erp:reset-trial", async (event) => {
     const access = await accessForEvent(event);
     if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can manage the free trial." };

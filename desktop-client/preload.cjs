@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld("erp", {
   getState: () => ipcRenderer.invoke("erp:get-state"),
   getAccessState: () => ipcRenderer.invoke("erp:get-access"),
   getTrialStatus: () => ipcRenderer.invoke("erp:get-trial-status"),
+  setUnreadBadge: (payload) => ipcRenderer.invoke("erp:set-unread-badge", payload),
   resetTrial: () => ipcRenderer.invoke("erp:reset-trial"),
   extendTrial: (days) => ipcRenderer.invoke("erp:extend-trial", days),
   getMyValidity: () => ipcRenderer.invoke("erp:get-my-validity"),

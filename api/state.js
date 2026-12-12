@@ -195,7 +195,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.76",
+    appVersion: "1.0.77",
     phase: 1,
     online: true,
     config: { autoUpdate: false },

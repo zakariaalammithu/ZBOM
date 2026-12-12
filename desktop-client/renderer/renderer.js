@@ -2022,6 +2022,30 @@ function renderUserMessagesGroupThread() {
   loadUserMessageAttachmentImages(thread);
   thread.scrollTop = thread.scrollHeight;
 }
+
+// Taskbar unread badge (1.0.77): draw the count (cap 99+) as a red
+// circle PNG and send it to main for the Windows taskbar overlay icon.
+function drawUnreadBadgeDataUrl(total) {
+  const label = total > 99 ? "99+" : String(total);
+  const canvas = document.createElement("canvas");
+  canvas.width = 32; canvas.height = 32;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#e53935";
+  ctx.beginPath(); ctx.arc(16, 16, 15, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ffffff";
+  ctx.font = `bold ${label.length > 2 ? 13 : label.length > 1 ? 16 : 19}px Arial, sans-serif`;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(label, 16, 17);
+  return canvas.toDataURL("image/png");
+}
+let lastTaskbarBadgeTotal = null;
+function updateTaskbarBadge(total) {
+  if (total === lastTaskbarBadgeTotal) return;
+  lastTaskbarBadgeTotal = total;
+  try {
+    window.erp.setUnreadBadge?.({ count: total, dataUrl: total > 0 ? drawUnreadBadgeDataUrl(total) : "" });
+  } catch {}
+}
 function renderUserMessagesBadge() {
   const total = state.userMessagesTotalUnread || 0;
   const navBadge = $("#userMessagesNavBadge");
@@ -2034,6 +2058,7 @@ function renderUserMessagesBadge() {
     totalBadge.textContent = total > 0 ? String(total) : "";
     totalBadge.classList.toggle("hidden", total <= 0);
   }
+  updateTaskbarBadge(total);
 }
 async function refreshUserMessagesBadge(refreshList = false) {
   if (!userMessagesCanChat()) {
