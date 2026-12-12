@@ -4287,38 +4287,45 @@ function readZSummaryWorkbook(workbook) {
   };
 }
 
-// SAP Assistant engine (1.0.44). SAME logic as sap-assistant-engine-proto.mjs
+// SAP Assistant engine (1.0.76). SAME logic as sap-assistant-engine-proto.mjs
 // and parseSapAssistantGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-sap-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
 // SAP-ASSISTANT-ENGINE-START
 const SAP_SHEET_DISPLAY = {
-  buyerNames: "Buyer names",
-  yarnColor: "Yarn Color",
-  lycraWhite: "LYCRA USE - WHITE",
-  lycraBlack: "LYCRA USE - BLACK",
+  finishTypeShortName: "Finish Type Short Name",
   fabricShortName: "Fabric short name",
-  filamentType: "Filament type",
-  fibreTreatment: "FIBRE TYPE & SPECIAL TREATMENT",
-  buyerYarnPct: "SAP Process loss %",
-  routing: "ROUTING",
+  yarnType: "Yarn Type",
+  buyerShortNames: "Buyer Short names",
+  yarnColor: "Yarn Color",
+  routing: "Routing",
+  bom: "BOM",
 };
 
-// Data-table configs. `sheets` lists the normalized sheet names that feed
-// the table (original layout + template layout). `keys` are the natural-key
-// columns for upsert. `keepExtraColumns` keeps any other non-blank column
-// (e.g. ROUTING's note columns J/K, stored as "Column J" / "Column K").
+// Data-table configs, in the user's serial order (1.0.76). `sheets` lists
+// the normalized sheet names that feed the table (new name first, old
+// layout name as alias so an old master/upload still merges). `keys` are
+// the natural-key columns for upsert. `keepExtraColumns` keeps any other
+// non-blank column (e.g. Routing's note columns, stored as "Column J").
 const SAP_DATA_TABLES = [
-  { id: "buyerNames", sheets: ["BUYER NAMES"], columns: ["Buyer Name", "Buyer short name", "Need Check Color", "FIBRE TYPE", "Style", "Merchandiser"], keys: ["Buyer Name"] },
-  { id: "yarnColor", sheets: ["YARN COLOR"], columns: ["Color Name", "Buyer names", "Yarn / Lycra", "Remarks"], keys: ["Color Name", "Buyer names", "Yarn / Lycra"] },
-  { id: "lycraWhite", sheets: ["LYCRA USE", "LYCRA USE - WHITE"], columns: ["Color Name", "FABRICATION", "Buyer", "Remarks"], keys: ["Color Name", "FABRICATION", "Buyer"], lycraSide: "white" },
-  { id: "lycraBlack", sheets: ["LYCRA USE", "LYCRA USE - BLACK"], columns: ["Color Name", "FABRICATION", "Buyer", "Remarks"], keys: ["Color Name", "FABRICATION", "Buyer"], lycraSide: "black" },
+  { id: "finishTypeShortName", sheets: ["FINISH TYPE SHORT NAME", "FIBRE TYPE & SPECIAL TREATMENT"], columns: ["Short Name", "Full Name", "Remarks", "Department"], keys: ["Short Name", "Full Name"] },
   { id: "fabricShortName", sheets: ["FABRIC SHORT NAME"], columns: ["FABRICATION Descraption", "FABRICATION SHORT NAME", "FABRICATION FULL NAME", "FABRICATION", "GROUP"], keys: ["FABRICATION Descraption", "FABRICATION", "GROUP", "FABRICATION FULL NAME"] },
-  { id: "filamentType", sheets: ["FILAMENT TYPE"], columns: ["Code", "Full Name", "Example"], keys: ["Code"], headerless: true },
-  { id: "fibreTreatment", sheets: ["FIBRE TYPE & SPECIAL TREATMENT"], columns: ["Short Name", "Full Name", "Remarks", "Department"], keys: ["Short Name", "Full Name"] },
-  { id: "buyerYarnPct", sheets: ["SAP PROCESS LOSS %", "BUYER NAME & SAP YARN %"], columns: ["Material Type", "Gorup", "Fabrication", "Quantity", "Base Quantity", "Process Loss %"], keys: ["Material Type", "Gorup", "Fabrication"] },
+  { id: "yarnType", sheets: ["YARN TYPE", "FILAMENT TYPE"], columns: ["Code", "Full Name", "Example"], keys: ["Code"], headerless: true },
+  { id: "buyerShortNames", sheets: ["BUYER SHORT NAMES", "BUYER NAMES"], columns: ["Buyer Name", "Buyer short name", "Need Check Color"], keys: ["Buyer Name"] },
+  { id: "yarnColor", sheets: ["YARN COLOR"], columns: ["Color Name", "Buyer names", "Yarn / Lycra", "Remarks"], keys: ["Color Name", "Buyer names", "Yarn / Lycra"] },
   { id: "routing", sheets: ["ROUTING"], columns: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE", "MATERIAL BASE UNIT OF MEASURE", "WORK CENTRE", "CONTROL KEY", "OPERATION DESCRIPTION", "BASE QUANTITY"], keys: ["FABRACTION", "MATERIAL GROUP", "FABRIC TYPE"], keepExtraColumns: true, aliases: { "OPERATION DESCRIPTION": ["OERATION DESCRIPTION"] } },
+  { id: "bom", sheets: ["BOM"], columns: ["FABRIC TYPE", "Material Type", "Material Type Description", "Base quantity", "WEIGHT (Gram)", "Yarn Process Loss (%)", "Component Quantity (Kg) Including P/L"], keys: ["FABRIC TYPE", "Material Type", "Material Type Description"] },
 ];
+
+// Old stored table ids -> current ids (1.0.76 migration). Tables not
+// listed here and not in SAP_DATA_TABLES (lycraWhite, lycraBlack,
+// buyerYarnPct, noteYarnPct, guides) are pruned by
+// normalizeSapAssistantData.
+const SAP_LEGACY_TABLE_IDS = {
+  fibreTreatment: "finishTypeShortName",
+  filamentType: "yarnType",
+  buyerNames: "buyerShortNames",
+};
 
 // Guide sheets were REMOVED in 1.0.28 (user request, 2026-12-07): the
 // sheets below are dropped BY NAME in parseSapAssistantGrids and can
@@ -4339,13 +4346,17 @@ const SAP_DATA_TABLES = [
 const SAP_DROPPED_SHEET_NAMES = [
   "NOTE", "NOTE - YARN %", "PRODUCATION REPORT", "ORDER SHEET",
   "GROUP CHANGE", "CULCALATION OF KP11", "DESCRIPTION CHANGE",
-  "BOM", "STOK CHACK", "CL20N", "CL24N",
+  "STOK CHACK", "CL20N", "CL24N",
   "CS15-SINGLE LEVLE WHERE", "MAIL",
   // Removed by user request (same drop-by-name pattern as the guides):
-  // "Yarn Use" and "yarn count wise gsm" never enter storage, display,
-  // seed, template or download — not even via a later upload of the
-  // original file (which still HAS them; the file itself is never modified).
+  // these never enter storage, display, seed, template or download —
+  // not even via a later upload of an old file (which still HAS them;
+  // the file itself is never modified). "BOM" is NOT here any more: since
+  // 1.0.76 it is a real data table (the old guide BOM sheet has no data
+  // header row, so it is skipped by the header check instead).
   "YARN USE", "YARN COUNT WISE GSM",
+  "LYCRA USE", "LYCRA USE - WHITE", "LYCRA USE - BLACK",
+  "SAP PROCESS LOSS %", "BUYER NAME & SAP YARN %",
 ];
 
 function normSapSheetName(value) {
@@ -4459,11 +4470,11 @@ function parseSapDataTable(matrix, config) {
   return { ok: true, rows, columns, message: "" };
 }
 
-// Filament type: the original file has NO header row (row 1 holds a
-// "for example" note, data starts at row 2, positional columns
-// Code / Full Name / Example). The template has a real header row.
-// Accept both.
-function parseSapFilamentTable(matrix, config) {
+// Yarn Type (old "Filament type"): the original sheet has NO header row
+// (row 1 holds a "for example" note, data starts at row 2, positional
+// columns Code / Full Name / Example). The current sheet has a real
+// header row. Accept both.
+function parseSapYarnTypeTable(matrix, config) {
   const found = findSapHeaderRow(matrix, config.columns);
   if (found) return parseSapDataTable(matrix, config);
   const rows = [];
@@ -4477,81 +4488,6 @@ function parseSapFilamentTable(matrix, config) {
     });
   }
   return { ok: true, rows, columns: config.columns, message: "" };
-}
-
-// LYCRA USE: the original sheet holds TWO side-by-side tables (WHITE
-// LYCRA cols A–D, BLACK LYCRA cols F–I, header row 2). The template
-// splits them into two sheets. Parse whichever form is present.
-function parseSapLycraSheet(matrix, sheetName) {
-  const normName = normSapSheetName(sheetName);
-  const out = { white: null, black: null };
-  const headerRowIdx = (() => {
-    for (let i = 0; i < Math.min(matrix.length, 6); i += 1) {
-      const row = matrix[i] || [];
-      if (row.some((c) => normSapHeader(c) === "COLORNAME")) return i;
-    }
-    return -1;
-  })();
-  if (headerRowIdx < 0) return out;
-  const headerRow = matrix[headerRowIdx] || [];
-  const colorCols = [];
-  headerRow.forEach((cell, idx) => {
-    if (normSapHeader(cell) === "COLORNAME") colorCols.push(idx);
-  });
-  const readSide = (startIdx) => {
-    const cols = ["Color Name", "FABRICATION", "Buyer", "Remarks"];
-    const rows = [];
-    for (let i = headerRowIdx + 1; i < matrix.length; i += 1) {
-      const raw = matrix[i] || [];
-      const slice = [raw[startIdx] ?? "", raw[startIdx + 1] ?? "", raw[startIdx + 2] ?? "", raw[startIdx + 3] ?? ""];
-      if (rowIsBlank(slice)) continue;
-      const row = {};
-      cols.forEach((c, k) => { row[c] = sapCellText(slice[k]); });
-      if (cols.every((c) => row[c] === c)) continue; // repeated header row
-      rows.push(row);
-    }
-    return rows;
-  };
-  if (normName === "LYCRA USE - BLACK") {
-    out.black = readSide(colorCols[0]);
-  } else if (normName === "LYCRA USE - WHITE") {
-    out.white = readSide(colorCols[0]);
-  } else {
-    // Combined original sheet: first Color Name column = WHITE, second = BLACK.
-    if (colorCols[0] !== undefined) out.white = readSide(colorCols[0]);
-    if (colorCols[1] !== undefined) out.black = readSide(colorCols[1]);
-  }
-  return out;
-}
-
-// NOTE's P–V block: 7 consecutive columns starting at the "Group" header
-// (col P in the original NOTE sheet, col A in the standalone
-// "NOTE - Yarn %" sheet). The 3rd column (R) has no header in the
-// original — it is the short name/code of the Tipe.
-// Retained for the guide re-enable path (1.0.28): unused while guides
-// are dropped (NOTE is skipped in parseSapAssistantGrids).
-function parseSapNotePvTable(matrix) {
-  const columns = ["Group", "Tipe", "Short Name", "%", "YARN DYED", "SOLID DYED", "Ly %"];
-  for (let i = 0; i < Math.min(matrix.length, 6); i += 1) {
-    const row = matrix[i] || [];
-    const groupIdx = row.findIndex((c) => normSapHeader(c) === "GROUP");
-    if (groupIdx < 0) continue;
-    if (!row.some((c) => normSapHeader(c) === "YARNDYED")) continue;
-    const rows = [];
-    for (let r = i + 1; r < matrix.length; r += 1) {
-      const raw = matrix[r] || [];
-      const slice = [];
-      for (let k = 0; k < 7; k += 1) slice.push(raw[groupIdx + k] ?? "");
-      if (rowIsBlank(slice)) continue;
-      const out = {};
-      columns.forEach((c, k) => { out[c] = sapCellText(slice[k]); });
-      if (!out.Group) continue; // S/U annotation rows below the table (blank Group)
-      if (columns.every((c) => out[c] === c)) continue; // repeated header row
-      rows.push(out);
-    }
-    return { ok: true, rows, columns, message: "" };
-  }
-  return { ok: false, rows: [], columns, message: "Could not find the NOTE Yarn % table (Group / YARN DYED)." };
 }
 
 // Retained for the guide re-enable path (1.0.28): unused while guides
@@ -4583,23 +4519,9 @@ function parseSapAssistantGrids(sheets) {
     // template or download, and a later upload cannot re-add them.
     if (SAP_DROPPED_SHEET_NAMES.includes(normName)) { skipped.push(name); continue; }
 
-    if (normName === "LYCRA USE" || normName === "LYCRA USE - WHITE" || normName === "LYCRA USE - BLACK") {
-      const parsed = parseSapLycraSheet(matrix, name);
-      if (parsed.white) {
-        tables.lycraWhite = { id: "lycraWhite", name: SAP_SHEET_DISPLAY.lycraWhite, kind: "data", columns: byId("lycraWhite").columns, rows: parsed.white };
-        pushOrder("lycraWhite");
-      }
-      if (parsed.black) {
-        tables.lycraBlack = { id: "lycraBlack", name: SAP_SHEET_DISPLAY.lycraBlack, kind: "data", columns: byId("lycraBlack").columns, rows: parsed.black };
-        pushOrder("lycraBlack");
-      }
-      if (!parsed.white && !parsed.black) skipped.push(name);
-      continue;
-    }
-
-    const config = SAP_DATA_TABLES.find((c) => c.sheets.includes(normName) && !c.lycraSide && !c.notePv);
+    const config = SAP_DATA_TABLES.find((c) => c.sheets.includes(normName));
     if (config) {
-      const parsed = config.headerless ? parseSapFilamentTable(matrix, config) : parseSapDataTable(matrix, config);
+      const parsed = config.headerless ? parseSapYarnTypeTable(matrix, config) : parseSapDataTable(matrix, config);
       if (!parsed.ok || !parsed.rows.length) { skipped.push(name); continue; }
       tables[config.id] = { id: config.id, name: SAP_SHEET_DISPLAY[config.id], kind: "data", columns: parsed.columns, rows: parsed.rows };
       pushOrder(config.id);
@@ -4611,6 +4533,10 @@ function parseSapAssistantGrids(sheets) {
     // in meta.skippedSheets, so nothing is silently lost.
     skipped.push(name);
   }
+
+  // Serial order is the user's table order, whatever order the sheets
+  // appear in the uploaded workbook.
+  sheetOrder.sort((a, b) => SAP_DATA_TABLES.findIndex((c) => c.id === a) - SAP_DATA_TABLES.findIndex((c) => c.id === b));
 
   const meta = {
     sheetCount: sheets.length,
@@ -4633,6 +4559,45 @@ function sapGuideLineKey(row, sheetId) {
   return cells.join(" ‖ ");
 }
 
+
+// Prune/migrate a stored dataset to the current 7 tables (1.0.76):
+// legacy ids move to their new ids, removed tables and guides are
+// dropped, display names and column sets are reset to the config
+// (Routing keeps its extra note columns), sheetOrder follows the
+// user's serial order. Applied to existing data on every merge and to
+// loaded seed/server data before display, so removed tables stop being
+// served even before the next upload rewrites the stored master.
+function normalizeSapAssistantData(input) {
+  const data = { tables: {}, guides: {}, sheetOrder: [] };
+  const src = input && typeof input === "object" ? input : {};
+  const srcTables = src.tables || {};
+  for (const config of SAP_DATA_TABLES) {
+    let table = srcTables[config.id];
+    if (!table) {
+      const legacyId = Object.keys(SAP_LEGACY_TABLE_IDS).find((k) => SAP_LEGACY_TABLE_IDS[k] === config.id);
+      if (legacyId) table = srcTables[legacyId];
+    }
+    if (!table || !Array.isArray(table.rows)) continue;
+    const columns = [...config.columns];
+    if (config.keepExtraColumns) {
+      for (const col of table.columns || []) if (!columns.includes(col)) columns.push(col);
+    }
+    data.tables[config.id] = {
+      id: config.id,
+      name: SAP_SHEET_DISPLAY[config.id],
+      kind: "data",
+      columns,
+      rows: table.rows.map((row) => {
+        const out = {};
+        for (const col of columns) out[col] = sapCellText(row ? row[col] : "");
+        return out;
+      }),
+    };
+    data.sheetOrder.push(config.id);
+  }
+  return data;
+}
+
 function emptySapData() {
   return { tables: {}, guides: {}, sheetOrder: [] };
 }
@@ -4641,10 +4606,7 @@ function emptySapData() {
 // from the uploaded file leaves the stored data untouched. Rows with a
 // blank natural key are skipped and counted. Same file twice → 0 new.
 function mergeSapAssistantData(existing, uploaded) {
-  const data = existing && typeof existing === "object" ? JSON.parse(JSON.stringify(existing)) : emptySapData();
-  data.tables = data.tables || {};
-  data.guides = data.guides || {};
-  data.sheetOrder = data.sheetOrder || [];
+  const data = normalizeSapAssistantData(existing && typeof existing === "object" ? JSON.parse(JSON.stringify(existing)) : emptySapData());
   const result = { sheets: [], totals: { added: 0, updated: 0, unchanged: 0, skipped: 0 } };
   const note = (entry) => {
     result.sheets.push(entry);
@@ -4719,6 +4681,8 @@ function mergeSapAssistantData(existing, uploaded) {
     note(entry);
   }
 
+  data.sheetOrder.sort((a, b) => SAP_DATA_TABLES.findIndex((c) => c.id === a) - SAP_DATA_TABLES.findIndex((c) => c.id === b));
+
   for (const guide of Object.values(uploaded.guides || {})) {
     const entry = { id: guide.id, name: guide.name, kind: "guide", added: 0, updated: 0, unchanged: 0, skipped: 0 };
     const stored = data.guides[guide.id];
@@ -4758,12 +4722,11 @@ function mergeSapAssistantData(existing, uploaded) {
 }
 
 // Serialize the dataset back to workbook sheets [{name, aoa}] in display
-// order (template layout: LYCRA USE split into WHITE / BLACK).
-function buildSapAssistantSheets(data) {
+// order (the user's serial table order).
+function buildSapAssistantSheets(input) {
+  const data = normalizeSapAssistantData(input);
   const out = [];
-  const order = data.sheetOrder && data.sheetOrder.length
-    ? data.sheetOrder
-    : [...Object.keys(data.tables || {}), ...Object.keys(data.guides || {})];
+  const order = data.sheetOrder;
   for (const id of order) {
     const table = (data.tables || {})[id];
     if (table) {
@@ -6360,7 +6323,8 @@ async function saveSapAssistantData(data, sourceFilename) {
 // One page of a sheet for the UI: data tables are filtered across all
 // columns (case-insensitive substring), guides across their lines. The
 // Yarn Color table has 8,853 rows — the renderer never receives them all.
-function sapAssistantSheetPage(data, id, query, page, pageSize) {
+function sapAssistantSheetPage(input, id, query, page, pageSize) {
+  const data = normalizeSapAssistantData(input);
   const size = Math.min(200, Math.max(10, Number(pageSize) || 100));
   const table = (data.tables || {})[id];
   const guide = (data.guides || {})[id];
@@ -9546,9 +9510,9 @@ function summarizeUserActivity(events) {
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
-    const targetDir = userFile(SAP_ASSISTANT_DIR);
-    const source = path.join(targetDir, SAP_ASSISTANT_MASTER_FILE);
-    if (!fs.existsSync(source)) return { ok: false, message: "No SAP Assistant master file is available yet. Upload a file first." };
+    const data = await loadSapAssistantData();
+    const sheets = buildSapAssistantSheets(data);
+    if (!sheets.length) return { ok: false, message: "No SAP Assistant master file is available yet. Upload a file first." };
     const downloadsFolder = app.getPath("downloads");
     const parsedName = path.parse(SAP_ASSISTANT_MASTER_FILE);
     let destination = path.join(downloadsFolder, SAP_ASSISTANT_MASTER_FILE);
@@ -9557,7 +9521,13 @@ function summarizeUserActivity(events) {
       destination = path.join(downloadsFolder, `${parsedName.name}-${copyNumber}${parsedName.ext}`);
       copyNumber += 1;
     }
-    await fsp.copyFile(source, destination);
+    // Rebuild from the normalized dataset (exactly the 7 current tables,
+    // 1.0.76) — never copy a possibly-old master file with removed tables.
+    const workbook = XLSX.utils.book_new();
+    for (const sheet of sheets) {
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(sheet.aoa), sheet.name);
+    }
+    XLSX.writeFile(workbook, destination);
     return { ok: true, path: destination, message: `SAP Assistant master downloaded: ${path.basename(destination)}` };
   });
 

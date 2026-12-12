@@ -1256,7 +1256,7 @@ async function refreshSapAssistantState() {
     if (state.sapAssistant?.ok !== false) {
       const sheets = state.sapAssistant.sheets || [];
       if (!state.sapAssistantSheet.id || !sheets.some((sheet) => sheet.id === state.sapAssistantSheet.id)) {
-        const preferred = sheets.find((sheet) => sheet.id === "yarnColor") || sheets.find((sheet) => sheet.kind === "data") || sheets[0];
+        const preferred = sheets.find((sheet) => sheet.kind === "data") || sheets[0];
         state.sapAssistantSheet = { id: preferred?.id || null, query: "", page: 1, data: null };
       }
       if (state.sapAssistantSheet.id) {
