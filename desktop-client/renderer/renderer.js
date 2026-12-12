@@ -1032,12 +1032,13 @@ function formatMessageText(text) {
     while (i < str.length) {
       const rest = str.slice(i);
       let matched = false;
-      const colorOpen = rest.match(/^\[color=(red|blue|green|orange|purple|pink|teal|brown)\]/i);
+      const colorOpen = rest.match(/^\[color=(red|blue|green|orange|purple|pink|teal|brown|#[0-9a-f]{6})\]/i);
       if (colorOpen) {
         const closeAt = rest.toLowerCase().indexOf("[/color]", colorOpen[0].length);
         if (closeAt > colorOpen[0].length) {
           const inner = rest.slice(colorOpen[0].length, closeAt);
-          html += `<span style="color:${MESSAGE_FORMAT_COLORS[colorOpen[1].toLowerCase()]}">${renderSegment(inner)}</span>`;
+          const colorValue = colorOpen[1].startsWith("#") ? colorOpen[1].toLowerCase() : MESSAGE_FORMAT_COLORS[colorOpen[1].toLowerCase()];
+          html += `<span style="color:${colorValue}">${renderSegment(inner)}</span>`;
           i += closeAt + "[/color]".length;
           matched = true;
         }
@@ -1081,18 +1082,51 @@ function formatMessageText(text) {
 }
 function stripMessageFormatting(text) {
   return String(text || "")
-    .replace(/\[color=(?:red|blue|green|orange|purple|pink|teal|brown)\]/gi, "")
+    .replace(/\[color=(?:red|blue|green|orange|purple|pink|teal|brown|#[0-9a-f]{6})\]/gi, "")
     .replace(/\[\/color\]/gi, "")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/~~([^~]+)~~/g, "$1")
     .replace(/_([^_]+)_/g, "$1");
 }
 // [zbom-format-end]
+const MESSAGE_COLOR_PALETTE = [
+  "#000000", "#434343", "#666666", "#999999", "#cccccc", "#ffffff", "#980000", "#ff0000", "#ff9900",
+  "#ffff00", "#00ff00", "#00ffff", "#4a86e8", "#0000ff", "#9900ff", "#ff00ff", "#e6b8af", "#f4cccc",
+  "#fce5cd", "#fff2cc", "#d9ead3", "#d0e0e3", "#c9daf8", "#cfe2f3", "#d9d2e9", "#ead1dc", "#dd7e6b",
+  "#ea9999", "#f9cb9c", "#ffe599", "#b6d7a8", "#a2c4c9", "#a4c2f4", "#9fc5e8", "#b4a7d6", "#d5a6bd",
+];
+let userMessagesCurrentColor = "#d32f2f";
 function renderUserMessagesFormatBar() {
-  const colors = $("#userMessagesFormatColors");
-  if (!colors || colors.innerHTML) return;
-  colors.innerHTML = Object.entries(MESSAGE_FORMAT_COLORS).map(([name, hex]) =>
-    `<button type="button" class="user-messages-format-color" data-message-color="${name}" title="${name} text" aria-label="${name} text" style="background:${hex}"></button>`).join("");
+  const grid = $("#userMessagesColorGrid");
+  if (!grid || grid.innerHTML) return;
+  grid.innerHTML = MESSAGE_COLOR_PALETTE.map((hex) =>
+    `<button type="button" class="user-messages-color-swatch" data-message-color="${hex}" title="${hex}" aria-label="Text color ${hex}" style="background:${hex}"></button>`).join("");
+}
+function toggleUserMessagesColorPalette(show) {
+  const palette = $("#userMessagesColorPalette");
+  if (!palette) return;
+  const next = show === undefined ? palette.classList.contains("hidden") : show;
+  palette.classList.toggle("hidden", !next);
+  if (next) renderUserMessagesFormatBar();
+}
+function applyUserMessageColor(value) {
+  userMessagesCurrentColor = value;
+  const indicator = $("#userMessagesTextColorIndicator");
+  if (indicator) indicator.style.background = value.startsWith("#") ? value : (MESSAGE_FORMAT_COLORS[value] || value);
+  wrapUserMessageFormat("color", value);
+  toggleUserMessagesColorPalette(false);
+}
+function applyCustomUserMessageColor() {
+  const input = $("#userMessagesColorHex");
+  const error = $("#userMessagesColorError");
+  const raw = String(input?.value || "").trim();
+  const match = raw.match(/^#?([0-9a-fA-F]{6})$/);
+  if (!match) {
+    if (error) { error.textContent = "Enter a valid color code like #1a73e8."; error.classList.remove("hidden"); }
+    return;
+  }
+  if (error) error.classList.add("hidden");
+  applyUserMessageColor("#" + match[1].toLowerCase());
 }
 function wrapUserMessageFormat(kind, colorName) {
   const input = $("#userMessagesInput");
@@ -11186,10 +11220,25 @@ $("#userMessagesBlockBtn")?.addEventListener("click", () => {
   else blockUserMessageUser(peerId);
 });
 $("#userMessagesFormatBar")?.addEventListener("click", (event) => {
-  const colorBtn = event.target.closest("[data-message-color]");
-  if (colorBtn) { wrapUserMessageFormat("color", colorBtn.dataset.messageColor); return; }
+  if (event.target.closest("#userMessagesTextColorBtn")) { toggleUserMessagesColorPalette(); return; }
   const formatBtn = event.target.closest("[data-message-format]");
   if (formatBtn) wrapUserMessageFormat(formatBtn.dataset.messageFormat);
+});
+$("#userMessagesColorPalette")?.addEventListener("click", (event) => {
+  const swatch = event.target.closest("[data-message-color]");
+  if (swatch) { applyUserMessageColor(swatch.dataset.messageColor); return; }
+  if (event.target.closest("#userMessagesColorApply")) applyCustomUserMessageColor();
+});
+$("#userMessagesColorHex")?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") { event.preventDefault(); applyCustomUserMessageColor(); }
+});
+document.addEventListener("click", (event) => {
+  const palette = $("#userMessagesColorPalette");
+  if (palette && !palette.classList.contains("hidden")
+    && !event.target.closest("#userMessagesColorPalette")
+    && !event.target.closest("#userMessagesTextColorBtn")) {
+    toggleUserMessagesColorPalette(false);
+  }
 });
 $("#userMessagesGroupPanelClose")?.addEventListener("click", closeUserMessagesGroupPanel);
 $("#userMessagesGroupAddBtn")?.addEventListener("click", () => openUserMessagesGroupPanel("manage"));

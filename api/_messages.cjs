@@ -140,7 +140,7 @@ const MESSAGE_COLOR_NAMES = [
 ];
 function stripMessageFormatting(text) {
   return String(text || "")
-    .replace(/\[color=(?:red|blue|green|orange|purple|pink|teal|brown)\]/gi, "")
+    .replace(/\[color=(?:red|blue|green|orange|purple|pink|teal|brown|#[0-9a-f]{6})\]/gi, "")
     .replace(/\[\/color\]/gi, "")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/~~([^~]+)~~/g, "$1")

@@ -1009,8 +1009,18 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .user-messages-format-bar{display:flex;align-items:center;gap:4px;padding:4px 2px 0;flex-wrap:wrap}
 .user-messages-format-btn{background:#fff;border:1px solid var(--line);width:26px;height:24px;cursor:pointer;font-size:12px;color:var(--deep);padding:0}
 .user-messages-format-btn:hover{background:#eef4fb}
-.user-messages-format-colors{display:inline-flex;gap:4px;margin-left:6px;align-items:center}
-.user-messages-format-color{width:16px;height:16px;border-radius:50%;border:1px solid rgba(0,0,0,.25);cursor:pointer;padding:0}
+.user-messages-text-color-btn{display:inline-flex;align-items:center;gap:6px;background:#fff;border:1px solid var(--line);height:24px;cursor:pointer;font-size:12px;color:var(--deep);padding:0 8px}
+.user-messages-text-color-btn:hover{background:#eef4fb}
+.user-messages-text-color-indicator{width:14px;height:14px;border-radius:50%;border:1px solid rgba(0,0,0,.3);background:#d32f2f;display:inline-block}
+.user-messages-format-emoji-btn{background:#fff;border:1px solid var(--line);width:28px;height:24px;cursor:pointer;font-size:14px;padding:0;line-height:1}
+.user-messages-format-emoji-btn:hover{background:#eef4fb}
+.user-messages-color-palette{position:absolute;left:10px;bottom:calc(100% - 6px);z-index:31;width:264px;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 24px rgba(34,53,72,.25);padding:10px}
+.user-messages-color-grid{display:grid;grid-template-columns:repeat(9,1fr);gap:6px}
+.user-messages-color-swatch{width:22px;height:22px;border-radius:50%;border:1px solid rgba(0,0,0,.25);cursor:pointer;padding:0}
+.user-messages-color-custom{display:flex;gap:6px;margin-top:10px}
+.user-messages-color-custom input{flex:1;min-width:0;border:1px solid var(--line);border-radius:8px;padding:6px 8px;font-size:13px}
+.user-messages-color-custom button{background:var(--deep,#123);color:#fff;border:0;border-radius:8px;padding:6px 14px;cursor:pointer;font-size:13px}
+.user-messages-color-error{display:block;color:#c62828;margin-top:6px;font-size:12px}
 .message-blocked-banner{background:#fdecea;border:1px solid #f3c2bd;color:#7a1f16;padding:10px 12px;margin:10px;font-size:12px;display:flex;gap:10px;align-items:center;justify-content:space-between}
 .message-bubble.hidden-blocked{opacity:.75;font-style:italic}
 .user-messages-blocked-note{font-size:11px;color:#6a6d70;margin:0 0 8px}
