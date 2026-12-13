@@ -6017,8 +6017,10 @@ function calcFormatResult(value) {
   return text;
 }
 function calcEvaluate(expr) {
-  // Tokens: numbers (with at most one ".") and + - × ÷ operators. % is a
-  // postfix operator: the number before it is divided by 100.
+  // Tokens: numbers (with at most one ".") and + - × ÷ operators. %
+  // uses standard calculator semantics (1.0.93): 100 + 10% = 110 and
+  // 100 - 10% = 90 (percent of the left value), 100 × 10% = 10,
+  // standalone 50% = 0.5.
   const tokens = [];
   let current = "";
   const flush = () => {
@@ -6031,7 +6033,8 @@ function calcEvaluate(expr) {
       current += ch;
     } else if (ch === "%") {
       flush();
-      if (tokens.length && typeof tokens[tokens.length - 1] === "number") tokens[tokens.length - 1] /= 100;
+      const last = tokens[tokens.length - 1];
+      if (typeof last === "number") tokens[tokens.length - 1] = { pct: last };
       else return NaN;
     } else if ("+-×÷".includes(ch)) {
       // A leading minus (or a minus after an operator) starts a negative number.
@@ -6048,14 +6051,15 @@ function calcEvaluate(expr) {
   flush();
   if (!tokens.length) return NaN;
   if (typeof tokens[tokens.length - 1] === "string") return NaN;
+  const pctValue = (token) => (typeof token === "number" ? token : token && typeof token.pct === "number" ? token.pct / 100 : NaN);
   // First pass: × and ÷.
   const first = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     if (token === "×" || token === "÷") {
-      const left = first.pop();
-      const right = tokens[i + 1];
-      if (typeof left !== "number" || typeof right !== "number") return NaN;
+      const left = pctValue(first.pop());
+      const right = pctValue(tokens[i + 1]);
+      if (!Number.isFinite(left) || !Number.isFinite(right)) return NaN;
       if (token === "÷" && right === 0) return NaN;
       first.push(token === "×" ? left * right : left / right);
       i += 1;
@@ -6064,11 +6068,15 @@ function calcEvaluate(expr) {
     }
   }
   // Second pass: + and -.
-  let result = first[0];
+  let result = pctValue(first[0]);
+  if (!Number.isFinite(result)) return NaN;
   for (let i = 1; i < first.length; i += 2) {
     const op = first[i];
-    const right = first[i + 1];
-    if (typeof right !== "number") return NaN;
+    const raw = first[i + 1];
+    // After + or -, a percent operand is a percent OF the running
+    // result: 100 + 10% = 110 (order 100 kg + 10% process loss).
+    const right = raw && typeof raw.pct === "number" ? (result * raw.pct) / 100 : raw;
+    if (typeof right !== "number" || !Number.isFinite(right)) return NaN;
     if (op === "+") result += right;
     else if (op === "-") result -= right;
     else return NaN;
