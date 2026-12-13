@@ -78,6 +78,43 @@ function usernameConflictInRegistry(registry, username, exceptAccount = null) {
   return (registry?.subAdmins || []).some((account) =>
     account !== exceptAccount && accountIdentifiers(account).includes(username));
 }
+// "Real account" test (1.0.94, user rule: say an account exists ONLY
+// when a real account truly exists). A record is real when it is
+// active AND somebody can actually sign in with it: a password
+// credential, or a live (unused, unexpired) temporary password.
+// Anything else — an inactive record, an admin-created placeholder
+// with no password yet (e.g. a Manpower person pre-entered in Account
+// Management), an expired/used temp credential — is NOT an account
+// yet: registration completes/reactivates it instead of falsely
+// saying "already created". A Manpower person record is never an
+// account and is never consulted here.
+function isRealDesktopAccount(account, nowMs = Date.now()) {
+  if (!account || account.active === false) return false;
+  if (account.passwordCredential?.salt && account.passwordCredential?.hash) return true;
+  const temp = tempCredentialStatus(account.tempPasswordCredential, nowMs);
+  return temp.hasTemp && !temp.used && !temp.expired;
+}
+function findAccountsByIdentifier(registry, identifier) {
+  const id = String(identifier || "").trim().toLowerCase();
+  if (!id) return [];
+  return (registry?.subAdmins || []).filter((account) =>
+    accountIdentifiers(account).includes(id));
+}
+// Release a username held only by non-real records (inactive /
+// placeholder): clear it there so the new real account can take it.
+// Returns true when a REAL account holds the username (true conflict).
+function releaseStaleUsername(registry, username, exceptAccount = null) {
+  if (!username) return false;
+  let realConflict = false;
+  for (const account of registry?.subAdmins || []) {
+    if (account === exceptAccount) continue;
+    if (!accountIdentifiers(account).includes(username)) continue;
+    if (isRealDesktopAccount(account)) { realConflict = true; continue; }
+    if (String(account.username || "").trim().toLowerCase() === username) account.username = "";
+    if (String(account.email || "").trim().toLowerCase() === username) account.email = "";
+  }
+  return realConflict;
+}
 
 // ---------------------------------------------------------------------------
 // Module Access Control (Admin — Department & File Access)
@@ -1542,15 +1579,21 @@ async function loadAccessRegistry(config, force = false, meta = null) {
 
   const sharedPath = accessFile(config?.sharePath);
   const readShared = async () => {
-    if (!sharedPath) return null;
+    if (!sharedPath) { if (meta) meta.sharedStatus = "missing"; return null; }
     try {
       const data = await Promise.race([
         fsp.readFile(sharedPath, "utf8"),
         new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1500)),
       ]);
       const remote = JSON.parse(data);
-      if (remote && remote.departments) return remote;
-    } catch {}
+      if (remote && remote.departments) {
+        if (meta) meta.sharedStatus = "ok";
+        return remote;
+      }
+      if (meta) meta.sharedStatus = "unreadable";
+    } catch (error) {
+      if (meta) meta.sharedStatus = error && error.code === "ENOENT" ? "missing" : "unreadable";
+    }
     return null;
   };
 
@@ -3468,8 +3511,8 @@ async function saveSubAdmin(record, access) {
   const usernameCheck = validateUsername(
     record.username !== undefined ? record.username : (existing?.username || ""));
   if (!usernameCheck.ok) return { ok: false, message: usernameCheck.message };
-  if (usernameConflictInRegistry(registry, usernameCheck.username, existing)) {
-    return { ok: false, message: "That username is already taken. Please choose another username." };
+  if (releaseStaleUsername(registry, usernameCheck.username, existing)) {
+    return { ok: false, message: "That username is already taken by an existing account. Please choose another username." };
   }
   const role = normalizeRole(record.role || existing?.role || "standard_user");
   const account = {
@@ -3515,25 +3558,71 @@ async function registerUserAccount(record) {
   const department = String(record.department || "").trim();
   const password = String(record.password || "");
   const config = await getConfig();
-  const registry = await loadAccessRegistry(config, true);
+  // The account must be saved on the LAN share, so check reachability
+  // FIRST: an offline PC must be told to connect to the office
+  // network. Judging "already exists" from a stale local cache when
+  // the share cannot be read produced false blocks (1.0.94) — the
+  // existence verdict below is only ever made against the share's
+  // registry read just now.
+  const shareReachable = await Promise.race([
+    fsp.stat(config.sharePath).then(() => true).catch(() => false),
+    new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+  ]);
+  if (!shareReachable) {
+    return {
+      ok: false,
+      message: `The office network is not reachable. Please connect to the office network and try again.`,
+    };
+  }
+  const registryMeta = {};
+  let registry = await loadAccessRegistry(config, true, registryMeta);
+  if (registryMeta.sharedStatus === "unreadable") {
+    // The share answered but its account file could not be read:
+    // never guess existence from the local cache.
+    return {
+      ok: false,
+      message: "The account data on the office network could not be read right now. Nothing was changed. Please try again.",
+    };
+  }
+  if (registryMeta.sharedStatus === "missing") {
+    // No account file on the share yet: the truthful registry is
+    // empty (the local cache may hold accounts from another share).
+    registry = { departments: registry.departments?.length ? registry.departments : DEFAULT_DEPARTMENTS, subAdmins: [] };
+  }
   if (!record.fullName || !employeeId || !record.mobile || !record.designation
     || !record.company || !registry.departments.includes(department) || password.length < 6) {
     return { ok: false, message: "Complete all required fields and use a password of at least 6 characters." };
   }
-  // 1.0.92 stuck-account repair: an INACTIVE record with this ID
-  // (e.g. created in the old software, then deactivated/removed) is
-  // reactivated in place below instead of pushing a duplicate
-  // record; an ACTIVE record blocks with a clear next step.
-  const existingAccount = findAccountByIdentifier(registry, employeeId);
-  if (MAIN_ADMIN_USERS.has(employeeId) || (existingAccount && existingAccount.active !== false)) {
+  if (MAIN_ADMIN_USERS.has(employeeId)) {
     return {
       ok: false,
       message: "An account already exists for this Employee ID. Please sign in, or use \"Forgot password?\" on the sign-in screen if you cannot sign in.",
     };
   }
-  if (usernameConflictInRegistry(registry, usernameCheck.username, existingAccount)) {
-    return { ok: false, message: "That username is already taken. Please choose another username." };
+  // Truthful existence check (1.0.94): block ONLY when a real,
+  // sign-in-able account holds this ID (see isRealDesktopAccount).
+  // Inactive records reactivate; password-less placeholders complete;
+  // duplicate leftovers archive (never deleted). Only then may the
+  // message say an account already exists.
+  const matches = findAccountsByIdentifier(registry, employeeId);
+  const realAccount = matches.find((account) => isRealDesktopAccount(account));
+  if (realAccount) {
+    const exactId = [realAccount.employeeId, realAccount.windowsUsername]
+      .some((v) => String(v || "").trim().toLowerCase() === employeeId);
+    return {
+      ok: false,
+      message: exactId
+        ? "An account already exists for this Employee ID. Please sign in, or use \"Forgot password?\" on the sign-in screen if you cannot sign in."
+        : "This Employee ID is already used as the username or email of an existing account. Please sign in with that account, or ask the Main Admin for help.",
+    };
   }
+  const existingAccount = matches.find((account) =>
+    [account.employeeId, account.windowsUsername]
+      .some((v) => String(v || "").trim().toLowerCase() === employeeId)) || matches[0] || null;
+  if (releaseStaleUsername(registry, usernameCheck.username, existingAccount)) {
+    return { ok: false, message: "That username is already taken by an existing account. Please choose another username." };
+  }
+  const wasInactive = Boolean(existingAccount) && existingAccount.active === false;
   const now = new Date().toISOString();
   const account = {
     ...(existingAccount || {}),
@@ -3560,30 +3649,32 @@ async function registerUserAccount(record) {
     updatedBy: employeeId,
   };
   registry.subAdmins ||= [];
+  // Archive every other leftover record that matched this ID
+  // (duplicates from older versions) — kept, never deleted.
+  const leftovers = matches.filter((item) => item !== existingAccount);
+  if (leftovers.length) {
+    registry.archivedAccounts = [
+      ...(registry.archivedAccounts || []),
+      ...leftovers.map((item) => ({
+        ...item, archivedAt: now, archivedBy: employeeId,
+        archiveReason: "superseded-by-registration",
+      })),
+    ];
+    registry.subAdmins = registry.subAdmins.filter((item) => !leftovers.includes(item));
+  }
   if (existingAccount) {
     registry.subAdmins[registry.subAdmins.indexOf(existingAccount)] = account;
   } else {
     registry.subAdmins.push(account);
   }
   registry.version = Date.now();
-  // The account must be saved on the LAN share, so check reachability
-  // first: an offline PC must be told to connect to the LAN, not told
-  // about write permission. A stat on an unreachable UNC path can hang,
-  // so bound it the same way the app bounds its other share reads.
-  const shareReachable = await Promise.race([
-    fsp.stat(config.sharePath).then(() => true).catch(() => false),
-    new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
-  ]);
-  if (!shareReachable) {
-    return {
-      ok: false,
-      message: `The office network is not reachable. Please connect to the office network and try again.`,
-    };
-  }
   try {
     // Guarded save (1.0.5): refuses when the share holds accounts this
     // copy no longer has, so a stale registry can never erase them.
-    await saveAccessRegistry(config, registry);
+    // Archived leftovers are deliberate removals, named for the guard.
+    await saveAccessRegistry(config, registry, {
+      removedIds: leftovers.flatMap((item) => [item.employeeId, item.windowsUsername]),
+    });
   } catch (error) {
     // The account lives on the LAN share: the ZBOM-Admin folder must be
     // created there first. A raw mkdir error (UNKNOWN/EPERM) only confuses,
@@ -3596,8 +3687,10 @@ async function registerUserAccount(record) {
   return {
     ok: true,
     username: employeeId,
-    message: existingAccount
+    message: wasInactive
       ? "Your previous account was found and reactivated with your new password. Please sign in."
+      : existingAccount
+      ? "An account record was found for this Employee ID and has been completed with your new password. Please sign in."
       : record.requestSubAdmin
       ? "User account created. Sub-Admin access is waiting for Main Admin approval."
       : "User account created successfully.",
@@ -4126,43 +4219,186 @@ async function checkSoftwareUpdate() {
   }
 }
 
-async function installSoftwareUpdate() {
+// ---------------------------------------------------------------------------
+// Fully automatic update (1.0.94). When a newer version is found
+// (LAN ZBOM-Updates preferred at the office, online fallback), the
+// installer is downloaded/copied in the background, SHA-256
+// verified, and kept as a PENDING update: it installs automatically
+// when ZBOM is closed (never interrupting active work), or at once
+// via "Restart now". The manual Settings check/install path remains.
+// An unverified file is never installed; a failed download simply
+// retries at the next check.
+// ---------------------------------------------------------------------------
+function pendingUpdateFile() {
+  return path.join(app.getPath("userData"), "zbom-pending-update.json");
+}
+async function readPendingUpdate() {
+  try {
+    const pending = JSON.parse(await fsp.readFile(pendingUpdateFile(), "utf8"));
+    if (!pending || !pending.version || !pending.installerPath || !pending.sha256) return null;
+    if (compareVersions(pending.version, app.getVersion()) <= 0) {
+      await fsp.unlink(pendingUpdateFile()).catch(() => {});
+      return null;
+    }
+    if (!fs.existsSync(pending.installerPath)) return null;
+    return pending;
+  } catch { return null; }
+}
+async function writePendingUpdate(pending) {
+  await writeJsonAtomic(pendingUpdateFile(), pending);
+}
+async function clearPendingUpdate() {
+  await fsp.unlink(pendingUpdateFile()).catch(() => {});
+}
+
+// Download/copy + verify the installer for one update source.
+// Returns { ok, version, file, sha256, source, publishedAt,
+// installerPath } with a verified local installer, or a failure.
+async function prepareLanUpdate() {
   const update = await checkSoftwareUpdate();
   if (!update.available) return update;
-
   const calculatedHash = await sha256(update.installer);
   if (calculatedHash.toLowerCase() !== update.manifest.sha256.toLowerCase()) {
     return { ok: false, available: true, message: "Update verification failed. The installer was not opened." };
   }
-
   const localInstaller = path.join(app.getPath("userData"), path.basename(update.manifest.file));
-  // Data preservation (1.0.5): back up the whole ZBOM-Admin data set
-  // before the new version is installed, so an update can never lose
-  // accounts or settings. Best-effort — a backup failure never blocks
-  // the update itself.
-  try {
-    const config = await getConfig();
-    await backupAllSharedData(config, `update-${app.getVersion()}-to-${update.manifest.version}`);
-  } catch {}
   await fsp.copyFile(update.installer, localInstaller);
   const localHash = await sha256(localInstaller);
   if (localHash.toLowerCase() !== update.manifest.sha256.toLowerCase()) {
+    await fsp.unlink(localInstaller).catch(() => {});
     return { ok: false, available: true, message: "Downloaded update verification failed." };
   }
+  return {
+    ok: true, available: true, source: "lan",
+    version: update.manifest.version, file: path.basename(update.manifest.file),
+    sha256: update.manifest.sha256, publishedAt: update.manifest.publishedAt || "",
+    installerPath: localInstaller,
+  };
+}
 
+async function runPreparedInstaller(prepared, { relaunch = true } = {}) {
+  // Re-verify immediately before running: never install unverified.
+  const hash = await sha256(prepared.installerPath).catch(() => "");
+  if (hash.toLowerCase() !== String(prepared.sha256).toLowerCase()) {
+    await fsp.unlink(prepared.installerPath).catch(() => {});
+    await clearPendingUpdate();
+    return { ok: false, available: true, message: "Update verification failed. The installer was not opened." };
+  }
+  // Data preservation (1.0.5): back up shared data before installing
+  // (best-effort — never blocks the update itself).
+  try {
+    const config = await getConfig();
+    await backupAllSharedData(config, `update-${app.getVersion()}-to-${prepared.version}`);
+  } catch {}
+  if (process.env.ZBOM_UPDATE_DRY_RUN === "1" || process.platform !== "win32") {
+    return { ok: true, available: true, verified: true, dryRun: true, message: `ZBOM ${prepared.version} downloaded and verified.` };
+  }
   const updaterScript = path.join(app.getPath("temp"), `zbom-update-${Date.now()}.cmd`);
   const installedExe = path.join(process.env.LOCALAPPDATA || "", "Programs", "ZBOM", "ZBOM.exe");
   const script = [
     "@echo off",
     "timeout /t 3 /nobreak >nul",
-    `"${localInstaller}" /S`,
-    `if exist "${installedExe}" start "" "${installedExe}"`,
+    `"${prepared.installerPath}" /S`,
+    ...(relaunch ? [`if exist "${installedExe}" start "" "${installedExe}"`] : []),
     "del \"%~f0\"",
   ].join("\r\n");
   await fsp.writeFile(updaterScript, script, "utf8");
   spawn("cmd.exe", ["/c", updaterScript], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+  await clearPendingUpdate();
   setTimeout(() => app.quit(), 500);
   return { ok: true, installing: true, message: "Installing verified update…" };
+}
+
+async function installSoftwareUpdate() {
+  const prepared = await prepareLanUpdate();
+  if (!prepared.ok || !prepared.available) return prepared;
+  return runPreparedInstaller(prepared, { relaunch: true });
+}
+
+let autoUpdateInFlight = null;
+// Background auto-download: newest of LAN/online (LAN wins ties —
+// preferred at the office), verified, stored as pending install.
+async function autoDownloadUpdate() {
+  if (autoUpdateInFlight) return autoUpdateInFlight;
+  autoUpdateInFlight = (async () => {
+    const [lan, online] = await Promise.all([
+      checkSoftwareUpdate().catch(() => null),
+      checkOnlineUpdate().catch(() => null),
+    ]);
+    const candidates = [];
+    if (lan && lan.available) candidates.push({ source: "lan", version: lan.manifest.version });
+    if (online && online.available) candidates.push({ source: "online", version: online.manifest.version });
+    if (!candidates.length) {
+      return { ok: true, available: false, pending: await readPendingUpdate(), currentVersion: app.getVersion() };
+    }
+    candidates.sort((a, b) => compareVersions(b.version, a.version)
+      || (a.source === "lan" ? -1 : 1));
+    const best = candidates[0];
+    const existing = await readPendingUpdate();
+    if (existing && compareVersions(existing.version, best.version) >= 0) {
+      return { ok: true, available: true, downloaded: true, pending: existing, currentVersion: app.getVersion() };
+    }
+    const prepared = best.source === "lan"
+      ? await prepareLanUpdate()
+      : await prepareOnlineUpdate();
+    if (!prepared.ok || !prepared.available) {
+      // Silent failure: the next check retries.
+      return { ok: false, available: true, downloaded: false, silent: true, message: prepared.message || "Update download failed.", currentVersion: app.getVersion() };
+    }
+    const pending = {
+      version: prepared.version, file: prepared.file, sha256: prepared.sha256,
+      source: prepared.source, publishedAt: prepared.publishedAt || "",
+      installerPath: prepared.installerPath, downloadedAt: new Date().toISOString(),
+    };
+    await writePendingUpdate(pending);
+    return { ok: true, available: true, downloaded: true, pending, currentVersion: app.getVersion() };
+  })();
+  try { return await autoUpdateInFlight; }
+  finally { autoUpdateInFlight = null; }
+}
+
+async function autoUpdateStatus() {
+  const pending = await readPendingUpdate();
+  return { ok: true, pending, currentVersion: app.getVersion() };
+}
+
+async function restartToUpdate() {
+  const pending = await readPendingUpdate();
+  if (!pending) return { ok: false, available: false, message: "No downloaded update is waiting." };
+  return runPreparedInstaller(pending, { relaunch: true });
+}
+
+// Install the pending update when ZBOM closes (1.0.94): verify once
+// more, spawn the silent installer without relaunching (the user
+// chose to close; the next launch is the new version), then quit.
+let pendingInstallOnQuitStarted = false;
+async function installPendingUpdateOnQuit() {
+  const pending = await readPendingUpdate();
+  if (!pending) return false;
+  const hash = await sha256(pending.installerPath).catch(() => "");
+  if (hash.toLowerCase() !== String(pending.sha256).toLowerCase()) {
+    await fsp.unlink(pending.installerPath).catch(() => {});
+    await clearPendingUpdate();
+    return false;
+  }
+  try {
+    const config = await getConfig();
+    await backupAllSharedData(config, `update-${app.getVersion()}-to-${pending.version}`);
+  } catch {}
+  if (process.env.ZBOM_UPDATE_DRY_RUN === "1" || process.platform !== "win32") {
+    return true;
+  }
+  const updaterScript = path.join(app.getPath("temp"), `zbom-update-${Date.now()}.cmd`);
+  const script = [
+    "@echo off",
+    "timeout /t 3 /nobreak >nul",
+    `"${pending.installerPath}" /S`,
+    "del \"%~f0\"",
+  ].join("\r\n");
+  await fsp.writeFile(updaterScript, script, "utf8");
+  spawn("cmd.exe", ["/c", updaterScript], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+  await clearPendingUpdate();
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -4226,7 +4462,7 @@ async function checkOnlineUpdate() {
   }
 }
 
-async function installOnlineUpdate() {
+async function prepareOnlineUpdate() {
   const update = await checkOnlineUpdate();
   if (!update.available) return update;
   const localInstaller = path.join(app.getPath("userData"), path.basename(update.manifest.file));
@@ -4265,27 +4501,18 @@ async function installOnlineUpdate() {
   } finally {
     clearTimeout(timer);
   }
-  // Verified. Back up shared data first (best-effort, as LAN update).
-  try {
-    const config = await getConfig();
-    await backupAllSharedData(config, `update-${app.getVersion()}-to-${update.manifest.version}`);
-  } catch {}
-  if (process.env.ZBOM_UPDATE_DRY_RUN === "1" || process.platform !== "win32") {
-    return { ok: true, available: true, verified: true, dryRun: true, message: `ZBOM ${update.manifest.version} downloaded and verified.` };
-  }
-  const updaterScript = path.join(app.getPath("temp"), `zbom-update-${Date.now()}.cmd`);
-  const installedExe = path.join(process.env.LOCALAPPDATA || "", "Programs", "ZBOM", "ZBOM.exe");
-  const script = [
-    "@echo off",
-    "timeout /t 3 /nobreak >nul",
-    `"${localInstaller}" /S`,
-    `if exist "${installedExe}" start "" "${installedExe}"`,
-    "del \"%~f0\"",
-  ].join("\r\n");
-  await fsp.writeFile(updaterScript, script, "utf8");
-  spawn("cmd.exe", ["/c", updaterScript], { detached: true, stdio: "ignore", windowsHide: true }).unref();
-  setTimeout(() => app.quit(), 500);
-  return { ok: true, installing: true, message: "Installing verified update…" };
+  return {
+    ok: true, available: true, source: "online",
+    version: update.manifest.version, file: path.basename(update.manifest.file),
+    sha256: update.manifest.sha256, publishedAt: update.manifest.publishedAt || "",
+    installerPath: localInstaller,
+  };
+}
+
+async function installOnlineUpdate() {
+  const prepared = await prepareOnlineUpdate();
+  if (!prepared.ok || !prepared.available) return prepared;
+  return runPreparedInstaller(prepared, { relaunch: true });
 }
 
 async function publishSoftwareUpdate(version, access) {
@@ -7394,7 +7621,9 @@ app.whenReady().then(async () => {
     "erp:has-remembered-login", "erp:forget-remembered-login",
     "erp:get-saved-signin", "erp:logout", "erp:get-reviews",
     "erp:check-software-update", "erp:check-online-update",
-    "erp:install-online-update", "erp:reload-app", "erp:record-usage",
+    "erp:install-online-update", "erp:auto-download-update",
+    "erp:auto-update-status", "erp:restart-to-update",
+    "erp:reload-app", "erp:record-usage",
     "erp:open-path", "erp:account-heartbeat",
   ]);
   const TEMP_ALLOWED_CHANNELS = new Set([
@@ -11125,6 +11354,9 @@ function summarizeUserActivity(events) {
   ipcMain.handle("erp:install-software-update", () => installSoftwareUpdate());
   ipcMain.handle("erp:check-online-update", () => checkOnlineUpdate());
   ipcMain.handle("erp:install-online-update", () => installOnlineUpdate());
+  ipcMain.handle("erp:auto-download-update", () => autoDownloadUpdate());
+  ipcMain.handle("erp:auto-update-status", () => autoUpdateStatus());
+  ipcMain.handle("erp:restart-to-update", () => restartToUpdate());
   ipcMain.handle("erp:reload-app", (event) => {
     event.sender.reload();
     return { ok: true };
@@ -13074,4 +13306,12 @@ function summarizeUserActivity(events) {
 app.on("window-all-closed", () => {
   previewWatcher?.close();
   if (process.platform !== "darwin") app.quit();
+});
+app.on("before-quit", (event) => {
+  if (pendingInstallOnQuitStarted) return;
+  pendingInstallOnQuitStarted = true;
+  event.preventDefault();
+  installPendingUpdateOnQuit()
+    .catch(() => {})
+    .finally(() => app.quit());
 });

@@ -10212,34 +10212,106 @@ async function refreshAccess() {
 
 let softwareUpdateSource = "lan";
 let softwareUpdateDismissed = false;
+let softwareUpdateDismissedVersion = "";
+let softwareUpdateDismissedAt = 0;
+let softwareUpdateDownloadedVersion = "";
+let softwareUpdateRetryTimer = null;
+// Fully automatic update (1.0.94): check on startup, every 2 hours
+// while running, and on sign-in. A newer version downloads in the
+// background and installs when ZBOM closes — the banner only offers
+// "Restart now" / "Later". Failed checks/downloads retry silently
+// after 15 minutes; the manual Settings path remains.
+const SOFTWARE_UPDATE_CHECK_MS = 2 * 60 * 60 * 1000;
+const SOFTWARE_UPDATE_RETRY_MS = 15 * 60 * 1000;
+function compareVersionStrings(left, right) {
+  const a = String(left || "").split(".").map((v) => Number(v) || 0);
+  const b = String(right || "").split(".").map((v) => Number(v) || 0);
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0) ? 1 : -1;
+  }
+  return 0;
+}
+function scheduleSoftwareUpdateRetry() {
+  if (softwareUpdateRetryTimer) return;
+  softwareUpdateRetryTimer = window.setTimeout(() => {
+    softwareUpdateRetryTimer = null;
+    checkSoftwareUpdate(true).catch(() => {});
+  }, SOFTWARE_UPDATE_RETRY_MS);
+}
+function showSoftwareUpdateBanner(version, downloaded) {
+  $("#softwareUpdateTitle").textContent = downloaded
+    ? `New version ${version} downloaded`
+    : `New version ${version} is available`;
+  $("#softwareUpdateText").textContent = downloaded
+    ? "It will install automatically when you close ZBOM. Restart now to use it right away."
+    : "Downloading in the background — it will install automatically when you close ZBOM.";
+  const button = $("#installSoftwareUpdate");
+  if (button) {
+    button.disabled = !downloaded;
+    button.textContent = downloaded ? "Restart now" : "Downloading…";
+  }
+  const dismissedRecently = softwareUpdateDismissed
+    && softwareUpdateDismissedVersion === version
+    && Date.now() - softwareUpdateDismissedAt < SOFTWARE_UPDATE_CHECK_MS;
+  if (!dismissedRecently) $("#softwareUpdate").classList.remove("hidden");
+}
 async function checkSoftwareUpdate(silent = true) {
   try {
-    // LAN (office ZBOM-Updates) first — preferred where available.
-    let result = await window.erp.checkSoftwareUpdate();
-    softwareUpdateSource = "lan";
-    if (!result.available && typeof window.erp.checkOnlineUpdate === "function") {
-      // Online check (1.0.85): silent when there is no internet.
-      const online = await window.erp.checkOnlineUpdate().catch(() => null);
-      if (online && online.available) {
-        result = online;
-        softwareUpdateSource = "online";
-      } else if (!silent && online && online.ok) {
-        result = online;
-      }
+    // LAN (office ZBOM-Updates) preferred, online fallback; when both
+    // offer a version the newest wins (LAN on a tie).
+    const [lan, online] = await Promise.all([
+      window.erp.checkSoftwareUpdate().catch(() => null),
+      typeof window.erp.checkOnlineUpdate === "function"
+        ? window.erp.checkOnlineUpdate().catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    let result = null;
+    if (lan && lan.available && online && online.available) {
+      result = compareVersionStrings(online.manifest.version, lan.manifest.version) > 0 ? online : lan;
+      softwareUpdateSource = result === online ? "online" : "lan";
+    } else if (lan && lan.available) {
+      result = lan; softwareUpdateSource = "lan";
+    } else if (online && online.available) {
+      result = online; softwareUpdateSource = "online";
     }
-    if (result.available) {
-      $("#softwareUpdateTitle").textContent = `New version ${result.manifest.version} is available`;
-      $("#softwareUpdateText").textContent = softwareUpdateSource === "online"
-        ? `ZBOM ${result.manifest.version} is ready to download. Click Update Now to download, verify and install · Published ${formatDate(result.manifest.publishedAt)}`
-        : `New features are ready. Click Update Now to install and restart · Published ${formatDate(result.manifest.publishedAt)}`;
-      if (!softwareUpdateDismissed || !silent) $("#softwareUpdate").classList.remove("hidden");
-      if (!silent) showNotice(result.message, "success");
-    } else {
+    if (!result) {
+      // Nothing newer (or both checks failed silently): keep any
+      // already-downloaded pending update visible, retry failures.
+      const status = typeof window.erp.autoUpdateStatus === "function"
+        ? await window.erp.autoUpdateStatus().catch(() => null) : null;
+      if (status && status.pending) {
+        softwareUpdateDownloadedVersion = status.pending.version;
+        softwareUpdateSource = status.pending.source || softwareUpdateSource;
+        showSoftwareUpdateBanner(status.pending.version, true);
+        return { ok: true, available: true, downloaded: true, manifest: status.pending };
+      }
       $("#softwareUpdate").classList.add("hidden");
-      if (!silent) showNotice(result.ok ? "ZBOM is up to date." : result.message, result.ok ? "success" : "warning");
+      if ((!lan || !lan.ok) && (!online || !online.ok)) scheduleSoftwareUpdateRetry();
+      if (!silent) {
+        const known = (online && online.ok) ? online : lan;
+        showNotice(known && known.ok ? "ZBOM is up to date." : "Update check is not available right now. It will retry automatically.",
+          known && known.ok ? "success" : "warning");
+      }
+      return lan || online;
+    }
+    const version = result.manifest.version;
+    showSoftwareUpdateBanner(version, softwareUpdateDownloadedVersion === version);
+    if (!silent) showNotice(result.message, "success");
+    // Background download + verify; install happens on close.
+    if (typeof window.erp.autoDownloadUpdate === "function"
+      && softwareUpdateDownloadedVersion !== version) {
+      const downloaded = await window.erp.autoDownloadUpdate().catch(() => null);
+      if (downloaded && downloaded.downloaded && downloaded.pending) {
+        softwareUpdateDownloadedVersion = downloaded.pending.version;
+        softwareUpdateSource = downloaded.pending.source || softwareUpdateSource;
+        showSoftwareUpdateBanner(downloaded.pending.version, true);
+        return { ...result, downloaded: true, manifest: downloaded.pending };
+      }
+      scheduleSoftwareUpdateRetry();
     }
     return result;
   } catch (error) {
+    scheduleSoftwareUpdateRetry();
     if (!silent) showNotice(`Update check failed: ${error.message}`, "warning");
     return null;
   }
@@ -10280,7 +10352,11 @@ async function updateEverything() {
   const software = await checkSoftwareUpdate(true);
   if (software?.available) {
     $("#updateNow").textContent = "Installing...";
-    const install = await window.erp.installSoftwareUpdate();
+    const install = software.downloaded && typeof window.erp.restartToUpdate === "function"
+      ? await window.erp.restartToUpdate()
+      : softwareUpdateSource === "online"
+      ? await window.erp.installOnlineUpdate()
+      : await window.erp.installSoftwareUpdate();
     if (!install.ok) {
       showNotice(install.message || "Software update could not be installed.", "warning");
       $("#updateNow").disabled = false;
@@ -10453,6 +10529,8 @@ async function initialize() {
       }
       renderAccess();
       openAssignedDepartment();
+      softwareUpdateDismissed = false;
+      checkSoftwareUpdate(true).catch(() => {});
       showNotice(remembered.message || "Signed in with your saved login.", "success");
       window.erp.getState().then((fresh) => {
         if (fresh?.snapshot) { state.snapshot = fresh.snapshot; renderState(); }
@@ -10464,12 +10542,16 @@ async function initialize() {
   window.setInterval(() => {
     if ($("#autoUpdate")?.checked && state.authenticated) {
       updateData(false, true).catch(() => {});
-      checkSoftwareUpdate(true).catch(() => {});
     }
     // Re-validate the office network even when automatic updates are off.
     refreshNetworkStatus().catch(() => {});
     refreshUserMessagesBadge().catch(() => {});
   }, 60 * 1000);
+  // Fully automatic software update: re-check every 2 hours while
+  // ZBOM stays open, signed in or not (1.0.94).
+  window.setInterval(() => {
+    checkSoftwareUpdate(true).catch(() => {});
+  }, SOFTWARE_UPDATE_CHECK_MS);
 }
 
 async function openAdminLogin() {
@@ -10568,6 +10650,10 @@ async function confirmAdminLogin() {
   $("#adminLoginError").classList.add("hidden");
   renderAccess();
   openAssignedDepartment();
+  // Auto-update check on sign-in (1.0.94): a dismissed banner may
+  // show again for the newly signed-in user.
+  softwareUpdateDismissed = false;
+  checkSoftwareUpdate(true).catch(() => {});
   showNotice(result.message, "success");
   // A temporary-password sign-in is one-time: the user must set a new
   // password right away (the temporary password is already used up).
@@ -11353,7 +11439,12 @@ $("#openDownloadedFile")?.addEventListener("click", () => {
 $("#closeDownloadNotice")?.addEventListener("click", () => $("#downloadComplete").classList.add("hidden"));
 $("#checkSoftwareUpdate")?.addEventListener("click", () => checkSoftwareUpdate(false));
 $("#dismissSoftwareUpdate")?.addEventListener("click", () => {
+  // Later only hides the notice: the downloaded update still
+  // installs automatically when ZBOM closes, and the banner returns
+  // at the next check / sign-in / newer version.
   softwareUpdateDismissed = true;
+  softwareUpdateDismissedVersion = softwareUpdateDownloadedVersion;
+  softwareUpdateDismissedAt = Date.now();
   $("#softwareUpdate").classList.add("hidden");
 });
 $("#checkOnlineUpdate")?.addEventListener("click", () => {
@@ -11362,18 +11453,24 @@ $("#checkOnlineUpdate")?.addEventListener("click", () => {
 });
 $("#installSoftwareUpdate")?.addEventListener("click", async () => {
   $("#installSoftwareUpdate").disabled = true;
-  $("#installSoftwareUpdate").textContent = softwareUpdateSource === "online" ? "Downloading…" : "Verifying…";
-  const result = softwareUpdateSource === "online"
+  $("#installSoftwareUpdate").textContent = softwareUpdateDownloadedVersion
+    ? "Restarting…" : softwareUpdateSource === "online" ? "Downloading…" : "Verifying…";
+  const result = softwareUpdateDownloadedVersion
+    && typeof window.erp.restartToUpdate === "function"
+    ? await window.erp.restartToUpdate()
+    : softwareUpdateSource === "online"
     ? await window.erp.installOnlineUpdate()
     : await window.erp.installSoftwareUpdate();
   if (!result.ok) {
     showNotice(result.message, "warning");
     $("#installSoftwareUpdate").disabled = false;
-    $("#installSoftwareUpdate").textContent = "Update Now & Restart";
+    $("#installSoftwareUpdate").textContent = softwareUpdateDownloadedVersion
+      ? "Restart now" : "Update Now & Restart";
   } else if (result.dryRun) {
     showNotice(result.message, "success");
     $("#installSoftwareUpdate").disabled = false;
-    $("#installSoftwareUpdate").textContent = "Update Now & Restart";
+    $("#installSoftwareUpdate").textContent = softwareUpdateDownloadedVersion
+      ? "Restart now" : "Update Now & Restart";
   }
 });
 $("#publishSoftwareUpdate")?.addEventListener("click", async () => {

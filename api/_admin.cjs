@@ -211,6 +211,29 @@ async function identifierConflict(db, { username = "", employeeId = "", exceptPr
   return "";
 }
 
+// "Real account" test (1.0.94, mirror of desktop isRealDesktopAccount;
+// user rule: say an account exists ONLY when a real account truly
+// exists). Real = active AND sign-in-able: a password credential or a
+// live (unused, unexpired) temporary password. Inactive rows,
+// password-less placeholders (pre-entered Manpower people, unfinished
+// imports), expired/used temp credentials are NOT accounts yet —
+// creation completes/reactivates/converts them instead of falsely
+// saying "already exists". A Manpower person record is never an
+// account and is never consulted here.
+function isRealProfile(row, nowMs = Date.now()) {
+  if (!row || row.active === false) return false;
+  const cred = row.password_credential;
+  if (cred && cred.salt && cred.hash) return true;
+  const temp = row.temp_credential;
+  if (temp && temp.salt && temp.hash && temp.used !== true) {
+    return !temp.expiresAt || Date.parse(temp.expiresAt) > nowMs;
+  }
+  return false;
+}
+function isArchivedProfile(row) {
+  return /#archived-/.test(String((row && row.employee_id) || ""));
+}
+
 // Desktop hashPassword (access.js): PBKDF2-SHA256, 150,000 iterations,
 // 32-byte key, 16-byte hex salt (the hex string itself is the salt).
 function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
@@ -1397,7 +1420,24 @@ function createAdminHandlers(deps = {}) {
     });
   }, { superOnly: true });
 
-  const createUser = handler("POST", async ({ res, actor, body, scope }) => {
+  // Archive-release a non-real blocking record (1.0.94): deactivate
+  // and free its identifiers, row NEVER deleted, originals audit-
+  // logged — same shape as the 1.0.92 repair archive.
+  async function releaseBlockingRecord(row, actor, scope, reason) {
+    const now = nowFn();
+    const archivedId = normalizeId(row.employee_id) + "#archived-" + now.getTime().toString(36);
+    await companyModule.updateRows(db, "profiles", profileEq(row), {
+      employee_id: archivedId, username: "", email: "", active: false,
+      updated_at: now.toISOString(), updated_by: actor,
+    });
+    await logActivity(actor, "account-record-archived", normalizeId(row.employee_id), {
+      reason, originalEmployeeId: row.employee_id,
+      originalUsername: row.username || "", originalEmail: row.email || "",
+      archivedEmployeeId: archivedId,
+    }, scope);
+  }
+
+  const createUser = handler("POST", async ({ res, actor, body, scope, panelActor }) => {
     const validated = validateCreateInput(body, scope);
     if (!validated.ok) {
       sendJson(res, 400, { ok: false, message: validated.message });
@@ -1408,30 +1448,103 @@ function createAdminHandlers(deps = {}) {
       sendJson(res, 400, { ok: false, message: "An account already exists for this Employee ID." });
       return;
     }
-    const found = await getProfile(input.employeeId, scope);
-    // A free account with this ID is a blocking record, not this
-    // company's account: it must go through repair, not reactivation.
-    const existing = found && found.role !== "free_user" ? found : null;
-    if (existing && existing.active !== false) {
-      sendJson(res, 400, { ok: false, message: "An account already exists for this Employee ID." });
-      return;
-    }
-    // 1.0.92: a record outside this scope (free/legacy/other
-    // company) or a taken username must say so plainly and point at
-    // the repair path, not fail as a generic duplicate or a 500.
-    const conflict = await identifierConflict(db, {
-      username: input.username,
-      employeeId: existing ? "" : input.employeeId,
-      exceptProfileId: existing ? existing.id : null,
-    });
-    if (conflict) {
+    // Truthful existence check (1.0.94): block ONLY when a real,
+    // sign-in-able account holds this ID (isRealProfile). Inactive
+    // records reactivate, password-less placeholders complete, free/
+    // legacy records convert into this company, duplicate leftovers
+    // archive-release — creation proceeds. Only a real account may
+    // produce an "already exists" message, and it says where.
+    const isSuper = panelActor && panelActor.kind === "super_admin";
+    const matches = (await findProfilesByIdentifier(db, input.employeeId))
+      .filter((row) => !isArchivedProfile(row));
+    const exactRows = matches.filter(
+      (row) => normalizeId(row.employee_id) === input.employeeId);
+    const identifierRows = matches.filter(
+      (row) => normalizeId(row.employee_id) !== input.employeeId);
+    const inScope = (row) => companyModule.rowMatchesScope(row, scope);
+    const categoryOf = (row) => row.role === "free_user" ? "free"
+      : inScope(row) ? "company"
+      : !row.company_id ? "legacy" : "other-company";
+    const realExact = exactRows.find((row) => isRealProfile(row));
+    if (realExact && categoryOf(realExact) === "company") {
       sendJson(res, 400, {
         ok: false,
-        message: conflict + (conflict.includes("Employee ID")
-          ? " It is not in this company's user list — search the exact ID above to see the blocking record and repair it."
-          : ""),
+        message: "An account already exists for this Employee ID in this company. The user can sign in, or use Forgot password / Reset password if they cannot.",
       });
       return;
+    }
+    if (realExact && categoryOf(realExact) === "other-company") {
+      sendJson(res, 400, {
+        ok: false,
+        message: "An account already exists for this Employee ID in another company, so it cannot be created here. The Super Admin can review it from the exact-ID search above.",
+      });
+      return;
+    }
+    const realIdentifier = identifierRows.find((row) => isRealProfile(row));
+    if (realIdentifier) {
+      sendJson(res, 400, {
+        ok: false,
+        message: "This Employee ID is already used as the username or email of an existing account, so it cannot be created again.",
+      });
+      return;
+    }
+    // Pick the record to complete/convert: in-scope first, then
+    // legacy/free, then (Super Admin only) another company's
+    // non-real leftover. A Company Admin never touches another
+    // company's record — that case says so plainly.
+    const rank = (row) => categoryOf(row) === "company" ? 0
+      : categoryOf(row) === "other-company" ? 2 : 1;
+    const candidates = exactRows.slice().sort((a, b) => rank(a) - rank(b));
+    let existing = candidates[0] || null;
+    if (existing && categoryOf(existing) === "other-company" && !isSuper) {
+      sendJson(res, 400, {
+        ok: false,
+        message: "An old record for this Employee ID exists in another company. Ask the Super Admin to release it, then create the account.",
+      });
+      return;
+    }
+    const convertedFrom = existing && categoryOf(existing) !== "company"
+      ? categoryOf(existing) : "";
+    // Archive-release every other leftover that matched this ID.
+    for (const row of exactRows) {
+      if (existing && String(row.id || "") === String(existing.id || "")) continue;
+      if (categoryOf(row) === "other-company" && !isSuper) continue;
+      await releaseBlockingRecord(row, actor, scope, "superseded-by-create-user");
+    }
+    for (const row of identifierRows) {
+      if (categoryOf(row) === "other-company" && !isSuper) continue;
+      await companyModule.updateRows(db, "profiles", profileEq(row), {
+        username: normalizeId(row.username) === input.employeeId ? "" : row.username,
+        email: normalizeId(row.email) === input.employeeId ? "" : row.email,
+        updated_at: nowFn().toISOString(), updated_by: actor,
+      });
+    }
+    // Username / email uniqueness: only a REAL account blocks; a
+    // non-real holder releases the identifier.
+    const emailInput = String(body.email || "").trim().toLowerCase().slice(0, 200);
+    for (const [kind, value] of [["username", input.username], ["email", emailInput]]) {
+      if (!value) continue;
+      const holders = (await findProfilesByIdentifier(db, value))
+        .filter((row) => !isArchivedProfile(row)
+          && !(existing && String(row.id || "") === String(existing.id || "")));
+      const realHolder = holders.find((row) => isRealProfile(row));
+      if (realHolder) {
+        sendJson(res, 400, {
+          ok: false,
+          message: kind === "username"
+            ? "That username is already taken by an existing account. Please choose another username."
+            : "That email is already used by an existing account.",
+        });
+        return;
+      }
+      for (const row of holders) {
+        if (categoryOf(row) === "other-company" && !isSuper) continue;
+        await companyModule.updateRows(db, "profiles", profileEq(row), {
+          username: normalizeId(row.username) === value ? "" : row.username,
+          email: normalizeId(row.email) === value ? "" : row.email,
+          updated_at: nowFn().toISOString(), updated_by: actor,
+        });
+      }
     }
     const now = nowFn();
     const tempPassword = generateTempPasswordValue();
@@ -1458,7 +1571,7 @@ function createAdminHandlers(deps = {}) {
       updated_at: now.toISOString(),
       updated_by: actor,
       company_id: scope.companyId,
-      email: String(body.email || "").trim().toLowerCase().slice(0, 200),
+      email: emailInput || (existing && existing.email) || "",
       phone: String(body.phone || input.mobile || "").trim().slice(0, 40),
       country: String(body.country || "").trim().slice(0, 80),
       company_name: scope.name || input.company,
@@ -1471,14 +1584,23 @@ function createAdminHandlers(deps = {}) {
       type: "upsert-account",
       account: accountRecordFromProfile(saved, { tempPasswordCredential: tempCredential }),
     }, actor, scope);
-    await logActivity(actor, "user-created", input.employeeId, { department: input.department, role: input.role }, scope);
+    await logActivity(actor, "user-created", input.employeeId, {
+      department: input.department, role: input.role,
+      ...(convertedFrom ? { convertedFrom } : {}),
+      ...(existing && !convertedFrom ? { completedExistingRecord: true } : {}),
+    }, scope);
     // The temp password plaintext is returned exactly once, here.
     sendJson(res, 200, {
       ok: true,
       user: publicProfile(saved),
       tempPassword,
       tempExpiresAt: tempCredential.expiresAt,
-      message: "Account created. Give the temporary password to the user — it is shown only once.",
+      message: convertedFrom
+        ? "Account created from the existing " + (convertedFrom === "free" ? "free" : "legacy")
+          + " record. Give the temporary password to the user — it is shown only once."
+        : existing
+        ? "Account completed from the existing record. Give the temporary password to the user — it is shown only once."
+        : "Account created. Give the temporary password to the user — it is shown only once.",
     });
   });
 
@@ -2611,12 +2733,24 @@ function createAdminHandlers(deps = {}) {
         sendJson(res, 400, { ok: false, message: usernameCheck.message });
         return;
       }
-      const conflict = await identifierConflict(db, {
-        username: usernameCheck.username, exceptProfileId: existing.id,
-      });
-      if (conflict) {
-        sendJson(res, 400, { ok: false, message: conflict });
+      // Only a real account's username blocks (1.0.94); a non-real
+      // holder releases it.
+      const holders = (await findProfilesByIdentifier(db, usernameCheck.username))
+        .filter((row) => !isArchivedProfile(row)
+          && String(row.id || "") !== String(existing.id || ""));
+      if (holders.some((row) => isRealProfile(row))) {
+        sendJson(res, 400, {
+          ok: false,
+          message: "That username is already taken by an existing account. Please choose another username.",
+        });
         return;
+      }
+      for (const row of holders) {
+        await companyModule.updateRows(db, "profiles", profileEq(row), {
+          username: normalizeId(row.username) === usernameCheck.username ? "" : row.username,
+          email: normalizeId(row.email) === usernameCheck.username ? "" : row.email,
+          updated_at: nowFn().toISOString(), updated_by: actor,
+        });
       }
       patch.username = usernameCheck.username;
     }
@@ -2690,6 +2824,25 @@ function createAdminHandlers(deps = {}) {
       const clash = await companyModule.loadCompany(db, { slug });
       if (clash) return { ok: false, status: 400, message: "A company with this slug already exists." };
     }
+    // Truthful duplicate check (1.0.94): a real company account with
+    // the admin email blocks with an accurate message BEFORE anything
+    // is created; a free/legacy/non-real record converts into the
+    // Company Admin instead of duplicating the identity.
+    let existingAdmin = null;
+    if (input.adminEmail) {
+      const matches = (await findProfilesByIdentifier(db, normalizeId(input.adminEmail)))
+        .filter((row) => !isArchivedProfile(row));
+      const realCompany = matches.find((row) => isRealProfile(row)
+        && row.role !== "free_user" && row.company_id);
+      if (realCompany) {
+        return {
+          ok: false, status: 400,
+          message: "An account already exists for this email in another company, so a new company cannot be created with it.",
+        };
+      }
+      existingAdmin = matches.find(
+        (row) => normalizeId(row.employee_id) === normalizeId(input.adminEmail)) || null;
+    }
     let company;
     try {
       company = await db.insert("companies", {
@@ -2740,7 +2893,11 @@ function createAdminHandlers(deps = {}) {
         country: input.country || "",
         company_name: input.name,
       };
-      adminUser = await companyModule.insertRow(db, "profiles", row);
+      adminUser = existingAdmin
+        ? (await companyModule.updateRows(db, "profiles", profileEq(existingAdmin), {
+            ...row, created_at: existingAdmin.created_at || row.created_at,
+          }))[0] || { ...existingAdmin, ...row }
+        : await companyModule.insertRow(db, "profiles", row);
     }
     await companyModule.audit(db, {
       companyId: company.id, actor, action: "company-created",
@@ -5147,6 +5304,7 @@ module.exports = {
   validateUsername,
   findProfilesByIdentifier,
   identifierConflict,
+  isRealProfile,
   FREE_REGISTER_FAIL,
   guestTrialStatus,
   GUEST_TRIAL_DAYS,
