@@ -222,6 +222,7 @@
       + (user.telephone ? " · Tel " + esc(user.telephone) : "")
       + " · Valid until " + esc(fmtDate(user.validUntil))
       + " · Password " + (user.passwordSet ? "set" : "not set yet")
+      + " · " + (user.syncLabel || (user.passwordSet ? "Synced — can sign in on any computer" : "Not synced yet — no online password"))
       + "</p>"
       + '<div class="row">'
       + '<div><label>Renew validity</label><select id="renewMonths">'

@@ -584,6 +584,13 @@ function publicProfile(row) {
     subAdminRequested: row.sub_admin_requested === true,
     requestedDepartment: row.requested_department || "",
     passwordSet: row.password_set === true,
+    // 1.0.97: Admin Panel sync visibility. A profile with a hashed
+    // credential can sign in on any computer ("Synced"); without one
+    // it is a placeholder/LAN-only record ("Not synced yet").
+    syncStatus: row.password_set === true || row.password_credential ? "synced" : "not-synced",
+    syncLabel: row.password_set === true || row.password_credential
+      ? "Synced — can sign in on any computer"
+      : "Not synced yet — no online password", 
     deviceLimit: sessionsModule.deviceLimitFor(row),
     createdAt: row.created_at || "",
     updatedAt: row.updated_at || "",
@@ -4532,6 +4539,37 @@ function createDesktopLoginHandlers(deps = {}) {
     }
     if (existing && existing.password_credential) {
       if (auth.verifyPassword(password, existing.password_credential)) {
+        // 1.0.97: a matching credential on a free/legacy/no-company
+        // row used to return "already synced" while the account stayed
+        // invisible in the Admin Panel and scoped wrong at sign-in.
+        // Convert it into Square Fashions now (password proof above is
+        // the authority). Another company's row is never converted.
+        const inSquare = companyModule.rowMatchesScope(existing, squareScope);
+        if (!inSquare && existing.company_id) {
+          sendJson(res, 409, {
+            ok: false, code: "other-company",
+            message: "This account belongs to another company online. Please contact the Admin.",
+          });
+          return;
+        }
+        if (!inSquare || existing.role === "free_user") {
+          try {
+            await companyModule.updateRows(db, "profiles",
+              existing.id ? { id: existing.id } : { employee_id: existing.employee_id },
+              {
+                company_id: squareScope.companyId,
+                role: existing.role === "free_user" ? "standard_user" : (existing.role || "standard_user"),
+                active: true,
+                password_set: true,
+                updated_at: nowIso,
+                updated_by: employeeId,
+              });
+          } catch (error) {
+            sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again.", ...supabaseDiag(error) });
+            return;
+          }
+          await logActivity(employeeId, "desktop-credential-synced", employeeId, { converted: true }, squareScope);
+        }
         ipLimiter.recordSuccess(ip);
         sendJson(res, 200, { ok: true, alreadySynced: true, message: "Account is already synced for online sign-in." });
         return;
@@ -4554,6 +4592,9 @@ function createDesktopLoginHandlers(deps = {}) {
         ? profileInput.department
         : ((existing && existing.department) || "Circular Knitting"),
       company: String(profileInput.company || (existing && existing.company) || "SFLFU").slice(0, 80),
+      company_id: squareScope.companyId,
+      role: existing && existing.role && existing.role !== "free_user" ? existing.role : "standard_user",
+      active: true,
       password_credential: { salt: String(credential.salt), hash: String(credential.hash) },
       password_set: true,
       password_changed_at: nowIso,

@@ -8827,7 +8827,10 @@ function renderSubAdmins() {
     const name = document.createElement("b");
     const detail = document.createElement("small");
     name.textContent = admin.fullName;
-    detail.textContent = `${admin.employeeId} · ${admin.designation || "No designation"} · Login ID: ${admin.employeeId}`;
+    const syncText = admin.onlineSync?.status === "synced"
+      ? "Synced online"
+      : admin.onlineSync ? "Not synced yet" : "Sync status unknown — sign in once with internet";
+    detail.textContent = `${admin.employeeId} · ${admin.designation || "No designation"} · Login ID: ${admin.employeeId} · ${syncText}`;
     identity.append(name, detail);
     const department = document.createElement("em");
     department.textContent = admin.department;
@@ -8865,7 +8868,10 @@ function renderAdminDashboard() {
   accounts.forEach((account) => {
     const row = document.createElement("tr");
     [account.fullName, account.employeeId, account.designation, account.roleLabel,
-      account.department, account.passwordSet ? "Set" : "Not set"].forEach((value) => {
+      account.department, account.main ? (account.passwordSet ? "Set" : "Not set")
+        : account.passwordSet
+          ? (account.onlineSync?.status === "synced" ? "Set · Synced online" : "Set · Not synced yet")
+          : "Not set · LAN only"].forEach((value) => {
       const cell = document.createElement("td");
       cell.textContent = value || "";
       cell.title = value || "";

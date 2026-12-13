@@ -3654,6 +3654,29 @@ async function updateLocalCachedPassword(username, newPassword) {
   return true;
 }
 
+// 1.0.97: persist online-sync status on the account record so the
+// Administration list can show Synced / Not synced yet instead of
+// failing silently (accounts created before 1.0.95, or by an Admin
+// on the desktop, never synced and nobody could see why other
+// computers rejected them). Never stores a password.
+async function recordOnlineSyncStatus(employeeId, synced) {
+  try {
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config, true);
+    const account = findAccountByIdentifier(registry, employeeId);
+    if (!account) return;
+    account.onlineSync = {
+      status: synced?.ok ? "synced" : "not-synced",
+      at: new Date().toISOString(),
+      message: synced?.ok
+        ? "Synced — can sign in on any computer"
+        : String(synced?.message || "Not synced yet — sign in once with internet on this computer, or ask the Admin to reset the password from the Admin Panel."),
+    };
+    registry.version = Date.now();
+    await saveAccessRegistry(config, registry);
+  } catch {}
+}
+
 function adminAuthorized(event, access) {
   const session = sessionForEvent(event);
   return Boolean(session) && session.username === access.username;
@@ -3786,9 +3809,38 @@ async function saveSubAdmin(record, access) {
 
   const next = { ...registry, version: Date.now(), departments: registry.departments, subAdmins };
   await saveAccessRegistry(config, next);
+  // 1.0.97: Admin-created accounts must reach the Admin Panel and
+  // sign in on any computer (central control, like SAP head office).
+  // Previously saveSubAdmin never synced online at all. With a
+  // password we can prove + register the hashed credential now;
+  // without one the account is LAN-only until the user signs in
+  // once with internet or the Admin sets a password — say so.
+  let syncNote = "";
+  if (record.password) {
+    const synced = await syncCredentialOnline(employeeId, record.password, account).catch(() => null);
+    account.onlineSync = {
+      status: synced?.ok ? "synced" : "not-synced",
+      at: new Date().toISOString(),
+      message: synced?.ok
+        ? "Synced — can sign in on any computer"
+        : String(synced?.message || "Not synced yet — check the internet connection and save again, or the user signs in once with internet."),
+    };
+    await saveAccessRegistry(config, { ...next, version: Date.now() }).catch(() => {});
+    syncNote = synced?.ok
+      ? " Synced online — visible in the Admin Panel and can sign in on any computer."
+      : " WARNING: not synced online yet (" + account.onlineSync.message + ") It will not appear in the Admin Panel or sign in on other computers until synced.";
+  } else if (!existing?.passwordCredential) {
+    account.onlineSync = {
+      status: "not-synced",
+      at: new Date().toISOString(),
+      message: "No password set — LAN only until a password is set or the user signs in once with internet.",
+    };
+    await saveAccessRegistry(config, { ...next, version: Date.now() }).catch(() => {});
+    syncNote = " No password was set, so this account is office-network only for now and will not appear in the Admin Panel until a password is set.";
+  }
   return {
     ok: true,
-    message: `${record.fullName} was saved as ${roleLabel(role)}.`,
+    message: `${record.fullName} was saved as ${roleLabel(role)}.` + syncNote,
     subAdmins: subAdmins.map(publicSubAdmin),
   };
 }
@@ -3971,6 +4023,7 @@ async function registerUserAccount(record) {
   // this account can sign in on any other computer with internet
   // even when that PC cannot read the office share.
   const synced = await syncCredentialOnline(employeeId, password, account).catch(() => null);
+  await recordOnlineSyncStatus(employeeId, synced);
   return {
     ok: true,
     username: employeeId,
@@ -3982,7 +4035,9 @@ async function registerUserAccount(record) {
       : record.requestSubAdmin
       ? "User account created. Sub-Admin access is waiting for Main Admin approval."
       : "User account created successfully.")
-      + (synced?.ok ? " It can now sign in on other computers too." : ""),
+      + (synced?.ok
+        ? " It can now sign in on other computers too."
+        : " It could not sync online yet, so for now it signs in only on the office network. Sign in once with internet to finish syncing."),
   };
 }
 
@@ -11730,6 +11785,7 @@ function summarizeUserActivity(events) {
         // register the hashed LAN credential now, then retry so
         // other computers can sign in with the same password.
         const synced = await syncCredentialOnline(username, payload?.password).catch(() => null);
+        await recordOnlineSyncStatus(result.access.employeeId || username, synced);
         if (synced?.ok) {
           online = await tryOnlineSignIn(username, payload?.password, {
             rememberMe: payload?.rememberMe === true,
@@ -11738,6 +11794,7 @@ function summarizeUserActivity(events) {
       }
       if (online?.ok && online.onlineToken) {
         currentActiveSession.onlineToken = online.onlineToken;
+        await recordOnlineSyncStatus(result.access.employeeId || username, { ok: true });
       }
     }
 
