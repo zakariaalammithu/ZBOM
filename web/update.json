@@ -1,8 +1,8 @@
 {
-  "version": "1.0.92",
-  "file": "ZBOM-Setup-1.0.92.exe",
-  "url": "https://muse.ai/files/1311958998678201/1674973317734224/32cf5gch6es3ld24jizzxn3q/ZBOM-Setup-1.0.92.exe",
-  "sha256": "f470cb4ab76d58e8c0b67987505df97e22ab67ea54241b40ec2176d8f1de843b",
-  "publishedAt": "2026-12-12T15:48:01+00:00",
-  "size": 91497992
+  "version": "1.0.93",
+  "file": "ZBOM-Setup-1.0.93.exe",
+  "url": "https://muse.ai/files/1311958998678201/1483133206508624/r13esq99hjc5miao5d75bx8j/ZBOM-Setup-1.0.93.exe",
+  "sha256": "fe5d5a10dc041e538d4e791da29dc3d640ee81d21347245c44c9d866be1bd771",
+  "size": 91504501,
+  "publishedAt": "2026-12-13T07:49:14.558166+00:00"
 }
