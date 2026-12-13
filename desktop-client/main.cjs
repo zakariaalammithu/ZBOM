@@ -3567,6 +3567,7 @@ async function tryOnlineSignIn(username, password, opts = {}) {
       reachable: true,
       ok: false,
       status: result.status,
+      code: String(data.code || ""),
       message: String(data.message || ""),
     };
   }
@@ -3583,6 +3584,49 @@ async function tryOnlineSignIn(username, password, opts = {}) {
   };
 }
 
+
+// LAN -> online credential sync (1.0.96): an account created on
+// this office PC must sign in on any other PC. When internet is
+// available, send the LAN salt+hash (never a stored plaintext; the
+// password travels once over TLS so the server can prove it matches
+// the hash) so the online profile can verify this account. The
+// server never overwrites a different existing online credential.
+async function syncCredentialOnline(username, password, accountOverride) {
+  try {
+    const config = await getConfig();
+    let account = accountOverride || null;
+    if (!account) {
+      const registry = await loadAccessRegistry(config, true);
+      account = findAccountByIdentifier(registry, username);
+    }
+    if (!account || !account.passwordCredential?.salt || !account.passwordCredential?.hash) {
+      return { ok: false, reachable: false };
+    }
+    const result = await onlineApiPost(config, "/api/desktop-sync-credential", {
+      employeeId: account.employeeId || username,
+      password,
+      passwordCredential: account.passwordCredential,
+      profile: {
+        fullName: account.fullName || "",
+        username: account.username || "",
+        mobile: account.mobile || "",
+        telephone: account.telephone || "",
+        designation: account.designation || "",
+        department: account.department || "",
+        company: account.company || "",
+        validUntil: account.validUntil || "",
+      },
+    }, "", 10000);
+    return {
+      ok: result.reachable && result.data?.ok === true,
+      reachable: result.reachable,
+      code: String(result.data?.code || ""),
+      message: String(result.data?.message || ""),
+    };
+  } catch {
+    return { ok: false, reachable: false };
+  }
+}
 
 // Update only the LOCAL cached credential after an online password
 // change, so offline sign-in on this computer uses the new password.
@@ -3923,16 +3967,22 @@ async function registerUserAccount(record) {
       message: error?.message || `Could not save the account: the office network folder could not be created. Please check that this computer has write permission on the office network.`,
     };
   }
+  // Register the hashed credential online too (best-effort), so
+  // this account can sign in on any other computer with internet
+  // even when that PC cannot read the office share.
+  const synced = await syncCredentialOnline(employeeId, password, account).catch(() => null);
   return {
     ok: true,
     username: employeeId,
-    message: wasInactive
+    onlineSynced: synced?.ok === true,
+    message: (wasInactive
       ? "Your previous account was found and reactivated with your new password. Please sign in."
       : existingAccount
       ? "An account record was found for this Employee ID and has been completed with your new password. Please sign in."
       : record.requestSubAdmin
       ? "User account created. Sub-Admin access is waiting for Main Admin approval."
-      : "User account created successfully.",
+      : "User account created successfully.")
+      + (synced?.ok ? " It can now sign in on other computers too." : ""),
   };
 }
 
@@ -11605,7 +11655,7 @@ function summarizeUserActivity(events) {
     let result = await verifyAdminPassword(username, payload?.password);
     if (!result.accountExists || !result.active) return { ok: false, message: "This account is not active." };
     let onlineToken = "";
-    if (!result.valid && (!result.shareReachable || result.noLocalCredential)) {
+    if (!result.valid) {
       // Batch 5 + 1.0.95: local sign-in failed and either the office
       // share cannot be read (home / any computer with wifi) or this
       // account has no local credential to check against (created
@@ -11624,7 +11674,7 @@ function summarizeUserActivity(events) {
         };
         onlineToken = online.onlineToken || "";
       } else if (online) {
-        result = { ...result, onlineAttempted: true, onlineReachable: online.reachable === true, onlineMessage: online.message || "" };
+        result = { ...result, onlineAttempted: true, onlineReachable: online.reachable === true, onlineMessage: online.message || "", onlineCode: online.code || "" };
       }
     }
     if (!result.valid) {
@@ -11672,9 +11722,20 @@ function summarizeUserActivity(events) {
     currentActiveSession.deviceSessionId = await registerLanDeviceSession(
       result.access, payload?.rememberMe === true && !result.tempPasswordUsed).catch(() => "");
     if (!onlineToken && !result.tempPasswordUsed) {
-      const online = await tryOnlineSignIn(username, payload?.password, {
+      let online = await tryOnlineSignIn(username, payload?.password, {
         rememberMe: payload?.rememberMe === true,
       }).catch(() => null);
+      if (!online?.ok) {
+        // Account created on this PC but never synced online:
+        // register the hashed LAN credential now, then retry so
+        // other computers can sign in with the same password.
+        const synced = await syncCredentialOnline(username, payload?.password).catch(() => null);
+        if (synced?.ok) {
+          online = await tryOnlineSignIn(username, payload?.password, {
+            rememberMe: payload?.rememberMe === true,
+          }).catch(() => null);
+        }
+      }
       if (online?.ok && online.onlineToken) {
         currentActiveSession.onlineToken = online.onlineToken;
       }

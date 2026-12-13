@@ -60,7 +60,7 @@ module.exports = async (req, res) => {
   try {
     routeName = new URL(req.url || "/", "http://localhost").searchParams.get("__route") || "";
   } catch (error) { routeName = ""; }
-  if (routeName === "desktop-login" || routeName === "desktop-change-password") {
+  if (routeName === "desktop-login" || routeName === "desktop-change-password" || routeName === "desktop-sync-credential") {
     return admin.dispatchDesktopLogin(req, res, routeName);
   }
   if (routeName === "web-login" || routeName === "web-change-password"

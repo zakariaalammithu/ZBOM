@@ -3848,6 +3848,20 @@ async function verifyProfileCredential(db, employeeId, password, nowFn, logLabel
     const rows = await findProfilesByIdentifier(db, employeeId);
     candidates = (rows || []).filter((row) => row && row.active !== false
       && (row.password_credential || row.temp_credential));
+    // Account exists online but carries no credential yet (created
+    // on an office PC, never synced): say so accurately instead of
+    // blaming the password (user report 2026-12-13, ID 32002278
+    // signed in on one computer, "Incorrect username or password"
+    // on another). Unknown ID / wrong password stay generic.
+    if (!candidates.length && (rows || []).some((row) => row && row.active !== false)) {
+      return {
+        ok: false, status: 401,
+        payload: {
+          ok: false, code: "account-not-synced",
+          message: "This account is not synced for online sign-in yet. Sign in once on the computer where the account was created (with internet), or ask the Admin to reset the password from the Admin Panel.",
+        },
+      };
+    }
   } catch (error) {
     console.log("ZBOM " + logLabel + " lookup failed: " + error.message);
     return { ok: false, status: 503, payload: { ok: false, message: "Online sign-in is not available right now. Please try again.", ...supabaseDiag(error) } };
@@ -4458,6 +4472,127 @@ function createDesktopLoginHandlers(deps = {}) {
     });
   };
 
+  // LAN -> online credential sync (1.0.96). An account created on
+  // an office PC lives on the LAN share; another PC that cannot
+  // read the share verifies online, so the hashed credential must
+  // exist online too. The desktop sends the LAN salt+hash plus the
+  // password once over TLS; the server proves the password matches
+  // the supplied hash, stores ONLY the hash, and never overwrites
+  // an existing online credential with a different one.
+  const desktopSyncCredential = async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" });
+      res.end("Method Not Allowed");
+      return;
+    }
+    const ip = clientIp(req);
+    const body = await readJsonBody(req, 16384);
+    const employeeId = normalizeId(body && (body.employeeId || body.username));
+    const password = String((body && body.password) || "");
+    const credential = body && body.passwordCredential;
+    const credentialOk = credential
+      && /^[0-9a-f]{32}$/i.test(String(credential.salt || ""))
+      && /^[0-9a-f]{64}$/i.test(String(credential.hash || ""));
+    if (!body || !employeeId || isMainAdminId(employeeId) || !password || !credentialOk
+      || !auth.verifyPassword(password, credential)) {
+      ipLimiter.recordFailure(ip);
+      sendJson(res, 400, { ok: false, message: "Credential sync could not be verified." });
+      return;
+    }
+    if (ipLimiter.isBlocked(ip) || accountLimiter.isBlocked(employeeId)) {
+      sendJson(res, 429, { ok: false, message: "Too many attempts. Please wait 15 minutes and try again." });
+      return;
+    }
+    if (!db) {
+      sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again." });
+      return;
+    }
+    const profileInput = (body && body.profile) || {};
+    let rows;
+    try {
+      rows = await findProfilesByIdentifier(db, employeeId);
+    } catch (error) {
+      sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again.", ...supabaseDiag(error) });
+      return;
+    }
+    const square = await companyModule.loadSquareCompany(db).catch(() => null);
+    const squareScope = companyModule.squareScope(square);
+    const existing = (rows || []).find((row) =>
+      [row.employee_id, row.windowsUsername].some(
+        (v) => normalizeId(v) === employeeId)
+      && companyModule.rowMatchesScope(row, squareScope))
+      || (rows || []).find((row) => normalizeId(row.employee_id) === employeeId);
+    const nowIso = nowFn().toISOString();
+    if (existing && existing.active === false) {
+      sendJson(res, 403, {
+        ok: false, code: "account-inactive",
+        message: "This account is not active online. Please contact the Admin.",
+      });
+      return;
+    }
+    if (existing && existing.password_credential) {
+      if (auth.verifyPassword(password, existing.password_credential)) {
+        ipLimiter.recordSuccess(ip);
+        sendJson(res, 200, { ok: true, alreadySynced: true, message: "Account is already synced for online sign-in." });
+        return;
+      }
+      // Never overwrite a different online credential from a LAN
+      // claim — that would be an account-takeover path.
+      sendJson(res, 409, {
+        ok: false, code: "credential-differs",
+        message: "The online password for this account is different from the office password. Sign in with the online password, or ask the Admin to reset it from the Admin Panel.",
+      });
+      return;
+    }
+    const fields = {
+      full_name: String(profileInput.fullName || (existing && existing.full_name) || employeeId).slice(0, 120),
+      username: normalizeId(profileInput.username || (existing && existing.username) || ""),
+      mobile: String(profileInput.mobile || (existing && existing.mobile) || "").slice(0, 40),
+      telephone: String(profileInput.telephone || (existing && existing.telephone) || "").slice(0, 40),
+      designation: String(profileInput.designation || (existing && existing.designation) || "").slice(0, 80),
+      department: DEPARTMENTS.includes(profileInput.department)
+        ? profileInput.department
+        : ((existing && existing.department) || "Circular Knitting"),
+      company: String(profileInput.company || (existing && existing.company) || "SFLFU").slice(0, 80),
+      password_credential: { salt: String(credential.salt), hash: String(credential.hash) },
+      password_set: true,
+      password_changed_at: nowIso,
+      updated_at: nowIso,
+      updated_by: employeeId,
+    };
+    try {
+      if (existing) {
+        await companyModule.updateRows(db, "profiles",
+          existing.id ? { id: existing.id } : { employee_id: existing.employee_id },
+          fields);
+      } else {
+        await companyModule.insertRow(db, "profiles", {
+          employee_id: employeeId,
+          role: "standard_user",
+          active: true,
+          company_id: squareScope.companyId,
+          valid_until: profileInput.validUntil || addMonthsToDate(nowFn(), VALIDITY_DEFAULT_MONTHS).toISOString(),
+          request_status: "none",
+          sub_admin_requested: false,
+          requested_department: "",
+          temp_credential: null,
+          created_at: nowIso,
+          ...fields,
+        });
+      }
+    } catch (error) {
+      sendJson(res, 503, { ok: false, message: "Online sign-in is not available right now. Please try again.", ...supabaseDiag(error) });
+      return;
+    }
+    ipLimiter.recordSuccess(ip);
+    accountLimiter.recordSuccess(employeeId);
+    await logActivity(employeeId, "desktop-credential-synced", employeeId, {}, squareScope);
+    sendJson(res, 200, {
+      ok: true, synced: true,
+      message: "Account synced — it can now sign in on other computers too.",
+    });
+  };
+
   const desktopChangePassword = async (req, res) => {
     if (req.method !== "POST") {
       res.writeHead(405, { Allow: "POST" });
@@ -4548,7 +4683,7 @@ function createDesktopLoginHandlers(deps = {}) {
     sendJson(res, 200, { ok: true, message: "Password updated. Use the new password for online and office sign-in." });
   };
 
-  return { desktopLogin, desktopChangePassword };
+  return { desktopLogin, desktopChangePassword, desktopSyncCredential };
 }
 
 
@@ -5557,6 +5692,9 @@ async function dispatchDesktopLogin(req, res, routeName) {
   }
   if (routeName === "desktop-change-password") {
     return handlers.desktopChangePassword(req, res);
+  }
+  if (routeName === "desktop-sync-credential") {
+    return handlers.desktopSyncCredential(req, res);
   }
   return handlers.desktopLogin(req, res);
 }
