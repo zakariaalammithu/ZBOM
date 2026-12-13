@@ -3252,6 +3252,10 @@ async function verifyAdminPassword(usernameInput, password) {
     tempPasswordUsed,
     tempError,
     noSavedAccount: !hasSavedCredential && registryMeta.fromShare === false,
+    // 1.0.95: no local credential to check against (account created
+    // online, or only a password-less placeholder on the LAN) — the
+    // sign-in handler may verify online even when the share answers.
+    noLocalCredential: !hasSavedCredential,
     shareReachable: registryMeta.fromShare === true,
   };
 }
@@ -3276,9 +3280,9 @@ function onlineApiBase(config) {
   return (fromEnv || fromConfig || ONLINE_API_DEFAULT).replace(/\/+$/, "");
 }
 
-async function onlineApiPost(config, route, body, token) {
+async function onlineApiPost(config, route, body, token, timeoutMs = ONLINE_LOGIN_TIMEOUT_MS) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ONLINE_LOGIN_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(`${onlineApiBase(config)}${route}`, {
       method: "POST",
@@ -3558,20 +3562,62 @@ async function registerUserAccount(record) {
   const department = String(record.department || "").trim();
   const password = String(record.password || "");
   const config = await getConfig();
-  // The account must be saved on the LAN share, so check reachability
-  // FIRST: an offline PC must be told to connect to the office
-  // network. Judging "already exists" from a stale local cache when
-  // the share cannot be read produced false blocks (1.0.94) — the
-  // existence verdict below is only ever made against the share's
-  // registry read just now.
-  const shareReachable = await Promise.race([
+  // Basic field validation first, so a form mistake is never
+  // reported as a network problem (department membership is checked
+  // against the registry / server below).
+  if (!record.fullName || !employeeId || !record.mobile || !record.designation
+    || !record.company || !department || password.length < 6) {
+    return { ok: false, message: "Complete all required fields and use a password of at least 6 characters." };
+  }
+  // LAN first: the account normally lives on the office share, and
+  // the existence verdict is only ever made against the share's
+  // registry read just now (judging from a stale local cache
+  // produced false blocks, 1.0.94). The probe allows 4 s — a slow
+  // first SMB touch used to be misread as "not reachable" at 1.5 s.
+  const shareReachable = sharePathUsable(config.sharePath) && await Promise.race([
     fsp.stat(config.sharePath).then(() => true).catch(() => false),
-    new Promise((resolve) => setTimeout(() => resolve(false), 1500)),
+    new Promise((resolve) => setTimeout(() => resolve(false), 4000)),
   ]);
   if (!shareReachable) {
+    // Online fallback (1.0.95): the office has an internet line, so
+    // a PC that cannot reach the LAN share can still create the
+    // company account online with the same form. The server makes
+    // the same truthful existence check; the account appears in the
+    // Admin Panel at once and queues for the office LAN.
+    const online = await onlineApiPost(config, "/api/desktop-register", {
+      fullName: String(record.fullName).trim(),
+      employeeId,
+      username: usernameCheck.username,
+      mobile: String(record.mobile).trim(),
+      telephone: String(record.telephone || "").trim(),
+      designation: String(record.designation).trim(),
+      department,
+      company: String(record.company).trim(),
+      password,
+      requestSubAdmin: Boolean(record.requestSubAdmin),
+    }, "", 10000).catch(() => ({ reachable: false, status: 0, data: null }));
+    if (!online.reachable) {
+      return {
+        ok: false,
+        message: "The office network could not be reached, and online account creation could not be reached either. Check the office network or internet connection and try again.",
+      };
+    }
+    const data = online.data || {};
+    if (!data.ok) {
+      return {
+        ok: false,
+        message: String(data.message || "Online account creation is not available right now. Please try again."),
+      };
+    }
+    // Cache the new account on this computer (password hashed
+    // locally) so sign-in works right away, even offline later.
+    if (data.profile) {
+      await cacheOnlineAccount(data.profile, password, false).catch(() => {});
+    }
     return {
-      ok: false,
-      message: `The office network is not reachable. Please connect to the office network and try again.`,
+      ok: true,
+      username: employeeId,
+      message: String(data.message || "User account created successfully. Please sign in."),
     };
   }
   const registryMeta = {};
@@ -3589,8 +3635,7 @@ async function registerUserAccount(record) {
     // empty (the local cache may hold accounts from another share).
     registry = { departments: registry.departments?.length ? registry.departments : DEFAULT_DEPARTMENTS, subAdmins: [] };
   }
-  if (!record.fullName || !employeeId || !record.mobile || !record.designation
-    || !record.company || !registry.departments.includes(department) || password.length < 6) {
+  if (!registry.departments.includes(department)) {
     return { ok: false, message: "Complete all required fields and use a password of at least 6 characters." };
   }
   if (MAIN_ADMIN_USERS.has(employeeId)) {
@@ -11366,11 +11411,14 @@ function summarizeUserActivity(events) {
     let result = await verifyAdminPassword(username, payload?.password);
     if (!result.accountExists || !result.active) return { ok: false, message: "This account is not active." };
     let onlineToken = "";
-    if (!result.valid && !result.shareReachable) {
-      // Batch 5: the office share cannot be read (home / any computer
-      // with wifi) and local sign-in failed — try online sign-in
-      // before giving up. When the share IS reachable this never
-      // runs, so office PCs (no internet) keep the exact LAN path.
+    if (!result.valid && (!result.shareReachable || result.noLocalCredential)) {
+      // Batch 5 + 1.0.95: local sign-in failed and either the office
+      // share cannot be read (home / any computer with wifi) or this
+      // account has no local credential to check against (created
+      // online while the share was unreachable, or only a
+      // password-less placeholder synced to the LAN) — try online
+      // sign-in before giving up. A real LAN account with a wrong
+      // password never reaches here, so office sign-in is unchanged.
       const online = await tryOnlineSignIn(username, payload?.password).catch(() => null);
       if (online?.ok) {
         result = {

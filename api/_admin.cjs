@@ -4955,6 +4955,248 @@ function createWebLoginHandlers(deps = {}) {
     });
   };
 
+  // Desktop company-account registration, online fallback (1.0.95).
+  // The desktop app registers on the office LAN share first; when
+  // that share cannot be reached but the computer has internet, it
+  // posts the same form here so the account is created online
+  // instead of failing with "office network is not reachable"
+  // (user report 2026-12-13, ID 32002278 — office has an internet
+  // line, the LAN share was simply not reachable from that PC).
+  // Same truthful existence rule as desktop/panel creation
+  // (1.0.94): only a real, sign-in-able account blocks with
+  // "already exists"; inactive records reactivate, password-less
+  // placeholders complete, free/legacy records convert into Square
+  // Fashions, duplicate leftovers archive (never deleted). The
+  // account appears in the Admin Panel immediately and an
+  // upsert-account pending op queues it for the office LAN via the
+  // sealed-file bridge (password hashes are never synced that way —
+  // office sign-in verifies online until the LAN record gains its
+  // own credential, see desktop sign-in fallback).
+  const desktopRegister = async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" });
+      res.end("Method Not Allowed");
+      return;
+    }
+    const ip = clientIp(req);
+    if (registerLimiter.isBlocked(ip)) {
+      sendJson(res, 429, { ok: false, message: "Too many registration attempts. Please try again later." });
+      return;
+    }
+    registerLimiter.record(ip);
+    const body = await readJsonBody(req, 8192) || {};
+    const input = {
+      fullName: String(body.fullName || "").trim().slice(0, 200),
+      employeeId: normalizeId(body.employeeId),
+      username: normalizeId(body.username),
+      mobile: String(body.mobile || "").trim().slice(0, 40),
+      telephone: String(body.telephone || "").trim().slice(0, 40),
+      designation: String(body.designation || "").trim().slice(0, 200),
+      department: String(body.department || "").trim(),
+      company: String(body.company || "").trim(),
+      password: String(body.password || ""),
+      requestSubAdmin: body.requestSubAdmin === true,
+    };
+    const usernameCheck = validateUsername(input.username);
+    if (!usernameCheck.ok) {
+      sendJson(res, 400, { ok: false, message: usernameCheck.message });
+      return;
+    }
+    input.username = usernameCheck.username;
+    if (!input.fullName || !input.employeeId || !input.mobile || !input.designation
+      || !DEPARTMENTS.includes(input.department) || input.password.length < 6) {
+      sendJson(res, 400, {
+        ok: false,
+        message: "Complete all required fields, select a valid department, and use a password of at least 6 characters.",
+      });
+      return;
+    }
+    if (!["SFL", "SFLFU"].includes(input.company)) {
+      sendJson(res, 400, { ok: false, message: "Select a valid company." });
+      return;
+    }
+    if (isMainAdminId(input.employeeId)) {
+      sendJson(res, 400, {
+        ok: false,
+        message: "An account already exists for this Employee ID. Please sign in, or use \"Forgot password?\" on the sign-in screen if you cannot sign in.",
+      });
+      return;
+    }
+    if (!db) {
+      sendJson(res, 503, { ok: false, message: "Online account creation is not available right now. Please try again." });
+      return;
+    }
+    const profileEq = (profile) => profile && profile.id
+      ? { id: profile.id }
+      : { employee_id: normalizeId(profile && profile.employee_id) };
+    try {
+      const square = await companyModule.loadSquareCompany(db);
+      const scope = companyModule.squareScope(square);
+      const inScope = (row) => companyModule.rowMatchesScope(row, scope);
+      const categoryOf = (row) => row.role === "free_user" ? "free"
+        : inScope(row) ? "company"
+        : !row.company_id ? "legacy" : "other-company";
+      const releaseRecord = async (row, reason) => {
+        const archivedId = normalizeId(row.employee_id)
+          + "#archived-" + nowFn().getTime().toString(36);
+        await companyModule.updateRows(db, "profiles", profileEq(row), {
+          employee_id: archivedId, username: "", email: "", active: false,
+          updated_at: nowFn().toISOString(), updated_by: input.employeeId,
+        });
+        await logActivity(input.employeeId, "account-record-archived",
+          normalizeId(row.employee_id), {
+            reason, originalEmployeeId: row.employee_id,
+            originalUsername: row.username || "", originalEmail: row.email || "",
+            archivedEmployeeId: archivedId,
+          }, scope);
+      };
+      const matches = (await findProfilesByIdentifier(db, input.employeeId))
+        .filter((row) => !isArchivedProfile(row));
+      const exactRows = matches.filter(
+        (row) => normalizeId(row.employee_id) === input.employeeId);
+      const identifierRows = matches.filter(
+        (row) => normalizeId(row.employee_id) !== input.employeeId);
+      const realExact = exactRows.find((row) => isRealProfile(row));
+      if (realExact) {
+        sendJson(res, 400, {
+          ok: false,
+          message: categoryOf(realExact) === "other-company"
+            ? "An account already exists for this Employee ID in another company, so it cannot be created here. Please ask the Main Admin for help."
+            : "An account already exists for this Employee ID. Please sign in, or use \"Forgot password?\" on the sign-in screen if you cannot sign in.",
+        });
+        return;
+      }
+      const realIdentifier = identifierRows.find((row) => isRealProfile(row));
+      if (realIdentifier) {
+        sendJson(res, 400, {
+          ok: false,
+          message: "This Employee ID is already used as the username or email of an existing account. Please sign in with that account, or ask the Main Admin for help.",
+        });
+        return;
+      }
+      const rank = (row) => categoryOf(row) === "company" ? 0
+        : categoryOf(row) === "other-company" ? 2 : 1;
+      const existing = exactRows.slice().sort((a, b) => rank(a) - rank(b))[0] || null;
+      if (existing && categoryOf(existing) === "other-company") {
+        sendJson(res, 400, {
+          ok: false,
+          message: "An old record for this Employee ID exists in another company. Please ask the Main Admin to release it, then create the account.",
+        });
+        return;
+      }
+      // Username uniqueness: only a REAL account blocks; a non-real
+      // holder in reach releases the username.
+      if (input.username) {
+        const holders = (await findProfilesByIdentifier(db, input.username))
+          .filter((row) => !isArchivedProfile(row)
+            && !(existing && String(row.id || "") === String(existing.id || "")));
+        if (holders.some((row) => isRealProfile(row)
+          || categoryOf(row) === "other-company")) {
+          sendJson(res, 400, {
+            ok: false,
+            message: "That username is already taken by an existing account. Please choose another username.",
+          });
+          return;
+        }
+        for (const row of holders) {
+          await companyModule.updateRows(db, "profiles", profileEq(row), {
+            username: normalizeId(row.username) === input.username ? "" : row.username,
+            email: normalizeId(row.email) === input.username ? "" : row.email,
+            updated_at: nowFn().toISOString(), updated_by: input.employeeId,
+          });
+        }
+      }
+      // Archive-release duplicate leftovers for this ID (kept, never
+      // deleted); another company's leftovers are never touched.
+      for (const row of exactRows) {
+        if (existing && String(row.id || "") === String(existing.id || "")) continue;
+        if (categoryOf(row) === "other-company") continue;
+        await releaseRecord(row, "superseded-by-desktop-register");
+      }
+      for (const row of identifierRows) {
+        if (categoryOf(row) === "other-company") continue;
+        await companyModule.updateRows(db, "profiles", profileEq(row), {
+          username: normalizeId(row.username) === input.employeeId ? "" : row.username,
+          email: normalizeId(row.email) === input.employeeId ? "" : row.email,
+          updated_at: nowFn().toISOString(), updated_by: input.employeeId,
+        });
+      }
+      const now = nowFn();
+      const wasInactive = Boolean(existing) && existing.active === false;
+      const convertedFrom = existing && categoryOf(existing) !== "company"
+        ? categoryOf(existing) : "";
+      const row = {
+        employee_id: input.employeeId,
+        username: input.username || (existing && existing.username) || "",
+        full_name: input.fullName,
+        mobile: input.mobile,
+        telephone: input.telephone,
+        designation: input.designation,
+        department: input.department,
+        company: input.company,
+        role: "standard_user",
+        active: true,
+        valid_until: addMonthsToDate(now, VALIDITY_DEFAULT_MONTHS).toISOString(),
+        request_status: input.requestSubAdmin ? "pending" : "none",
+        sub_admin_requested: input.requestSubAdmin,
+        requested_department: input.requestSubAdmin ? input.department : "",
+        password_set: true,
+        password_credential: hashPassword(input.password),
+        temp_credential: null,
+        created_at: existing ? existing.created_at : now.toISOString(),
+        updated_at: now.toISOString(),
+        updated_by: input.employeeId,
+        company_id: scope.companyId,
+        email: (existing && existing.email) || "",
+        phone: input.mobile,
+        country: (existing && existing.country) || "",
+        company_name: scope.name || input.company,
+        last_active_at: now.toISOString(),
+      };
+      const saved = existing
+        ? (await companyModule.updateRows(db, "profiles", profileEq(existing), row))[0]
+          || { ...existing, ...row }
+        : await companyModule.insertRow(db, "profiles", row);
+      // Queue the account for the office LAN (sealed-file bridge).
+      // Best effort: the online account already works without it.
+      try {
+        await companyModule.insertRow(db, "pending_ops", {
+          op: { type: "upsert-account", account: accountRecordFromProfile(saved) },
+          created_at: now.toISOString(),
+          created_by: input.employeeId,
+          exported_file_id: null,
+          company_id: scope.companyId,
+        });
+      } catch (error) {
+        console.log("ZBOM desktop-register pending op failed: " + error.message);
+      }
+      await logActivity(input.employeeId, "desktop-online-register", input.employeeId, {
+        department: input.department,
+        ...(convertedFrom ? { convertedFrom } : {}),
+        ...(existing && !convertedFrom ? { completedExistingRecord: true } : {}),
+      }, scope);
+      sendJson(res, 200, {
+        ok: true,
+        username: input.employeeId,
+        profile: publicProfile(saved),
+        message: wasInactive
+          ? "Your previous account was found and reactivated with your new password. Please sign in."
+          : existing
+          ? "An account record was found for this Employee ID and has been completed with your new password. Please sign in."
+          : input.requestSubAdmin
+          ? "User account created. Sub-Admin access is waiting for Main Admin approval."
+          : "User account created successfully. Please sign in.",
+      });
+    } catch (error) {
+      console.log("ZBOM desktop-register failed: " + error.message);
+      sendJson(res, 503, {
+        ok: false,
+        message: "Online account creation is not available right now. Please try again.",
+        ...supabaseDiag(error),
+      });
+    }
+  };
+
   // Forgot password (1.0.92): from the sign-in screen, identifier =
   // Employee ID, username, or email. The answer is ALWAYS the same
   // generic message (no account probing); when an active account
@@ -5050,7 +5292,7 @@ function createWebLoginHandlers(deps = {}) {
     }
   };
 
-  return { webLogin, webChangePassword, webRecoveryRequest, webRegister, guestUsagePing, forgotPassword };
+  return { webLogin, webChangePassword, webRecoveryRequest, webRegister, guestUsagePing, forgotPassword, desktopRegister };
 }
 
 let cachedWebHandlers = null;
@@ -5070,6 +5312,7 @@ async function dispatchWebLogin(req, res, routeName) {
   if (routeName === "web-register") return handlers.webRegister(req, res);
   if (routeName === "guest-usage") return handlers.guestUsagePing(req, res);
   if (routeName === "forgot-password") return handlers.forgotPassword(req, res);
+  if (routeName === "desktop-register") return handlers.desktopRegister(req, res);
   return handlers.webLogin(req, res);
 }
 
