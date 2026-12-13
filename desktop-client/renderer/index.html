@@ -511,9 +511,8 @@
             <label>Shift Hours<input id="prodShiftHours" type="number" min="1" max="24" step="0.5" value="24"></label>
             <label>Efficiency %<input id="prodEfficiency" type="number" min="1" max="100" step="1" value="85"></label>
             <button class="secondary" id="prodInputToggle" type="button">Input Name</button>
-            <button class="secondary" id="prodQuickDownloadBtn" type="button" title="Download the current fabric's machines as an Excel file (values only)">Download Excel</button>
-            <button class="secondary" id="prodQuickUploadBtn" type="button" title="Upload an Excel file to replace the current fabric's machines">Upload Excel</button>
-            <button class="secondary" id="prodQuickExampleBtn" type="button" title="Download the example input file (2 sample machines) — fill it in, then upload it with Upload Excel">Example File</button>
+            <button class="secondary" id="prodTemplateBtn" type="button" title="Download the Production Calculation template file — fill it in, then upload it">Production Calculation Template file</button>
+            <button class="secondary" id="prodQuickUploadBtn" type="button" title="Upload the filled Excel file — the calculation loads from it">Upload Excel file</button>
             <input type="file" id="prodQuickUploadInput" accept=".xlsx,.xls,.csv" class="prod-file-input">
           </div>
           <div class="prod-calc-factor-row">
@@ -530,10 +529,9 @@
             <button type="button" class="prod-panel-close" id="prodInputClose" title="Close">×</button>
             <p><b>Bulk machine data</b> — download the Excel template, fill one machine per row (100, 500, 1,000 or more), then upload it here. The machines replace the current list for <b id="prodInputFabric"></b>. Rows with missing or wrong values are skipped and listed below. You can add your own columns (for example Color, Balancer Qty, Operator Name) — they have no effect on the calculation, and they are kept and returned in the downloaded Excel file.</p>
             <div class="prod-input-actions">
-              <button class="secondary" id="prodDownloadTemplateBtn" type="button">Download Template</button>
-              <button class="primary" id="prodUploadBtn" type="button">Upload Excel</button>
+              <button class="secondary" id="prodDownloadTemplateBtn" type="button">Production Calculation Template file</button>
+              <button class="primary" id="prodUploadBtn" type="button">Upload Excel file</button>
               <input type="file" id="prodUploadInput" accept=".xlsx,.xls,.csv" class="prod-file-input">
-              <button class="secondary" id="prodDownloadExcelBtn" type="button">Download Report</button>
             </div>
             <div id="prodImportReport"></div>
           </div>
@@ -542,7 +540,7 @@
         </div>
         <div id="prodCalcBody">
           <div class="table-card">
-            <div class="table-meta"><b id="prodMatches">1 machine</b><span>Production is calculated live as you type</span><button class="primary hidden" id="prodUploadedDownloadBtn" type="button" title="Download the uploaded Production file as an Excel file">⬇ Download File</button></div>
+            <div class="table-meta"><b id="prodMatches">1 machine</b><span>Production is calculated live as you type</span><button class="primary hidden" id="prodUploadedDownloadBtn" type="button" title="Download the ready calculated Production Calculation file">⬇ Ready Production Calculation file</button></div>
             <div class="table-scroll"><table id="prodTable">
               <thead><tr id="prodTableHeadRow"><th>M/C No</th><th>Yarn Count (Ne)</th><th>Stitch Length (mm)</th><th>Dia (inch)</th><th>Gauge</th><th>No of Feeder</th><th>RPM</th><th>Production / Shift (kg)</th><th></th></tr></thead>
               <tbody id="prodTableBody"></tbody>

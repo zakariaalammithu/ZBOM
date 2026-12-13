@@ -2094,6 +2094,7 @@ function prodDefaultState() {
     extras: {},
     columns: {},
     machinePresets: [],
+    inputGiven: {},
     rows: Object.fromEntries(PROD_BUILTIN_FABRICS.map((name) => [name, [{ ...PROD_SAMPLE_ROW }]])),
   };
 }
@@ -2111,6 +2112,7 @@ function loadProdCalc() {
     merged.extras = { ...(parsed.extras || {}) };
     merged.columns = { ...(parsed.columns || {}) };
     merged.machinePresets = Array.isArray(parsed.machinePresets) ? parsed.machinePresets.map(prodNormalizeMachinePreset).filter(Boolean) : [];
+    merged.inputGiven = { ...(parsed.inputGiven || {}) };
     PROD_BUILTIN_FABRICS.forEach((name) => { if (!Array.isArray(merged.rows[name]) || !merged.rows[name].length) merged.rows[name] = [{ ...PROD_SAMPLE_ROW }]; });
     merged.addedFabrics.forEach((name) => { if (!Array.isArray(merged.rows[name]) || !merged.rows[name].length) merged.rows[name] = [{ ...PROD_SAMPLE_ROW }]; });
     if (PROD_REMOVED_FABRIC_FALLBACK[merged.fabric]) merged.fabric = PROD_REMOVED_FABRIC_FALLBACK[merged.fabric];
@@ -2127,6 +2129,36 @@ function prodEsc(value) {
 }
 function prodAvailableFabrics() { return [...PROD_BUILTIN_FABRICS, ...prodCalc.addedFabrics]; }
 function prodRows() { return prodCalc.rows[prodCalc.fabric] || []; }
+// Ready Production Calculation file (1.0.98): the download below the
+// table appears ONLY after the user gives input for this fabric —
+// typed values or an uploaded file — never before.
+function prodHasUserInput() {
+  if (prodCalc.inputGiven && prodCalc.inputGiven[prodCalc.fabric]) return true;
+  const rows = prodRows();
+  if (rows.length !== 1) return rows.length > 1;
+  const r = rows[0] || {};
+  const sample = PROD_SAMPLE_ROW;
+  return String(r.machine ?? "") !== String(sample.machine)
+    || prodNum(r.count) !== sample.count
+    || prodNum(r.stitchLength) !== sample.stitchLength
+    || prodNum(r.dia) !== sample.dia
+    || prodNum(r.gauge) !== sample.gauge
+    || prodNum(r.feeders) !== sample.feeders
+    || prodNum(r.rpm) !== sample.rpm
+    || String(r.needles ?? "") !== ""
+    || Boolean(r.extra && Object.keys(r.extra).length)
+    || Boolean(r.yarns && r.yarns.length)
+    || Number.isFinite(prodNum(r.lycraDenier)) || Number.isFinite(prodNum(r.filamentDenier));
+}
+function prodRenderReadyButton() {
+  $("#prodUploadedDownloadBtn")?.classList.toggle("hidden", !prodHasUserInput());
+}
+function prodMarkInputGiven() {
+  if (!prodCalc.inputGiven) prodCalc.inputGiven = {};
+  prodCalc.inputGiven[prodCalc.fabric] = true;
+  saveProdCalc();
+  prodRenderReadyButton();
+}
 // Extra columns: the user can add any columns of their own to the uploaded
 // Excel file (for example Color, Balancer Qty, Operator Name). They have no
 // effect on the calculation — they are kept as they are and returned in the
@@ -2684,6 +2716,7 @@ function prodRenderExtraToggles() {
   }
 }
 function renderProdTable() {
+  prodRenderReadyButton();
   const headRow = $("#prodTableHeadRow");
   if (headRow) headRow.innerHTML = prodColumns().map((c) => `<th>${prodEsc(c.label)}</th>`).join("") + `<th>Yarn %</th><th>Production / Shift (kg)</th><th></th>`;
   const body = $("#prodTableBody");
@@ -2901,60 +2934,15 @@ async function prodDownloadBlob(blob, filename) {
 }
 function prodXlsxMime() { return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"; }
 function prodDownloadTemplate() {
-  if (!window.XLSX) { showNotice("Excel support is not available in this version.", "warning"); return; }
-  const wb = window.XLSX.utils.book_new();
-  // The template follows the user's file layout, yarns first:
-  // Yarn Count, Yarn Stitch Length, then each extra yarn (Count/Denier +
-  // Stitch Length), then Filament Denier + Stitch Length, Lycra Denier +
-  // Stitch Length, then Dia, Gauge, No of Feeder, RPM, Needles (optional).
-  // Filament and Lycra columns are always in the template.
-  const header = ["M/C No", "Yarn Count (Ne)", "Stitch Length (mm)"];
-  const yarnSpec = (PROD_MULTI_YARN[prodCalc.fabric] || {}).extra || [];
-  yarnSpec.forEach((y) => {
-    header.push(y.kind === "Denier" ? `${y.label} Denier (D)` : `${y.label} Count (Ne)`, `${y.label} Stitch Length (mm)`);
-  });
-  header.push("Filament Denier (D)", "Filament Stitch Length (mm)", "Lycra Denier (D)", "Lycra Stitch Length (mm)", "Dia (inch)", "Gauge", "No of Feeder", "RPM", "Needles (optional)");
-  // Two example machines, so a new person sees exactly what to fill in
-  // and can upload the file as it is. The Lycra stitch length uses the
-  // fabric default (0.90 for jersey, 0.05 for Rib / Interlock).
-  const lycraSl = prodLycraDefaultSl();
-  const exampleMachines = [
-    { machine: "1", count: 24, stitchLength: 4.4, filamentDenier: 75, filamentSl: 2.75, lycraDenier: 70, lycraSl, dia: 30, gauge: 28, feeders: 96, rpm: 25 },
-    { machine: "2", count: 30, stitchLength: 2.6, filamentDenier: 150, filamentSl: 2.7, lycraDenier: 40, lycraSl, dia: 32, gauge: 24, feeders: 72, rpm: 22 },
-  ];
-  const exampleRows = exampleMachines.map((m) => {
-    const vals = [m.machine, m.count, m.stitchLength];
-    yarnSpec.forEach((y) => {
-      vals.push(y.kind === "Denier" ? y.denier : y.count, y.sl);
-    });
-    vals.push(m.filamentDenier, m.filamentSl, m.lycraDenier, m.lycraSl, m.dia, m.gauge, m.feeders, m.rpm, "");
-    return vals;
-  });
-  const ws = window.XLSX.utils.aoa_to_sheet([header, ...exampleRows]);
-  ws["!cols"] = header.map(() => ({ wch: 18 }));
-  window.XLSX.utils.book_append_sheet(wb, ws, "Machines");
-  const readme = window.XLSX.utils.aoa_to_sheet([
-    ["How to use this template"],
-    ["Fill one machine per row. Rows 2 and 3 are examples — edit, delete, or add more."],
-    ["Do not change the header names in row 1."],
-    ["Needles is optional — leave blank and ZBOM works it out."],
-    ["Save, then upload with Upload Excel in Production Calculation."],
-  ]);
-  readme["!cols"] = [{ wch: 85 }];
-  window.XLSX.utils.book_append_sheet(wb, readme, "Read Me");
-  const buf = window.XLSX.write(wb, { bookType: "xlsx", type: "array" });
-  prodDownloadBlob(new Blob([buf], { type: prodXlsxMime() }), "ZBOM-Production-Template.xlsx");
+  if (!ensureFileOpAllowed()) return;
+  // The user's own template file, bundled unchanged (1.0.98).
+  const a = document.createElement("a");
+  a.href = "/web/assets/ZBOM-Production-Template.xlsx";
+  a.download = "ZBOM-Production-Template.xlsx";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
 }
-// Professional 3-sheet Production report (ZBOM_Production_Result.xlsx).
-// Sheet order is fixed: Machine Details, Material-wise Yarn %, Production
-// Summary. Every percentage comes from actual production data (kg) — a
-// material is listed only where the machine really has production for it,
-// never guessed. Percentages are worked out from the 2-decimal rounded
-// production values, and each machine total is the sum of its rounded
-// material values, so the displayed numbers and the totals can never
-// disagree. Existing production helpers (prodProductionPerShift,
-// prodYarnPerShift, prodLycraPerShift, prodFilamentPerShift) are reused
-// unchanged — no formula or business logic is touched here.
 function prodExportExcel() {
   if (!window.XLSX) { showNotice("Excel support is not available in this version.", "warning"); return; }
   const rows = prodRows();
@@ -3330,10 +3318,9 @@ async function prodHandleUpload(file) {
       : `<p class="prod-import-ok">All rows were valid.</p>`;
     setReport(ok + bad);
     showNotice(`Imported ${rows.length} machines into ${prodCalc.fabric}${problems.length ? ` — ${problems.length} rows skipped, see the Input Name panel.` : "."}`, problems.length ? "warning" : "success");
-    // The uploaded file can now be downloaded again from the table header.
-    // One button only — it lives in the HTML, so a second upload cannot
-    // create a duplicate.
-    $("#prodUploadedDownloadBtn")?.classList.remove("hidden");
+    // After a successful upload the Ready Production Calculation file
+    // download appears below the table.
+    prodMarkInputGiven();
   } catch (e) {
     setReport(`<p class="prod-import-error">Could not read <b>${prodEsc(file.name)}</b> — the file may be damaged or not an Excel file.</p>`);
     showNotice("Import failed — the file could not be read.", "warning");
@@ -10946,11 +10933,10 @@ $("#prodEfficiency")?.addEventListener("input", debounce(() => { const v = prodN
 $("#prodFactor")?.addEventListener("input", debounce(() => { const v = prodNum($("#prodFactor").value); if (Number.isFinite(v) && v > 0) { if (!prodCalc.factors) prodCalc.factors = {}; prodCalc.factors[prodCalc.fabric] = v; (prodRows() || []).forEach((r) => { if (r) { r.needles = ""; r.lycraNeedles = ""; r.filamentNeedles = ""; } }); saveProdCalc(); prodRenderFactorNote(); renderProdTable(); } }, 250));
 $("#prodRatioFace")?.addEventListener("input", debounce(() => { const v = prodNum($("#prodRatioFace").value); if (Number.isFinite(v) && v > 0) { if (!prodCalc.ratios) prodCalc.ratios = {}; if (!prodCalc.ratios["Rib (Custom Ratio)"]) prodCalc.ratios["Rib (Custom Ratio)"] = { face: 2, back: 1 }; prodCalc.ratios["Rib (Custom Ratio)"].face = v; saveProdCalc(); } }, 250));
 $("#prodRatioBack")?.addEventListener("input", debounce(() => { const v = prodNum($("#prodRatioBack").value); if (Number.isFinite(v) && v > 0) { if (!prodCalc.ratios) prodCalc.ratios = {}; if (!prodCalc.ratios["Rib (Custom Ratio)"]) prodCalc.ratios["Rib (Custom Ratio)"] = { face: 2, back: 1 }; prodCalc.ratios["Rib (Custom Ratio)"].back = v; saveProdCalc(); } }, 250));
-$("#prodAddMachine")?.addEventListener("click", () => { const rows = prodRows(); rows.push({ ...PROD_SAMPLE_ROW, machine: String(rows.length + 1) }); saveProdCalc(); renderProdTable(); });
-$("#prodQuickDownloadBtn")?.addEventListener("click", prodExportExcel);
+$("#prodAddMachine")?.addEventListener("click", () => { const rows = prodRows(); rows.push({ ...PROD_SAMPLE_ROW, machine: String(rows.length + 1) }); prodMarkInputGiven(); renderProdTable(); });
+$("#prodTemplateBtn")?.addEventListener("click", prodDownloadTemplate);
 $("#prodUploadedDownloadBtn")?.addEventListener("click", prodExportExcel);
 $("#prodQuickUploadBtn")?.addEventListener("click", () => $("#prodQuickUploadInput")?.click());
-$("#prodQuickExampleBtn")?.addEventListener("click", prodDownloadTemplate);
 $("#prodQuickUploadInput")?.addEventListener("change", (event) => { const file = event.target.files && event.target.files[0]; event.target.value = ""; if (file) prodHandleUpload(file); });
 $("#prodMachineToggle")?.addEventListener("click", () => { $("#prodMachinePanel")?.classList.toggle("hidden"); prodRenderMachinePresets(); });
 $("#prodMachineClose")?.addEventListener("click", () => { $("#prodMachinePanel")?.classList.add("hidden"); });
@@ -10962,7 +10948,7 @@ $("#prodMachinePresetList")?.addEventListener("click", (event) => {
   if (applyBtn) prodApplyMachinePreset(Number(applyBtn.dataset.machineApply));
   else if (deleteBtn) prodDeleteMachinePreset(Number(deleteBtn.dataset.machineDelete));
 });
-$("#prodReset")?.addEventListener("click", () => { prodCalc.rows[prodCalc.fabric] = [{ ...PROD_SAMPLE_ROW }]; saveProdCalc(); renderProdTable(); });
+$("#prodReset")?.addEventListener("click", () => { prodCalc.rows[prodCalc.fabric] = [{ ...PROD_SAMPLE_ROW }]; if (prodCalc.inputGiven) delete prodCalc.inputGiven[prodCalc.fabric]; saveProdCalc(); renderProdTable(); });
 $("#prodTableBody")?.addEventListener("input", (event) => {
   const input = event.target.closest("input[data-field]");
   if (!input) return;
@@ -11001,7 +10987,7 @@ $("#prodTableBody")?.addEventListener("input", (event) => {
   if (input.dataset.field === "lycraFeeders") row.lycraFeederHalf = false;
   // Same for Filament: typing a number means a custom (Full) value.
   if (input.dataset.field === "filamentFeeders") row.filamentFeederHalf = false;
-  saveProdCalc();
+  prodMarkInputGiven();
   prodRecalcRow(idx);
 });
 $("#prodTableBody")?.addEventListener("change", (event) => {
@@ -11050,7 +11036,6 @@ $("#prodDownloadTemplateBtn")?.addEventListener("click", prodDownloadTemplate);
 $("#prodInputClose")?.addEventListener("click", () => { $("#prodInputPanel")?.classList.add("hidden"); });
 $("#prodUploadBtn")?.addEventListener("click", () => $("#prodUploadInput")?.click());
 $("#prodUploadInput")?.addEventListener("change", (event) => { const file = event.target.files && event.target.files[0]; event.target.value = ""; if (file) prodHandleUpload(file); });
-$("#prodDownloadExcelBtn")?.addEventListener("click", prodExportExcel);
 // Fabric Yarn Calculation listeners (inputs are the yellow cells, as in the sheet)
 $("#fleeceTypeSelect")?.addEventListener("change", (event) => {
   fleeceCalc.type = event.target.value;
