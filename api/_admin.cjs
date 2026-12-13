@@ -31,6 +31,7 @@ const mastersModule = require("./_masters.cjs");
 const companyModule = require("./_company.cjs");
 const permissionsModule = require("./_permissions.cjs");
 const messageBackup = require("./_message-backup.cjs");
+const sessionsModule = require("./_sessions.cjs");
 
 // ---------------------------------------------------------------------------
 // Constants mirrored from desktop-client/main.cjs (keep in sync by hand;
@@ -583,6 +584,7 @@ function publicProfile(row) {
     subAdminRequested: row.sub_admin_requested === true,
     requestedDepartment: row.requested_department || "",
     passwordSet: row.password_set === true,
+    deviceLimit: sessionsModule.deviceLimitFor(row),
     createdAt: row.created_at || "",
     updatedAt: row.updated_at || "",
     updatedBy: row.updated_by || "",
@@ -613,6 +615,7 @@ function accountRecordFromProfile(row, extra = {}) {
     requestStatus: row.request_status || "none",
     subAdminRequested: row.sub_admin_requested === true,
     requestedDepartment: row.requested_department || "",
+    deviceLimit: sessionsModule.deviceLimitFor(row),
     createdAt: row.created_at || "",
     updatedAt: row.updated_at || "",
     updatedBy: row.updated_by || "",
@@ -1005,6 +1008,10 @@ function createAdminHandlers(deps = {}) {
     const profile = companyModule.pickProfileCandidate(rows, payload.cid);
     if (!profile || profile.active === false || profile.role !== "company_admin") return null;
     if (rememberedSessionInvalid(payload, profile, nowFn)) return null;
+    // Single-device enforcement (1.0.96): a revoked session (signed
+    // in elsewhere / admin force-logout) no longer enters the panel.
+    const sessionCheck = await sessionsModule.checkSession(db, payload, nowFn());
+    if (!sessionCheck.ok) return null;
     const scope = await companyModule.scopeForProfile(db, profile);
     return {
       kind: "company_admin",
@@ -2683,6 +2690,104 @@ function createAdminHandlers(deps = {}) {
     });
   });
 
+  // Single-device sessions (1.0.96): who is signed in where, admin
+  // force-logout, and the per-user device limit (default 1, Main
+  // Admin may allow 2). Company-scoped like every panel list; the
+  // env Main Admin's own sessions ride the Square scope.
+  const listSessions = handler("GET", async ({ res, scope }) => {
+    const { sessions, enforced } = await sessionsModule.listActiveSessions(db, nowFn());
+    const rows = sessions.filter((row) => companyModule.rowMatchesScope(row, scope)
+      || (scope.isSquare && row.employee_id === "31001625"));
+    // Device limits for the listed users, so the panel can show
+    // "1 of 1 device" and offer the 2-device allowance.
+    const limits = {};
+    try {
+      const profiles = await companyModule.selectRows(db, "profiles", {});
+      for (const profile of profiles || []) {
+        limits[normalizeId(profile.employee_id)] = sessionsModule.deviceLimitFor(profile);
+      }
+    } catch (error) { /* limits are display-only here */ }
+    sendJson(res, 200, {
+      ok: true, enforced,
+      sessions: rows.map((row) => ({
+        ...sessionsModule.sessionView(row),
+        deviceLimit: row.employee_id === "31001625" ? null
+          : (limits[normalizeId(row.employee_id)] || 1),
+      })),
+    });
+  });
+
+  const revokeSession = handler("POST", async ({ res, actor, body, scope }) => {
+    const sessionId = String(body.sessionId || "").trim();
+    if (!sessionId) {
+      sendJson(res, 400, { ok: false, message: "Select a session first." });
+      return;
+    }
+    const { sessions } = await sessionsModule.listActiveSessions(db, nowFn());
+    const row = sessions.find((r) => String(r.id) === sessionId);
+    if (!row || !(companyModule.rowMatchesScope(row, scope)
+      || (scope.isSquare && row.employee_id === "31001625"))) {
+      sendJson(res, 404, { ok: false, message: "Not found." });
+      return;
+    }
+    await sessionsModule.revokeSession(
+      db, sessionId, sessionsModule.REVOKE_REASON_ADMIN, nowFn());
+    await logActivity(actor, "session-force-logout", row.employee_id, {
+      deviceName: row.device_name || "", surface: row.surface || "",
+    }, scope);
+    sendJson(res, 200, {
+      ok: true,
+      message: `Signed out ${row.full_name || row.employee_id} on ${row.device_name || "that device"}.`,
+    });
+  });
+
+  const setDeviceLimit = handler("POST", async ({ res, actor, body, scope }) => {
+    const employeeId = normalizeId(body.employeeId);
+    const limit = Math.floor(Number(body.deviceLimit));
+    if (!employeeId || isMainAdminId(employeeId) || ![1, 2].includes(limit)) {
+      sendJson(res, 400, { ok: false, message: "Choose a user and a device limit of 1 or 2." });
+      return;
+    }
+    const rows = await companyModule.selectRows(db, "profiles", {
+      eq: { employee_id: employeeId },
+    });
+    const profile = (rows || []).find((row) => companyModule.rowMatchesScope(row, scope));
+    if (!profile) {
+      sendJson(res, 404, { ok: false, message: "Not found." });
+      return;
+    }
+    const nowIso = nowFn().toISOString();
+    try {
+      await db.update("profiles",
+        profile.id ? { id: profile.id } : { employee_id: employeeId },
+        { device_limit: limit, updated_at: nowIso, updated_by: actor });
+    } catch (error) {
+      if (sessionsModule.isMissingSessionsSchema(error)) {
+        sendJson(res, 503, {
+          ok: false,
+          message: "Run supabase/zbom-single-device-sessions.sql in the Supabase SQL editor first.",
+        });
+        return;
+      }
+      throw error;
+    }
+    // Ship the allowance to the office desktop registry too, so LAN
+    // sign-in enforces the same limit (Square scope only).
+    if (scope.isSquare) {
+      await appendOp({
+        type: "upsert-account",
+        account: accountRecordFromProfile({ ...profile, device_limit: limit }),
+      }, actor, scope).catch(() => {});
+    }
+    await logActivity(actor, "device-limit-set", employeeId, { deviceLimit: limit }, scope);
+    sendJson(res, 200, {
+      ok: true, employeeId, deviceLimit: limit,
+      message: limit === 2
+        ? `${profile.full_name || employeeId} may now use 2 computers at the same time.`
+        : `${profile.full_name || employeeId} is limited to 1 computer at a time.`,
+    });
+  });
+
   const activity = handler("GET", async ({ res, scope }) => {
     const allRows = await companyModule.selectRows(db, "user_activity", {
       order: { column: "at", ascending: false },
@@ -3615,6 +3720,9 @@ function createAdminHandlers(deps = {}) {
     importStateConfirm,
     exportUpdate,
     exportLog,
+    listSessions,
+    revokeSession,
+    setDeviceLimit,
     activity,
     listCompanies,
     createCompany,
@@ -3834,6 +3942,34 @@ function mainAdminTokenInvalid(payload, config) {
     && payload.pwd !== auth.credentialFingerprint(config.credential));
 }
 
+// Single-device sign-in registration (1.0.96). Best-effort by
+// design: a registry failure must never break a valid sign-in —
+// the token then simply carries no sid (legacy behaviour) and
+// enforcement resumes at the next successful registration.
+async function registerSignInSession(db, opts) {
+  try {
+    const device = sessionsModule.deviceFromBody(opts.body, opts.surface);
+    const remember = opts.remember === true;
+    const ttl = remember ? auth.REMEMBER_TTL_MS : auth.SESSION_TTL_MS;
+    const result = await sessionsModule.registerSession(db, {
+      employeeId: opts.employeeId,
+      fullName: opts.fullName || "",
+      companyId: opts.companyId || null,
+      deviceId: device.deviceId,
+      deviceName: device.deviceName,
+      deviceType: device.deviceType,
+      surface: opts.surface,
+      remember,
+      limit: opts.limit,
+      expiresAt: new Date(Date.now() + ttl).toISOString(),
+    });
+    return { sessionId: result.sessionId, deviceId: device.deviceId || null };
+  } catch (error) {
+    console.log("ZBOM session registration failed: " + error.message);
+    return { sessionId: null, deviceId: null };
+  }
+}
+
 function departmentSlug(department) {
   return String(department || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 }
@@ -4009,6 +4145,15 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
   const adminUsername = adminPayload && !mainAdminTokenInvalid(adminPayload, config)
     ? adminPayload.u : null;
   if (adminUsername && adminUsername.toLowerCase() === config.username) {
+    // Single-device registry (1.0.96): Main Admin sessions are
+    // registered for visibility and can be force-logged-out from
+    // the panel, but are never auto-revoked by another sign-in.
+    if (db && adminPayload.sid) {
+      const adminSessionCheck = await sessionsModule.checkSession(db, adminPayload, nowFn());
+      if (!adminSessionCheck.ok) {
+        return { kind: "guest", sessionRevoked: true, revokeMessage: adminSessionCheck.message };
+      }
+    }
     const moduleAccess = effectiveModuleAccess(null, null, "31001625", "", true);
     // Super Admin session scope is Square Fashions. Other
     // companies' private data is reachable only through the panel
@@ -4042,6 +4187,13 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
   const profile = companyModule.pickProfileCandidate(rows, payload.cid);
   if (!profile || profile.active === false) return { kind: "guest" };
   if (rememberedSessionInvalid(payload, profile, nowFn)) return { kind: "guest" };
+  // Single-device enforcement (1.0.96): revoked session = guest
+  // (data gates 401) + a flag so /api/state can tell the client to
+  // show "Your account was signed in on another computer."
+  const sessionCheck = await sessionsModule.checkSession(db, payload, nowFn());
+  if (!sessionCheck.ok) {
+    return { kind: "guest", sessionRevoked: true, revokeMessage: sessionCheck.message };
+  }
   const scope = await companyModule.scopeForProfile(db, profile);
   const { rules, grants } = scope.isFree
     ? { rules: { user_denies: {}, department_denies: {} }, grants: { grants: {} } }
@@ -4234,8 +4386,14 @@ function createDesktopLoginHandlers(deps = {}) {
     // to the server and is never checked here.
     if (isMainAdminId(employeeId) || employeeId === config.username) {
       if (!config.credential || !auth.verifyPassword(password, config.credential)) { fail(); return; }
+      const mainSession = await registerSignInSession(db, {
+        employeeId: "31001625", fullName: "Zakaria Alam Mithu",
+        body, surface: "desktop", remember: body.rememberMe === true,
+        limit: 999,
+      });
       const token = auth.issueDesktopToken("31001625", config.secret, {
         remember: body.rememberMe === true,
+        sessionId: mainSession.sessionId, deviceId: mainSession.deviceId,
       });
       if (!token) { fail(); return; }
       ipLimiter.recordSuccess(ip);
@@ -4273,11 +4431,18 @@ function createDesktopLoginHandlers(deps = {}) {
     // to it online — indistinguishable from a wrong password.
     if (!scope.isSquare) { fail(); return; }
 
+    const deviceSession = await registerSignInSession(db, {
+      employeeId: profile.employee_id, fullName: profile.full_name || "",
+      companyId: scope.companyId, body, surface: "desktop",
+      remember: body.rememberMe === true,
+      limit: sessionsModule.deviceLimitFor(profile),
+    });
     const token = auth.issueDesktopToken(profile.employee_id, config.secret, {
       mustChangePassword,
       remember: body.rememberMe === true,
       companyId: scope.companyId,
       companySlug: scope.slug,
+      sessionId: deviceSession.sessionId, deviceId: deviceSession.deviceId,
     });
     if (!token) { fail(); return; }
     ipLimiter.recordSuccess(ip);
@@ -4562,8 +4727,14 @@ function createWebLoginHandlers(deps = {}) {
     // Main Admin: env-var credential, admin email or a Main Admin ID.
     if (isMainAdminId(employeeId) || employeeId === config.username) {
       if (!config.credential || !auth.verifyPassword(password, config.credential)) { fail(); return; }
+      const mainSession = await registerSignInSession(db, {
+        employeeId: "31001625", fullName: "Zakaria Alam Mithu",
+        body, surface: "web", remember: body.rememberMe === true,
+        limit: 999,
+      });
       const token = auth.issueToken(config.username, config.secret, {
         remember: body.rememberMe === true, credential: config.credential,
+        sessionId: mainSession.sessionId, deviceId: mainSession.deviceId,
       });
       if (!token) { fail(); return; }
       ipLimiter.recordSuccess(ip);
@@ -4595,11 +4766,18 @@ function createWebLoginHandlers(deps = {}) {
     }
     const profile = verified.profile;
     const scope = await companyModule.scopeForProfile(db, profile);
+    const deviceSession = await registerSignInSession(db, {
+      employeeId: profile.employee_id, fullName: profile.full_name || "",
+      companyId: scope.companyId, body, surface: "web",
+      remember: body.rememberMe === true,
+      limit: sessionsModule.deviceLimitFor(profile),
+    });
     const token = auth.issueWebToken(profile.employee_id, config.secret, {
       mustChangePassword: verified.mustChangePassword,
       remember: body.rememberMe === true,
       companyId: scope.companyId,
       companySlug: scope.slug,
+      sessionId: deviceSession.sessionId, deviceId: deviceSession.deviceId,
     });
     if (!token) { fail(); return; }
     let rules = { user_denies: {}, department_denies: {} };
@@ -4735,6 +4913,7 @@ function createWebLoginHandlers(deps = {}) {
       remember: payload.rem === true,
       companyId: scope.companyId,
       companySlug: scope.slug,
+      sessionId: payload.sid || null, deviceId: payload.did || null,
     });
     sendJson(res, 200, { ok: true, token: freshToken, mustChangePassword: false, message: "Password updated. Use the new password for online and office sign-in." });
   };
@@ -4937,8 +5116,14 @@ function createWebLoginHandlers(deps = {}) {
     const profile = saved && saved.employee_id ? saved : row;
     const scope = companyModule.freeScope();
     const moduleAccess = calculatorOnlyModuleAccess();
+    const deviceSession = await registerSignInSession(db, {
+      employeeId: input.email, fullName: input.fullName,
+      companyId: null, body, surface: "web", remember: false,
+      limit: sessionsModule.deviceLimitFor(profile),
+    });
     const token = auth.issueWebToken(input.email, config.secret, {
       mustChangePassword: false, companyId: null, companySlug: null,
+      sessionId: deviceSession.sessionId, deviceId: deviceSession.deviceId,
     });
     await logActivity(input.email, "web-free-register", input.email, {}, scope);
     sendJson(res, 200, {
@@ -5292,7 +5477,48 @@ function createWebLoginHandlers(deps = {}) {
     }
   };
 
-  return { webLogin, webChangePassword, webRecoveryRequest, webRegister, guestUsagePing, forgotPassword, desktopRegister };
+  // Single-device session check (1.0.96): web + desktop clients
+  // poll this (startup, heartbeat, focus) so a device signed in
+  // elsewhere — or force-logged-out by the Admin — is signed out
+  // with a clear message at its next check. Also revokes the
+  // caller's own session on logout (action=logout) so the panel
+  // list never shows a signed-out device as active.
+  const sessionCheck = async (req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(405, { Allow: "POST" });
+      res.end("Method Not Allowed");
+      return;
+    }
+    const header = String((req.headers && req.headers.authorization) || "");
+    const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+    const config = auth.loadAdminConfig();
+    const payload = token && config.secret
+      ? (auth.verifyWebToken(token, config.secret)
+        || auth.verifyDesktopToken(token, config.secret)
+        || auth.verifyTokenPayload(token, config.secret))
+      : null;
+    if (!payload) {
+      sendJson(res, 401, { ok: false, code: "sign-in-required", message: "Sign in first." });
+      return;
+    }
+    const body = await readJsonBody(req, 8192);
+    if (body && body.action === "logout" && payload.sid && db) {
+      await sessionsModule.revokeSession(
+        db, payload.sid, sessionsModule.REVOKE_REASON_LOGOUT, nowFn()).catch(() => {});
+      sendJson(res, 200, { ok: true, signedOut: true });
+      return;
+    }
+    const check = await sessionsModule.checkSession(db, payload, nowFn());
+    if (!check.ok) {
+      sendJson(res, 401, {
+        ok: false, code: check.code, sessionRevoked: true, message: check.message,
+      });
+      return;
+    }
+    sendJson(res, 200, { ok: true, legacy: check.legacy === true });
+  };
+
+  return { webLogin, webChangePassword, webRecoveryRequest, webRegister, guestUsagePing, forgotPassword, desktopRegister, sessionCheck };
 }
 
 let cachedWebHandlers = null;
@@ -5313,6 +5539,7 @@ async function dispatchWebLogin(req, res, routeName) {
   if (routeName === "guest-usage") return handlers.guestUsagePing(req, res);
   if (routeName === "forgot-password") return handlers.forgotPassword(req, res);
   if (routeName === "desktop-register") return handlers.desktopRegister(req, res);
+  if (routeName === "session-check") return handlers.sessionCheck(req, res);
   return handlers.webLogin(req, res);
 }
 
@@ -5377,6 +5604,10 @@ const ADMIN_ROUTE_HANDLERS = {
   "audit-log": "auditLog",
   "user-summary": "userSummary",
   "message-backup": "messageBackup",
+  // Single-device sessions (1.0.96).
+  "sessions": "listSessions",
+  "sessions/revoke": "revokeSession",
+  "users/device-limit": "setDeviceLimit",
 };
 
 const PUBLIC_ADMIN_ROUTES = new Set(["company-applications/apply"]);
@@ -5529,6 +5760,7 @@ module.exports = {
   dispatchDesktopLogin,
   createWebLoginHandlers,
   dispatchWebLogin,
+  registerSignInSession,
   verifyProfileCredential,
   validityViewFor,
   effectiveModuleAccess,

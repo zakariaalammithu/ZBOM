@@ -66,7 +66,7 @@ module.exports = async (req, res) => {
   if (routeName === "web-login" || routeName === "web-change-password"
     || routeName === "web-recovery-request" || routeName === "web-register"
     || routeName === "guest-usage" || routeName === "forgot-password"
-    || routeName === "desktop-register") {
+    || routeName === "desktop-register" || routeName === "session-check") {
     return admin.dispatchWebLogin(req, res, routeName);
   }
   if (req.method !== "POST") {
@@ -110,8 +110,18 @@ module.exports = async (req, res) => {
     sendJson(res, 401, FAIL);
     return;
   }
+  // Single-device registry (1.0.96): Main Admin sessions are
+  // registered for panel visibility, never auto-revoked.
+  let mainSession = { sessionId: null, deviceId: null };
+  try {
+    mainSession = await admin.registerSignInSession(admin.createSupabaseDb(), {
+      employeeId: "31001625", fullName: "Zakaria Alam Mithu",
+      body, surface: "web", remember: body.rememberMe === true, limit: 999,
+    });
+  } catch (error) { /* registry is best-effort at sign-in */ }
   const token = auth.issueToken(config.username, config.secret, {
     remember: body.rememberMe === true, credential: config.credential,
+    sessionId: mainSession.sessionId, deviceId: mainSession.deviceId,
   });
   if (!token) {
     loginLimiter.recordFailure(ip);

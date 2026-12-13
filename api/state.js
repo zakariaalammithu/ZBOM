@@ -145,6 +145,8 @@ module.exports = async (req, res) => {
   let validity = null;
   let sessionScope = null;
   let mustChangePassword = false;
+  let sessionRevoked = false;
+  let revokeMessage = "";
   const header = String((req.headers && req.headers.authorization) || "");
   const match = /^Bearer\s+(.+)$/.exec(header);
   if (match) {
@@ -161,6 +163,10 @@ module.exports = async (req, res) => {
     } else if (config.secret && auth.verifyWebToken(match[1].trim(), config.secret)) {
       try {
         const session = await adminCore.resolveWebSession(adminCore.createSupabaseDb(), req);
+        if (session.sessionRevoked) {
+          sessionRevoked = true;
+          revokeMessage = session.revokeMessage || "";
+        }
         if (session.kind === "web_user") {
           authenticated = true;
           access = session.access;
@@ -202,7 +208,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.95",
+    appVersion: "1.0.96",
     phase: 1,
     online: true,
     config: { autoUpdate: false },
@@ -242,6 +248,8 @@ module.exports = async (req, res) => {
     usageAnalytics: [],
     authenticated,
     mustChangePassword,
+    sessionRevoked,
+    revokeMessage,
     profileImageDataUrl: "",
     codeRequirementPreview: { rows: [], file: "", sheetName: "" },
     materialsSource: authenticated && sessionScope && sessionScope.isSquare ? {

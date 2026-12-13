@@ -361,6 +361,7 @@
     await refreshExportLog();
     await refreshRecovery();
     await refreshPasswordResets().catch(function () {});
+    await refreshSessions().catch(function () {});
     await refreshAccessRequests().catch(function () {});
     await refreshAccessAndGrants();
     await refreshActivity();
@@ -1111,6 +1112,65 @@
       });
       panelMessage(data.message, "ok");
       await refreshAll();
+    });
+  }
+  async function refreshSessions() {
+    var box = $("sessionsList");
+    if (!box) return;
+    var data = await apiJson("/api/admin/sessions");
+    if (data.enforced === false) {
+      box.innerHTML = '<p class="muted">Single-device enforcement is not active yet — run supabase/zbom-single-device-sessions.sql in the Supabase SQL editor.</p>';
+      return;
+    }
+    var sessions = data.sessions || [];
+    if (!sessions.length) {
+      box.innerHTML = '<p class="muted">Nobody is signed in online right now.</p>';
+      return;
+    }
+    box.innerHTML = sessions.map(function (r) {
+      var limit = r.deviceLimit == null ? "Main Admin"
+        : "Limit: " + r.deviceLimit + (r.deviceLimit === 1 ? " computer" : " computers");
+      var limitBtn = r.deviceLimit == null ? ""
+        : '<button class="small secondary" data-session-limit="' + esc(r.employeeId)
+          + '" data-limit="' + (r.deviceLimit === 2 ? "1" : "2") + '">'
+          + (r.deviceLimit === 2 ? "Limit to 1 computer" : "Allow 2 computers") + "</button> ";
+      return '<div class="row" style="align-items:center;border-bottom:1px solid var(--line);padding:8px 0">'
+        + "<div><strong>" + esc(r.fullName || r.employeeId) + "</strong> (" + esc(r.employeeId) + ")<br>"
+        + '<span class="muted">' + esc(r.deviceName || "Unknown device")
+        + (r.deviceType ? " · " + esc(r.deviceType) : "")
+        + (r.surface ? " · " + esc(r.surface) : "")
+        + " · Signed in " + esc(fmtDate(r.signedInAt))
+        + " · Last active " + esc(fmtDate(r.lastActiveAt))
+        + " · " + esc(limit) + "</span></div>"
+        + '<div style="flex:0">' + limitBtn
+        + '<button class="small" data-session-revoke="' + esc(r.sessionId) + '">Force Logout</button></div></div>';
+    }).join("");
+    box.querySelectorAll("[data-session-revoke]").forEach(function (btn) {
+      btn.addEventListener("click", function () { revokeSession(btn.dataset.sessionRevoke); });
+    });
+    box.querySelectorAll("[data-session-limit]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        setDeviceLimit(btn.dataset.sessionLimit, Number(btn.dataset.limit));
+      });
+    });
+  }
+  async function revokeSession(sessionId) {
+    if (!window.confirm("Force-logout this device? The user will be signed out at the next check.")) return;
+    await guard(async function () {
+      var data = await apiJson("/api/admin/sessions/revoke", {
+        method: "POST", body: { sessionId: sessionId },
+      });
+      panelMessage(data.message, "ok");
+      await refreshSessions();
+    });
+  }
+  async function setDeviceLimit(employeeId, deviceLimit) {
+    await guard(async function () {
+      var data = await apiJson("/api/admin/users/device-limit", {
+        method: "POST", body: { employeeId: employeeId, deviceLimit: deviceLimit },
+      });
+      panelMessage(data.message, "ok");
+      await refreshSessions();
     });
   }
   async function refreshPasswordResets() {

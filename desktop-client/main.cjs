@@ -1153,7 +1153,7 @@ function decryptRememberToken(record) {
   } catch { return null; }
   return null;
 }
-async function saveRememberMe(username, fingerprint = "") {
+async function saveRememberMe(username, fingerprint = "", sessionId = "") {
   const token = crypto.randomBytes(32).toString("hex");
   const now = Date.now();
   const record = {
@@ -1162,6 +1162,9 @@ async function saveRememberMe(username, fingerprint = "") {
     tokenHash: crypto.createHash("sha256").update(token).digest("hex"),
     encrypted: encryptRememberToken(token),
     credentialFingerprint: fingerprint || await currentCredentialFingerprint(username),
+    // Single-device binding (1.0.96): the remembered session dies
+    // when this account signs in on another computer.
+    deviceSessionId: sessionId || "",
     createdAt: new Date(now).toISOString(),
     expiresAt: new Date(now + REMEMBER_ME_DAYS * 24 * 60 * 60 * 1000).toISOString(),
   };
@@ -1266,10 +1269,27 @@ async function tryRememberedLogin(event) {
       return { ok: false, message: "Your password was changed. Please sign in again." };
     }
   }
+  // Single-device binding (1.0.96): if this remembered session was
+  // revoked (account signed in on another computer, or admin
+  // force-logout), the saved login dies here.
+  if (record.deviceSessionId) {
+    const check = await checkLanDeviceSession({ deviceSessionId: record.deviceSessionId });
+    if (!check.ok) {
+      await clearRememberMe();
+      await clearSavedSignin(access.username);
+      return { ok: false, sessionRevoked: true, message: check.message };
+    }
+  }
   currentActiveSession = {
     username: access.username, lastActivityAt: Date.now(),
     rememberedUntil: Date.parse(record.expiresAt) || (Date.now() + REMEMBER_ME_DAYS * 86400000),
   };
+  currentActiveSession.deviceSessionId = await registerLanDeviceSession(access, true).catch(() => "");
+  if (currentActiveSession.deviceSessionId
+    && currentActiveSession.deviceSessionId !== record.deviceSessionId) {
+    record.deviceSessionId = currentActiveSession.deviceSessionId;
+    await writeJsonAtomic(rememberMeFile(), record).catch(() => {});
+  }
   authenticatedAdminSessions.set(event.sender.id, currentActiveSession);
   accountActivitySessions.set(event.sender.id, { username: access.username, lastHeartbeat: Date.now() });
   recordAccountActivity(access.username, { login: true }).catch((error) => {
@@ -1280,6 +1300,174 @@ async function tryRememberedLogin(event) {
   }).catch(() => {});
   const moduleAccess = await effectiveModuleAccessForAccess(access);
   return { ok: true, access, validity, remembered: true, moduleAccess, modulePermissions: await effectivePermissionsForAccess(access), lockedModules: GRANT_MODULES.filter((m) => moduleAccess[m.id] === false).map((m) => m.id), message: `Signed in as ${access.fullName} (remembered login).` };
+}
+
+// ---------------------------------------------------------------------------
+// Single-device enforcement (1.0.96): one account, one computer at a
+// time. LAN sign-ins register in ZBOM-Admin/device-sessions.json on
+// the office share; a new sign-in revokes the account's older
+// sessions beyond its device limit (default 1; Main Admin may allow
+// a specific user 2 — account.deviceLimit, set in the Admin Panel
+// and shipped to the share, or set in desktop Administration).
+// The 60-second heartbeat re-checks the registry (share and, when
+// this session also holds an online token, the server), so a revoked
+// device is signed out with "Your account was signed in on another
+// computer." Remember Me stores its session id and is revoked the
+// same way. Honest offline limit: a computer that can reach neither
+// the share nor the internet keeps working until first contact.
+// Main Admin sessions are registered for visibility but never
+// auto-revoked (the owner uses panel + website + desktop).
+const DEVICE_SESSIONS_FILE = "device-sessions.json";
+const SESSION_REVOKED_MESSAGE = "Your account was signed in on another computer. Please sign in again.";
+const SESSION_FORCE_LOGOUT_MESSAGE = "You were signed out by the Admin. Please sign in again.";
+function deviceLimitForAccount(account) {
+  const raw = Number(account && account.deviceLimit);
+  if (!Number.isFinite(raw) || raw < 1) return 1;
+  return Math.min(5, Math.floor(raw));
+}
+async function localDeviceIdentity() {
+  const file = userFile("device-id.json");
+  let record = await readJson(file, null);
+  if (!record || typeof record.deviceId !== "string" || !record.deviceId) {
+    record = { deviceId: crypto.randomUUID(), createdAt: new Date().toISOString() };
+    await writeJsonAtomic(file, record).catch(() => {});
+  }
+  return {
+    deviceId: record.deviceId,
+    deviceName: os.hostname() || "Office computer",
+    deviceType: "Desktop app",
+  };
+}
+async function readDeviceSessions(config) {
+  const file = sharedJsonFile(config, DEVICE_SESSIONS_FILE);
+  if (!file) return null;
+  const data = await readJson(file, null);
+  if (!data || !Array.isArray(data.sessions)) return { sessions: [] };
+  return data;
+}
+async function writeDeviceSessions(config, data) {
+  const file = sharedJsonFile(config, DEVICE_SESSIONS_FILE);
+  if (!file) return false;
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  await writeJsonAtomic(file, data);
+  return true;
+}
+// Register this sign-in on the share and revoke older sessions of
+// the same account beyond the limit. Returns the session id, or ""
+// when the share cannot be reached (offline: no LAN enforcement
+// until contact; the online token check still applies when present).
+async function registerLanDeviceSession(access, remember) {
+  try {
+    const config = await getConfig();
+    if (!sharedJsonFile(config, DEVICE_SESSIONS_FILE)) return "";
+    if (!(await isShareReachable(config))) return "";
+    const device = await localDeviceIdentity();
+    const data = await readDeviceSessions(config);
+    if (!data) return "";
+    const now = Date.now();
+    const sessionId = crypto.randomUUID();
+    const username = String(access.username || "").toLowerCase();
+    data.sessions = (data.sessions || []).filter((row) =>
+      !row.revokedAt || now - Date.parse(row.revokedAt || "") < 30 * 86400000);
+    data.sessions.push({
+      sessionId,
+      username,
+      employeeId: access.employeeId || username,
+      fullName: access.fullName || "",
+      deviceId: device.deviceId,
+      deviceName: device.deviceName,
+      deviceType: device.deviceType,
+      surface: "desktop",
+      rememberMe: remember === true,
+      createdAt: new Date(now).toISOString(),
+      lastActiveAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + (remember ? REMEMBER_ME_DAYS * 86400000 : SESSION_TIMEOUT_MS)).toISOString(),
+      revokedAt: "",
+      revokeReason: "",
+    });
+    const limit = access.role === "main_admin" ? 999 : deviceLimitForAccount(access);
+    const active = data.sessions
+      .filter((row) => row.sessionId !== sessionId
+        && String(row.username || "").toLowerCase() === username
+        && !row.revokedAt
+        && Date.parse(row.expiresAt || "") > now)
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    for (const old of active.slice(Math.max(0, limit - 1))) {
+      old.revokedAt = new Date(now).toISOString();
+      old.revokeReason = "signed-in-elsewhere";
+    }
+    await writeDeviceSessions(config, data);
+    return sessionId;
+  } catch {
+    return "";
+  }
+}
+// Check this session against the share registry. { ok:true } when
+// active or when the share cannot be reached (offline limit);
+// { ok:false, message } when revoked.
+async function checkLanDeviceSession(session) {
+  if (!session || !session.deviceSessionId) return { ok: true };
+  try {
+    const config = await getConfig();
+    if (!sharedJsonFile(config, DEVICE_SESSIONS_FILE)) return { ok: true };
+    if (!(await isShareReachable(config))) return { ok: true };
+    const data = await readDeviceSessions(config);
+    const row = (data.sessions || []).find((r) => r.sessionId === session.deviceSessionId);
+    if (!row) return { ok: true };
+    if (row.revokedAt) {
+      return {
+        ok: false,
+        message: row.revokeReason === "admin-force-logout"
+          ? SESSION_FORCE_LOGOUT_MESSAGE : SESSION_REVOKED_MESSAGE,
+      };
+    }
+    const lastMs = Date.parse(row.lastActiveAt || "");
+    if (!Number.isFinite(lastMs) || Date.now() - lastMs > 5 * 60 * 1000) {
+      row.lastActiveAt = new Date().toISOString();
+      if (!session.rememberedUntil) {
+        row.expiresAt = new Date(Date.now() + SESSION_TIMEOUT_MS).toISOString();
+      }
+      await writeDeviceSessions(config, data).catch(() => {});
+    }
+    return { ok: true };
+  } catch {
+    return { ok: true };
+  }
+}
+async function revokeLanDeviceSession(sessionId, reason) {
+  if (!sessionId) return;
+  try {
+    const config = await getConfig();
+    if (!(await isShareReachable(config))) return;
+    const data = await readDeviceSessions(config);
+    const row = (data.sessions || []).find((r) => r.sessionId === sessionId);
+    if (row && !row.revokedAt) {
+      row.revokedAt = new Date().toISOString();
+      row.revokeReason = reason || "logout";
+      await writeDeviceSessions(config, data);
+    }
+  } catch { /* best effort */ }
+}
+// Admin view (desktop Administration): active LAN sessions +
+// force-logout + per-user device limit on the registry record.
+async function listLanDeviceSessions() {
+  const config = await getConfig();
+  const data = await readDeviceSessions(config);
+  const now = Date.now();
+  return (data?.sessions || [])
+    .filter((row) => !row.revokedAt && Date.parse(row.expiresAt || "") > now)
+    .sort((a, b) => String(b.lastActiveAt).localeCompare(String(a.lastActiveAt)))
+    .map((row) => ({
+      sessionId: row.sessionId,
+      employeeId: row.employeeId || row.username,
+      fullName: row.fullName || "",
+      deviceName: row.deviceName || "Unknown device",
+      deviceType: row.deviceType || "",
+      surface: row.surface || "desktop",
+      rememberMe: row.rememberMe === true,
+      signedInAt: row.createdAt || "",
+      lastActiveAt: row.lastActiveAt || "",
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -3177,6 +3365,7 @@ async function getCurrentAccess(usernameOverride = "") {
       ? subAdmin.filePermissions
       : ["materials", "codeRequirement", "routingUploadFormat", "zkngMaterialUpload", "lsmwBomUpload", "characteristicsUpload", "sapAssistant", "summary", "diaWiseSummary", "manpower", "department"],
     sessionTimeoutMinutes: SESSION_TIMEOUT_MS / 60000,
+    deviceLimit: isMainAdmin ? null : deviceLimitForAccount(subAdmin),
     subAdmins: hasPermission({ role: accountRole }, "user_management") ? (registry.subAdmins || []).map(publicSubAdmin) : [],
   };
 }
@@ -3359,10 +3548,15 @@ async function cacheOnlineAccount(profile, password, mustChangePassword) {
 // Returns { attempted, reachable, ok, access, tempPasswordUsed,
 // onlineToken, message } — message is the server's failure text when
 // the server answered and refused (generic, or temp used/expired).
-async function tryOnlineSignIn(username, password) {
+async function tryOnlineSignIn(username, password, opts = {}) {
   const config = await getConfig();
+  const device = await localDeviceIdentity().catch(() => ({}));
   const result = await onlineApiPost(config, "/api/desktop-login", {
     employeeId: username,
+    rememberMe: opts.rememberMe === true,
+    deviceId: device.deviceId || "",
+    deviceName: device.deviceName || "",
+    deviceType: device.deviceType || "Desktop app",
     password: String(password || ""),
   });
   if (!result.reachable) return { attempted: true, reachable: false, ok: false };
@@ -11419,7 +11613,7 @@ function summarizeUserActivity(events) {
       // password-less placeholder synced to the LAN) — try online
       // sign-in before giving up. A real LAN account with a wrong
       // password never reaches here, so office sign-in is unchanged.
-      const online = await tryOnlineSignIn(username, payload?.password).catch(() => null);
+      const online = await tryOnlineSignIn(username, payload?.password, { rememberMe: payload?.rememberMe === true }).catch(() => null);
       if (online?.ok) {
         result = {
           ...result,
@@ -11468,13 +11662,30 @@ function summarizeUserActivity(events) {
     // the "current password" for the change.
     currentActiveSession.mustChangePassword = result.tempPasswordUsed === true;
     if (onlineToken) currentActiveSession.onlineToken = onlineToken;
+    // Single-device enforcement (1.0.96): register this sign-in on
+    // the office share (revokes this account's older LAN sessions
+    // beyond its device limit) and, when the sign-in was local and
+    // internet is available, also register online with the same
+    // password so a later web sign-in revokes this device too.
+    // Online registration is best-effort: an office account whose
+    // online password is not set yet simply stays LAN-enforced.
+    currentActiveSession.deviceSessionId = await registerLanDeviceSession(
+      result.access, payload?.rememberMe === true && !result.tempPasswordUsed).catch(() => "");
+    if (!onlineToken && !result.tempPasswordUsed) {
+      const online = await tryOnlineSignIn(username, payload?.password, {
+        rememberMe: payload?.rememberMe === true,
+      }).catch(() => null);
+      if (online?.ok && online.onlineToken) {
+        currentActiveSession.onlineToken = online.onlineToken;
+      }
+    }
 
     // Remember Me: save the encrypted token only when the user asked for
     // it; signing in without it forgets any saved login on this computer.
     // A temporary-password sign-in never saves a login — the user must
     // set a new password first.
     if (payload?.rememberMe === true && !result.tempPasswordUsed) {
-      await saveRememberMe(result.access.username).catch(() => {});
+      await saveRememberMe(result.access.username, "", currentActiveSession.deviceSessionId || "").catch(() => {});
       await saveSavedSignin(result.access.username).catch(() => {});
     } else {
       await clearRememberMe().catch(() => {});
@@ -11530,6 +11741,16 @@ function summarizeUserActivity(events) {
   ipcMain.handle("erp:logout", async (event) => {
     const logoutSession = sessionForEvent(event, false);
     const logoutUsername = logoutSession?.username || "";
+    if (logoutSession?.deviceSessionId) {
+      await revokeLanDeviceSession(logoutSession.deviceSessionId, "logout").catch(() => {});
+    }
+    if (logoutSession?.onlineToken) {
+      const config = await getConfig().catch(() => null);
+      if (config) {
+        await onlineApiPost(config, "/api/session-check",
+          { action: "logout" }, logoutSession.onlineToken).catch(() => {});
+      }
+    }
     const logoutAccess = logoutUsername ? await getCurrentAccess(logoutUsername).catch(() => null) : null;
     currentActiveSession = null;
     authenticatedAdminSessions.clear();
@@ -11556,8 +11777,80 @@ function summarizeUserActivity(events) {
   });
   ipcMain.handle("erp:account-heartbeat", async (event) => {
     if (!authenticatedAdminSessions.has(event.sender.id)) return { ok: false };
+    // Single-device enforcement (1.0.96): check the LAN registry
+    // and, when this session holds an online token, the server.
+    // A revoked device is signed out here; the renderer shows
+    // "Your account was signed in on another computer."
+    const session = sessionForEvent(event, false);
+    if (session) {
+      let revokedMessage = "";
+      const lanCheck = await checkLanDeviceSession(session).catch(() => ({ ok: true }));
+      if (!lanCheck.ok) revokedMessage = lanCheck.message;
+      if (!revokedMessage && session.onlineToken) {
+        const config = await getConfig().catch(() => null);
+        if (config) {
+          const online = await onlineApiPost(config, "/api/session-check", {}, session.onlineToken)
+            .catch(() => null);
+          if (online?.reachable && online.data?.sessionRevoked) {
+            revokedMessage = String(online.data.message || SESSION_REVOKED_MESSAGE);
+          }
+        }
+      }
+      if (revokedMessage) {
+        currentActiveSession = null;
+        authenticatedAdminSessions.clear();
+        accountActivitySessions.clear();
+        await clearRememberMe().catch(() => {});
+        await clearSavedSignin(session.username).catch(() => {});
+        return { ok: false, sessionRevoked: true, message: revokedMessage };
+      }
+    }
     await flushAccountActivity(event);
     return { ok: true };
+  });
+  // Desktop Administration: signed-in devices (LAN) + force-logout
+  // + per-user device limit (1.0.96).
+  ipcMain.handle("erp:list-device-sessions", async (event) => {
+    const access = await accessForEvent(event);
+    if (!(access.role === "main_admin" || access.role === "admin") || !adminAuthorized(event, access)) {
+      return { ok: false, message: "Admin authentication is required.", sessions: [] };
+    }
+    return { ok: true, sessions: await listLanDeviceSessions() };
+  });
+  ipcMain.handle("erp:revoke-device-session", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (!(access.role === "main_admin" || access.role === "admin") || !adminAuthorized(event, access)) {
+      return { ok: false, message: "Admin authentication is required." };
+    }
+    await revokeLanDeviceSession(String(payload?.sessionId || ""), "admin-force-logout");
+    return { ok: true, message: "That device will be signed out at its next check." };
+  });
+  ipcMain.handle("erp:set-device-limit", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (!(access.role === "main_admin" || access.role === "admin") || !adminAuthorized(event, access)) {
+      return { ok: false, message: "Admin authentication is required." };
+    }
+    const limit = Math.floor(Number(payload?.deviceLimit));
+    if (![1, 2].includes(limit)) {
+      return { ok: false, message: "Choose a device limit of 1 or 2." };
+    }
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config, true);
+    const account = findAccountByIdentifier(registry, String(payload?.employeeId || ""));
+    if (!account) return { ok: false, message: "Select a valid account first." };
+    account.deviceLimit = limit;
+    account.updatedAt = new Date().toISOString();
+    try {
+      await saveAccessRegistry(config, registry);
+    } catch (error) {
+      return { ok: false, message: error.message || String(error) };
+    }
+    return {
+      ok: true, deviceLimit: limit,
+      message: limit === 2
+        ? `${account.fullName || account.employeeId} may now use 2 computers at the same time.`
+        : `${account.fullName || account.employeeId} is limited to 1 computer at a time.`,
+    };
   });
   ipcMain.handle("erp:change-own-password", async (event, payload) => {
     const username = sessionForEvent(event)?.username;

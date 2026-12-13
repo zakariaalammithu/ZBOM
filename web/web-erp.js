@@ -165,6 +165,37 @@
   // equivalent secret store, so saving it would be plain-text
   // credential storage. Unchecked sign-in forgets the remembered ID.
   var REMEMBER_ID_KEY = "zbom-remembered-employee-id";
+  // Single-device enforcement (1.0.96): stable per-browser device
+  // id + label sent at sign-in; the server registers the session
+  // and revokes this account's older sessions (default limit 1).
+  var DEVICE_ID_KEY = "zbom-device-id";
+  function deviceIdentity() {
+    var id = "";
+    try {
+      id = window.localStorage && window.localStorage.getItem(DEVICE_ID_KEY) || "";
+      if (!id) {
+        id = (window.crypto && window.crypto.randomUUID)
+          ? window.crypto.randomUUID()
+          : "web-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+        if (window.localStorage) window.localStorage.setItem(DEVICE_ID_KEY, id);
+      }
+    } catch (error) { id = id || "web-browser"; }
+    var ua = String((window.navigator && window.navigator.userAgent) || "");
+    var os = /Windows/i.test(ua) ? "Windows"
+      : /Android/i.test(ua) ? "Android"
+      : /iPhone|iPad/i.test(ua) ? "iPhone/iPad"
+      : /Mac/i.test(ua) ? "Mac"
+      : /Linux/i.test(ua) ? "Linux" : "";
+    var browser = /Edg\//i.test(ua) ? "Edge"
+      : /Chrome\//i.test(ua) ? "Chrome"
+      : /Firefox\//i.test(ua) ? "Firefox"
+      : /Safari\//i.test(ua) ? "Safari" : "Browser";
+    return {
+      deviceId: id,
+      deviceName: (os ? os + " " : "") + browser,
+      deviceType: /Mobi|Android|iPhone/i.test(ua) ? "Mobile web" : "Web browser",
+    };
+  }
   function getToken() {
     try {
       return (window.sessionStorage && window.sessionStorage.getItem(TOKEN_KEY))
@@ -5831,7 +5862,26 @@ async function ensureSapAssistantSeed() {
     getUserActivity: function (employeeId) {
       return parityApi("activity", "user-activity", { employeeId: employeeId || "" });
     },
-    accountHeartbeat: async function () { return { ok: true }; },
+    // Single-device check (1.0.96): the 60s renderer heartbeat
+    // asks the server whether this session was revoked (signed in
+    // on another computer / admin force-logout).
+    accountHeartbeat: async function () {
+      var token = getToken();
+      if (!token) return { ok: true };
+      try {
+        var res = await fetch("/api/session-check", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
+          body: "{}",
+        });
+        var data = await res.json().catch(function () { return null; });
+        if (data && data.sessionRevoked) {
+          clearToken();
+          return { ok: false, sessionRevoked: true, message: data.message || "Your account was signed in on another computer. Please sign in again." };
+        }
+      } catch (error) { /* offline: keep working until next contact */ }
+      return { ok: true };
+    },
 
     // ---- Reviews (1.0.63): same names/shapes as desktop preload ----
     getReviews: function () { return parityApi("reviews", "list", {}); },
@@ -5893,6 +5943,7 @@ async function ensureSapAssistantSeed() {
         result = await apiPostJson("/api/web-login", {
           employeeId: (payload && payload.username) || "",
           rememberMe: Boolean(payload && (payload.rememberMe || payload.remember)),
+          ...deviceIdentity(),
           password: (payload && payload.password) || "",
         });
       } catch (error) {
@@ -5918,6 +5969,7 @@ async function ensureSapAssistantSeed() {
       var result;
       try {
         result = await apiPostJson("/api/web-register", {
+          ...deviceIdentity(),
           fullName: (payload && payload.fullName) || "",
           email: (payload && payload.email) || "",
           password: (payload && payload.password) || "",
@@ -5959,6 +6011,18 @@ async function ensureSapAssistantSeed() {
       try {
         await recordUsage({ action: "logout", module: "ZBOM Website", seconds: 0, detail: "Signed out from the website." });
       } catch (error) { /* logout must never block on logging */ }
+      // Revoke this device session server-side (1.0.96) so the
+      // Admin Panel list never shows a signed-out device as active.
+      try {
+        var token = getToken();
+        if (token) {
+          await fetch("/api/session-check", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
+            body: JSON.stringify({ action: "logout" }),
+          });
+        }
+      } catch (error) { /* logout must never block on the network */ }
       clearToken();
       try {
         if (window.localStorage) window.localStorage.removeItem(REMEMBER_ID_KEY);
@@ -6024,6 +6088,42 @@ async function ensureSapAssistantSeed() {
       }
     },
     setAdminPassword: setAdminPasswordOnline,
+    // Signed-In Devices (1.0.96) via the Admin Panel API.
+    listDeviceSessions: async function () {
+      var token = getToken();
+      if (!token) return { ok: false, message: "Admin authentication is required.", sessions: [] };
+      try {
+        var res = await fetch("/api/admin/sessions", { headers: { Accept: "application/json", Authorization: "Bearer " + token } });
+        var data = await res.json().catch(function () { return null; });
+        return data && typeof data === "object" ? data : { ok: false, message: "Could not load devices.", sessions: [] };
+      } catch (error) { return { ok: false, message: "Could not load devices.", sessions: [] }; }
+    },
+    revokeDeviceSession: async function (payload) {
+      var token = getToken();
+      if (!token) return { ok: false, message: "Admin authentication is required." };
+      try {
+        var res = await fetch("/api/admin/sessions/revoke", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
+          body: JSON.stringify({ sessionId: (payload && payload.sessionId) || "" }),
+        });
+        var data = await res.json().catch(function () { return null; });
+        return data && typeof data === "object" ? data : { ok: false, message: "Force logout failed." };
+      } catch (error) { return { ok: false, message: "Force logout failed." }; }
+    },
+    setDeviceLimit: async function (payload) {
+      var token = getToken();
+      if (!token) return { ok: false, message: "Admin authentication is required." };
+      try {
+        var res = await fetch("/api/admin/users/device-limit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
+          body: JSON.stringify({ employeeId: (payload && payload.employeeId) || "", deviceLimit: (payload && payload.deviceLimit) || 1 }),
+        });
+        var data = await res.json().catch(function () { return null; });
+        return data && typeof data === "object" ? data : { ok: false, message: "Could not save the device limit." };
+      } catch (error) { return { ok: false, message: "Could not save the device limit." }; }
+    },
 
     // ---- uploads / imports / generation / downloads ----
     // The four upload modules are private since 1.0.65 (sign-in +

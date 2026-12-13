@@ -12418,6 +12418,42 @@ $("#userActivityUser")?.addEventListener("change", (event) => {
 $("#userActivityExport")?.addEventListener("click", () => exportUserActivityCsv());
 $$(".export").forEach((button) => button.addEventListener("click", () => exportCurrent(button.dataset.format)));
 
+
+// Signed-In Devices (1.0.96): online session list, force-logout,
+// and the per-user 2-computer allowance.
+async function loadDeviceSessionsAdmin() {
+  const box = $("#deviceSessionsAdminList");
+  if (!box || typeof window.erp.listDeviceSessions !== "function") return;
+  const result = await window.erp.listDeviceSessions();
+  if (!result.ok) { box.innerHTML = `<p class="module-access-note">${escapeHtml(result.message || "Could not load devices.")}</p>`; return; }
+  if (result.enforced === false) { box.innerHTML = `<p class="module-access-note">Single-device enforcement is not active yet — the Admin must run the sessions SQL first.</p>`; return; }
+  const sessions = result.sessions || [];
+  if (!sessions.length) { box.innerHTML = `<p class="module-access-note">Nobody is signed in online right now.</p>`; return; }
+  box.innerHTML = sessions.map((r) => {
+    const limit = r.deviceLimit == null ? null : r.deviceLimit;
+    return `<div class="access-request-row">
+      <div><strong>${escapeHtml(r.fullName || r.employeeId)}</strong> (${escapeHtml(r.employeeId)})<br>
+      <span class="module-access-note">${escapeHtml(r.deviceName || "Unknown device")} · ${escapeHtml(r.deviceType || "")} · Signed in ${escapeHtml(String(r.signedInAt || "").slice(0, 16).replace("T", " "))} · Last active ${escapeHtml(String(r.lastActiveAt || "").slice(0, 16).replace("T", " "))}${limit == null ? " · Main Admin" : ` · Limit: ${limit} computer${limit === 2 ? "s" : ""}`}</span></div>
+      <div>
+        ${limit == null ? "" : `<button type="button" data-device-limit="${escapeHtml(r.employeeId)}" data-limit="${limit === 2 ? "1" : "2"}">${limit === 2 ? "Limit to 1 computer" : "Allow 2 computers"}</button>`}
+        <button type="button" data-device-revoke="${escapeHtml(r.sessionId)}">Force Logout</button>
+      </div>
+    </div>`;
+  }).join("");
+  box.querySelectorAll("[data-device-revoke]").forEach((btn) => btn.addEventListener("click", async () => {
+    if (!window.confirm("Force-logout this device? The user will be signed out at the next check.")) return;
+    const res = await window.erp.revokeDeviceSession({ sessionId: btn.dataset.deviceRevoke });
+    showNotice(res.message, res.ok ? "success" : "warning");
+    loadDeviceSessionsAdmin();
+  }));
+  box.querySelectorAll("[data-device-limit]").forEach((btn) => btn.addEventListener("click", async () => {
+    const res = await window.erp.setDeviceLimit({ employeeId: btn.dataset.deviceLimit, deviceLimit: Number(btn.dataset.limit) });
+    showNotice(res.message, res.ok ? "success" : "warning");
+    loadDeviceSessionsAdmin();
+  }));
+}
+$("#deviceSessionsRefreshBtn")?.addEventListener("click", loadDeviceSessionsAdmin);
+
 initialize().catch((error) => showNotice(`Software could not start: ${error.message}`, "warning"));
 window.setInterval(async () => {
   const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
@@ -12425,6 +12461,14 @@ window.setInterval(async () => {
   window.erp.recordUsage({ module: currentLabel, seconds, count: false, file: state.departmentStatuses?.[state.department]?.file || "" }).catch(() => {});
   state.viewStartedAt = Date.now();
   const result = await window.erp.accountHeartbeat();
+  // Single-device enforcement (1.0.96): this account signed in on
+  // another computer (or the Admin force-logged-out this device).
+  if (result && result.sessionRevoked && state.authenticated) {
+    await performLogoutAndSwitchUser();
+    showNotice(result.message || "Your account was signed in on another computer. Please sign in again.", "warning");
+    openAdminLogin();
+    return;
+  }
   if (result.ok && state.access.role === "main_admin" && state.view === "administration") {
     await refreshAccess();
   }

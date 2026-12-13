@@ -172,6 +172,9 @@ function issueToken(username, secret, opts = {}) {
     // Password-change invalidation: changing the panel password hash
     // in Vercel changes this fingerprint and kills remembered tokens.
     pwd: credentialFingerprint(opts.credential),
+    // Single-device session registry (1.0.96, api/_sessions.cjs).
+    sid: opts.sessionId || null,
+    did: opts.deviceId || null,
     exp: now + (remember ? REMEMBER_TTL_MS : SESSION_TTL_MS),
   };
   const payloadPart = base64urlEncode(JSON.stringify(payload));
@@ -202,6 +205,13 @@ function issueScopedToken(employeeId, secret, role, opts = {}) {
     // selector — the server re-reads the profile and its company on
     // every request and never trusts a client-sent company_id.
     cid: opts.companyId || null,
+    // Single-device session registry (1.0.96, api/_sessions.cjs):
+    // sid is checked against user_sessions on authenticated
+    // requests; a revoked sid signs this device out. Tokens issued
+    // before 1.0.96 have no sid and stay valid until expiry
+    // (no mass logout on update).
+    sid: opts.sessionId || null,
+    did: opts.deviceId || null,
     cslug: opts.companySlug || null,
     iat: Date.now(),
     rem: opts.remember === true && opts.mustChangePassword !== true,
