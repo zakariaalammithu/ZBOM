@@ -7689,6 +7689,62 @@ async function requireSecuredProcessor(event) {
   return { ok: true, access };
 }
 
+// Master upload staging (1.0.98): Upload first opens the file
+// chooser; the chosen file is read/validated and held here, and the
+// renderer then shows the Save bar (file name + preview). Nothing is
+// applied until Save (applyStaged). Cancel drops the staged file.
+const stagedMasterUploads = new Map();
+async function defaultMasterUploadPreview(source) {
+  const info = await fsp.stat(source);
+  let detail = `${Math.max(1, Math.round(info.size / 1024)).toLocaleString()} KB`;
+  try {
+    const workbook = XLSX.readFile(source, { dense: true });
+    const sheet = workbook.Sheets[workbook.SheetNames[0]];
+    const rows = sheet ? XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" }).length : 0;
+    detail += `, ${workbook.SheetNames.length} sheet${workbook.SheetNames.length === 1 ? "" : "s"}, ${rows.toLocaleString()} rows in first sheet`;
+  } catch { /* preview detail is best-effort; apply re-validates */ }
+  return detail;
+}
+async function chooseMasterUploadFile(key, payload, dialogOptions, previewFile) {
+  if (payload?.cancelStaged) {
+    stagedMasterUploads.delete(key);
+    return { result: { ok: true, canceled: true, stagedCanceled: true } };
+  }
+  if (payload?.applyStaged) {
+    const staged = stagedMasterUploads.get(key);
+    stagedMasterUploads.delete(key);
+    if (!staged) return { result: { ok: false, message: "No selected file to save. Please choose the file again." } };
+    return { source: staged.source };
+  }
+  const result = await dialog.showOpenDialog(mainWindow, dialogOptions);
+  if (result.canceled || !result.filePaths.length) return { result: { ok: false, canceled: true } };
+  const source = result.filePaths[0];
+  let preview = "";
+  try {
+    preview = previewFile ? await previewFile(source) : await defaultMasterUploadPreview(source);
+  } catch (error) {
+    return { result: { ok: false, message: `Could not read the file: ${error.message}` } };
+  }
+  if (preview && typeof preview === "object") {
+    if (preview.ok === false) return { result: preview };
+    preview = preview.preview || "";
+  }
+  if (payload?.stageOnly) {
+    stagedMasterUploads.set(key, { source });
+    return { result: { ok: true, staged: true, fileName: path.basename(source), preview: String(preview || ""), message: `File selected: ${path.basename(source)}` } };
+  }
+  return { source };
+}
+function parsedRowsPreview(readWorkbookFn, label) {
+  return (source) => {
+    const parsed = readWorkbookFn(XLSX.readFile(source, { cellDates: true, dense: true }));
+    if (!parsed.ok) return parsed;
+    const count = parsed.rows ? parsed.rows.length
+      : Object.values(parsed.tables || {}).reduce((n, t) => n + ((t && t.rows) ? t.rows.length : 0), 0);
+    return `${count.toLocaleString()} ${label} rows`;
+  };
+}
+
 async function masterSectionTarget(section) {
   const normalized = String(section || "").trim();
   const localParts = MASTER_SECTION_LOCAL_FILE[normalized];
@@ -7730,16 +7786,16 @@ async function clearMasterSection(section) {
   return { ok: true, message: "Old master file and its cached data were cleared successfully.", snapshot: clearedSnapshot };
 }
 
-async function uploadMasterSection(section) {
+async function uploadMasterSection(section, payload) {
   const resolved = await masterSectionTarget(section);
   if (!resolved) return { ok: false, message: "This section does not have a master-file control." };
-  const result = await dialog.showOpenDialog(mainWindow, {
+  const chosen = await chooseMasterUploadFile(`master-section:${resolved.section}`, payload, {
     title: "Select the new master file",
     properties: ["openFile"],
     filters: [{ name: "Excel or CSV files", extensions: ["xlsx", "xls", "csv"] }],
   });
-  if (result.canceled || !result.filePaths[0]) return { ok: false, canceled: true };
-  const source = result.filePaths[0];
+  if (chosen.result) return chosen.result;
+  const source = chosen.source;
   await fsp.mkdir(path.dirname(resolved.target), { recursive: true });
   if (path.resolve(source).toLowerCase() !== path.resolve(resolved.target).toLowerCase()) {
     await fsp.copyFile(source, resolved.target);
@@ -10665,7 +10721,7 @@ function summarizeUserActivity(events) {
       ready,
     };
   });
-  ipcMain.handle("erp:upload-characteristics-master", async (event) => {
+  ipcMain.handle("erp:upload-characteristics-master", async (event, payload) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
@@ -10676,13 +10732,13 @@ function summarizeUserActivity(events) {
     if (!["master_user", "admin", "main_admin"].includes(access.role)) {
       return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
     }
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const chosen = await chooseMasterUploadFile("characteristics", payload, {
       title: "Select Characteristics Master File",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
     });
-    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
-    const source = result.filePaths[0];
+    if (chosen.result) return chosen.result;
+    const source = chosen.source;
     const targetDir = userFile("characteristics");
     await fsp.mkdir(targetDir, { recursive: true });
     await fsp.copyFile(source, path.join(targetDir, "Characteristics Master.xlsx"));
@@ -10833,7 +10889,7 @@ function summarizeUserActivity(events) {
     if (!page) return { ok: false, message: "Sheet not found." };
     return { ok: true, ...page };
   });
-  ipcMain.handle("erp:upload-sap-assistant-file", async (event) => {
+  ipcMain.handle("erp:upload-sap-assistant-file", async (event, payload) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
@@ -10842,13 +10898,13 @@ function summarizeUserActivity(events) {
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const chosen = await chooseMasterUploadFile("sapAssistant", payload, {
       title: "Select SAP Assistant File (merge — existing data is kept)",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
-    });
-    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
-    const source = result.filePaths[0];
+    }, parsedRowsPreview(readSapAssistantWorkbook, "SAP Assistant"));
+    if (chosen.result) return chosen.result;
+    const source = chosen.source;
     let parsed;
     try {
       const workbook = XLSX.readFile(source, { cellDates: true, dense: true });
@@ -11012,7 +11068,7 @@ function summarizeUserActivity(events) {
       teamCount: team.length,
     };
   });
-  ipcMain.handle("erp:upload-manpower-file", async (event) => {
+  ipcMain.handle("erp:upload-manpower-file", async (event, payload) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
@@ -11021,13 +11077,13 @@ function summarizeUserActivity(events) {
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const chosen = await chooseMasterUploadFile("manpower", payload, {
       title: "Select Manpower File (merge — existing data is kept)",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
-    });
-    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
-    const source = result.filePaths[0];
+    }, parsedRowsPreview(readManpowerWorkbook, "Manpower"));
+    if (chosen.result) return chosen.result;
+    const source = chosen.source;
     let parsed;
     try {
       const workbook = XLSX.readFile(source, { cellDates: true, dense: true });
@@ -11276,7 +11332,7 @@ function summarizeUserActivity(events) {
       message: saved.published.ok ? `Machine ${workCenter} deleted.` : `Deleted locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
     };
   });
-  ipcMain.handle("erp:upload-machine-profile-file", async (event) => {
+  ipcMain.handle("erp:upload-machine-profile-file", async (event, payload) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
@@ -11285,13 +11341,13 @@ function summarizeUserActivity(events) {
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const chosen = await chooseMasterUploadFile("machineProfile", payload, {
       title: "Select Machine Profile File (merge — existing data is kept)",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
-    });
-    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
-    const source = result.filePaths[0];
+    }, parsedRowsPreview(readMachineProfileWorkbook, "Machine Profile"));
+    if (chosen.result) return chosen.result;
+    const source = chosen.source;
     let parsed;
     try {
       const workbook = XLSX.readFile(source, { cellDates: true, dense: true });
@@ -11444,7 +11500,7 @@ function summarizeUserActivity(events) {
       ready: Boolean(session.ready),
     };
   });
-  ipcMain.handle("erp:upload-routing-master", async (event) => {
+  ipcMain.handle("erp:upload-routing-master", async (event, payload) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
@@ -11455,13 +11511,13 @@ function summarizeUserActivity(events) {
     if (!["master_user", "admin", "main_admin"].includes(access.role)) {
       return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
     }
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const chosen = await chooseMasterUploadFile("routing", payload, {
       title: "Select ROUTING Master File",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
     });
-    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
-    const source = result.filePaths[0];
+    if (chosen.result) return chosen.result;
+    const source = chosen.source;
     const targetDir = userFile("routing");
     await fsp.mkdir(targetDir, { recursive: true });
     await fsp.copyFile(source, path.join(targetDir, "Routing Master.xlsx"));
@@ -12088,14 +12144,14 @@ function summarizeUserActivity(events) {
     }
     return result;
   });
-  ipcMain.handle("erp:upload-master-section", async (event, section) => {
+  ipcMain.handle("erp:upload-master-section", async (event, section, payload) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
     const gate = await masterSectionGate(event, section);
     if (!gate.ok) return gate;
-    const result = await uploadMasterSection(section);
+    const result = await uploadMasterSection(section, payload);
     if (result && result.snapshot) {
       const moduleAccess = await effectiveModuleAccessForAccess(gate.access);
       result.snapshot = sanitizeSnapshotForAccess(result.snapshot, gate.access, moduleAccess);
@@ -12109,7 +12165,7 @@ function summarizeUserActivity(events) {
   // native file dialog cannot be driven by CDP; the parser is covered by
   // test-z-summary-engine.mjs and the UI by test-desktop-z-summary.mjs
   // (seeded snapshot).
-  ipcMain.handle("erp:upload-z-summary-file", async (event) => {
+  ipcMain.handle("erp:upload-z-summary-file", async (event, payload) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
@@ -12122,13 +12178,13 @@ function summarizeUserActivity(events) {
     if (grantDenied) return grantDenied;
     const permission = await requireMasterControl(event);
     if (!permission.ok) return permission;
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const chosen = await chooseMasterUploadFile("zSummary", payload, {
       title: "Select Z Summary File",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
-    });
-    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
-    const source = result.filePaths[0];
+    }, parsedRowsPreview(readZSummaryWorkbook, "Z Summary"));
+    if (chosen.result) return chosen.result;
+    const source = chosen.source;
     let parsed;
     try {
       const workbook = XLSX.readFile(source, { cellDates: true, dense: true });
@@ -12219,7 +12275,7 @@ function summarizeUserActivity(events) {
       ready: materialReady,
     };
   });
-  ipcMain.handle("erp:upload-zkng-master", async (event) => {
+  ipcMain.handle("erp:upload-zkng-master", async (event, payload) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
@@ -12228,13 +12284,13 @@ function summarizeUserActivity(events) {
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
     if (!["master_user", "admin", "main_admin"].includes(access.role)) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const chosen = await chooseMasterUploadFile("zkng", payload, {
       title: "Select ZKNG Master File",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
     });
-    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
-    const source = result.filePaths[0];
+    if (chosen.result) return chosen.result;
+    const source = chosen.source;
     const destination = userFile(path.join("zkng", "ZKNG Master.xlsx"));
     await fsp.mkdir(path.dirname(destination), { recursive: true });
     await fsp.copyFile(source, destination);
@@ -12361,7 +12417,7 @@ function summarizeUserActivity(events) {
       ready: Boolean(session.ready),
     };
   });
-  ipcMain.handle("erp:upload-lsmw-bom-master", async (event) => {
+  ipcMain.handle("erp:upload-lsmw-bom-master", async (event, payload) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
@@ -12370,13 +12426,13 @@ function summarizeUserActivity(events) {
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
     if (!["master_user", "admin", "main_admin"].includes(access.role)) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const chosen = await chooseMasterUploadFile("lsmwBom", payload, {
       title: "Select LSMW BOM Master File",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
     });
-    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
-    const source = result.filePaths[0];
+    if (chosen.result) return chosen.result;
+    const source = chosen.source;
     const destination = userFile(path.join("lsmw-bom", "LSMW BOM Upload Master File.xlsx"));
     await fsp.mkdir(path.dirname(destination), { recursive: true });
     await fsp.copyFile(source, destination);
@@ -13383,7 +13439,7 @@ function summarizeUserActivity(events) {
     });
   });
 
-  ipcMain.handle("erp:upload-yarn-master", async (event) => {
+  ipcMain.handle("erp:upload-yarn-master", async (event, payload) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
@@ -13392,13 +13448,13 @@ function summarizeUserActivity(events) {
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
     if (!["master_user", "admin", "main_admin"].includes(access.role)) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const chosen = await chooseMasterUploadFile("yarnMaster", payload, {
       title: "Select Yarn for BOM Check Master File",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
-    });
-    if (result.canceled || !result.filePaths.length) return { ok: false, canceled: true };
-    const source = result.filePaths[0];
+    }, async (source) => { const p = await parseBomCheckV2YarnFile(source); return p.ok ? `${p.rows.toLocaleString()} rows, ${p.components.toLocaleString()} components` : p; });
+    if (chosen.result) return chosen.result;
+    const source = chosen.source;
     bomCheckV2Progress(event, "reading", 20, "Reading Yarn master file…");
     const parsed = await parseBomCheckV2YarnFile(source);
     if (!parsed.ok) return { ok: false, message: parsed.message };

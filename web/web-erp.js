@@ -788,6 +788,35 @@
   // with a file picker and never leaves their computer. The ready file
   // lives only in memory; a page reload loses it (see ONLINE_PLAN.md).
 
+  // Master upload staging (1.0.98): Upload first opens the file
+  // chooser; the chosen file is read/validated and held here, and the
+  // renderer then shows the Save bar (file name + preview). Nothing is
+  // applied until Save (applyStaged). Cancel drops the staged file.
+  var stagedMasterUploads = {};
+  async function masterFileForUpload(key, accept, options, pickedFile) {
+    if (options && options.cancelStaged) {
+      delete stagedMasterUploads[key];
+      return { result: { ok: true, canceled: true, stagedCanceled: true } };
+    }
+    if (options && options.applyStaged) {
+      var staged = stagedMasterUploads[key];
+      delete stagedMasterUploads[key];
+      if (!staged) return { result: { ok: false, message: "No selected file to save. Please choose the file again." } };
+      return { file: staged, stageOnly: false };
+    }
+    var file = pickedFile || await pickFile(accept);
+    if (!file) return { result: { ok: false, canceled: true } };
+    return { file: file, stageOnly: !!(options && options.stageOnly) };
+  }
+  function stagedMasterResult(key, file, preview) {
+    stagedMasterUploads[key] = file;
+    return { ok: true, staged: true, fileName: file.name, preview: preview || "", message: "File selected: " + file.name };
+  }
+  function masterFilePreview(file, detail) {
+    var kb = Math.max(1, Math.round((file.size || 0) / 1024)).toLocaleString() + " KB";
+    return detail ? kb + ", " + detail : kb;
+  }
+
   function requireSheetJS() {
     if (typeof XLSX === "undefined") {
       throw new Error("Spreadsheet engine could not be loaded. Please reload the page and try again.");
@@ -2153,15 +2182,17 @@
     });
   }
 
-  async function uploadYarnMaster() {
+  async function uploadYarnMaster(options) {
     try {
       requireSheetJS();
       if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload the Yarn master." };
-      var file = await pickFile(".xlsx,.xls");
-      if (!file) return { ok: false, canceled: true };
+      var chosen = await masterFileForUpload("yarnMaster", ".xlsx,.xls", options);
+      if (chosen.result) return chosen.result;
+      var file = chosen.file;
       var grid = await readInputWorkbookGrid(file);
       var parsed = parseBomCheckV2YarnGrid(grid.aoa);
       if (!parsed.ok) return { ok: false, message: parsed.message };
+      if (chosen.stageOnly) return stagedMasterResult("yarnMaster", file, masterFilePreview(file, Number(parsed.rows).toLocaleString() + " rows, " + Number(parsed.components).toLocaleString() + " components"));
       var uploadedAt = new Date().toISOString();
       var uploadedBy = await bomCheckV2AdminName();
       yarnMasterSession.meta = {
@@ -2283,7 +2314,7 @@
       return { sheetName: sheetName, aoa: aoa };
     });
   }
-  async function uploadZSummaryFile() {
+  async function uploadZSummaryFile(options) {
     // Dia Wise Summary is grant-only (1.0.65): guest and signed-in
     // users without the grant cannot upload/view/download Dia data,
     // including a locally uploaded Z Summary. Main Admin may.
@@ -2291,11 +2322,13 @@
     if (diaGate) return diaGate;
     try {
       requireSheetJS();
-      var file = await pickFile(".xlsx,.xls");
-      if (!file) return { ok: false, canceled: true };
+      var chosen = await masterFileForUpload("zSummary", ".xlsx,.xls", options);
+      if (chosen.result) return chosen.result;
+      var file = chosen.file;
       var grid = await readZSummaryWorkbookGrid(file);
       var parsed = parseZSummaryGrid(grid.aoa);
       if (!parsed.ok) return { ok: false, message: parsed.message };
+      if (chosen.stageOnly) return stagedMasterResult("zSummary", file, masterFilePreview(file, Number(parsed.rows.length).toLocaleString() + " rows"));
       state.snapshot.zSummary = parsed.rows;
       state.snapshot.zSummaryMeta = {
         filename: file.name,
@@ -4282,15 +4315,17 @@ async function ensureSapAssistantSeed() {
     });
   }
 
-  async function uploadSapAssistantFile() {
+  async function uploadSapAssistantFile(options) {
     try {
       requireSheetJS();
       if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload an SAP Assistant file." };
-      var file = await pickFile(".xlsx,.xls");
-      if (!file) return { ok: false, canceled: true };
+      var chosen = await masterFileForUpload("sapAssistant", ".xlsx,.xls", options);
+      if (chosen.result) return chosen.result;
+      var file = chosen.file;
       var grids = await readSapAssistantWorkbookGrid(file);
       var parsed = parseSapAssistantGrids(grids);
       if (!parsed.ok) return { ok: false, message: parsed.message };
+      if (chosen.stageOnly) return stagedMasterResult("sapAssistant", file, masterFilePreview(file, Number(parsed.rows ? parsed.rows.length : Object.keys(parsed.tables || {}).reduce(function (n, id) { return n + ((parsed.tables[id] && parsed.tables[id].rows) ? parsed.tables[id].rows.length : 0); }, 0)).toLocaleString() + " SAP Assistant rows"));
       await ensureSapAssistantSeed();
       var merged = mergeSapAssistantData(sapAssistantSession.data, parsed);
       sapAssistantSession.data = merged.data;
@@ -4456,15 +4491,17 @@ async function ensureSapAssistantSeed() {
     };
   }
 
-  async function uploadManpowerFile() {
+  async function uploadManpowerFile(options) {
     try {
       requireSheetJS();
       if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload a Manpower file." };
-      var file = await pickFile(".xlsx,.xls");
-      if (!file) return { ok: false, canceled: true };
+      var chosen = await masterFileForUpload("manpower", ".xlsx,.xls", options);
+      if (chosen.result) return chosen.result;
+      var file = chosen.file;
       var grids = await readManpowerWorkbookGrid(file);
       var parsed = parseManpowerGrids(grids);
       if (!parsed.ok) return { ok: false, message: parsed.message };
+      if (chosen.stageOnly) return stagedMasterResult("manpower", file, masterFilePreview(file, Number(parsed.rows ? parsed.rows.length : Object.keys(parsed.tables || {}).reduce(function (n, id) { return n + ((parsed.tables[id] && parsed.tables[id].rows) ? parsed.tables[id].rows.length : 0); }, 0)).toLocaleString() + " Manpower rows"));
       // SALARY NEVER REACHES THE WEB STORE: strip it right after parsing.
       parsed.rows = stripManpowerSalary(parsed.rows);
       await ensureManpowerSeed();
@@ -4710,15 +4747,17 @@ async function ensureSapAssistantSeed() {
     return { ok: true, message: "Machine " + workCenter + " deleted." + masterSavedNote(deleteSaved) };
   }
 
-  async function uploadMachineProfileFile() {
+  async function uploadMachineProfileFile(options) {
     try {
       requireSheetJS();
       if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload a Machine Profile file." };
-      var file = await pickFile(".xlsx,.xls");
-      if (!file) return { ok: false, canceled: true };
+      var chosen = await masterFileForUpload("machineProfile", ".xlsx,.xls", options);
+      if (chosen.result) return chosen.result;
+      var file = chosen.file;
       var grids = await readMachineProfileWorkbookGrid(file);
       var parsed = parseMachineProfileGrids(grids);
       if (!parsed.ok) return { ok: false, message: parsed.message };
+      if (chosen.stageOnly) return stagedMasterResult("machineProfile", file, masterFilePreview(file, Number(parsed.rows ? parsed.rows.length : Object.keys(parsed.tables || {}).reduce(function (n, id) { return n + ((parsed.tables[id] && parsed.tables[id].rows) ? parsed.tables[id].rows.length : 0); }, 0)).toLocaleString() + " Machine Profile rows"));
       await ensureMachineProfileSeed();
       var merged = mergeMachineProfileData(machineProfileSession.data, parsed);
       machineProfileSession.data = merged.data;
@@ -4814,11 +4853,12 @@ async function ensureSapAssistantSeed() {
   // Desktop replaces these master files wholesale. Online the parsed
   // compact shape is stored in Supabase masters and served to
   // everyone; the bundled seed is the fallback. Main-Admin-only.
-  async function uploadZkngMaster(pickedFile) {
+  async function uploadZkngMaster(pickedFile, options) {
     try {
       requireSheetJS();
-      var file = pickedFile || await pickFile(".xlsx,.xls");
-      if (!file) return { ok: false, canceled: true };
+      var chosen = await masterFileForUpload("zkng", ".xlsx,.xls", options, pickedFile);
+      if (chosen.result) return chosen.result;
+      var file = chosen.file;
       var wb = await readWorkbookAllSheets(file);
       var sheetName = wb.SheetNames[0];
       var ws = wb.Sheets[sheetName];
@@ -4838,6 +4878,7 @@ async function ensureSapAssistantSeed() {
         }
       }
       if (!Object.keys(cells).length) return { ok: false, message: "ZKNG Master template rows were not found in this file." };
+      if (chosen.stageOnly) return stagedMasterResult("zkng", file, masterFilePreview(file, wb.SheetNames.length + " sheets"));
       var saved = await replaceServerMaster("zkng",
         { source: file.name, sheetName: sheetName, columns: 162, templateRow: 4, cells: cells },
         file.name, "ZKNG Master");
@@ -4850,11 +4891,12 @@ async function ensureSapAssistantSeed() {
       return { ok: false, message: error && error.message ? error.message : String(error) };
     }
   }
-  async function uploadRoutingMaster(pickedFile) {
+  async function uploadRoutingMaster(pickedFile, options) {
     try {
       requireSheetJS();
-      var file = pickedFile || await pickFile(".xlsx,.xls");
-      if (!file) return { ok: false, canceled: true };
+      var chosen = await masterFileForUpload("routing", ".xlsx,.xls", options, pickedFile);
+      if (chosen.result) return chosen.result;
+      var file = chosen.file;
       var wb = await readWorkbookAllSheets(file);
       var sheetName = wb.SheetNames[0];
       var matrix = sheetGrid(wb, sheetName);
@@ -4872,6 +4914,7 @@ async function ensureSapAssistantSeed() {
         };
       });
       if (!Object.keys(entries).length) return { ok: false, message: "No ROUTING lookup rows were found in this master file." };
+      if (chosen.stageOnly) return stagedMasterResult("routing", file, masterFilePreview(file, Object.keys(entries).length.toLocaleString() + " ROUTING rows"));
       var saved = await replaceServerMaster("routing",
         { source: file.name, sheetName: sheetName, entries: entries, count: Object.keys(entries).length },
         file.name, "ROUTING Master");
@@ -4889,14 +4932,16 @@ async function ensureSapAssistantSeed() {
   // generation computes from the uploaded material rows and never
   // reads the master. Online the master file identity + row count
   // is stored and shown; generation is unchanged (honest parity).
-  async function uploadRecordedMaster(key, label, session, statePatch, pickedFile) {
+  async function uploadRecordedMaster(key, label, session, statePatch, pickedFile, options) {
     try {
       requireSheetJS();
-      var file = pickedFile || await pickFile(".xlsx,.xls");
-      if (!file) return { ok: false, canceled: true };
+      var chosen = await masterFileForUpload(key, ".xlsx,.xls", options, pickedFile);
+      if (chosen.result) return chosen.result;
+      var file = chosen.file;
       var wb = await readWorkbookAllSheets(file);
       var sheetName = wb.SheetNames[0];
       var matrix = sheetGrid(wb, sheetName);
+      if (chosen.stageOnly) return stagedMasterResult(key, file, masterFilePreview(file, Math.max(0, matrix.length - 1).toLocaleString() + " rows"));
       var saved = await replaceServerMaster(key,
         { rows: [{ fileName: file.name, sheetName: sheetName, rowCount: Math.max(0, matrix.length - 1) }] },
         file.name, label);
@@ -4907,26 +4952,27 @@ async function ensureSapAssistantSeed() {
       return { ok: false, message: error && error.message ? error.message : String(error) };
     }
   }
-  function uploadLsmwBomMaster(pickedFile) {
+  function uploadLsmwBomMaster(pickedFile, options) {
     return uploadRecordedMaster("lsmwBom", "LSMW BOM Master", lsmwSession, function (name) {
       return { lsmwBomMasterFile: name, lsmwBomMasterUpdatedAt: new Date().toISOString() };
-    }, pickedFile);
+    }, pickedFile, options);
   }
-  function uploadCharacteristicsMaster(pickedFile) {
+  function uploadCharacteristicsMaster(pickedFile, options) {
     return uploadRecordedMaster("characteristics", "Characteristics Master", characteristicsSession, function (name) {
       return { masterFile: name, masterUpdatedAt: new Date().toISOString() };
-    }, pickedFile);
+    }, pickedFile, options);
   }
-  async function uploadMasterSection(section, pickedFile) {
+  async function uploadMasterSection(section, pickedFile, options) {
     try {
       requireSheetJS();
-      if (section === "zkngMaterialUpload") return uploadZkngMaster();
-      if (section === "lsmwBomUpload") return uploadLsmwBomMaster();
-      if (section === "routingUploadFormat") return uploadRoutingMaster();
-      if (section === "characteristicsUpload") return uploadCharacteristicsMaster();
-      if (section === "diaWiseSummary") return uploadZSummaryFile();
-      var file = pickedFile || await pickFile(".xlsx,.xls,.csv");
-      if (!file) return { ok: false, canceled: true };
+      if (section === "zkngMaterialUpload") return uploadZkngMaster(pickedFile, options);
+      if (section === "lsmwBomUpload") return uploadLsmwBomMaster(pickedFile, options);
+      if (section === "routingUploadFormat") return uploadRoutingMaster(pickedFile, options);
+      if (section === "characteristicsUpload") return uploadCharacteristicsMaster(pickedFile, options);
+      if (section === "diaWiseSummary") return uploadZSummaryFile(options);
+      var chosen = await masterFileForUpload("master-section:" + section, ".xlsx,.xls,.csv", options, pickedFile);
+      if (chosen.result) return chosen.result;
+      var file = chosen.file;
       var wb = await readWorkbookAllSheets(file);
       if (section === "materials") {
         var fabricSheet = wb.SheetNames.filter(function (n) { return /mastar\s*file/i.test(n); })[0]
@@ -4949,6 +4995,7 @@ async function ensureSapAssistantSeed() {
           });
         });
         if (!fabricRows.length) return { ok: false, message: "No Fabric Master rows were found in this file." };
+        if (chosen.stageOnly) return stagedMasterResult("master-section:" + section, file, masterFilePreview(file, fabricRows.length.toLocaleString() + " Fabric Master rows"));
         var gzipB64 = await gzipTextToB64(JSON.stringify({
           generatedAt: new Date().toISOString(), columns: columns, rows: fabricRows,
         }));
@@ -4989,6 +5036,7 @@ async function ensureSapAssistantSeed() {
           });
         }
         if (!rows.length) return { ok: false, message: "No data rows were found in this file." };
+        if (chosen.stageOnly) return stagedMasterResult("master-section:" + section, file, masterFilePreview(file, rows.length.toLocaleString() + " rows"));
         var label = section === "summary" ? "Circular Knitting Summary" : "Code Requirement File";
         var payload = section === "codeRequirement"
           ? { rows: grid.slice(0, 200), sheetName: sheetName, worksheetRange: "", columnWidths: [] }

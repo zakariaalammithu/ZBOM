@@ -10963,31 +10963,129 @@ document.addEventListener("dblclick", (event) => {
   showNotice("All Dia Wise filters cleared.", "success");
 });
 
-// Master upload Save step (1.0.93): clicking a master Upload button
-// first shows a Save bar at the base of that section; nothing is
-// uploaded/applied until Save is clicked (then the file chooser opens
-// and the existing upload/merge runs, ending with its saved
-// confirmation). Cancel leaves everything unchanged.
+// Master upload flow (1.0.98, user rule): clicking Upload opens the
+// file chooser FIRST. Only after a file is selected and read does the
+// Save bar appear (file name + preview) at the base of the section;
+// nothing is applied until Save is clicked. Cancel discards the
+// selected file and changes nothing. There is no Save button before
+// a file is chosen.
+function masterUploadCall(button, options) {
+  if (button.classList.contains("master-file-action")) {
+    return window.erp.uploadMasterSection(button.dataset.masterSection, options);
+  }
+  switch (button.id) {
+    case "uploadZSummaryBtn": return window.erp.uploadZSummaryFile(options);
+    case "uploadManpowerFile": return window.erp.uploadManpowerFile(options);
+    case "uploadMachineProfileFile": return window.erp.uploadMachineProfileFile(options);
+    case "uploadSapAssistantFile": return window.erp.uploadSapAssistantFile(options);
+    case "uploadCharacteristicsMaster": return window.erp.uploadCharacteristicsMaster(options);
+    case "uploadRoutingMaster": return window.erp.uploadRoutingMaster(options);
+    case "uploadZkngMaster": return window.erp.uploadZkngMaster(options);
+    case "uploadYarnMaster": return window.erp.uploadYarnMaster(options);
+    case "uploadLsmwBomMaster": return window.erp.uploadLsmwBomMaster(options);
+    default: return null;
+  }
+}
+async function masterUploadAfter(button, result) {
+  if (button.classList.contains("master-file-action")) {
+    const control = button.closest(".master-file-control");
+    const status = control?.querySelector(".master-file-status");
+    if (status) {
+      status.className = `master-file-status ${result?.ok ? "completed" : "failed"}`;
+      status.textContent = result?.ok
+        ? "Upload completed: new master file imported and activated."
+        : `Upload failed: ${result?.message || "The file could not be processed."}`;
+    }
+    if (result?.snapshot) {
+      state.snapshot = result.snapshot;
+      renderState();
+      renderCodeRequirementPreview();
+    }
+    return;
+  }
+  switch (button.id) {
+    case "uploadZSummaryBtn":
+      if (result?.snapshot) {
+        state.snapshot = result.snapshot;
+        state.zSummaryDrilldown = null;
+        renderState();
+      }
+      break;
+    case "uploadManpowerFile":
+      if (result?.ok) await refreshManpowerState();
+      break;
+    case "uploadMachineProfileFile":
+      if (result?.ok) await refreshMachineProfileState();
+      break;
+    case "uploadSapAssistantFile":
+      if (result?.ok) {
+        if (result.result) {
+          const t = result.result.totals || {};
+          const resultEl = $("#sapUploadResult");
+          if (resultEl) {
+            resultEl.classList.remove("hidden");
+            resultEl.innerHTML = `<b>Merge complete</b><span>${Number(t.added || 0).toLocaleString()} new · ${Number(t.updated || 0).toLocaleString()} updated · ${Number(t.unchanged || 0).toLocaleString()} unchanged · ${Number(t.skipped || 0).toLocaleString()} skipped</span>`;
+          }
+        }
+        await refreshSapAssistantState();
+      }
+      break;
+    case "uploadCharacteristicsMaster":
+      if (result?.state) { state.characteristics = result.state; renderCharacteristicsState(); }
+      break;
+    case "uploadRoutingMaster":
+      if (result?.state) { state.routing = result.state; renderRoutingState(); }
+      break;
+    case "uploadZkngMaster":
+      if (result?.state) { state.zkng = result.state; renderZkngState(); }
+      break;
+    case "uploadYarnMaster":
+      if (result?.ok) await refreshBomCheckState();
+      else if (result?.state) { state.bomCheck = result.state; renderBomCheckState(); }
+      break;
+    case "uploadLsmwBomMaster":
+      if (result?.state) { state.lsmwBom = result.state; renderLsmwBomState(); }
+      break;
+  }
+}
 const MASTER_UPLOAD_SELECTORS = [
   "#uploadZSummaryBtn", "#uploadManpowerFile", "#uploadMachineProfileFile",
   "#uploadSapAssistantFile", "#uploadCharacteristicsMaster", "#uploadRoutingMaster",
   "#uploadZkngMaster", "#uploadYarnMaster", "#uploadLsmwBomMaster",
   ".master-file-action[data-master-action=\"upload\"]",
 ].join(",");
-let masterSaveBypass = null;
-document.addEventListener("click", (event) => {
+document.addEventListener("click", async (event) => {
   const button = event.target.closest?.(MASTER_UPLOAD_SELECTORS);
   if (!button || button.disabled) return;
-  if (masterSaveBypass === button) { masterSaveBypass = null; return; }
   event.preventDefault();
   event.stopPropagation();
+  if (button.classList.contains("master-file-action")
+      && !["power_user", "master_user", "department_head", "admin", "main_admin"].includes(state.access.role)) {
+    showNotice("Only Power User, Master User, Department Head, and Admin can manage master files.", "warning");
+    return;
+  }
   document.querySelectorAll(".master-save-bar").forEach((bar) => bar.remove());
+  button.disabled = true;
+  let staged;
+  try {
+    staged = await masterUploadCall(button, { stageOnly: true });
+  } catch (error) {
+    button.disabled = false;
+    showNotice(`Upload failed: ${error.message}`, "warning");
+    return;
+  }
+  button.disabled = false;
+  if (!staged || staged.canceled) return; // chooser canceled: no Save bar, no change
+  if (!staged.staged) {
+    showNotice(staged.message || "The file could not be read.", staged.ok ? "success" : "warning");
+    if (staged.ok) await masterUploadAfter(button, staged);
+    return;
+  }
   const section = button.closest("section.view") || button.parentElement;
   const bar = document.createElement("div");
   bar.className = "master-save-bar";
-  const label = (button.textContent || "Master file").trim();
   const text = document.createElement("span");
-  text.textContent = `${label}: click Save to choose the file and save it. Nothing changes until you save.`;
+  text.textContent = `Selected file: ${staged.fileName}${staged.preview ? ` (${staged.preview})` : ""}. Click Save to apply it. Nothing changes until you save.`;
   const save = document.createElement("button");
   save.type = "button";
   save.className = "master-save-btn";
@@ -10996,11 +11094,25 @@ document.addEventListener("click", (event) => {
   cancel.type = "button";
   cancel.className = "master-save-cancel";
   cancel.textContent = "Cancel";
-  cancel.addEventListener("click", () => bar.remove());
-  save.addEventListener("click", () => {
+  cancel.addEventListener("click", async () => {
     bar.remove();
-    masterSaveBypass = button;
-    button.click();
+    try { await masterUploadCall(button, { cancelStaged: true }); } catch {}
+    showNotice("Upload canceled. No file was changed.", "info");
+  });
+  save.addEventListener("click", async () => {
+    save.disabled = true;
+    cancel.disabled = true;
+    save.textContent = "Saving...";
+    try {
+      const result = await masterUploadCall(button, { applyStaged: true });
+      bar.remove();
+      if (result?.canceled) return;
+      showNotice(result?.message || "Master file saved.", result?.ok ? "success" : "warning");
+      await masterUploadAfter(button, result);
+    } catch (error) {
+      bar.remove();
+      showNotice(`Upload failed: ${error.message}`, "warning");
+    }
   });
   bar.append(text, save, cancel);
   section.appendChild(bar);
