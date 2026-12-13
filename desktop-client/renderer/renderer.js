@@ -7623,6 +7623,18 @@ function formatTons2(kg) {
   return `${text} Ton`;
 }
 
+// DIA-wise buckets come from M/C Dia (machine dia), not F/Dia CM
+// values (205CM / 195CM removed 1.0.93): Dia up to 30, Dia > 30
+// (31-36), Dia > 36, and Dia not set for blank/0/unparseable.
+function zSummaryDiaBucket(row) {
+  const n = parseFloat(String(row?.["M/C Dia"] ?? "").trim());
+  if (!Number.isFinite(n) || n <= 0) return "Dia not set";
+  if (n > 36) return "Dia > 36";
+  if (n > 30) return "Dia > 30";
+  return "Dia up to 30";
+}
+const Z_SUMMARY_DIA_ORDER = ["Dia up to 30", "Dia > 30", "Dia > 36", "Dia not set"];
+
 function aggregateZSummary(rows) {
   const list = Array.isArray(rows) ? rows : [];
   const group = (keyOf) => {
@@ -7642,7 +7654,8 @@ function aggregateZSummary(rows) {
     totalKnittedKg: list.reduce((s, r) => s + (Number(r["Knitted Qty."]) || 0), 0),
     byBooking: group((r) => r.Boking),
     byBuyer: group((r) => r.Buyer),
-    byDia: group((r) => r["F/Dia"]),
+    byDia: group(zSummaryDiaBucket)
+      .sort((a, b) => Z_SUMMARY_DIA_ORDER.indexOf(a.key) - Z_SUMMARY_DIA_ORDER.indexOf(b.key)),
   };
 }
 
@@ -7730,7 +7743,8 @@ function zSummaryGroupTable(tableEl, groups, dim, title) {
   table.innerHTML = "";
   const head = document.createElement("thead");
   const headerRow = document.createElement("tr");
-  for (const text of [title, "Rows", "Balance (Ton)"]) {
+  const showRows = dim !== "buyer";
+  for (const text of (showRows ? [title, "Rows", "Balance (Ton)"] : [title, "Balance (Ton)"])) {
     const cell = document.createElement("th");
     cell.textContent = text;
     headerRow.appendChild(cell);
@@ -7754,7 +7768,7 @@ function zSummaryGroupTable(tableEl, groups, dim, title) {
     balance.textContent = formatTons2(group.kg);
     balance.className = "numeric-cell";
     if (group.kg < 0) balance.classList.add("negative-value");
-    row.append(name, count, balance);
+    if (showRows) row.append(name, count, balance); else row.append(name, balance);
     body.appendChild(row);
   }
   table.appendChild(body);
@@ -7821,18 +7835,18 @@ function renderZSummarySection() {
   if (diaChart) diaChart.innerHTML = zSummaryBarChart(zSummaryChartSeries(agg.byDia), "DIA-wise balance");
   zSummaryGroupTable($("#zSummaryBuyerTable"), agg.byBuyer, "buyer", "Buyer");
   zSummaryGroupTable($("#zSummaryBookingTable"), agg.byBooking, "booking", "Booking");
-  zSummaryGroupTable($("#zSummaryDiaTable"), agg.byDia, "dia", "F/Dia");
+  zSummaryGroupTable($("#zSummaryDiaTable"), agg.byDia, "dia", "Dia");
 }
 
 function renderZSummaryDrilldown(drill, agg) {
   const drillEl = $("#zSummaryDrilldown");
   if (!drillEl) return;
   const rows = state.snapshot.zSummary || [];
-  const keyOf = drill.dim === "buyer" ? ((r) => r.Buyer) : drill.dim === "booking" ? ((r) => r.Boking) : ((r) => r["F/Dia"]);
+  const keyOf = drill.dim === "buyer" ? ((r) => r.Buyer) : drill.dim === "booking" ? ((r) => r.Boking) : zSummaryDiaBucket;
   const groupRows = rows.filter((r) => (String(keyOf(r) ?? "").trim() || "Unclassified") === drill.key);
   const subKg = groupRows.reduce((s, r) => s + (Number(r["Balance Qty."]) || 0), 0);
   const shown = groupRows.slice(0, 500);
-  const dimLabel = drill.dim === "buyer" ? "Buyer" : drill.dim === "booking" ? "Booking" : "Dia (F/Dia)";
+  const dimLabel = drill.dim === "buyer" ? "Buyer" : drill.dim === "booking" ? "Booking" : "Dia (M/C Dia)";
   drillEl.classList.remove("hidden");
   drillEl.innerHTML = "";
   const head = document.createElement("div");
@@ -7895,15 +7909,21 @@ function renderDiaWiseSummary() {
   renderZSummarySection();
   const source = state.snapshot.diaWiseSummary || [];
   const term = normalizedSearchText($("#diaSummarySearch")?.value || "");
-  state.filteredDiaWiseSummary = term
-    ? source.filter((row) => normalizedSearchText(Object.values(row).join(" ")).includes(term))
-    : source;
+  const columnFilters = state.diaColumnFilters || {};
+  state.filteredDiaWiseSummary = source.filter((row) =>
+    (!term || normalizedSearchText(Object.values(row).join(" ")).includes(term))
+    && Object.entries(columnFilters).every(([column, value]) =>
+      !value || normalizedSearchText(String(row[column] ?? "")).includes(normalizedSearchText(value))));
   const rows = state.filteredDiaWiseSummary;
   $("#diaSummaryMatches").textContent = `${rows.length.toLocaleString()} matching records`;
-  const totalFor = (column) => term
-    ? rows.reduce((sum, row) => sum + diaNumber(row, column), 0)
-    : diaNumber(state.snapshot.diaWiseTotals || {}, column);
-  $("#diaKnittingBalance").textContent = formatTons(totalFor("Knitting Balance"));
+  // Totals are ALWAYS recomputed from the rows actually loaded (the
+  // uploaded file), never from a cached/seed Total row (1.0.93: the
+  // heading stayed at the seed 2598 Ton after a new upload).
+  const totalFor = (column) => rows.reduce((sum, row) => sum + diaNumber(row, column), 0);
+  const zRows = state.snapshot.zSummary || [];
+  $("#diaKnittingBalance").textContent = zRows.length
+    ? formatTons2(zRows.reduce((sum, row) => sum + (Number(row["Balance Qty."]) || 0), 0))
+    : formatTons(totalFor("Knitting Balance"));
 
   const balanceGrid = $("#diaBalanceGrid");
   balanceGrid.replaceChildren(...DIA_BALANCE_COLUMNS.map((column) => {
@@ -7947,8 +7967,17 @@ function renderDiaWiseSummary() {
   const headerRow = document.createElement("tr");
   columns.forEach((column) => {
     const cell = document.createElement("th");
-    cell.textContent = column;
-    cell.title = column;
+    cell.title = `${column} — type to filter, double-click to clear all filters`;
+    const label = document.createElement("div");
+    label.textContent = column;
+    const filter = document.createElement("input");
+    filter.type = "search";
+    filter.className = "dia-column-filter";
+    filter.placeholder = "Filter";
+    filter.dataset.diaFilterColumn = column;
+    filter.value = (state.diaColumnFilters || {})[column] || "";
+    filter.setAttribute("aria-label", `Filter ${column}`);
+    cell.append(label, filter);
     headerRow.appendChild(cell);
   });
   head.appendChild(headerRow);
@@ -10193,7 +10222,7 @@ async function checkSoftwareUpdate(silent = true) {
     if (result.available) {
       $("#softwareUpdateTitle").textContent = `New version ${result.manifest.version} is available`;
       $("#softwareUpdateText").textContent = softwareUpdateSource === "online"
-        ? `ZBOM ${result.manifest.version} is ready to download from zbom.b2bgdc.com. Click Update Now to download, verify and install · Published ${formatDate(result.manifest.publishedAt)}`
+        ? `ZBOM ${result.manifest.version} is ready to download. Click Update Now to download, verify and install · Published ${formatDate(result.manifest.publishedAt)}`
         : `New features are ready. Click Update Now to install and restart · Published ${formatDate(result.manifest.publishedAt)}`;
       if (!softwareUpdateDismissed || !silent) $("#softwareUpdate").classList.remove("hidden");
       if (!silent) showNotice(result.message, "success");
@@ -10417,6 +10446,9 @@ async function initialize() {
       renderAccess();
       openAssignedDepartment();
       showNotice(remembered.message || "Signed in with your saved login.", "success");
+      window.erp.getState().then((fresh) => {
+        if (fresh?.snapshot) { state.snapshot = fresh.snapshot; renderState(); }
+      }).catch(() => {});
       refreshAccess().catch(() => {});
     }
   }).catch(() => {});
@@ -10542,6 +10574,15 @@ async function confirmAdminLogin() {
     });
   }
 
+  // Reload the snapshot now that we are signed in: the guest snapshot
+  // is empty by design, and without this the modules kept showing
+  // stale/empty data (e.g. Dia Wise totals) until a restart (1.0.93).
+  try {
+    const fresh = await window.erp.getState();
+    if (fresh?.snapshot) state.snapshot = fresh.snapshot;
+    if (fresh?.config) state.config = fresh.config;
+    renderState();
+  } catch {}
   refreshAccess().catch((error) => {
     console.warn("Post-login refresh error:", error);
   });
@@ -10798,6 +10839,75 @@ document.addEventListener("click", async (event) => {
 });
 $("#materialSearch")?.addEventListener("input", debounce(() => refreshFilteredTable("materials")));
 $("#diaSummarySearch")?.addEventListener("input", debounce(renderDiaWiseSummary, 120));
+// Dia Wise detail column filters (1.0.93): type in a column's Filter
+// box to filter that column; double-click any filter/header clears
+// ALL filters (column filters + search).
+state.diaColumnFilters = state.diaColumnFilters || {};
+document.addEventListener("input", (event) => {
+  const input = event.target.closest?.(".dia-column-filter");
+  if (!input) return;
+  const column = input.dataset.diaFilterColumn;
+  if (input.value) state.diaColumnFilters[column] = input.value;
+  else delete state.diaColumnFilters[column];
+  const pos = input.selectionStart;
+  renderDiaWiseSummary();
+  const again = document.querySelector(`.dia-column-filter[data-dia-filter-column="${CSS.escape(column)}"]`);
+  if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch {} }
+});
+document.addEventListener("dblclick", (event) => {
+  if (!event.target.closest?.("#diaSummaryTable thead")) return;
+  state.diaColumnFilters = {};
+  const search = $("#diaSummarySearch");
+  if (search) search.value = "";
+  renderDiaWiseSummary();
+  showNotice("All Dia Wise filters cleared.", "success");
+});
+
+// Master upload Save step (1.0.93): clicking a master Upload button
+// first shows a Save bar at the base of that section; nothing is
+// uploaded/applied until Save is clicked (then the file chooser opens
+// and the existing upload/merge runs, ending with its saved
+// confirmation). Cancel leaves everything unchanged.
+const MASTER_UPLOAD_SELECTORS = [
+  "#uploadZSummaryBtn", "#uploadManpowerFile", "#uploadMachineProfileFile",
+  "#uploadSapAssistantFile", "#uploadCharacteristicsMaster", "#uploadRoutingMaster",
+  "#uploadZkngMaster", "#uploadYarnMaster", "#uploadLsmwBomMaster",
+  ".master-file-action[data-master-action=\"upload\"]",
+].join(",");
+let masterSaveBypass = null;
+document.addEventListener("click", (event) => {
+  const button = event.target.closest?.(MASTER_UPLOAD_SELECTORS);
+  if (!button || button.disabled) return;
+  if (masterSaveBypass === button) { masterSaveBypass = null; return; }
+  event.preventDefault();
+  event.stopPropagation();
+  document.querySelectorAll(".master-save-bar").forEach((bar) => bar.remove());
+  const section = button.closest("section.view") || button.parentElement;
+  const bar = document.createElement("div");
+  bar.className = "master-save-bar";
+  const label = (button.textContent || "Master file").trim();
+  const text = document.createElement("span");
+  text.textContent = `${label}: click Save to choose the file and save it. Nothing changes until you save.`;
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "master-save-btn";
+  save.textContent = "Save";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "master-save-cancel";
+  cancel.textContent = "Cancel";
+  cancel.addEventListener("click", () => bar.remove());
+  save.addEventListener("click", () => {
+    bar.remove();
+    masterSaveBypass = button;
+    button.click();
+  });
+  bar.append(text, save, cancel);
+  section.appendChild(bar);
+  bar.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  save.focus();
+}, true);
+
 // Z Summary upload + drill-down (1.0.25): row clicks and the back button
 // are delegated on the section because the drill-down is re-rendered.
 $("#uploadZSummaryBtn")?.addEventListener("click", async () => {
