@@ -6874,7 +6874,7 @@ const FLEECE_TYPE_SUBTITLES = {
   fourThread: "Four yarns — cotton count (Ne), including Lycra.",
 };
 const FLEECE_SUGGESTED_FABRICS = [];
-const FLEECE_MAX_YARNS = 8;
+const FLEECE_MAX_YARNS = 12;
 const FLEECE_DENIER_CONSTANT = 5315;
 const FLEECE_SAMPLE_YARNS = [
   { label: "Yarn-1", yarn: "", kind: "Ne", count: 30, cotton: 100, poly: 0, others: 0, feeder: 1, sl: 3.9 },
@@ -7507,13 +7507,13 @@ function renderFleeceMain() {
   const lycraBtn = $("#fleeceLycraToggle");
   if (lycraBtn) {
     lycraBtn.setAttribute("aria-pressed", String(yarns.some((y) => y.kind === "Lycra")));
-    lycraBtn.disabled = yarns.length >= FLEECE_MAX_YARNS && !yarns.some((y) => y.kind === "Lycra");
+    lycraBtn.disabled = yarns.length >= FLEECE_MAX_YARNS;
   }
   const filamentBtn = $("#fleeceFilamentToggle");
   if (filamentBtn) {
     const hasFilament = yarns.some((y) => y.kind === "Denier" && y.label === "Filament");
     filamentBtn.setAttribute("aria-pressed", String(hasFilament));
-    filamentBtn.disabled = yarns.length >= FLEECE_MAX_YARNS && !hasFilament;
+    filamentBtn.disabled = yarns.length >= FLEECE_MAX_YARNS;
   }
   fleeceRecalcMain();
 }
@@ -7585,33 +7585,24 @@ function fleeceRemoveYarn(index) {
   renderFleeceMain();
 }
 
-// The Lycra button adds (or removes) a Lycra yarn row (40D, SL 0.75,
-// Others 100%) below the current fabric's yarns — so Lycra Fleece and
-// Lycra Design are done from 3 Thread Fleece and Design instead of
-// being separate fabric names.
-function fleeceToggleLycra() {
+// The Lycra / Filament buttons each ADD another row every click
+// (1.0.98): multiple Lycra rows (e.g. 150D + 40D) and multiple
+// Filament rows, each with its own denier / stitch length /
+// composition. Remove any row with its ✕ button. Totals and the
+// summary include every row.
+function fleeceAddLycraRow() {
   const data = fleeceCurrentData();
-  if (!data) return;
-  const idx = data.yarns.findIndex((y) => y.kind === "Lycra");
-  if (idx >= 0) {
-    data.yarns.splice(idx, 1);
-  } else {
-    if (data.yarns.length >= FLEECE_MAX_YARNS) return;
-    data.yarns.push(fleeceNormalizeYarn({ label: "Lycra", yarn: "", kind: "Lycra", denier: 40, cotton: 0, poly: 0, others: 100, feeder: 1, sl: 0.75 }));
-  }
+  if (!data || data.yarns.length >= FLEECE_MAX_YARNS) return;
+  const n = data.yarns.filter((y) => y.kind === "Lycra").length;
+  data.yarns.push(fleeceNormalizeYarn({ label: n ? `Lycra-${n + 1}` : "Lycra", yarn: "", kind: "Lycra", denier: 40, cotton: 0, poly: 0, others: 100, feeder: 1, sl: 0.75 }));
   saveFleeceCalc();
   renderFleeceMain();
 }
-function fleeceToggleFilament() {
+function fleeceAddFilamentRow() {
   const data = fleeceCurrentData();
-  if (!data) return;
-  const idx = data.yarns.findIndex((y) => y.kind === "Denier" && y.label === "Filament");
-  if (idx >= 0) {
-    data.yarns.splice(idx, 1);
-  } else {
-    if (data.yarns.length >= FLEECE_MAX_YARNS) return;
-    data.yarns.push(fleeceNormalizeYarn({ label: "Filament", yarn: "", kind: "Denier", denier: 75, cotton: 0, poly: 100, others: 0, feeder: 1, sl: 2.75 }));
-  }
+  if (!data || data.yarns.length >= FLEECE_MAX_YARNS) return;
+  const n = data.yarns.filter((y) => y.kind === "Denier" && String(y.label || "").startsWith("Filament")).length;
+  data.yarns.push(fleeceNormalizeYarn({ label: n ? `Filament-${n + 1}` : "Filament", yarn: "", kind: "Denier", denier: 75, cotton: 0, poly: 100, others: 0, feeder: 1, sl: 2.75 }));
   saveFleeceCalc();
   renderFleeceMain();
 }
@@ -11291,8 +11282,8 @@ window.addEventListener("beforeprint", () => {
   if (host) host.innerHTML = fleeceReportHTML();
 });
 $("#fleeceAddYarn")?.addEventListener("click", fleeceAddYarn);
-$("#fleeceLycraToggle")?.addEventListener("click", fleeceToggleLycra);
-$("#fleeceFilamentToggle")?.addEventListener("click", fleeceToggleFilament);
+$("#fleeceLycraToggle")?.addEventListener("click", fleeceAddLycraRow);
+$("#fleeceFilamentToggle")?.addEventListener("click", fleeceAddFilamentRow);
 $("#fleeceFabricQty")?.addEventListener("input", (event) => {
   const data = fleeceCurrentData();
   if (!data) return;
