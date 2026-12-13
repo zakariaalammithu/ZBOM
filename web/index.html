@@ -484,8 +484,8 @@
             <label>Shift Hours<input id="prodShiftHours" type="number" min="1" max="24" step="0.5" value="24"></label>
             <label>Efficiency %<input id="prodEfficiency" type="number" min="1" max="100" step="1" value="85"></label>
             <button class="secondary" id="prodInputToggle" type="button">Input Name</button>
-            <button class="secondary" id="prodTemplateBtn" type="button" title="Download the Production Calculation template file — fill it in, then upload it">Production Calculation Template file</button>
-            <button class="secondary" id="prodQuickUploadBtn" type="button" title="Upload the filled Excel file — the calculation loads from it">Upload Excel file</button>
+            <button class="secondary" id="prodTemplateBtn" type="button" title="Download the Production Calculation template file — fill it in, then upload it">Template File</button>
+            <button class="secondary" id="prodQuickUploadBtn" type="button" title="Upload the filled Excel file — the calculation loads from it">Upload Excel</button>
             <input type="file" id="prodQuickUploadInput" accept=".xlsx,.xls,.csv" class="prod-file-input">
           </div>
           <div class="prod-calc-factor-row">
@@ -502,8 +502,8 @@
             <button type="button" class="prod-panel-close" id="prodInputClose" title="Close">×</button>
             <p><b>Bulk machine data</b> — download the Excel template, fill one machine per row (100, 500, 1,000 or more), then upload it here. The machines replace the current list for <b id="prodInputFabric"></b>. Rows with missing or wrong values are skipped and listed below. You can add your own columns (for example Color, Balancer Qty, Operator Name) — they have no effect on the calculation, and they are kept and returned in the downloaded Excel file.</p>
             <div class="prod-input-actions">
-              <button class="secondary" id="prodDownloadTemplateBtn" type="button">Production Calculation Template file</button>
-              <button class="primary" id="prodUploadBtn" type="button">Upload Excel file</button>
+              <button class="secondary" id="prodDownloadTemplateBtn" type="button">Template File</button>
+              <button class="primary" id="prodUploadBtn" type="button">Upload Excel</button>
               <input type="file" id="prodUploadInput" accept=".xlsx,.xls,.csv" class="prod-file-input">
             </div>
             <div id="prodImportReport"></div>

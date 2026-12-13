@@ -490,6 +490,25 @@ function hideValidityExpiredPopup() {
   $("#validityExpiredOverlay")?.classList.add("hidden");
 }
 
+// Trial (guests) + validity (signed-in users) in one check, for every
+// client-side file operation (Production/Yarn upload or download).
+// Mirrors ensureFileOpAllowed in the desktop renderer — it was missing
+// here, so the Production Calculation Template button threw a
+// ReferenceError and silently did nothing (1.0.99 fix).
+function ensureFileOpAllowed() {
+  if (guestTrialExpired()) {
+    $("#trialExpiredOverlay")?.classList.remove("hidden");
+    return false;
+  }
+  const v = state.validity;
+  if (state.authenticated && v && v.hasAccount && !v.isMainAdmin
+      && (v.expired || v.valid === false)) {
+    showValidityExpiredPopup();
+    return false;
+  }
+  return true;
+}
+
 async function requestAccountRecovery() {
   const btn = $("#validityRequestRecoveryBtn");
   if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
@@ -2933,15 +2952,31 @@ async function prodDownloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 function prodXlsxMime() { return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"; }
-function prodDownloadTemplate() {
+async function prodDownloadTemplate() {
   if (!ensureFileOpAllowed()) return;
   // The user's own template file, bundled unchanged (1.0.98).
-  const a = document.createElement("a");
-  a.href = "/web/assets/ZBOM-Production-Template.xlsx";
-  a.download = "ZBOM-Production-Template.xlsx";
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  // Fetch-then-blob so the browser always saves the file instead of
+  // navigating to it; plain anchor as fallback.
+  try {
+    const response = await fetch("/web/assets/ZBOM-Production-Template.xlsx");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "ZBOM-Production-Template.xlsx";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    const a = document.createElement("a");
+    a.href = "/web/assets/ZBOM-Production-Template.xlsx";
+    a.download = "ZBOM-Production-Template.xlsx";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
 }
 function prodExportExcel() {
   if (!window.XLSX) { showNotice("Excel support is not available in this version.", "warning"); return; }

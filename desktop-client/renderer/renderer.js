@@ -5353,15 +5353,27 @@ async function prodDownloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 function prodXlsxMime() { return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"; }
-function prodDownloadTemplate() {
+async function prodDownloadTemplate() {
   if (!ensureFileOpAllowed()) return;
   // The user's own template file, bundled unchanged (1.0.98).
-  const a = document.createElement("a");
-  a.href = "assets/ZBOM-Production-Template.xlsx";
-  a.download = "ZBOM-Production-Template.xlsx";
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  // Fetch-then-blob: an anchor straight to the file:// asset never
+  // triggers will-download in Electron, so the click did nothing
+  // (1.0.99 fix; same approach as the web renderer).
+  try {
+    const response = await fetch("assets/ZBOM-Production-Template.xlsx");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "ZBOM-Production-Template.xlsx";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (error) {
+    showNotice(`Template file could not be downloaded: ${error.message}`, "warning");
+  }
 }
 function prodExportExcel() {
   if (!ensureFileOpAllowed()) return;
