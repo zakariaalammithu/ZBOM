@@ -741,6 +741,9 @@ nav button.submodule-nav.active i{color:#0a4a8a!important}
 .mp-profile-back:hover{text-decoration:underline}
 .mp-profile-head{display:flex;align-items:center;gap:14px;padding:14px 16px;background:#f0f7ff;border:1px solid var(--line);border-radius:8px;margin-bottom:6px}
 .mp-profile-avatar{flex:none;width:64px;height:64px;border-radius:50%;background:#0a6ed1;color:#fff;font-size:22px;font-weight:700;display:grid;place-items:center}
+.mp-profile-avatar-img{width:64px;height:64px;border-radius:50%;object-fit:cover;display:block}
+.mp-profile-avatar-btn{border:0;padding:0;cursor:pointer;overflow:hidden}
+.mp-photo-actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
 .mp-profile-id h3{margin:0;font-size:20px;color:#17324d}
 .mp-profile-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
 .mp-chip{background:#fff;border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:11px;font-weight:600;color:#17324d}

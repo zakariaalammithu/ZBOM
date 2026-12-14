@@ -5751,7 +5751,18 @@ const MP_HEADER_ALIASES = {
   Sellary: ["SALARY"],
   "Phone number": ["PHONE", "MOBILE NUMBER"],
   SOP: ["SOP"],
+  Photo: ["PHOTO", "PHOTO DATA"],
 };
+
+// Person photo (1.0.102): a small data URL stored in the Manpower
+// master itself (Photo column), so it travels with LAN + online master
+// sync to every user. Renderer resizes to <=256px JPEG; the cap keeps
+// the value inside Excel's 32,767-char cell limit. Anything else is
+// dropped, never stored.
+function validMpPhoto(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return text.length <= 32000 && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(text) ? text : "";
+}
 
 // Shift value mapping (normalized lowercase input -> canonical output).
 // Anything unlisted is kept as-is (trimmed) so new values stay visible.
@@ -5960,6 +5971,10 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     salaryByYear,
     phone: at("Phone number"),
     sop: at("SOP"),
+    // Photo key exists ONLY when the file has a Photo column: a blank
+    // cell in a ZBOM master means "photo removed" (merge erases), while
+    // an old upload without the column must never erase photos.
+    ...(headerMap.has("Photo") ? { photo: validMpPhoto(at("Photo")) } : {}),
   };
 }
 
@@ -6052,6 +6067,7 @@ function mergeManpowerData(existing, uploaded) {
     if (!current) {
       const years = { ...(incoming.salaryByYear || {}) };
       const person = { ...incoming, sl: rows.length + 1 };
+      if ("photo" in person) person.photo = validMpPhoto(person.photo);
       if (Object.keys(years).length) person.salaryByYear = years;
       else delete person.salaryByYear;
       rows.push(person);
@@ -6071,6 +6087,12 @@ function mergeManpowerData(existing, uploaded) {
       const next = incoming[field];
       if (next === "" || next === null || next === undefined) continue;
       if (mpFieldChanged(current[field], next)) { current[field] = next; changed = true; }
+    }
+    // Photo (1.0.102): explicit key replaces wholesale, blank included
+    // (removal propagates); absent key leaves the photo untouched.
+    if (Object.prototype.hasOwnProperty.call(incoming, "photo")) {
+      const nextPhoto = validMpPhoto(incoming.photo);
+      if ((current.photo || "") !== nextPhoto) { current.photo = nextPhoto; changed = true; }
     }
     const incomingYears = incoming.salaryByYear && typeof incoming.salaryByYear === "object" ? incoming.salaryByYear : {};
     for (const [year, next] of Object.entries(incomingYears)) {
@@ -6338,7 +6360,7 @@ function manpowerMasterHeader(rows) {
   return [
     "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
     "Section", "Floor", "Group", "Supervisor", "Work Place", "shift",
-    "JOINING DATE", ...years.map((y) => `Salary ${y}`), "Phone number", "SOP",
+    "JOINING DATE", ...years.map((y) => `Salary ${y}`), "Phone number", "SOP", "Photo",
   ];
 }
 
@@ -6364,6 +6386,7 @@ function manpowerToAoA(rows) {
       ...years.map((y) => r.salaryByYear?.[y] ?? ""),
       r.phone ?? "",
       r.sop ?? "",
+      validMpPhoto(r.photo),
     ]);
   }
   return aoa;
@@ -11860,6 +11883,7 @@ function summarizeUserActivity(events) {
       masterReady: fs.existsSync(path.join(targetDir, MANPOWER_MASTER_FILE)) || fs.existsSync(path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE)),
       canUpload: ["master_user", "admin", "main_admin"].includes(access.role),
       canEditSop: ["master_user", "admin", "main_admin"].includes(access.role),
+      canEditPhoto: ["master_user", "admin", "main_admin"].includes(access.role),
       canDownload: ["master_user", "admin", "main_admin"].includes(access.role),
       salaryAllowed,
       // Salary years present in the data (["2026"], later ["2026","2027"]).
@@ -12039,6 +12063,95 @@ function summarizeUserActivity(events) {
     return {
       ok: true,
       message: saved.published.ok ? `SOP saved.${onlinePublishNote(saved.published)}` : `SOP saved locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
+      publishedOk: saved.published.ok,
+    };
+  });
+  // Person photo (1.0.102): Master User / Admin / Main Admin change or
+  // remove a person's photo. Stored in the master (Photo column) and
+  // published LAN + online by saveManpowerData, so every user sees it.
+  // Empty photo = remove (initials avatar returns everywhere).
+  ipcMain.handle("erp:save-manpower-photo", async (event, payload) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "manpower", "edit");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const access = await accessForEvent(event);
+    if (!["master_user", "admin", "main_admin"].includes(access.role)) {
+      return { ok: false, message: "Access Restricted. Master User / Admin only can change a person photo." };
+    }
+    const photo = validMpPhoto(payload?.photo);
+    if (payload?.photo && !photo) {
+      return { ok: false, message: "That photo could not be used. Please choose a PNG, JPG or WebP image." };
+    }
+    const data = await loadManpowerData();
+    const person = data.rows.find((r) => String(r.id) === String(payload?.id));
+    if (!person) return { ok: false, message: "Person not found." };
+    person.photo = photo;
+    const saved = await saveManpowerData(data, null);
+    return {
+      ok: true,
+      photo,
+      message: saved.published.ok
+        ? `${photo ? "Photo saved." : "Photo removed."}${onlinePublishNote(saved.published)}`
+        : `${photo ? "Photo saved" : "Photo removed"} locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
+      publishedOk: saved.published.ok,
+    };
+  });
+  // Bulk person photos (1.0.102): many images at once, matched by
+  // Employee ID (renderer takes the ID from the file name, e.g.
+  // 31001625.jpg). dryRun = preview only (matched/unmatched, nothing
+  // saved); Save applies all in ONE master save + publish. Re-uploading
+  // the same ID replaces that person's photo.
+  ipcMain.handle("erp:save-manpower-photos", async (event, payload) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "manpower", "edit");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireSecuredProcessor(event);
+    if (!authorization.ok) return authorization;
+    const access = await accessForEvent(event);
+    if (!["master_user", "admin", "main_admin"].includes(access.role)) {
+      return { ok: false, message: "Access Restricted. Master User / Admin only can upload person photos." };
+    }
+    const items = Array.isArray(payload?.items) ? payload.items.slice(0, 2000) : [];
+    if (!items.length) return { ok: false, message: "No photos were selected." };
+    const data = await loadManpowerData();
+    const byId = new Map(data.rows.map((r) => [String(r.id).trim().toLowerCase(), r]));
+    const matched = [];
+    const unmatched = [];
+    const seen = new Set();
+    let duplicates = 0;
+    for (const item of items) {
+      const person = byId.get(String(item?.id || "").trim().toLowerCase());
+      const photo = validMpPhoto(item?.photo);
+      if (!person || !photo) { unmatched.push(String(item?.filename || item?.id || "")); continue; }
+      if (seen.has(String(person.id))) duplicates += 1;
+      seen.add(String(person.id));
+      matched.push({ person, photo, filename: String(item?.filename || "") });
+    }
+    const preview = {
+      ok: true,
+      matchedCount: seen.size,
+      unmatchedCount: unmatched.length,
+      unmatched: unmatched.slice(0, 50),
+      duplicates,
+      matched: [...seen].slice(0, 50),
+    };
+    if (payload?.dryRun) return { ...preview, message: `${seen.size} photo(s) matched, ${unmatched.length} unmatched.` };
+    if (!matched.length) return { ok: false, ...preview, message: "No photo matched an Employee ID. File name must start with the Employee ID, e.g. 31001625.jpg." };
+    for (const entry of matched) entry.person.photo = entry.photo;
+    const saved = await saveManpowerData(data, null);
+    return {
+      ...preview,
+      message: saved.published.ok
+        ? `${seen.size} photo(s) saved${unmatched.length ? `, ${unmatched.length} unmatched skipped` : ""}.${onlinePublishNote(saved.published)}`
+        : `${seen.size} photo(s) saved locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
       publishedOk: saved.published.ok,
     };
   });

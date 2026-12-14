@@ -149,7 +149,21 @@ function validateMasterPayload(key, payload, fromGzip) {
     return { ok: false, status: 400, message: "Master data is missing." };
   }
   let clean = payload;
-  if (key === "manpower") clean = stripSalaryKeys(payload);
+  if (key === "manpower") {
+    clean = stripSalaryKeys(payload);
+    // Person photo (1.0.102): only a small image data URL may be
+    // stored; anything else is blanked server-side, whatever the
+    // client sent (same hard-rule style as salary stripping).
+    if (Array.isArray(clean.rows)) {
+      for (const row of clean.rows) {
+        if (row && typeof row === "object" && "photo" in row) {
+          const photo = typeof row.photo === "string" ? row.photo.trim() : "";
+          row.photo = photo.length <= 32000
+            && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(photo) ? photo : "";
+        }
+      }
+    }
+  }
   if (key === "sapAssistant") {
     if (!clean.tables || typeof clean.tables !== "object" || !Array.isArray(clean.sheetOrder)) {
       return { ok: false, status: 400, message: "SAP Assistant data shape is invalid." };

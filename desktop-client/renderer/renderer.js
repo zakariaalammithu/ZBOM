@@ -3860,6 +3860,13 @@ async function refreshManpowerState() {
     renderManpowerState();
     if (state.manpower?.ok !== false) {
       await loadManpowerPeople();
+      // Keep an open person detail current when another user changes
+      // the master (e.g. photo) — unless SOP is being typed right now.
+      const openId = state.manpowerPerson?.person?.id;
+      if (openId != null && document.activeElement?.id !== "manpowerSop") {
+        const fresh = await window.erp.getManpowerPerson({ id: openId }).catch(() => null);
+        if (fresh?.ok) { state.manpowerPerson = fresh; renderManpowerPerson(); }
+      }
     }
   } catch (error) {
     showNotice(`Manpower status could not load: ${error.message}`, "warning");
@@ -3870,6 +3877,9 @@ function renderManpowerState() {
   const mp = state.manpower || {};
   const uploadBtn = $("#uploadManpowerFile");
   if (uploadBtn) uploadBtn.classList.toggle("hidden", !mp.canUpload);
+  $("#uploadManpowerPhotos")?.classList.toggle("hidden", !mp.canEditPhoto);
+  $("#uploadManpowerPhotoFolder")?.classList.toggle("hidden", !mp.canEditPhoto);
+  wireManpowerPhotoBulk();
   const downloadBtn = $("#downloadManpowerMaster");
   if (downloadBtn) {
     downloadBtn.classList.toggle("hidden", !mp.canDownload);
@@ -4137,6 +4147,189 @@ async function selectManpowerPerson(id) {
   }
 }
 
+
+// Service Length (1.0.102): Joining Date -> today, computed at render
+// so it changes by itself every day. Missing/invalid/future date = ""
+// (blank, never a wrong value).
+function mpServiceLength(joiningDate) {
+  const m = String(joiningDate || "").trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return "";
+  const jy = Number(m[1]), jm = Number(m[2]), jd = Number(m[3]);
+  const join = new Date(jy, jm - 1, jd);
+  if (join.getFullYear() !== jy || join.getMonth() !== jm - 1 || join.getDate() !== jd) return "";
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (join > today) return "";
+  let years = today.getFullYear() - jy;
+  let months = today.getMonth() - (jm - 1);
+  let days = today.getDate() - jd;
+  if (days < 0) {
+    months -= 1;
+    days += new Date(today.getFullYear(), today.getMonth(), 0).getDate();
+  }
+  if (months < 0) { years -= 1; months += 12; }
+  const totalDays = Math.round((today - join) / 86400000);
+  const part = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+  return `${part(years, "year")} ${part(months, "month")} ${part(days, "day")} (${totalDays.toLocaleString()} days)`;
+}
+
+function mpValidPhoto(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return text.length <= 32000 && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(text) ? text : "";
+}
+
+// Resize a chosen photo to a small square JPEG data URL (<=256px,
+// shrunk further until it fits the master Photo cell). Returns "" on
+// any failure so the caller can show an honest message.
+function mpPhotoDataUrl(file) {
+  return new Promise((resolve) => {
+    if (!file || !/^image\/(png|jpeg|webp)$/.test(file.type || "")) { resolve(""); return; }
+    if (file.size > 10 * 1024 * 1024) { resolve(""); return; }
+    const reader = new FileReader();
+    reader.onerror = () => resolve("");
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => resolve("");
+      img.onload = () => {
+        try {
+          const side = Math.min(img.width, img.height);
+          const sx = Math.round((img.width - side) / 2);
+          const sy = Math.round((img.height - side) / 2);
+          for (const size of [256, 192, 160, 128]) {
+            const canvas = document.createElement("canvas");
+            canvas.width = size; canvas.height = size;
+            canvas.getContext("2d").drawImage(img, sx, sy, side, side, 0, 0, size, size);
+            for (const quality of [0.82, 0.7, 0.58, 0.46]) {
+              const url = canvas.toDataURL("image/jpeg", quality);
+              if (url.length <= 30000) { resolve(url); return; }
+            }
+          }
+          resolve("");
+        } catch { resolve(""); }
+      };
+      img.src = String(reader.result || "");
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+
+// Bulk person photos (1.0.102): select many images, a zip, or a whole
+// folder; file name must start with the Employee ID (31001625.jpg).
+// Preview matched/unmatched first; Save appears only after selection,
+// like master upload. Nothing changes until Save.
+let pendingManpowerPhotos = null;
+
+function mpPhotoIdFromFilename(filename) {
+  const base = String(filename || "").split(/[\\/]/).pop().replace(/\.[^.]+$/, "").trim();
+  const token = base.split(/[\s_-]+/)[0] || "";
+  return token;
+}
+
+async function mpCollectPhotoFiles(fileList) {
+  const files = [...(fileList || [])];
+  const images = [];
+  for (const file of files) {
+    if (/\.zip$/i.test(file.name || "")) {
+      if (typeof JSZip === "undefined") continue;
+      const zip = await JSZip.loadAsync(file).catch(() => null);
+      if (!zip) continue;
+      for (const entry of Object.values(zip.files)) {
+        if (entry.dir) continue;
+        const name = entry.name.split("/").pop();
+        if (!name || name.startsWith(".") || entry.name.includes("__MACOSX")) continue;
+        if (!/\.(png|jpe?g|webp)$/i.test(name)) continue;
+        const blob = await entry.async("blob").catch(() => null);
+        if (blob) images.push(new File([blob], name, { type: blob.type || "image/jpeg" }));
+      }
+    } else if (/\.(png|jpe?g|webp)$/i.test(file.name || "") || /^image\/(png|jpeg|webp)$/.test(file.type || "")) {
+      images.push(file);
+    }
+  }
+  return images.slice(0, 2000);
+}
+
+async function mpPrepareBulkPhotos(fileList) {
+  const panel = $("#manpowerPhotoBulk");
+  if (!panel) return;
+  panel.classList.remove("hidden");
+  panel.innerHTML = `<b>Reading photos…</b>`;
+  const images = await mpCollectPhotoFiles(fileList);
+  if (!images.length) {
+    pendingManpowerPhotos = null;
+    panel.innerHTML = `<b>No photos found.</b><span>Select image files (PNG/JPG/WebP), a zip of images, or a photo folder. File name must start with the Employee ID, e.g. 31001625.jpg.</span>`;
+    return;
+  }
+  const items = [];
+  for (let i = 0; i < images.length; i += 1) {
+    if (i % 20 === 0) panel.innerHTML = `<b>Reading photos… ${i}/${images.length}</b>`;
+    const photo = await mpPhotoDataUrl(images[i]);
+    items.push({ id: mpPhotoIdFromFilename(images[i].name), filename: images[i].name, photo });
+  }
+  let preview = null;
+  try {
+    preview = await window.erp.saveManpowerPhotos({ items, dryRun: true });
+  } catch (error) {
+    preview = { ok: false, message: error.message };
+  }
+  if (!preview?.ok) {
+    pendingManpowerPhotos = null;
+    panel.innerHTML = `<b>Photo preview failed.</b><span>${escapeHtml(preview?.message || "Please try again.")}</span>`;
+    return;
+  }
+  pendingManpowerPhotos = items;
+  const unmatchedList = (preview.unmatched || []).slice(0, 20)
+    .map((name) => escapeHtml(name)).join(", ");
+  panel.innerHTML = `
+    <b>${Number(preview.matchedCount || 0).toLocaleString()} photo(s) matched · ${Number(preview.unmatchedCount || 0).toLocaleString()} unmatched</b>
+    <span>Matched by Employee ID from the file name (e.g. 31001625.jpg). Re-uploading the same ID replaces that person's photo. Nothing changes until you press Save Photos.${preview.duplicates ? ` ${preview.duplicates} duplicate ID(s) in the selection — the last one wins.` : ""}${unmatchedList ? `<br>Unmatched: ${unmatchedList}${preview.unmatchedCount > 20 ? " …" : ""}` : ""}</span>
+    <div class="mp-photo-actions">
+      <button type="button" class="btn primary" id="manpowerSavePhotos" ${preview.matchedCount ? "" : "disabled"}>Save Photos</button>
+      <button type="button" class="btn" id="manpowerCancelPhotos">Cancel</button>
+    </div>`;
+  $("#manpowerCancelPhotos")?.addEventListener("click", () => {
+    pendingManpowerPhotos = null;
+    panel.classList.add("hidden");
+    panel.innerHTML = "";
+  });
+  $("#manpowerSavePhotos")?.addEventListener("click", async () => {
+    if (!pendingManpowerPhotos) return;
+    const button = $("#manpowerSavePhotos");
+    if (button) button.disabled = true;
+    try {
+      const result = await window.erp.saveManpowerPhotos({ items: pendingManpowerPhotos });
+      showNotice(result?.message || "Photos saved.", result?.ok ? "success" : "warning");
+      if (result?.ok) {
+        pendingManpowerPhotos = null;
+        panel.classList.add("hidden");
+        panel.innerHTML = "";
+        await refreshManpowerState();
+      } else if (button) {
+        button.disabled = false;
+      }
+    } catch (error) {
+      showNotice(`Photo upload failed: ${error.message}`, "warning");
+      if (button) button.disabled = false;
+    }
+  });
+}
+
+function wireManpowerPhotoBulk() {
+  const photosBtn = $("#uploadManpowerPhotos");
+  if (!photosBtn || photosBtn.dataset.wired) return;
+  photosBtn.dataset.wired = "1";
+  photosBtn.addEventListener("click", () => $("#manpowerPhotosInput")?.click());
+  $("#uploadManpowerPhotoFolder")?.addEventListener("click", () => $("#manpowerPhotoFolderInput")?.click());
+  for (const selector of ["#manpowerPhotosInput", "#manpowerPhotoFolderInput"]) {
+    $(selector)?.addEventListener("change", async (event) => {
+      const files = event.target.files;
+      const list = files ? [...files] : [];
+      event.target.value = "";
+      if (list.length) await mpPrepareBulkPhotos(list);
+    });
+  }
+}
+
 function renderManpowerPerson() {
   const detail = state.manpowerPerson;
   const el = $("#manpowerDetail");
@@ -4148,6 +4341,17 @@ function renderManpowerPerson() {
   const p = detail.person;
   const salaryAllowed = !!detail.salaryAllowed;
   const canEditSop = !!state.manpower?.canEditSop;
+  const canEditPhoto = !!state.manpower?.canEditPhoto;
+  const personPhoto = mpValidPhoto(p.photo);
+  const avatarInner = personPhoto
+    ? `<img class="mp-profile-avatar-img" src="${personPhoto}" alt="">`
+    : escapeHtml(initials(p.name || "User"));
+  const avatarHtml = canEditPhoto
+    ? `<button type="button" class="mp-profile-avatar mp-profile-avatar-btn" id="manpowerPhotoBtn" title="Change photo" aria-label="Change photo">${avatarInner}</button>`
+    : `<span class="mp-profile-avatar" aria-hidden="true">${avatarInner}</span>`;
+  const photoActionsHtml = canEditPhoto
+    ? `<div class="mp-photo-actions"><button type="button" class="btn" id="manpowerChangePhoto">${personPhoto ? "Change Photo" : "Add Photo"}</button>${personPhoto ? `<button type="button" class="btn" id="manpowerRemovePhoto">Remove Photo</button>` : ""}<input type="file" id="manpowerPhotoInput" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" hidden></div>`
+    : "";
   const field = (label, value) => `<div class="mp-detail-field"><small>${escapeHtml(label)}</small><strong>${escapeHtml(value == null || value === "" ? "—" : String(value))}</strong></div>`;
   const supervisorHtml = detail.supervisor
     ? `<button type="button" class="mp-link" data-mp-person="${escapeHtml(String(detail.supervisor.id))}">${escapeHtml(detail.supervisor.name)}</button>`
@@ -4171,11 +4375,12 @@ function renderManpowerPerson() {
     <div class="mp-profile">
       <button type="button" class="mp-profile-back" id="manpowerBackToSearch">← Back to search</button>
       <div class="mp-profile-head">
-        <span class="mp-profile-avatar" aria-hidden="true">${escapeHtml(initials(p.name || "User"))}</span>
+        ${avatarHtml}
         <div class="mp-profile-id">
           <h3>${escapeHtml(p.name || "")}</h3>
           <div class="mp-profile-chips"><span class="mp-chip">${escapeHtml(p.designation || "—")}</span><span class="mp-chip">ID ${escapeHtml(String(p.id))}</span></div>
           <span class="mp-profile-dept">${escapeHtml(p.department || "")}</span>
+          ${photoActionsHtml}
         </div>
       </div>
       <section class="mp-profile-section"><h4>Work</h4>
@@ -4193,6 +4398,7 @@ function renderManpowerPerson() {
         <div class="mp-detail-grid">
           ${field("Phone", p.phone)}
           ${field("Joining Date", p.joiningDate)}
+          <div class="mp-detail-field"><small>Service Length</small><strong>${escapeHtml(mpServiceLength(p.joiningDate))}</strong></div>
         </div>
       </section>
       ${salarySection}
@@ -4215,6 +4421,46 @@ function renderManpowerPerson() {
     const q = $("#manpowerSearch");
     q?.scrollIntoView({ behavior: "smooth", block: "start" });
     q?.focus();
+  });
+  const photoInput = $("#manpowerPhotoInput");
+  const openPhotoPicker = () => photoInput?.click();
+  $("#manpowerPhotoBtn")?.addEventListener("click", openPhotoPicker);
+  $("#manpowerChangePhoto")?.addEventListener("click", openPhotoPicker);
+  photoInput?.addEventListener("change", async () => {
+    const file = photoInput.files && photoInput.files[0];
+    photoInput.value = "";
+    if (!file) return;
+    const photo = await mpPhotoDataUrl(file);
+    if (!photo) {
+      showNotice("That photo could not be used. Please choose a PNG, JPG or WebP image up to 10 MB.", "warning");
+      return;
+    }
+    try {
+      const result = await window.erp.saveManpowerPhoto({ id: p.id, photo });
+      if (result?.ok) {
+        state.manpowerPerson.person.photo = photo;
+        renderManpowerPerson();
+        showNotice(result.message || "Photo saved.");
+      } else {
+        showNotice(result?.message || "Could not save the photo.", "warning");
+      }
+    } catch (error) {
+      showNotice(`Could not save the photo: ${error.message}`, "warning");
+    }
+  });
+  $("#manpowerRemovePhoto")?.addEventListener("click", async () => {
+    try {
+      const result = await window.erp.saveManpowerPhoto({ id: p.id, photo: "" });
+      if (result?.ok) {
+        state.manpowerPerson.person.photo = "";
+        renderManpowerPerson();
+        showNotice(result.message || "Photo removed.");
+      } else {
+        showNotice(result?.message || "Could not remove the photo.", "warning");
+      }
+    } catch (error) {
+      showNotice(`Could not remove the photo: ${error.message}`, "warning");
+    }
   });
   $("#manpowerSaveSop")?.addEventListener("click", async () => {
     const sop = $("#manpowerSop")?.value || "";

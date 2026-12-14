@@ -2976,8 +2976,17 @@ var MP_HEADER_ALIASES = {
   "JOINING DATE": ["JOINING", "DATE OF JOINING"],
   Sellary: ["SALARY"],
   "Phone number": ["PHONE", "MOBILE NUMBER"],
-  SOP: ["SOP"]
+  SOP: ["SOP"],
+  Photo: ["PHOTO", "PHOTO DATA"]
 };
+
+// Person photo (1.0.102): small data URL in the Manpower master (Photo
+// column), travels with master sync. Cap keeps it inside Excel's
+// 32,767-char cell limit; anything else is dropped, never stored.
+function validMpPhoto(value) {
+  var text = typeof value === "string" ? value.trim() : "";
+  return text.length <= 32000 && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(text) ? text : "";
+}
 
 var MP_SHIFT_MAP = {
   shift: "Shift",
@@ -3151,7 +3160,7 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
   }
   var latestYear = latestManpowerSalaryYear(salaryByYear);
   var joiningIdx = headerMap.get("JOINING DATE");
-  return {
+  var row = {
     id: at("ID"),
     name: at("EMPLOYEE NAME"),
     designation: at("DESIGNATION"),
@@ -3170,6 +3179,10 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     phone: at("Phone number"),
     sop: at("SOP")
   };
+  // Photo key only when the file has a Photo column: blank cell in a
+  // ZBOM master = removed; old upload without the column never erases.
+  if (headerMap.has("Photo")) row.photo = validMpPhoto(at("Photo"));
+  return row;
 }
 
 function parseManpowerGrids(grids) {
@@ -3255,6 +3268,7 @@ function mergeManpowerData(existing, uploaded) {
       Object.keys(incoming.salaryByYear || {}).forEach(function (y) { newYears[y] = incoming.salaryByYear[y]; });
       if (Object.keys(newYears).length) person.salaryByYear = newYears;
       else delete person.salaryByYear;
+      if ("photo" in person) person.photo = validMpPhoto(person.photo);
       person.sl = rows.length + 1;
       rows.push(person);
       byKey.set(key, person);
@@ -3274,6 +3288,12 @@ function mergeManpowerData(existing, uploaded) {
       if (next === "" || next === null || next === undefined) return;
       if (mpFieldChanged(current[field], next)) { current[field] = next; changed = true; }
     });
+    // Photo (1.0.102): explicit key replaces wholesale, blank included
+    // (removal propagates); absent key leaves the photo untouched.
+    if (Object.prototype.hasOwnProperty.call(incoming, "photo")) {
+      var nextPhoto = validMpPhoto(incoming.photo);
+      if ((current.photo || "") !== nextPhoto) { current.photo = nextPhoto; changed = true; }
+    }
     // Salary, per year: an incoming year value overwrites that year only;
     // a missing year never erases an existing year.
     var incomingYears = incoming.salaryByYear && typeof incoming.salaryByYear === "object" ? incoming.salaryByYear : {};
@@ -3508,7 +3528,7 @@ function manpowerMasterHeader(rows) {
     "JOINING DATE"
   ];
   years.forEach(function (y) { header.push("Salary " + y); });
-  header.push("Phone number", "SOP");
+  header.push("Phone number", "SOP", "Photo");
   return header;
 }
 
@@ -3535,7 +3555,7 @@ function manpowerToAoA(rows) {
     years.forEach(function (y) {
       row.push((r.salaryByYear && r.salaryByYear[y] != null) ? r.salaryByYear[y] : "");
     });
-    row.push(r.phone == null ? "" : r.phone, r.sop == null ? "" : r.sop);
+    row.push(r.phone == null ? "" : r.phone, r.sop == null ? "" : r.sop, validMpPhoto(r.photo));
     aoa.push(row);
   });
   return aoa;
@@ -4467,6 +4487,7 @@ async function ensureSapAssistantSeed() {
       masterReady: data.rows.length > 0,
       canUpload: isAdmin,
       canEditSop: isAdmin,
+      canEditPhoto: isAdmin,
       canDownload: isAdmin,
       salaryAllowed: false,
       masterFile: manpowerSession.meta ? manpowerSession.meta.filename : null,
@@ -4599,6 +4620,74 @@ async function ensureSapAssistantSeed() {
     var sopSaved = await persistMaster("manpower", { rows: stripManpowerSalary(manpowerSession.data.rows) },
       manpowerSession.meta ? manpowerSession.meta.filename : "");
     return { ok: true, message: "SOP saved." + masterSavedNote(sopSaved) };
+  }
+
+  // Person photo (1.0.102): admin changes/removes a person's photo.
+  // Stored in the Manpower master rows and persisted online, so every
+  // user (web + desktop sync) sees it. Empty photo = remove.
+  async function saveManpowerPhoto(payload) {
+    if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to change a person photo." };
+    var photo = validMpPhoto(payload && payload.photo);
+    if (payload && payload.photo && !photo) {
+      return { ok: false, message: "That photo could not be used. Please choose a PNG, JPG or WebP image." };
+    }
+    await ensureManpowerSeed();
+    var person = null;
+    manpowerSession.data.rows.forEach(function (r) { if (String(r.id) === String(payload && payload.id)) person = r; });
+    if (!person) return { ok: false, message: "Person not found." };
+    person.photo = photo;
+    var photoSaved = await persistMaster("manpower", { rows: stripManpowerSalary(manpowerSession.data.rows) },
+      manpowerSession.meta ? manpowerSession.meta.filename : "");
+    return { ok: true, photo: photo, message: (photo ? "Photo saved." : "Photo removed.") + masterSavedNote(photoSaved) };
+  }
+
+  // Bulk person photos (1.0.102): matched by Employee ID from the file
+  // name. dryRun = preview only; Save applies all + one online persist.
+  // Re-uploading the same ID replaces that person's photo.
+  async function saveManpowerPhotos(payload) {
+    if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload person photos." };
+    var items = payload && Array.isArray(payload.items) ? payload.items.slice(0, 2000) : [];
+    if (!items.length) return { ok: false, message: "No photos were selected." };
+    await ensureManpowerSeed();
+    var byId = {};
+    manpowerSession.data.rows.forEach(function (r) { byId[String(r.id).trim().toLowerCase()] = r; });
+    var matched = [];
+    var unmatched = [];
+    var seen = {};
+    var duplicates = 0;
+    items.forEach(function (item) {
+      var person = byId[String(item && item.id || "").trim().toLowerCase()];
+      var photo = validMpPhoto(item && item.photo);
+      if (!person || !photo) { unmatched.push(String(item && (item.filename || item.id) || "")); return; }
+      if (seen[String(person.id)]) duplicates += 1;
+      seen[String(person.id)] = true;
+      matched.push({ person: person, photo: photo });
+    });
+    var matchedCount = Object.keys(seen).length;
+    var preview = {
+      ok: true,
+      matchedCount: matchedCount,
+      unmatchedCount: unmatched.length,
+      unmatched: unmatched.slice(0, 50),
+      duplicates: duplicates,
+      matched: Object.keys(seen).slice(0, 50)
+    };
+    if (payload && payload.dryRun) {
+      preview.message = matchedCount + " photo(s) matched, " + unmatched.length + " unmatched.";
+      return preview;
+    }
+    if (!matched.length) {
+      preview.ok = false;
+      preview.message = "No photo matched an Employee ID. File name must start with the Employee ID, e.g. 31001625.jpg.";
+      return preview;
+    }
+    matched.forEach(function (entry) { entry.person.photo = entry.photo; });
+    var saved = await persistMaster("manpower", { rows: stripManpowerSalary(manpowerSession.data.rows) },
+      manpowerSession.meta ? manpowerSession.meta.filename : "");
+    preview.message = matchedCount + " photo(s) saved"
+      + (unmatched.length ? ", " + unmatched.length + " unmatched skipped" : "")
+      + "." + masterSavedNote(saved);
+    return preview;
   }
 
   // Machine Profile session (1.0.33): bundled seed + in-memory admin merge,
@@ -6028,6 +6117,8 @@ async function ensureSapAssistantSeed() {
     uploadManpowerFile,
     downloadManpowerMaster,
     saveManpowerSop,
+    saveManpowerPhoto,
+    saveManpowerPhotos,
     getMachineProfileState,
     getMachineProfileMachines,
     getMachineProfileMachine,
