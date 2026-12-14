@@ -9731,6 +9731,14 @@ function renderAccess() {
     setNavGroupExpanded("administrationNav", "administrationSubmodules", false);
   }
   $$(".main-admin-only").forEach((element) => element.classList.toggle("hidden", !isFullAdmin));
+  // LAN location field: Main Admin only, filled with the current
+  // location (never shown to normal users).
+  const shareBlock = $("#sharePathAdminBlock");
+  if (shareBlock) shareBlock.classList.toggle("hidden", state.access?.role !== "main_admin");
+  const shareInputEl = $("#sharePathInput");
+  if (shareInputEl && state.access?.role === "main_admin" && document.activeElement !== shareInputEl && state.config?.sharePath) {
+    shareInputEl.value = state.config.sharePath;
+  }
   $$('[data-admin-section]:not([data-admin-section="departmentUploadPanel"])').forEach((element) =>
     element.classList.toggle("hidden", !isFullAdmin));
   if ($("#adminRoleChip")) $("#adminRoleChip").textContent = roleLabel.toUpperCase();
