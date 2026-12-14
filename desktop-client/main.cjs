@@ -25,7 +25,10 @@ const {
 const userUpdate = require("./user-update.js");
 const messageBackup = require("./message-backup.js");
 
-const DEFAULT_SHARE = "\\\\squaregroup.com\\bigdata\\DATABANK\\SFLFU1\\Knitting\\sflfu-erplap-1\\ZBOM";
+// LAN location (user 2026-12-14): new office folder. Spaces are part
+// of the path and are kept exactly.
+const DEFAULT_SHARE = "\\\\172.26.43.3\\ZKNG- Material code\\Material Code\\2026\\ZBOM";
+const OLD_SQUAREGROUP_SHARE = "\\\\squaregroup.com\\bigdata\\DATABANK\\SFLFU1\\Knitting\\sflfu-erplap-1\\ZBOM";
 const PREVIOUS_SHARE = "\\\\172.26.43.3\\ZKNG- Material code";
 const PREVIOUS_SHARE_ZBOM = "\\\\172.26.43.3\\ZKNG- Material code\\ZBOM";
 const MATERIAL_PATTERN = /fabric\s*material\s*code/i;
@@ -1057,8 +1060,11 @@ async function getConfig() {
   const savedShare = String(config.sharePath || "").trim().replace(/\\+$/, "");
   if (!savedShare) {
     config.sharePath = DEFAULT_SHARE;
-  } else if (savedShare.toLowerCase() === PREVIOUS_SHARE.toLowerCase()
-    || savedShare.toLowerCase() === PREVIOUS_SHARE_ZBOM.toLowerCase()) {
+  } else if (!config.sharePathCustom && (savedShare.toLowerCase() === PREVIOUS_SHARE.toLowerCase()
+    || savedShare.toLowerCase() === PREVIOUS_SHARE_ZBOM.toLowerCase()
+    || savedShare.toLowerCase() === OLD_SQUAREGROUP_SHARE.toLowerCase())) {
+    // Existing PCs move to the new LAN location automatically
+    // (2026-12-14), unless the Main Admin set a custom location.
     config.sharePath = DEFAULT_SHARE;
     writeJsonAtomic(userFile("config.json"), config).catch(() => {});
   }
@@ -11519,9 +11525,36 @@ function summarizeUserActivity(events) {
     // their own preferences but cannot move the office data folder.
     const access = await accessForEvent(event);
     const next = { ...(settings || {}) };
-    if (access.role !== "main_admin") delete next.sharePath;
+    if (access.role !== "main_admin") { delete next.sharePath; delete next.sharePathCustom; }
+    else if (typeof next.sharePath === "string" && next.sharePath.trim()) {
+      next.sharePath = next.sharePath.trim().replace(/\\+$/, "");
+      next.sharePathCustom = true;
+    }
     const saved = await saveConfig(next);
     return publicConfigForAccess(saved, access);
+  });
+  // Test a LAN/file location before saving (Main Admin only, 1.0.104).
+  // Checks reachability, ZBOM-Admin / ZBOM-Updates presence and write
+  // access without changing anything.
+  ipcMain.handle("erp:test-share-path", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can test the office network location." };
+    const target = String(payload?.sharePath || "").trim().replace(/\\+$/, "");
+    if (!target) return { ok: false, message: "Enter a location first." };
+    const timed = (promise) => Promise.race([promise, new Promise((r) => setTimeout(() => r(null), 8000))]);
+    const stat = await timed(fsp.stat(target).catch(() => null));
+    if (!stat || !stat.isDirectory()) {
+      return { ok: false, reachable: false, message: "Not reachable: this folder could not be opened from this computer. Check the location and network, then test again." };
+    }
+    const hasAdmin = Boolean(await timed(fsp.stat(path.join(target, "ZBOM-Admin")).catch(() => null)));
+    const hasUpdates = Boolean(await timed(fsp.stat(path.join(target, "ZBOM-Updates")).catch(() => null)));
+    let writable = false;
+    try { await fsp.access(hasAdmin ? path.join(target, "ZBOM-Admin") : target, fs.constants.W_OK); writable = true; } catch { writable = false; }
+    return {
+      ok: true, reachable: true, hasAdmin, hasUpdates, writable,
+      message: `Connected. ZBOM-Admin: ${hasAdmin ? "found" : "not found"} · ZBOM-Updates: ${hasUpdates ? "found" : "not found"} · Write access: ${writable ? "yes" : "no"}.`
+        + (hasAdmin ? "" : " Copy ZBOM-Admin (and ZBOM-Updates) from the old location before saving, or accounts and masters will not be there."),
+    };
   });
   ipcMain.handle("erp:choose-folder", async (event) => {
     const access = await accessForEvent(event);

@@ -914,6 +914,11 @@
           <div class="panel-title"><div><h3>Office network connection</h3><p>Windows shared-folder permissions continue to control network access.</p></div></div>
           <p class="network-status-line" id="networkStatusLine">Office network: Checking…</p>
           <p class="module-access-note">The office network location is managed by the app and is not shown here. Use Browse only if the Admin asks you to point the app at a different office folder.</p>
+          <div class="main-admin-only" id="sharePathAdminBlock">
+            <label>Office network (LAN) location — Main Admin only<input type="text" id="sharePathInput" spellcheck="false" placeholder="\\server\folder\ZBOM"></label>
+            <div class="settings-actions"><button class="secondary" id="testSharePath">Test connection</button><span class="module-access-note" id="sharePathTestNote"></span></div>
+            <p class="module-access-note">Change the location, press Test connection, then Save Settings. It takes effect on this computer immediately — no reinstall. Before moving, copy the ZBOM-Admin and ZBOM-Updates folders from the old location to the new one.</p>
+          </div>
           <div class="settings-actions"><button class="secondary" id="browseFolder">Browse</button><span class="module-access-note" id="networkFolderNote"></span><button class="secondary" id="reloadAppSettings">↻ Reload Software Window</button><button class="secondary" id="forceUpdate">Force full update</button><button class="primary" id="saveSettings">Save Settings</button></div>
           <label class="check"><input type="checkbox" id="autoUpdate" checked><span>Automatically check every 5 minutes while LAN is available</span></label>
         </div>

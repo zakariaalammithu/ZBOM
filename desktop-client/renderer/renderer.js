@@ -630,6 +630,10 @@ async function refreshNetworkStatus(showOverlay = false) {
     const wasReachable = state.networkReachable;
     state.networkReachable = result.reachable === true;
     setConnection(state.networkReachable);
+    const shareInput = $("#sharePathInput");
+    if (shareInput && state.access?.role === "main_admin" && document.activeElement !== shareInput && state.config?.sharePath) {
+      shareInput.value = state.config.sharePath;
+    }
     const statusEl = $("#networkStatusLine");
     if (statusEl) {
       statusEl.textContent = state.networkReachable
@@ -11939,13 +11943,27 @@ $("#browseFolder")?.addEventListener("click", async () => {
   const folder = await window.erp.chooseFolder();
   if (folder) {
     state.pendingSharePath = folder;
+    const shareInput = $("#sharePathInput");
+    if (shareInput) shareInput.value = folder;
     const note = $("#networkFolderNote");
     if (note) note.textContent = "A new folder was chosen — press Save Settings to use it.";
   }
 });
+$("#testSharePath")?.addEventListener("click", async () => {
+  const note = $("#sharePathTestNote");
+  const value = $("#sharePathInput")?.value.trim() || "";
+  if (note) note.textContent = "Testing…";
+  try {
+    const result = await window.erp.testSharePath(value);
+    if (note) note.textContent = result?.message || "Test failed.";
+  } catch (error) {
+    if (note) note.textContent = `Test failed: ${error.message}`;
+  }
+});
 $("#saveSettings")?.addEventListener("click", async () => {
+  const typedShare = state.access?.role === "main_admin" ? $("#sharePathInput")?.value.trim() : "";
   state.config = await window.erp.saveSettings({
-    sharePath: state.pendingSharePath || state.config.sharePath,
+    sharePath: state.pendingSharePath || typedShare || state.config.sharePath,
     autoUpdate: $("#autoUpdate").checked,
   });
   state.pendingSharePath = "";

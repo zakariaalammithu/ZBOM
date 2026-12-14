@@ -75,6 +75,7 @@ contextBridge.exposeInMainWorld("erp", {
   update: (force = false) => ipcRenderer.invoke("erp:update", force),
   saveSettings: (settings) => ipcRenderer.invoke("erp:save-settings", settings),
   chooseFolder: () => ipcRenderer.invoke("erp:choose-folder"),
+  testSharePath: (sharePath) => ipcRenderer.invoke("erp:test-share-path", { sharePath }),
   exportRows: (payload) => ipcRenderer.invoke("erp:export", payload),
   openPath: (target) => ipcRenderer.invoke("erp:open-path", target),
   checkSoftwareUpdate: () => ipcRenderer.invoke("erp:check-software-update"),
