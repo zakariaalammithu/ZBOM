@@ -2971,6 +2971,10 @@ var MP_HEADER_COLUMNS = [
 ];
 
 var MP_HEADER_ALIASES = {
+  ID: ["EMPLOYEE ID"],
+  Serial: ["SERIAL", "SECTION"],
+  Group: ["GROUP"],
+  "Job Description": ["JOB DESCRIPTION", "JOBDESCRIPTION"],
   "EMPLOYEE NAME": ["NAME"],
   "WORK LOCATION": ["LOCATION"],
   "JOINING DATE": ["JOINING", "DATE OF JOINING"],
@@ -3136,10 +3140,13 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
   };
   var workLocationIdx = headerMap.get("WORK LOCATION");
   var floorIdx = headerMap.get("Floor");
-  var section = workLocationIdx !== undefined && cells[workLocationIdx + 1] !== undefined
-    ? mpCellText(cells[workLocationIdx + 1]) : "";
-  var group = floorIdx !== undefined && cells[floorIdx + 1] !== undefined
-    ? mpCellText(cells[floorIdx + 1]) : "";
+  var serial = headerMap.has("Serial") ? at("Serial")
+    : workLocationIdx !== undefined && cells[workLocationIdx + 1] !== undefined
+      ? mpCellText(cells[workLocationIdx + 1]) : "";
+  var section = serial;
+  var group = headerMap.has("Group") ? at("Group")
+    : floorIdx !== undefined && cells[floorIdx + 1] !== undefined
+      ? mpCellText(cells[floorIdx + 1]) : "";
   var supervisorRaw = at("Supervisor");
   var supervisor = supervisorRaw === "0" || supervisorRaw.toUpperCase() === "#N/A" ? "" : supervisorRaw;
   // Salary, per year (1.0.30). A "Salary YYYY" column gives that year's
@@ -3166,6 +3173,7 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     designation: at("DESIGNATION"),
     department: at("DEPARTMENT"),
     workLocation: at("WORK LOCATION"),
+    serial: serial,
     section: section,
     floor: at("Floor"),
     group: group,
@@ -3177,6 +3185,7 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     salaryYears: latestYear,
     salaryByYear: salaryByYear,
     phone: at("Phone number"),
+    jobDescription: at("Job Description"),
     sop: at("SOP")
   };
   // Photo key only when the file has a Photo column: blank cell in a
@@ -3256,7 +3265,7 @@ function mergeManpowerData(existing, uploaded) {
   });
   var byKey = new Map(rows.map(function (r) { return [mpPersonKey(r), r]; }));
   var totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  var fields = ["name", "designation", "department", "workLocation", "section", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "sop"];
+  var fields = ["name", "designation", "department", "workLocation", "serial", "section", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "jobDescription", "sop"];
   (uploaded && uploaded.rows || []).forEach(function (incoming) {
     var key = mpPersonKey(incoming);
     if (!key) { totals.skipped += 1; return; }
@@ -3327,9 +3336,9 @@ function mergeManpowerData(existing, uploaded) {
 function aggregateManpower(rows, scope) {
   var list = Array.isArray(rows) ? rows : [];
   var s = scope || {};
-  var hasScope = !!(s.department || s.floor || s.designation || s.supervisor || s.shift);
+  var hasScope = !!(s.department || s.floor || s.designation || s.supervisor || s.shift || s.group);
   var scoped = hasScope
-    ? filterManpowerPeople(list, { query: "", department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "" })
+    ? filterManpowerPeople(list, { query: "", department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "" })
     : list;
   var group = function (keyOf) {
     var map = new Map();
@@ -3354,11 +3363,11 @@ function aggregateManpower(rows, scope) {
     circular: circular,
     flat: flat,
     scopeTotal: scoped.length,
-    scope: hasScope ? { department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "" } : null,
+    scope: hasScope ? { department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "" } : null,
     byFloor: group(function (r) { return r.floor; }),
     byShift: group(function (r) { return r.shift; }),
     byDesignation: group(function (r) { return r.designation; }),
-    byGroup: group(function (r) { return r.group; }),
+    byGroup: group(function (r) { return r.group || MP_NO_GROUP; }),
     bySupervisor: group(function (r) { return r.supervisor || MP_NO_SUPERVISOR; }),
     byJoiningYear: group(function (r) { return (r.joiningDate || "").slice(0, 4) || "Unknown"; }),
     bySection: group(function (r) { return r.section; }),
@@ -3427,6 +3436,24 @@ function unresolvedManpowerSupervisors(rows, resolved) {
 // Search (1.0.30): ID (exact or prefix) or NAME (partial,
 // case-insensitive) only — nothing else.
 var MP_NO_SUPERVISOR = "No supervisor";
+var MP_NO_GROUP = "No group";
+
+// Serial-wise order (1.0.103, column G): Serial first (natural order),
+// blank Serial after; ties keep file order (sl).
+function mpSerialOf(row) {
+  return String(row && row.serial != null ? row.serial : row && row.section != null ? row.section : "").trim();
+}
+function sortManpowerBySerial(rows) {
+  return (Array.isArray(rows) ? rows : []).slice().sort(function (a, b) {
+    var sa = mpSerialOf(a), sb = mpSerialOf(b);
+    if (!!sa !== !!sb) return sa ? -1 : 1;
+    if (sa && sb) {
+      var c = mpNaturalCompare(sa.toUpperCase(), sb.toUpperCase());
+      if (c) return c;
+    }
+    return (a.sl || 0) - (b.sl || 0);
+  });
+}
 
 // Natural sort for floor names: "Unit-1" < "Unit-2" < "Unit-3".
 function mpNaturalCompare(a, b) {
@@ -3496,14 +3523,16 @@ function filterManpowerPeople(rows, opts) {
   var dg = ((opts && opts.designation) || "").trim();
   var sv = ((opts && opts.supervisor) || "").trim();
   var sh = ((opts && opts.shift) || "").trim();
-  return (Array.isArray(rows) ? rows : []).filter(function (r) {
+  var gr = ((opts && opts.group) || "").trim();
+  return sortManpowerBySerial((Array.isArray(rows) ? rows : []).filter(function (r) {
     if (f && (r.floor || "").trim() !== f) return false;
     if (d && (r.department || "").trim() !== d) return false;
     if (dg && (r.designation || "").trim() !== dg) return false;
     if (sv && (sv === MP_NO_SUPERVISOR ? (r.supervisor || "").trim() !== "" : (r.supervisor || "").trim() !== sv)) return false;
     if (sh && (r.shift || "").trim() !== sh) return false;
+    if (gr && (gr === MP_NO_GROUP ? (r.group || "").trim() !== "" : (r.group || "").trim() !== gr)) return false;
     return manpowerRowMatches(r, opts && opts.query);
-  });
+  }));
 }
 
 function stripManpowerSalary(rows) {
@@ -3524,11 +3553,11 @@ function manpowerMasterHeader(rows) {
   var years = manpowerSalaryYears(rows);
   var header = [
     "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
-    "Section", "Floor", "Group", "Supervisor", "Work Place", "shift",
+    "Serial", "Floor", "Group", "Supervisor", "Work Place", "shift",
     "JOINING DATE"
   ];
   years.forEach(function (y) { header.push("Salary " + y); });
-  header.push("Phone number", "SOP", "Photo");
+  header.push("Phone number", "Job Description", "SOP", "Photo");
   return header;
 }
 
@@ -3544,7 +3573,7 @@ function manpowerToAoA(rows) {
       r.designation == null ? "" : r.designation,
       r.department == null ? "" : r.department,
       r.workLocation == null ? "" : r.workLocation,
-      r.section == null ? "" : r.section,
+      r.serial != null ? r.serial : r.section == null ? "" : r.section,
       r.floor == null ? "" : r.floor,
       r.group == null ? "" : r.group,
       r.supervisor == null ? "" : r.supervisor,
@@ -3555,7 +3584,7 @@ function manpowerToAoA(rows) {
     years.forEach(function (y) {
       row.push((r.salaryByYear && r.salaryByYear[y] != null) ? r.salaryByYear[y] : "");
     });
-    row.push(r.phone == null ? "" : r.phone, r.sop == null ? "" : r.sop, validMpPhoto(r.photo));
+    row.push(r.phone == null ? "" : r.phone, r.jobDescription == null ? "" : r.jobDescription, r.sop == null ? "" : r.sop, validMpPhoto(r.photo));
     aoa.push(row);
   });
   return aoa;

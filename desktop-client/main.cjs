@@ -5745,6 +5745,10 @@ const MP_HEADER_COLUMNS = [
 // MP_HEADER_COLUMNS (the alias loop maps a normalized alias to its
 // canonical name — never the other way round).
 const MP_HEADER_ALIASES = {
+  ID: ["EMPLOYEE ID"],
+  Serial: ["SERIAL", "SECTION"],
+  Group: ["GROUP"],
+  "Job Description": ["JOB DESCRIPTION", "JOBDESCRIPTION"],
   "EMPLOYEE NAME": ["NAME"],
   "WORK LOCATION": ["LOCATION"],
   "JOINING DATE": ["JOINING", "DATE OF JOINING"],
@@ -5930,10 +5934,16 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
   };
   const workLocationIdx = headerMap.get("WORK LOCATION");
   const floorIdx = headerMap.get("Floor");
-  const section = workLocationIdx !== undefined && cells[workLocationIdx + 1] !== undefined
-    ? mpCellText(cells[workLocationIdx + 1]) : "";
-  const group = floorIdx !== undefined && cells[floorIdx + 1] !== undefined
-    ? mpCellText(cells[floorIdx + 1]) : "";
+  // Column G is "Serial" (1.0.103; old files had no header / "Section")
+  // and column I is "Group": prefer the named header, fall back to the
+  // old positional columns (right after WORK LOCATION / Floor).
+  const serial = headerMap.has("Serial") ? at("Serial")
+    : workLocationIdx !== undefined && cells[workLocationIdx + 1] !== undefined
+      ? mpCellText(cells[workLocationIdx + 1]) : "";
+  const section = serial;
+  const group = headerMap.has("Group") ? at("Group")
+    : floorIdx !== undefined && cells[floorIdx + 1] !== undefined
+      ? mpCellText(cells[floorIdx + 1]) : "";
   const supervisorRaw = at("Supervisor");
   const supervisor = supervisorRaw === "0" || supervisorRaw.toUpperCase() === "#N/A" ? "" : supervisorRaw;
   // Salary, per year (1.0.30). A "Salary YYYY" column gives that year's
@@ -5959,6 +5969,7 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     designation: at("DESIGNATION"),
     department: at("DEPARTMENT"),
     workLocation: at("WORK LOCATION"),
+    serial,
     section,
     floor: at("Floor"),
     group,
@@ -5970,6 +5981,7 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     salaryYears: latestYear,
     salaryByYear,
     phone: at("Phone number"),
+    jobDescription: at("Job Description"),
     sop: at("SOP"),
     // Photo key exists ONLY when the file has a Photo column: a blank
     // cell in a ZBOM master means "photo removed" (merge erases), while
@@ -6059,7 +6071,7 @@ function mergeManpowerData(existing, uploaded) {
   });
   const byKey = new Map(rows.map((r) => [mpPersonKey(r), r]));
   const totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  const fields = ["name", "designation", "department", "workLocation", "section", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "sop"];
+  const fields = ["name", "designation", "department", "workLocation", "serial", "section", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "jobDescription", "sop"];
   for (const incoming of (uploaded?.rows || [])) {
     const key = mpPersonKey(incoming);
     if (!key) { totals.skipped += 1; continue; }
@@ -6128,6 +6140,26 @@ function mergeManpowerData(existing, uploaded) {
 // Supervisor-wise box shows it as a row ("No supervisor", 213) that
 // scopes to those people; the filter matches it to a blank supervisor.
 const MP_NO_SUPERVISOR = "No supervisor";
+const MP_NO_GROUP = "No group";
+
+// Serial-wise order (1.0.103, column G): people WITH a Serial come
+// first in natural order (1, 2, 10A, 20A, 40A, 90A ...), people with
+// a blank Serial after them; ties keep file order (sl). Serial falls
+// back to the legacy section value for rows stored before 1.0.103.
+function mpSerialOf(row) {
+  return String(row?.serial ?? row?.section ?? "").trim();
+}
+function sortManpowerBySerial(rows) {
+  return [...(Array.isArray(rows) ? rows : [])].sort((a, b) => {
+    const sa = mpSerialOf(a), sb = mpSerialOf(b);
+    if (!!sa !== !!sb) return sa ? -1 : 1;
+    if (sa && sb) {
+      const c = mpNaturalCompare(sa.toUpperCase(), sb.toUpperCase());
+      if (c) return c;
+    }
+    return (a.sl || 0) - (b.sl || 0);
+  });
+}
 
 // Natural sort for floor names: "Unit-1" < "Unit-2" < "Unit-3"
 // (plain string sort would put "Unit-10" before "Unit-2").
@@ -6194,9 +6226,9 @@ function manpowerDepartmentFloors(rows) {
 function aggregateManpower(rows, scope) {
   const list = Array.isArray(rows) ? rows : [];
   const s = scope || {};
-  const hasScope = !!(s.department || s.floor || s.designation || s.supervisor || s.shift);
+  const hasScope = !!(s.department || s.floor || s.designation || s.supervisor || s.shift || s.group);
   const scoped = hasScope
-    ? filterManpowerPeople(list, { query: "", department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "" })
+    ? filterManpowerPeople(list, { query: "", department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "" })
     : list;
   const group = (keyOf) => {
     const map = new Map();
@@ -6222,11 +6254,11 @@ function aggregateManpower(rows, scope) {
     circular,
     flat,
     scopeTotal: scoped.length,
-    scope: hasScope ? { department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "" } : null,
+    scope: hasScope ? { department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "" } : null,
     byFloor: group((r) => r.floor),
     byShift: group((r) => r.shift),
     byDesignation: group((r) => r.designation),
-    byGroup: group((r) => r.group),
+    byGroup: group((r) => r.group || MP_NO_GROUP),
     bySupervisor: group((r) => r.supervisor || MP_NO_SUPERVISOR),
     byJoiningYear,
     bySection: group((r) => r.section),
@@ -6323,20 +6355,22 @@ function manpowerRowMatches(row, query) {
 // Empty query + no filters matches everything (the renderer still
 // shows the hint and makes no call in that case). A supervisor filter
 // of "No supervisor" matches people with a blank supervisor.
-function filterManpowerPeople(rows, { query, floor, department, designation, supervisor, shift } = {}) {
+function filterManpowerPeople(rows, { query, floor, department, designation, supervisor, shift, group } = {}) {
   const f = (floor || "").trim();
   const d = (department || "").trim();
   const dg = (designation || "").trim();
   const sv = (supervisor || "").trim();
   const sh = (shift || "").trim();
-  return (Array.isArray(rows) ? rows : []).filter((r) => {
+  const gr = (group || "").trim();
+  return sortManpowerBySerial((Array.isArray(rows) ? rows : []).filter((r) => {
     if (f && (r.floor || "").trim() !== f) return false;
     if (d && (r.department || "").trim() !== d) return false;
     if (dg && (r.designation || "").trim() !== dg) return false;
     if (sv && (sv === MP_NO_SUPERVISOR ? (r.supervisor || "").trim() !== "" : (r.supervisor || "").trim() !== sv)) return false;
     if (sh && (r.shift || "").trim() !== sh) return false;
+    if (gr && (gr === MP_NO_GROUP ? (r.group || "").trim() !== "" : (r.group || "").trim() !== gr)) return false;
     return manpowerRowMatches(r, query);
-  });
+  }));
 }
 
 // Salary must never reach the renderer for a non-granted user, and never
@@ -6359,8 +6393,8 @@ function manpowerMasterHeader(rows) {
   const years = manpowerSalaryYears(rows);
   return [
     "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
-    "Section", "Floor", "Group", "Supervisor", "Work Place", "shift",
-    "JOINING DATE", ...years.map((y) => `Salary ${y}`), "Phone number", "SOP", "Photo",
+    "Serial", "Floor", "Group", "Supervisor", "Work Place", "shift",
+    "JOINING DATE", ...years.map((y) => `Salary ${y}`), "Phone number", "Job Description", "SOP", "Photo",
   ];
 }
 
@@ -6376,7 +6410,7 @@ function manpowerToAoA(rows) {
       r.designation ?? "",
       r.department ?? "",
       r.workLocation ?? "",
-      r.section ?? "",
+      r.serial ?? r.section ?? "",
       r.floor ?? "",
       r.group ?? "",
       r.supervisor ?? "",
@@ -6385,6 +6419,7 @@ function manpowerToAoA(rows) {
       r.joiningDate ?? "",
       ...years.map((y) => r.salaryByYear?.[y] ?? ""),
       r.phone ?? "",
+      r.jobDescription ?? "",
       r.sop ?? "",
       validMpPhoto(r.photo),
     ]);
