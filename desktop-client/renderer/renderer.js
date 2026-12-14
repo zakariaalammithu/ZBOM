@@ -4447,7 +4447,6 @@ function renderManpowerPerson() {
           ${field("Department", p.department)}
           ${field("Work Location", p.workLocation)}
           ${field("Floor", p.floor)}
-          ${field("Group", p.group)}
           ${field("Work Place / Job", p.workPlace)}
           ${field("Shift", p.shift)}
         </div>
@@ -4474,7 +4473,7 @@ function renderManpowerPerson() {
       </section>
       <section class="mp-profile-section"><h4>Team below ${escapeHtml(p.name || "")} (${Number(detail.teamCount || 0)})</h4>
         ${detail.team?.length
-          ? `<div class="table-scroll z-summary-table-scroll"><table><thead><tr><th>Name</th><th>Designation</th><th>Floor</th><th>Group</th></tr></thead><tbody>${detail.team.map((t) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtml(String(t.id))}"><td>${escapeHtml(t.name || "")}</td><td>${escapeHtml(t.designation || "")}</td><td>${escapeHtml(t.floor || "")}</td><td>${escapeHtml(t.group || "")}</td></tr>`).join("")}</tbody></table></div>`
+          ? `<div class="table-scroll z-summary-table-scroll"><table><thead><tr><th>Name</th><th>Designation</th><th>Floor</th></tr></thead><tbody>${detail.team.map((t) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtml(String(t.id))}"><td>${escapeHtml(t.name || "")}</td><td>${escapeHtml(t.designation || "")}</td><td>${escapeHtml(t.floor || "")}</td></tr>`).join("")}</tbody></table></div>`
           : `<strong>—</strong>`}
       </section>
     </div>`;
