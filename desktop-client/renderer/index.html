@@ -917,6 +917,16 @@
           <p class="module-access-note">The Main Admin publishes approved versions to the office network (ZBOM-Updates). Update Now first downloads the latest data, then checks for a new version and installs it if one is available. With internet, ZBOM also checks online for a newer version and offers to download it (verified before installing).</p>
           <div class="settings-actions"><button class="primary" id="updateNow">Update Now</button><button class="secondary" id="checkOnlineUpdate">Check for updates</button></div>
         </div>
+        <div class="panel settings main-admin-only" id="onlineMasterSyncPanel">
+          <div class="panel-title"><div><h3>Online Master Sync</h3><p>When connected, every master file uploaded from this computer (Z Summary, Manpower, Machine Profile and all others) reaches every user — office and website — within seconds.</p></div></div>
+          <p class="module-access-note" id="onlineMasterSyncStatus">Checking…</p>
+          <div class="self-password-form" id="onlineMasterSyncForm">
+            <label>Admin panel password<div class="password-input"><input type="password" id="onlineMasterSyncPassword" autocomplete="current-password"><button type="button" class="toggle-password" data-password-target="onlineMasterSyncPassword" title="Show password" aria-label="Show password">◉</button></div></label>
+            <button class="primary" id="onlineMasterSyncConnect">Connect</button>
+            <button class="secondary hidden" id="onlineMasterSyncDisconnect">Disconnect</button>
+          </div>
+          <small class="security-note">Enter the password you use for the admin panel once. Only a secure connection token is saved on this computer — the password is never stored. Salary is never sent online.</small>
+        </div>
         <div class="panel settings">
           <div class="panel-title"><div><h3>User Update File Watcher</h3><p>Signed user and master updates exported from the web admin panel are applied automatically when the file arrives in Downloads, WhatsApp, or the office ZBOM-Updates folder. Only files with a valid Main Admin seal are accepted.</p></div></div>
           <p class="module-access-note" id="userUpdateWatcherStatus">Checking…</p>

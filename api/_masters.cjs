@@ -317,6 +317,179 @@ function createMasterHandlers(deps = {}) {
     sendJson(res, 200, { ok: true, master: masterView(saved || { key, row_count: checked.rowCount, source_filename: body.sourceFilename || "", updated_at: nowIso, updated_by: actor || "" }) });
   };
 
+  // Shared session resolution for the read / versions / publish
+  // paths (1.0.100). Returns { session } or { error: {status,payload} }.
+  // Guest is decided before the database is touched where possible;
+  // a signed-in caller whose rules cannot load fails closed (503).
+  async function resolveMasterSession(req) {
+    let session = hasAdminToken(req)
+      ? { kind: "main_admin", tokenKind: "main_admin", scope: companyModule.squareScope(null) }
+      : { kind: "guest" };
+    if (resolveSession && session.kind === "guest") {
+      try {
+        session = await resolveSession(req);
+      } catch (error) {
+        const header = String((req.headers && req.headers.authorization) || "");
+        if (header.startsWith("Bearer ")) {
+          console.log("ZBOM master session failed: " + error.message);
+          return { error: { status: 503, payload: { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(error) } } };
+        }
+        session = { kind: "guest" };
+      }
+    }
+    if (session.kind === "main_admin" && db
+      && session.scope && session.scope.isSquare && !session.scope.companyId) {
+      try {
+        const square = await companyModule.loadSquareCompany(db);
+        if (square) session = { ...session, scope: companyModule.squareScope(square) };
+      } catch (error) { /* legacy Square scope still applies */ }
+    }
+    return { session };
+  }
+
+  function masterGate(session, key, action) {
+    if (moduleDataGate) {
+      return moduleDataGate(session, MASTER_MODULE_IDS[key], MASTER_DEFS[key].label, action || "view");
+    }
+    return session.kind === "main_admin" ? null
+      : { status: 401, payload: { ok: false, message: "Main Admin sign-in is required." } };
+  }
+
+  // GET /api/masters/versions — lightweight version map for the
+  // 5-second propagation poll (1.0.100). Only masters the caller may
+  // VIEW are listed, company-scoped, metadata only (never payloads,
+  // never salary). A cleared master is simply absent, which clients
+  // read as "fall back to seed / empty".
+  const getMasterVersions = async (req, res) => {
+    if (req.method !== "GET") { res.writeHead(405, { Allow: "GET" }); res.end("Method Not Allowed"); return; }
+    const resolved = await resolveMasterSession(req);
+    if (resolved.error) { sendJson(res, resolved.error.status, resolved.error.payload); return; }
+    const session = resolved.session;
+    if (session.kind === "guest") {
+      sendJson(res, 401, { ok: false, code: "sign-in-required", message: "Sign in to access master updates." });
+      return;
+    }
+    if (!db) {
+      sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(null) });
+      return;
+    }
+    let rows;
+    try {
+      rows = await companyModule.selectRows(db, "masters", {});
+    } catch (error) {
+      sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(error) });
+      return;
+    }
+    const versions = {};
+    for (const row of rows || []) {
+      if (!MASTER_DEFS[row.key]) continue;
+      if (!companyModule.rowMatchesScope(row, effectiveScope(session.scope))) continue;
+      if (masterGate(session, row.key, "view")) continue;
+      versions[row.key] = {
+        label: MASTER_DEFS[row.key].label,
+        updatedAt: row.updated_at || null,
+        updatedBy: row.updated_by || "",
+        rowCount: row.row_count || 0,
+        sourceFilename: row.source_filename || "",
+      };
+    }
+    sendJson(res, 200, { ok: true, versions, serverTime: nowFn().toISOString() });
+  };
+
+  // POST /api/masters/publish { key, payload, sourceFilename } —
+  // desktop Admin upload publishing online (1.0.100) so website users
+  // receive it within seconds. Same validation + salary strip as the
+  // panel save; the caller needs UPLOAD permission for that module
+  // (Main Admin / Company Admin / Master User matrix), company-scoped.
+  const publishMaster = async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
+    const resolved = await resolveMasterSession(req);
+    if (resolved.error) { sendJson(res, resolved.error.status, resolved.error.payload); return; }
+    const session = resolved.session;
+    if (session.kind === "guest") {
+      sendJson(res, 401, { ok: false, code: "sign-in-required", message: "Sign in to publish master updates." });
+      return;
+    }
+    const raw = await readBody(req, MAX_MASTER_BYTES + 65536);
+    let body = null;
+    try { body = raw ? JSON.parse(raw) : null; } catch (error) { body = null; }
+    if (!body || !MASTER_DEFS[body.key]) {
+      sendJson(res, 400, { ok: false, message: "Master publish request is invalid or too large (limit about 3.8 MB)." });
+      return;
+    }
+    const key = body.key;
+    const gate = masterGate(session, key, "upload");
+    if (gate) { sendJson(res, gate.status, gate.payload); return; }
+    if (!db) {
+      sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(null) });
+      return;
+    }
+    const checked = validateMasterPayload(key, body.payload);
+    if (!checked.ok) { sendJson(res, checked.status, { ok: false, message: checked.message }); return; }
+    const actor = session.employeeId || (session.access && session.access.username) || "";
+    const nowIso = nowFn().toISOString();
+    let saved;
+    try {
+      saved = await saveMasterRow(key, session.scope, {
+        payload: checked.payload,
+        row_count: checked.rowCount,
+        source_filename: String(body.sourceFilename || "").slice(0, 300),
+        updated_at: nowIso,
+        updated_by: actor,
+      });
+    } catch (error) {
+      console.log("ZBOM master publish failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "Master could not be published online right now. It will retry automatically.", ...supabaseDiag(error) });
+      return;
+    }
+    await logActivity(actor, "master-upload", null,
+      { key, rowCount: checked.rowCount, sourceFilename: String(body.sourceFilename || ""), via: "desktop" },
+      effectiveScope(session.scope));
+    sendJson(res, 200, { ok: true, master: masterView(saved || { key, row_count: checked.rowCount, source_filename: body.sourceFilename || "", updated_at: nowIso, updated_by: actor }) });
+  };
+
+  // POST /api/masters/clear { key } — desktop Clear publishing online
+  // (1.0.100), same upload gate as publish.
+  const clearMasterOnline = async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
+    const resolved = await resolveMasterSession(req);
+    if (resolved.error) { sendJson(res, resolved.error.status, resolved.error.payload); return; }
+    const session = resolved.session;
+    if (session.kind === "guest") {
+      sendJson(res, 401, { ok: false, code: "sign-in-required", message: "Sign in to publish master updates." });
+      return;
+    }
+    const raw = await readBody(req, 16384);
+    let body = null;
+    try { body = raw ? JSON.parse(raw) : null; } catch (error) { body = null; }
+    if (!body || !MASTER_DEFS[body.key]) {
+      sendJson(res, 400, { ok: false, message: "Unknown master." });
+      return;
+    }
+    const gate = masterGate(session, body.key, "upload");
+    if (gate) { sendJson(res, gate.status, gate.payload); return; }
+    if (!db) {
+      sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(null) });
+      return;
+    }
+    try {
+      const existing = await findMasterRow(body.key, session.scope);
+      if (existing) {
+        const eq = existing.company_id
+          ? { key: body.key, company_id: existing.company_id }
+          : { key: body.key };
+        await companyModule.removeRows(db, "masters", eq,
+          existing.company_id ? undefined : { isNull: ["company_id"] });
+      }
+    } catch (error) {
+      sendJson(res, 503, { ok: false, message: "Master could not be cleared online right now. It will retry automatically.", ...supabaseDiag(error) });
+      return;
+    }
+    const actor = session.employeeId || "";
+    await logActivity(actor, "master-clear", null, { key: body.key, via: "desktop" }, effectiveScope(session.scope));
+    sendJson(res, 200, { ok: true, message: MASTER_DEFS[body.key].label + " cleared online." });
+  };
+
   // GET /api/masters/<key> — website read path (via api/state.js).
   // Enforcement (1.0.65, Batch A1): guest/no-token is 401 for EVERY
   // master (decided before the database is touched, so it holds even
@@ -325,29 +498,17 @@ function createMasterHandlers(deps = {}) {
   // need their grant, expired validity blocks data work.
   const getMaster = async (req, res, key) => {
     if (!MASTER_DEFS[key]) { sendJson(res, 404, { ok: false, message: "Unknown master." }); return; }
-    if (key === "fabricMaster") {
+    const resolved = await resolveMasterSession(req);
+    if (resolved.error) { sendJson(res, resolved.error.status, resolved.error.payload); return; }
+    const session = resolved.session;
+    if (key === "fabricMaster" && session.tokenKind !== "desktop_user") {
       // The full Fabric index is never sent to a browser (desktop
-      // rule); search goes through /api/materials.
+      // rule); search goes through /api/materials. The desktop app
+      // itself (desktop_user token, 1.0.100) may fetch the gzipped
+      // index to apply a website Fabric upload locally — it already
+      // holds the full master offline.
       sendJson(res, 403, { ok: false, message: "Fabric Master is searched through /api/materials — the full index is not downloadable." });
       return;
-    }
-    let session = hasAdminToken(req)
-      ? { kind: "main_admin", scope: companyModule.squareScope(null) }
-      : { kind: "guest" };
-    if (resolveSession && session.kind === "guest") {
-      try {
-        session = await resolveSession(req);
-      } catch (error) {
-        // A signed-in user's rules could not be loaded: fail closed
-        // rather than serving data the deny rules might withhold.
-        const header = String((req.headers && req.headers.authorization) || "");
-        if (header.startsWith("Bearer ")) {
-          console.log("ZBOM master session failed: " + error.message);
-          sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(error) });
-          return;
-        }
-        session = { kind: "guest" };
-      }
     }
     if (session.kind === "guest") {
       sendJson(res, 401, {
@@ -362,27 +523,10 @@ function createMasterHandlers(deps = {}) {
       sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(null) });
       return;
     }
-    if (moduleDataGate) {
-      const gate = moduleDataGate(session, MASTER_MODULE_IDS[key], MASTER_DEFS[key].label);
-      if (gate) { sendJson(res, gate.status, gate.payload); return; }
-    } else if (session.kind !== "main_admin") {
-      sendJson(res, 401, { ok: false, message: "Main Admin sign-in is required." });
-      return;
-    }
+    const gate = masterGate(session, key, "view");
+    if (gate) { sendJson(res, gate.status, gate.payload); return; }
     let row;
     try {
-      // Main Admin session scope is Square. The admin-token shortcut
-      // starts from the legacy Square scope (no company id), so load
-      // the Square company row first — after the B1 migration the
-      // uploaded Square master carries the Square UUID and would not
-      // match the legacy scope. Best-effort: pre-migration the lookup
-      // returns null and the legacy scope applies. Another company's
-      // master is never returned here.
-      if (session.kind === "main_admin" && db
-        && session.scope && session.scope.isSquare && !session.scope.companyId) {
-        const square = await companyModule.loadSquareCompany(db);
-        if (square) session = { ...session, scope: companyModule.squareScope(square) };
-      }
       row = await findMasterRow(key, session.scope);
     } catch (error) {
       sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(error) });
@@ -658,7 +802,7 @@ function createMasterHandlers(deps = {}) {
     });
   };
 
-  return { listMasters, saveMaster, getMaster, exportSealedMaster, importMasterDiff, importMasterConfirm, clearMaster };
+  return { listMasters, saveMaster, getMaster, getMasterVersions, publishMaster, clearMasterOnline, exportSealedMaster, importMasterDiff, importMasterConfirm, clearMaster };
 }
 
 module.exports = {

@@ -10188,6 +10188,50 @@ async function updateData(force = false, silent = false) {
   return updateResult;
 }
 
+// Master propagation (1.0.100): poll master versions every 5
+// seconds; when Admin uploads a master, this session reloads it and
+// refreshes the open module within seconds — no restart/re-login.
+let masterPollRunning = false;
+async function pollMasterUpdates() {
+  if (masterPollRunning || !state.authenticated || isFreeUser()) return;
+  if (typeof window.erp.checkMasterUpdates !== "function") return;
+  masterPollRunning = true;
+  try {
+    const result = await window.erp.checkMasterUpdates();
+    const changed = (result && result.changed) || [];
+    if (!changed.length) return;
+    if (result.snapshot) {
+      state.snapshot = result.snapshot;
+      renderState();
+    }
+    if (result.codeRequirementPreview) {
+      state.codeRequirementPreview = result.codeRequirementPreview;
+      renderCodeRequirementPreview();
+    }
+    const keys = new Set(changed.map((c) => c.key));
+    const snapshotKeys = ["diaWiseSummary", "summary", "codeRequirement", "finishType", "fabricMaster", "departments"];
+    if (!result.snapshot && snapshotKeys.some((k) => keys.has(k))) {
+      await updateData(true, true);
+    }
+    if (keys.has("departments")) await refreshAccess().catch(() => {});
+    if (state.view === "manpower" && keys.has("manpower")) await refreshManpowerState();
+    if (state.view === "machineProfile" && keys.has("machineProfile")) await refreshMachineProfileState();
+    if (state.view === "sapAssistant" && keys.has("sapAssistant")) await refreshSapAssistantState();
+    if (state.view === "diaWiseSummary" && keys.has("diaWiseSummary")) renderDiaWiseSummary();
+    if (state.view === "summary" && keys.has("summary")) renderSummary();
+    if (state.view === "materials" && keys.has("fabricMaster")) renderMaterials();
+    if (state.view === "codeRequirement" && keys.has("codeRequirement")) renderCodeRequirementPreview();
+    if (state.view === "zkngMaterialUpload" && keys.has("zkng")) await refreshZkngState();
+    if (state.view === "routingUploadFormat" && keys.has("routing")) await refreshRoutingState();
+    if (state.view === "lsmwBomUpload" && keys.has("lsmwBom")) await refreshLsmwBomState();
+    if (state.view === "characteristicsUpload" && keys.has("characteristics")) await refreshCharacteristicsState();
+    if (state.view === "bomCheck" && (keys.has("yarnBomCheck") || keys.has("fabricMaster"))) await refreshBomCheckState();
+    showNotice(`Master updated: ${changed.map((c) => c.label).join(", ")}`, "success");
+  } catch (error) { /* next poll retries */ } finally {
+    masterPollRunning = false;
+  }
+}
+
 async function updateEverything() {
   const dataResult = await updateData(true, false);
   if (!dataResult) return;
@@ -10354,6 +10398,10 @@ async function initialize() {
       checkSoftwareUpdate(true).catch(() => {});
     }
   }, 60 * 1000);
+  // Master propagation (1.0.100): independent of the auto-update
+  // checkbox — Admin master uploads reach this session in seconds.
+  window.setTimeout(() => pollMasterUpdates().catch(() => {}), 1500);
+  window.setInterval(() => pollMasterUpdates().catch(() => {}), 5000);
 }
 
 async function openAdminLogin() {

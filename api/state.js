@@ -116,16 +116,34 @@ module.exports = async (req, res) => {
     if (masterKey) {
       // db may be null when Supabase is not configured: getMaster
       // still answers guest 401 first, signed-in gets an honest 503.
+      // Master propagation (1.0.100): versions/publish/clear ride the
+      // same rewrite (/api/masters/versions etc.) — still 5 functions.
+      // Desktop tokens are accepted ONLY here (master sync), never
+      // for /api/state itself.
       let db = null;
       try { db = adminCore.createSupabaseDb(); } catch (error) { db = null; }
-      await mastersModule.createMasterHandlers({
+      const masterHandlers = mastersModule.createMasterHandlers({
         db,
-        resolveSession: (r) => adminCore.resolveWebSession(db, r),
+        resolveSession: (r) => adminCore.resolveWebSession(db, r, undefined, { allowDesktopToken: true }),
         moduleDataGate: adminCore.moduleDataGate,
-      }).getMaster(req, res, masterKey);
+      });
+      if (masterKey === "versions") await masterHandlers.getMasterVersions(req, res);
+      else if (masterKey === "publish") await masterHandlers.publishMaster(req, res);
+      else if (masterKey === "clear") await masterHandlers.clearMasterOnline(req, res);
+      else await masterHandlers.getMaster(req, res, masterKey);
       return;
     }
-  } catch (error) { /* fall through to normal state */ }
+  } catch (error) {
+    // A master route failure must answer honestly, not fall through
+    // to a guest state payload.
+    try {
+      const params2 = new URL(req.url || "/", "http://localhost").searchParams;
+      if (params2.get("__master")) {
+        sendJson(res, 503, { ok: false, message: "Master storage is not available right now." });
+        return;
+      }
+    } catch (ignored) { /* fall through */ }
+  }
   if (req.method !== "GET") {
     res.writeHead(405, { Allow: "GET" });
     res.end("Method Not Allowed");
@@ -208,7 +226,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.99",
+    appVersion: "1.0.100",
     phase: 1,
     online: true,
     config: { autoUpdate: false },

@@ -288,8 +288,15 @@
   // (Supabase via /api/admin/masters/<key>) and served to everyone on
   // read (/api/masters/<key>), subject to each module's existing gating.
   // Any failure falls back to the bundled seed — never a blank page.
-  // This updates the WEBSITE only; desktop masters stay on the office
-  // LAN share.
+  // Master propagation (1.0.100): every signed-in client polls
+  // /api/masters/versions every 5 seconds; a changed version force-
+  // reloads that master and refreshes the open module, and desktop
+  // clients apply the same upload locally + to the office share.
+  var masterVersionsKnown = {};
+  var masterVersionsBaselined = false;
+  function noteMasterVersion(key, updatedAt) {
+    masterVersionsKnown[key] = updatedAt || "none";
+  }
   async function fetchServerMaster(key) {
     try {
       var res = await fetch("/api/masters/" + key, { headers: authHeaders() });
@@ -300,9 +307,17 @@
         var denied = await res.json().catch(function () { return null; });
         return { denied: true, code: denied && denied.code, message: denied && denied.message };
       }
-      if (!res.ok) return null;
+      if (!res.ok) {
+        // 404 not-uploaded: seed/none is current until an upload lands.
+        if (res.status === 404) noteMasterVersion(key, null);
+        return null;
+      }
       var data = await res.json().catch(function () { return null; });
-      return data && data.ok && data.payload ? data : null;
+      if (data && data.ok && data.payload) {
+        noteMasterVersion(key, data.master && data.master.updatedAt);
+        return data;
+      }
+      return null;
     } catch (error) { return null; }
   }
   // Client-side module gate mirroring the server rule (1.0.65):
@@ -338,6 +353,7 @@
       if (!res.ok || !data || data.ok === false) {
         return { ok: false, message: (data && data.message) || ("save failed (" + res.status + ")") };
       }
+      if (data.master) noteMasterVersion(key, data.master.updatedAt);
       return { ok: true, master: data.master };
     } catch (error) {
       return { ok: false, message: error && error.message ? error.message : String(error) };
@@ -345,8 +361,8 @@
   }
   function masterSavedNote(saved) {
     return saved && saved.ok
-      ? " Saved on the website for everyone (website only — the office desktop master is unchanged)."
-      : " WARNING: could not save on the website (" + ((saved && saved.message) || "unknown error") + ") — kept in this browser session only.";
+      ? " Saved for everyone — other users receive it within seconds."
+      : " WARNING: could not save online (" + ((saved && saved.message) || "unknown error") + ") — kept in this browser session only.";
   }
 
 
@@ -449,6 +465,7 @@
       return { ok: false, message: "Access Restricted. On the website, " + label + " can be cleared by the Main Admin only." };
     }
     var result = await adminApi("masters/" + key + "/clear", "POST", {});
+    if (result.ok) noteMasterVersion(key, null);
     return result.ok
       ? { ok: true, message: "Old master file and its cached data were cleared successfully." }
       : { ok: false, message: result.message || "Master could not be cleared." };
@@ -619,6 +636,7 @@
         var serverMasters = await Promise.all([
           fetchServerMaster("summary"),
           fetchServerMaster("codeRequirement"),
+          fetchServerMaster("finishType"),
         ]);
         var summaryMaster = serverMasters[0];
         if (summaryMaster && summaryMaster.denied) {
@@ -643,6 +661,18 @@
             sheetName: codeMaster.payload.sheetName || "",
             worksheetRange: codeMaster.payload.worksheetRange || "",
             columnWidths: codeMaster.payload.columnWidths || [],
+          };
+        }
+        var finishMaster = serverMasters[2];
+        if (finishMaster && finishMaster.denied) {
+          snapshot.finishType = [];
+        } else if (finishMaster && finishMaster.payload && Array.isArray(finishMaster.payload.rows)
+          && finishMaster.payload.rows.length) {
+          snapshot.finishType = finishMaster.payload.rows;
+          snapshot.sources.finishType = {
+            filename: finishMaster.master.sourceFilename || "Finish Type Short Name.xlsx",
+            sheet: finishMaster.payload.sheetName || "",
+            modifiedAt: finishMaster.master.updatedAt,
           };
         }
       } catch (error) { /* seeds stay for allowed modules */ }
@@ -5404,6 +5434,115 @@ async function ensureSapAssistantSeed() {
       machineProfileSession = { data: emptyMachineProfileData(), meta: null, lastUpload: null };
       machineProfileSeedState = { tried: false, loading: null };
     } catch (error) { /* sessions not initialised yet */ }
+    masterVersionsKnown = {};
+    masterVersionsBaselined = false;
+  }
+
+  // Master propagation poll (1.0.100): compare server versions with
+  // what this session loaded; force-reload changed session masters
+  // here, and report snapshot masters so the renderer re-fetches
+  // state and refreshes the open module. First poll only baselines
+  // masters this session has not loaded yet (no notice storm at
+  // sign-in); a master loaded from seed/none is already marked, so
+  // the first real upload after that is always detected.
+  var masterPollInFlight = false;
+  var MASTER_LABELS = {
+    manpower: "Manpower", machineProfile: "Machine Profile",
+    sapAssistant: "SAP Assistant", diaWiseSummary: "Dia Wise Summary (Z Summary)",
+    zkng: "ZKNG Master", lsmwBom: "LSMW BOM Master", routing: "ROUTING Master",
+    characteristics: "Characteristics Master", finishType: "Finish Type Short Name",
+    summary: "Circular Knitting Summary", codeRequirement: "Code Requirement File",
+    yarnBomCheck: "Yarn for BOM Check", fabricMaster: "Fabric Master",
+    departments: "Departments",
+  };
+  async function forceReloadMaster(key, versionInfo) {
+    if (key === "manpower") {
+      manpowerSession = { data: emptyManpowerData(), meta: null, lastUpload: manpowerSession.lastUpload };
+      manpowerSeedState = { tried: false, loading: null };
+      await ensureManpowerSeed();
+    } else if (key === "machineProfile") {
+      machineProfileSession = { data: emptyMachineProfileData(), meta: null, lastUpload: machineProfileSession.lastUpload };
+      machineProfileSeedState = { tried: false, loading: null };
+      await ensureMachineProfileSeed();
+    } else if (key === "sapAssistant") {
+      sapAssistantSession = { data: emptySapData(), meta: null, lastUpload: sapAssistantSession.lastUpload };
+      sapAssistantSeedState = { tried: false, loading: null };
+      await ensureSapAssistantSeed();
+    } else if (key === "yarnBomCheck") {
+      yarnMasterSession.meta = null;
+      yarnMasterSession.byComponent = null;
+      await ensureYarnMasterLoaded();
+    } else if (key === "routing") {
+      routingLookupMap = null;
+      if (versionInfo) {
+        routingSession.state = Object.assign({}, routingSession.state, {
+          masterFile: versionInfo.sourceFilename || routingSession.state.masterFile,
+          masterUpdatedAt: versionInfo.updatedAt,
+        });
+      }
+    } else if (key === "zkng") {
+      if (versionInfo) {
+        zkngSession.state = Object.assign({}, zkngSession.state, {
+          zkngMasterFile: versionInfo.sourceFilename || zkngSession.state.zkngMasterFile,
+          zkngMasterUpdatedAt: versionInfo.updatedAt,
+        });
+      }
+    } else if (key === "lsmwBom") {
+      if (versionInfo) {
+        lsmwSession.state = Object.assign({}, lsmwSession.state, {
+          masterFile: versionInfo.sourceFilename || lsmwSession.state.masterFile,
+          masterUpdatedAt: versionInfo.updatedAt,
+        });
+      }
+    } else if (key === "characteristics") {
+      if (versionInfo) {
+        characteristicsSession.state = Object.assign({}, characteristicsSession.state, {
+          masterFile: versionInfo.sourceFilename || characteristicsSession.state.masterFile,
+          masterUpdatedAt: versionInfo.updatedAt,
+        });
+      }
+    } else if (key === "departments") {
+      invalidateAdminState();
+    }
+    // diaWiseSummary / summary / codeRequirement / finishType /
+    // fabricMaster live in the snapshot: the renderer re-fetches
+    // getState() (which reads the server master) on change.
+  }
+  async function checkMasterUpdates() {
+    if (masterPollInFlight || !getToken()) return { ok: true, changed: [] };
+    masterPollInFlight = true;
+    try {
+      var res = await fetch("/api/masters/versions", { headers: authHeaders() });
+      if (!res.ok) return { ok: false, changed: [] };
+      var data = await res.json().catch(function () { return null; });
+      if (!data || !data.ok || !data.versions) return { ok: false, changed: [] };
+      var changed = [];
+      var keys = Object.keys(MASTER_LABELS);
+      for (var i = 0; i < keys.length; i += 1) {
+        var key = keys[i];
+        var info = data.versions[key] || null;
+        var serverVersion = info ? (info.updatedAt || "uploaded") : "none";
+        var known = masterVersionsKnown[key];
+        if (known === undefined) {
+          masterVersionsKnown[key] = serverVersion;
+          continue;
+        }
+        if (known !== serverVersion) {
+          masterVersionsKnown[key] = serverVersion;
+          await forceReloadMaster(key, info);
+          // forceReload may re-note the version from the payload;
+          // keep the server version as the comparison point.
+          masterVersionsKnown[key] = serverVersion;
+          changed.push({ key: key, label: (info && info.label) || MASTER_LABELS[key] });
+        }
+      }
+      masterVersionsBaselined = true;
+      return { ok: true, changed: changed };
+    } catch (error) {
+      return { ok: false, changed: [] };
+    } finally {
+      masterPollInFlight = false;
+    }
   }
 
 
@@ -5865,6 +6004,7 @@ async function ensureSapAssistantSeed() {
     getState: getState,
     getAccessState: getAccessState,
     update: update,
+    checkMasterUpdates: checkMasterUpdates,
     saveSettings: async function (settings) { return settings || {}; },
     exportRows: exportRows,
 

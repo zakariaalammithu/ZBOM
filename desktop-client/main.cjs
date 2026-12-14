@@ -4,6 +4,7 @@ const fsp = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const os = require("node:os");
+const zlib = require("node:zlib");
 const { spawn } = require("node:child_process");
 const JSZip = require("jszip/dist/jszip.js");
 const XLSX = require("xlsx");
@@ -1153,6 +1154,54 @@ function decryptRememberToken(record) {
   } catch { return null; }
   return null;
 }
+// Online Master Sync token (1.0.100): the Main Admin desktop
+// password can differ from the admin-panel password, so a desktop
+// sign-in may hold no online token and master uploads could not
+// reach website users. Settings -> Online Master Sync lets the Main
+// Admin connect once with the panel password; only the encrypted
+// token is stored (never the password), in its own file, and it is
+// kept in session.masterSyncToken — separate from onlineToken so
+// logout/password-change flows never revoke or misuse it.
+const onlineMasterSyncFile = () => userFile("online-master-sync.json");
+function onlineTokenExpiryMs(token) {
+  try {
+    const payload = JSON.parse(Buffer.from(String(token).split(".")[0], "base64url").toString("utf8"));
+    return Number(payload.exp) || 0;
+  } catch { return 0; }
+}
+async function saveOnlineMasterSyncToken(token) {
+  await writeJsonAtomic(onlineMasterSyncFile(), {
+    version: 1,
+    encrypted: encryptRememberToken(token),
+    expiresAt: new Date(onlineTokenExpiryMs(token) || (Date.now() + 30 * 86400000)).toISOString(),
+    connectedAt: new Date().toISOString(),
+  });
+}
+async function loadOnlineMasterSyncToken() {
+  const record = await readJson(onlineMasterSyncFile(), null);
+  if (!record?.encrypted) return "";
+  if (Date.parse(record.expiresAt || 0) && Date.parse(record.expiresAt) < Date.now()) return "";
+  const token = decryptRememberToken(record.encrypted) || "";
+  if (token && onlineTokenExpiryMs(token) && onlineTokenExpiryMs(token) < Date.now()) return "";
+  return token;
+}
+async function onlineMasterSyncStatus() {
+  const record = await readJson(onlineMasterSyncFile(), null);
+  const token = await loadOnlineMasterSyncToken().catch(() => "");
+  const config = await getConfig().catch(() => ({}));
+  return {
+    connected: Boolean(token),
+    expiresAt: record?.expiresAt || "",
+    pendingPublish: Object.keys(config.pendingMasterPublish || {}),
+    pendingClear: Object.keys(config.pendingMasterClear || {}),
+  };
+}
+async function attachOnlineMasterSyncToken(access) {
+  if (!currentActiveSession || currentActiveSession.onlineToken) return;
+  if (access?.role !== "main_admin") return;
+  const token = await loadOnlineMasterSyncToken().catch(() => "");
+  if (token) currentActiveSession.masterSyncToken = token;
+}
 async function saveRememberMe(username, fingerprint = "", sessionId = "") {
   const token = crypto.randomBytes(32).toString("hex");
   const now = Date.now();
@@ -1290,6 +1339,7 @@ async function tryRememberedLogin(event) {
     record.deviceSessionId = currentActiveSession.deviceSessionId;
     await writeJsonAtomic(rememberMeFile(), record).catch(() => {});
   }
+  await attachOnlineMasterSyncToken(access).catch(() => {});
   authenticatedAdminSessions.set(event.sender.id, currentActiveSession);
   accountActivitySessions.set(event.sender.id, { username: access.username, lastHeartbeat: Date.now() });
   recordAccountActivity(access.username, { login: true }).catch((error) => {
@@ -2859,17 +2909,17 @@ async function applyMasterUpdateFile(buffer, source) {
       const existing = await loadManpowerData();
       const merged = mergeManpowerData(existing, payload);
       totals = merged.result.totals;
-      published = (await saveManpowerData(merged.data, sourceName)).published;
+      published = (await saveManpowerData(merged.data, sourceName, { skipOnline: true })).published;
     } else if (file.master === "machineProfile") {
       const existing = await loadMachineProfileData();
       const merged = mergeMachineProfileData(existing, payload);
       totals = merged.result.totals;
-      published = (await saveMachineProfileData(merged.data, sourceName)).published;
+      published = (await saveMachineProfileData(merged.data, sourceName, { skipOnline: true })).published;
     } else if (file.master === "sapAssistant") {
       const existing = await loadSapAssistantData();
       const merged = mergeSapAssistantData(existing, payload);
       totals = merged.result.totals;
-      published = (await saveSapAssistantData(merged.data, sourceName)).published;
+      published = (await saveSapAssistantData(merged.data, sourceName, { skipOnline: true })).published;
     } else if (file.master === "diaWiseSummary") {
       // Dia Wise has no merge: a Z Summary upload replaces the rows
       // (snapshot.zSummary), exactly like the desktop upload handler.
@@ -2891,6 +2941,9 @@ async function applyMasterUpdateFile(buffer, source) {
       snapshot.updatedAt = new Date().toISOString();
       await writeJsonAtomic(userFile("snapshot.json"), snapshot);
       cachedSnapshot = null;
+      const localJson = userFile(path.join("master-files", "Z Summary.json"));
+      await writeJsonAtomic(localJson, { rows: snapshot.zSummary, meta: snapshot.zSummaryMeta });
+      published = await publishSharedMasterFile("diaWiseSummary", localJson, { skipOnline: true });
       totals = { added: payload.rows.length, updated: 0, unchanged: 0, skipped: 0 };
     }
   } catch (error) {
@@ -3480,6 +3533,26 @@ async function onlineApiPost(config, route, body, token, timeoutMs = ONLINE_LOGI
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify(body || {}),
+      signal: controller.signal,
+    });
+    const data = await res.json().catch(() => null);
+    return { reachable: true, status: res.status, data };
+  } catch {
+    return { reachable: false, status: 0, data: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function onlineApiGet(config, route, token, timeoutMs = 10000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${onlineApiBase(config)}${route}`, {
+      headers: {
+        Accept: "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
       signal: controller.signal,
     });
     const data = await res.json().catch(() => null);
@@ -4300,9 +4373,11 @@ async function manageDepartment(action, access) {
   const next = { ...registry, version: Date.now(), departments };
   await writeJsonAtomic(accessFile(config.sharePath), next);
   await writeJsonAtomic(userFile("access-cache.json"), next);
+  const online = await publishMasterOnline("departments").catch(() => null);
   return {
     ok: true,
-    message: action.mode === "add" ? `${newName} added.` : `${oldName} renamed to ${newName}.`,
+    message: (action.mode === "add" ? `${newName} added.` : `${oldName} renamed to ${newName}.`)
+      + onlinePublishNote({ online }),
     departments,
     subAdmins: (next.subAdmins || []).map(publicSubAdmin),
   };
@@ -7117,7 +7192,7 @@ async function loadSapAssistantData() {
   }
 }
 
-async function saveSapAssistantData(data, sourceFilename) {
+async function saveSapAssistantData(data, sourceFilename, opts = {}) {
   const targetDir = userFile(SAP_ASSISTANT_DIR);
   await fsp.mkdir(targetDir, { recursive: true });
   const masterPath = path.join(targetDir, SAP_ASSISTANT_MASTER_FILE);
@@ -7139,7 +7214,7 @@ async function saveSapAssistantData(data, sourceFilename) {
   }
   XLSX.writeFile(workbook, masterPath);
   cachedSapAssistant = null;
-  const published = await publishSharedMasterFile("sapAssistant", masterPath);
+  const published = await publishSharedMasterFile("sapAssistant", masterPath, { ...opts, sourceFilename: sourceFilename || "" });
   const sessionFile = path.join(targetDir, "session.json");
   const previous = await readJson(sessionFile, {});
   const counts = {};
@@ -7319,7 +7394,7 @@ async function loadManpowerData() {
   }
 }
 
-async function saveManpowerData(data, sourceFilename) {
+async function saveManpowerData(data, sourceFilename, opts = {}) {
   const targetDir = userFile(MANPOWER_DIR);
   await fsp.mkdir(targetDir, { recursive: true });
   const masterPath = path.join(targetDir, MANPOWER_MASTER_FILE);
@@ -7337,7 +7412,7 @@ async function saveManpowerData(data, sourceFilename) {
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(manpowerToAoA(data.rows)), "2027");
   XLSX.writeFile(workbook, masterPath);
   cachedManpower = null;
-  const published = await publishSharedMasterFile("manpower", masterPath);
+  const published = await publishSharedMasterFile("manpower", masterPath, { ...opts, sourceFilename: sourceFilename || "" });
   const sessionFile = path.join(targetDir, "session.json");
   const previous = await readJson(sessionFile, {});
   const next = {
@@ -7404,7 +7479,7 @@ async function loadMachineProfileData() {
   }
 }
 
-async function saveMachineProfileData(data, sourceFilename) {
+async function saveMachineProfileData(data, sourceFilename, opts = {}) {
   const targetDir = userFile(MACHINE_PROFILE_DIR);
   await fsp.mkdir(targetDir, { recursive: true });
   const masterPath = path.join(targetDir, MACHINE_PROFILE_MASTER_FILE);
@@ -7422,7 +7497,7 @@ async function saveMachineProfileData(data, sourceFilename) {
   XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(machineProfileToAoA(data.rows)), "Machine Profile");
   XLSX.writeFile(workbook, masterPath);
   cachedMachineProfile = null;
-  const published = await publishSharedMasterFile("machineProfile", masterPath);
+  const published = await publishSharedMasterFile("machineProfile", masterPath, { ...opts, sourceFilename: sourceFilename || "" });
   const sessionFile = path.join(targetDir, "session.json");
   const previous = await readJson(sessionFile, {});
   const next = {
@@ -7517,10 +7592,16 @@ async function loadCache() {
 
 async function updateFromShare(force = false) {
   const config = await getConfig();
-  const previous = await loadCache();
-  let masterSync = { changes: [], versions: config.sharedMasterVersions || {} };
+  let previous = await loadCache();
+  let masterSync = { changes: [], masterKeys: [], versions: config.sharedMasterVersions || {} };
   try {
     masterSync = await syncSharedMasterFiles(config, force);
+    // Z Summary sync writes the snapshot itself; reload so the copy
+    // below cannot overwrite it with the pre-sync snapshot.
+    if ((masterSync.masterKeys || []).includes("diaWiseSummary")) {
+      cachedSnapshot = null;
+      previous = await loadCache();
+    }
   } catch {
     // Normal data updates can continue if the master manifest is temporarily unavailable.
   }
@@ -7528,6 +7609,16 @@ async function updateFromShare(force = false) {
   try {
     files = await findSourceFiles(config.sharePath, config);
   } catch (error) {
+    // Master files may already have synced even when source-file
+    // discovery fails — report that change instead of stale data.
+    if (masterSync.changes.length) {
+      await saveConfig({ sharedMasterVersions: masterSync.versions }).catch(() => {});
+      return {
+        ok: true, changed: true, masterKeys: masterSync.masterKeys || [],
+        message: `Update complete — ${masterSync.changes.join(", ")}`,
+        snapshot: await loadCache(),
+      };
+    }
     return {
       ok: false,
       offline: true,
@@ -7554,6 +7645,12 @@ async function updateFromShare(force = false) {
     const info = await fsp.stat(file.fullPath);
     const fingerprint = `${info.size}:${info.mtimeMs}`;
     if (!force && previous.sources?.[kind]?.fingerprint === fingerprint) continue;
+    // An online master applied after this file was written wins over
+    // the older share/local file (1.0.100 stale-overwrite guard).
+    const masterKey = { materials: "fabricMaster", summary: "summary", finishType: "finishType" }[kind];
+    const appliedAtMs = masterKey && config.masterAppliedAt?.[masterKey]
+      ? Date.parse(config.masterAppliedAt[masterKey]) : 0;
+    if (!force && appliedAtMs && info.mtimeMs < appliedAtMs - 2000) continue;
     next[kind] = readWorkbook(file.fullPath, kind);
     if (kind === "summary") {
       const workbook = XLSX.readFile(file.fullPath, { cellDates: true, dense: true });
@@ -7625,15 +7722,677 @@ const SHARED_MASTER_FILES = {
   routingUploadFormat: { local: ["routing", "Routing Master.xlsx"], file: "Routing Master.xlsx" },
   zkngMaterialUpload: { local: ["zkng", "ZKNG Master.xlsx"], file: "ZKNG Master.xlsx" },
   lsmwBomUpload: { local: ["lsmw-bom", "LSMW BOM Upload Master File.xlsx"], file: "LSMW BOM Upload Master File.xlsx" },
+  characteristicsUpload: { local: ["characteristics", "Characteristics Master.xlsx"], file: "Characteristics Master.xlsx" },
   yarnBomCheck: { local: ["yarn-master", "Yarn for BOM Check.xlsx"], file: "Yarn for BOM Check.xlsx" },
   sapAssistant: { local: ["sap-assistant", "SAP Assistant.xlsx"], file: "SAP Assistant.xlsx" },
   manpower: { local: ["manpower", "Manpower.xlsx"], file: "Manpower.xlsx" },
   machineProfile: { local: ["machine-profile", "Machine Profile.xlsx"], file: "Machine Profile.xlsx" },
+  // Snapshot masters (1.0.100): previously a desktop upload of these
+  // stayed on the uploading PC only. Now they publish to the share
+  // like every other master (Z Summary as JSON rows + meta).
+  materials: { local: ["master-files", "Fabric Material Code.xlsx"], file: "Fabric Material Code.xlsx" },
+  summary: { local: ["master-files", "Circular Knitting.xlsx"], file: "Circular Knitting.xlsx" },
+  finishType: { local: ["master-files", "Finish Type Short Name.xlsx"], file: "Finish Type Short Name.xlsx" },
+  diaWiseSummary: { local: ["master-files", "Z Summary.json"], file: "Z Summary.json" },
+};
+// Desktop section id -> online master key (api/_masters.cjs).
+const MASTER_ONLINE_KEYS = {
+  codeRequirement: "codeRequirement",
+  routingUploadFormat: "routing",
+  zkngMaterialUpload: "zkng",
+  lsmwBomUpload: "lsmwBom",
+  characteristicsUpload: "characteristics",
+  yarnBomCheck: "yarnBomCheck",
+  sapAssistant: "sapAssistant",
+  manpower: "manpower",
+  machineProfile: "machineProfile",
+  materials: "fabricMaster",
+  summary: "summary",
+  finishType: "finishType",
+  diaWiseSummary: "diaWiseSummary",
+};
+const MASTER_LABELS = {
+  manpower: "Manpower", machineProfile: "Machine Profile",
+  sapAssistant: "SAP Assistant", diaWiseSummary: "Dia Wise Summary (Z Summary)",
+  zkng: "ZKNG Master", lsmwBom: "LSMW BOM Master", routing: "ROUTING Master",
+  characteristics: "Characteristics Master", finishType: "Finish Type Short Name",
+  summary: "Circular Knitting Summary", codeRequirement: "Code Requirement File",
+  yarnBomCheck: "Yarn for BOM Check", fabricMaster: "Fabric Master",
+  departments: "Departments",
 };
 
-async function publishSharedMasterFile(section, localPath) {
+// ---------------------------------------------------------------------------
+// Master propagation (1.0.100). Root cause of "Admin uploads, other
+// users do not receive it": desktop uploads published only to the LAN
+// share (Z Summary not even that), website uploads only to Supabase,
+// and already-open sessions refreshed at most every 60s (and only
+// the snapshot). Now: every desktop master save publishes LAN +
+// online (queued + retried when offline / not connected), and every
+// signed-in desktop polls LAN manifest + online versions every
+// 5 seconds and applies changes to the open module. Salary is
+// stripped before any online publish and preserved on merge.
+// ---------------------------------------------------------------------------
+async function masterSyncConfigPatch(patchFn) {
+  const config = await getConfig();
+  const next = {
+    onlineMasterVersions: { ...(config.onlineMasterVersions || {}) },
+    masterAppliedAt: { ...(config.masterAppliedAt || {}) },
+    pendingMasterPublish: { ...(config.pendingMasterPublish || {}) },
+    pendingMasterClear: { ...(config.pendingMasterClear || {}) },
+    sharedMasterVersions: { ...(config.sharedMasterVersions || {}) },
+  };
+  patchFn(next);
+  await saveConfig(next);
+  return { ...config, ...next };
+}
+async function noteMasterApplied(key, at, onlineVersion) {
+  const when = at || new Date().toISOString();
+  await masterSyncConfigPatch((next) => {
+    if (!next.masterAppliedAt[key] || Date.parse(when) >= Date.parse(next.masterAppliedAt[key])) {
+      next.masterAppliedAt[key] = when;
+    }
+    if (onlineVersion !== undefined) next.onlineMasterVersions[key] = onlineVersion || "none";
+  }).catch(() => {});
+}
+function masterSessionToken() {
+  return currentActiveSession?.onlineToken || currentActiveSession?.masterSyncToken || "";
+}
+async function queueMasterPublish(key, sourceFilename, queuedBy) {
+  await masterSyncConfigPatch((next) => {
+    next.pendingMasterPublish[key] = {
+      queuedAt: new Date().toISOString(),
+      sourceFilename: sourceFilename || "",
+      queuedBy: queuedBy || currentActiveSession?.username || "",
+    };
+    delete next.pendingMasterClear[key];
+    next.masterAppliedAt[key] = new Date().toISOString();
+  }).catch(() => {});
+}
+async function queueMasterClear(key, queuedBy) {
+  await masterSyncConfigPatch((next) => {
+    next.pendingMasterClear[key] = {
+      queuedAt: new Date().toISOString(),
+      queuedBy: queuedBy || currentActiveSession?.username || "",
+    };
+    delete next.pendingMasterPublish[key];
+    next.masterAppliedAt[key] = new Date().toISOString();
+  }).catch(() => {});
+}
+
+function workbookGrid(filePath) {
+  const workbook = XLSX.readFile(filePath, { cellDates: true, dense: true });
+  const sheetName = workbook.SheetNames[0];
+  const grid = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], {
+    header: 1, defval: "", raw: false, dateNF: "dd.mm.yyyy",
+  });
+  return { workbook, sheetName, grid };
+}
+function uniqueHeaderNames(headerRow) {
+  const seen = new Map();
+  return (headerRow || []).map((value, index) => {
+    const base = String(value ?? "").trim() || `Column ${index + 1}`;
+    const count = (seen.get(base) || 0) + 1;
+    seen.set(base, count);
+    return count > 1 ? `${base} (${count})` : base;
+  });
+}
+
+// Build the online payload for a master from current local data, in
+// exactly the shape web/web-erp.js uploads (api/_masters.cjs
+// validates + strips salary again server-side).
+async function buildOnlineMasterPayload(key) {
+  if (key === "manpower") {
+    const data = await loadManpowerData();
+    if (!data.rows.length) return null;
+    return { payload: { rows: stripManpowerSalary(data.rows) }, sourceFilename: MANPOWER_MASTER_FILE };
+  }
+  if (key === "machineProfile") {
+    const data = await loadMachineProfileData();
+    if (!data.rows.length) return null;
+    return { payload: { rows: data.rows }, sourceFilename: MACHINE_PROFILE_MASTER_FILE };
+  }
+  if (key === "sapAssistant") {
+    const data = normalizeSapAssistantData(await loadSapAssistantData());
+    const total = Object.values(data.tables || {}).reduce((n, t) => n + ((t && t.rows) ? t.rows.length : 0), 0);
+    if (!total) return null;
+    return { payload: { tables: data.tables, sheetOrder: data.sheetOrder }, sourceFilename: SAP_ASSISTANT_MASTER_FILE };
+  }
+  if (key === "diaWiseSummary") {
+    const snapshot = await loadCache();
+    if (!Array.isArray(snapshot.zSummary) || !snapshot.zSummary.length) return null;
+    return {
+      payload: { rows: snapshot.zSummary, meta: snapshot.zSummaryMeta || null },
+      sourceFilename: snapshot.zSummaryMeta?.filename || "Z Summary",
+    };
+  }
+  if (key === "summary" || key === "finishType") {
+    const localFile = userFile(path.join("master-files", MASTER_SECTION_DEFAULT_FILE[key]));
+    let rows = [];
+    let sheetName = "";
+    if (fs.existsSync(localFile)) {
+      const workbook = XLSX.readFile(localFile, { cellDates: true, dense: true });
+      sheetName = workbook.SheetNames[0];
+      rows = key === "summary" ? readSummaryWorkbook(workbook) : readWorkbook(localFile);
+    } else {
+      const snapshot = await loadCache();
+      rows = snapshot[key] || [];
+    }
+    if (!rows.length) return null;
+    return { payload: { rows, sheetName }, sourceFilename: path.basename(localFile) };
+  }
+  if (key === "fabricMaster") {
+    const localFile = userFile(path.join("master-files", MASTER_SECTION_DEFAULT_FILE.materials));
+    let rows = [];
+    if (fs.existsSync(localFile)) rows = readWorkbook(localFile, "materials");
+    else rows = (await loadCache()).materials || [];
+    if (!rows.length) return null;
+    const columns = MATERIAL_COLUMN_ORDER.slice();
+    const fabricRows = rows.map((row) => columns.map((column) => row[column] ?? ""));
+    const gzipB64 = zlib.gzipSync(Buffer.from(JSON.stringify({
+      generatedAt: new Date().toISOString(), columns, rows: fabricRows,
+    }), "utf8")).toString("base64");
+    return {
+      payload: { gzipB64, columns, rowCount: fabricRows.length },
+      sourceFilename: path.basename(localFile),
+    };
+  }
+  if (key === "codeRequirement") {
+    const localFile = userFile(path.join("master-files", "Code Requirement.xlsx"));
+    if (!fs.existsSync(localFile)) return null;
+    const { sheetName, grid } = workbookGrid(localFile);
+    if (!grid.length) return null;
+    return {
+      payload: { rows: grid.slice(0, 200), sheetName, worksheetRange: "", columnWidths: [] },
+      sourceFilename: path.basename(localFile),
+    };
+  }
+  if (key === "zkng") {
+    const localFile = userFile(path.join("zkng", "ZKNG Master.xlsx"));
+    if (!fs.existsSync(localFile)) return null;
+    const workbook = XLSX.readFile(localFile, { cellDates: true, dense: true });
+    const sheetName = workbook.SheetNames[0];
+    const ws = workbook.Sheets[sheetName];
+    const cells = {};
+    for (let r = 1; r <= 4; r += 1) {
+      for (let c = 0; c < 162; c += 1) {
+        const ref = XLSX.utils.encode_cell({ r: r - 1, c });
+        const cell = ws[ref];
+        if (!cell) continue;
+        const out = {};
+        if (cell.t !== undefined) out.t = cell.t;
+        if (cell.f !== undefined) out.f = cell.f;
+        if (cell.v !== undefined) out.v = cell.v instanceof Date ? cell.v.toISOString() : cell.v;
+        if (cell.z !== undefined) out.z = cell.z;
+        if (out.v !== undefined || out.f !== undefined) cells[ref] = out;
+      }
+    }
+    if (!Object.keys(cells).length) return null;
+    return {
+      payload: { source: path.basename(localFile), sheetName, columns: 162, templateRow: 4, cells },
+      sourceFilename: path.basename(localFile),
+    };
+  }
+  if (key === "routing") {
+    const localFile = userFile(path.join("routing", "Routing Master.xlsx"));
+    if (!fs.existsSync(localFile)) return null;
+    const { sheetName, grid } = workbookGrid(localFile);
+    const entries = {};
+    for (const masterRow of grid.slice(2)) {
+      const link = (String(masterRow[1] || "").trim() + String(masterRow[2] || "").trim()
+        + String(masterRow[3] || "").trim()).replace(/\s+/g, "").toLowerCase();
+      if (!link || /^coming soon/i.test(link) || entries[link]) continue;
+      entries[link] = {
+        unit: String(masterRow[4] || "").trim(),
+        workCentre: String(masterRow[5] || "").trim(),
+        controlKey: String(masterRow[6] || "").trim(),
+        operationDescription: String(masterRow[7] || "").trim(),
+        baseQuantity: String(masterRow[8] || "").trim(),
+      };
+    }
+    if (!Object.keys(entries).length) return null;
+    return {
+      payload: { source: path.basename(localFile), sheetName, entries, count: Object.keys(entries).length },
+      sourceFilename: path.basename(localFile),
+    };
+  }
+  if (key === "lsmwBom" || key === "characteristics") {
+    const localFile = key === "lsmwBom"
+      ? userFile(path.join("lsmw-bom", "LSMW BOM Upload Master File.xlsx"))
+      : userFile(path.join("characteristics", "Characteristics Master.xlsx"));
+    if (!fs.existsSync(localFile)) return null;
+    const { sheetName, grid } = workbookGrid(localFile);
+    return {
+      payload: { rows: [{ fileName: path.basename(localFile), sheetName, rowCount: Math.max(0, grid.length - 1) }] },
+      sourceFilename: path.basename(localFile),
+    };
+  }
+  if (key === "yarnBomCheck") {
+    const localFile = userFile(path.join("yarn-master", "Yarn for BOM Check.xlsx"));
+    if (!fs.existsSync(localFile)) return null;
+    const { grid } = workbookGrid(localFile);
+    let headerIdx = -1;
+    for (let i = 0; i < Math.min(5, grid.length); i += 1) {
+      if ((grid[i] || []).some((c) => normalizedMaterialHeader(c) === "BOMCOMPONENT")) { headerIdx = i; break; }
+    }
+    if (headerIdx < 0) return null;
+    const normed = (grid[headerIdx] || []).map((h) => normalizedMaterialHeader(h));
+    const idx = {};
+    for (const name of ["BOMCOMPONENT", "FABRICTYPE", "YARNCOUNT", "FIBRETYPE", "SPECIALTREATMENT", "BOMCOLOR", "SAPMATERIALDESCRIPTION"]) {
+      const i = normed.indexOf(name);
+      if (i >= 0) idx[name] = i;
+    }
+    if (idx.BOMCOMPONENT === undefined) return null;
+    const seen = new Set();
+    const rows = [];
+    let total = 0;
+    for (const gridRow of grid.slice(headerIdx + 1)) {
+      const component = String(gridRow[idx.BOMCOMPONENT] ?? "").trim();
+      if (!component) continue;
+      total += 1;
+      const norm = component.toLowerCase().replace(/\s+/g, " ");
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      rows.push({
+        fabricType: String(gridRow[idx.FABRICTYPE] ?? "").trim(),
+        component,
+        count: String(gridRow[idx.YARNCOUNT] ?? "").trim(),
+        fibre: String(gridRow[idx.FIBRETYPE] ?? "").trim(),
+        treatment: String(gridRow[idx.SPECIALTREATMENT] ?? "").trim(),
+        color: String(gridRow[idx.BOMCOLOR] ?? "").trim(),
+        sapDesc: idx.SAPMATERIALDESCRIPTION !== undefined ? String(gridRow[idx.SAPMATERIALDESCRIPTION] ?? "").trim() : "",
+      });
+    }
+    if (!rows.length) return null;
+    const meta = await readJson(userFile(path.join("yarn-master", "yarn-master.json")), null);
+    return {
+      payload: {
+        rows,
+        meta: meta || {
+          file: "Yarn for BOM Check.xlsx", uploadedAt: new Date().toISOString(),
+          rows: total, components: rows.length, duplicates: total - rows.length,
+          sourceFileName: path.basename(localFile),
+        },
+        history: [],
+      },
+      sourceFilename: meta?.sourceFileName || path.basename(localFile),
+    };
+  }
+  if (key === "departments") {
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config, true);
+    const departments = (registry.departments || []).filter(Boolean);
+    if (!departments.length) return null;
+    return { payload: { rows: departments.map((name) => ({ name })) }, sourceFilename: "Departments" };
+  }
+  return null;
+}
+
+// Publish one master online now; queue for automatic retry when
+// offline or when this session has no online token (Main Admin
+// desktop password differs from the panel password — Settings >
+// Online Master Sync connects once). Never claims success it did
+// not get: the caller surfaces `message` to the Admin.
+function onlinePublishNote(published) {
+  if (!published?.online) return "";
+  return published.online.ok
+    ? " All users receive it within seconds."
+    : (published.online.message ? ` ${published.online.message}` : "");
+}
+async function publishMasterOnline(key, opts = {}) {
+  const label = MASTER_LABELS[key] || key;
+  await queueMasterPublish(key, opts.sourceFilename || "", opts.queuedBy || "");
+  const token = masterSessionToken();
+  if (!token) {
+    return {
+      ok: false, queued: true,
+      message: `${label} is published to office users. Online publish is queued — connect Online Master Sync in Settings (Main Admin) so website users receive it too.`,
+    };
+  }
+  let built = null;
+  try {
+    built = await buildOnlineMasterPayload(key);
+  } catch (error) {
+    return { ok: false, queued: true, message: `${label} online publish is queued (${error.message}). It will retry automatically.` };
+  }
+  if (!built) {
+    await masterSyncConfigPatch((next) => { delete next.pendingMasterPublish[key]; }).catch(() => {});
+    return { ok: false, queued: false, message: `${label} has no data to publish online yet.` };
+  }
+  const config = await getConfig();
+  const result = await onlineApiPost(config, "/api/masters/publish", {
+    key, payload: built.payload,
+    sourceFilename: opts.sourceFilename || built.sourceFilename || "",
+  }, token, 30000);
+  if (result.reachable && result.data?.ok) {
+    const updatedAt = result.data.master?.updatedAt || new Date().toISOString();
+    await masterSyncConfigPatch((next) => {
+      delete next.pendingMasterPublish[key];
+      next.onlineMasterVersions[key] = updatedAt;
+      next.masterAppliedAt[key] = updatedAt;
+    }).catch(() => {});
+    return { ok: true, message: `${label} published — all users receive it within seconds.` };
+  }
+  const reason = !result.reachable
+    ? "no internet connection"
+    : (result.data?.message || `online publish failed (${result.status})`);
+  return {
+    ok: false, queued: true,
+    message: `${label} is published to office users. Online publish is queued (${reason}) and will retry automatically.`,
+  };
+}
+async function clearMasterOnline(key, opts = {}) {
+  const label = MASTER_LABELS[key] || key;
+  await queueMasterClear(key, opts.queuedBy || "");
+  const token = masterSessionToken();
+  if (!token) {
+    return { ok: false, queued: true, message: `${label} cleared for office users. Online clear is queued — connect Online Master Sync in Settings (Main Admin).` };
+  }
+  const config = await getConfig();
+  const result = await onlineApiPost(config, "/api/masters/clear", { key }, token, 15000);
+  if (result.reachable && result.data?.ok) {
+    await masterSyncConfigPatch((next) => {
+      delete next.pendingMasterClear[key];
+      next.onlineMasterVersions[key] = "none";
+    }).catch(() => {});
+    return { ok: true, message: `${label} cleared for all users.` };
+  }
+  return { ok: false, queued: true, message: `${label} cleared for office users. Online clear is queued and will retry automatically.` };
+}
+// Retry queued publishes/clears (called from the 5s poll). Only a
+// session that may upload attempts it; the server re-checks anyway.
+async function retryPendingMasterPublish(access) {
+  const config = await getConfig();
+  const pendingPublish = Object.keys(config.pendingMasterPublish || {});
+  const pendingClear = Object.keys(config.pendingMasterClear || {});
+  if (!pendingPublish.length && !pendingClear.length) return [];
+  if (!masterSessionToken()) return [];
+  const role = access?.role || "";
+  if (!["master_user", "admin", "main_admin", "company_admin", "power_user", "department_head"].includes(role)) return [];
+  const done = [];
+  for (const key of pendingPublish) {
+    const entry = (await getConfig()).pendingMasterPublish?.[key];
+    if (!entry) continue;
+    const result = await publishMasterOnline(key, { sourceFilename: entry.sourceFilename || "" }).catch(() => null);
+    if (result?.ok) done.push(key);
+  }
+  for (const key of pendingClear) {
+    const result = await clearMasterOnline(key).catch(() => null);
+    if (result?.ok) done.push(key);
+  }
+  return done;
+}
+
+async function writeLocalWorkbook(filePath, sheetName, aoa) {
+  await fsp.mkdir(path.dirname(filePath), { recursive: true });
+  const workbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(aoa), sheetName || "Sheet1");
+  XLSX.writeFile(workbook, filePath);
+}
+async function updateMasterSessionMeta(dir, patch) {
+  const sessionFile = userFile(path.join(dir, "session.json"));
+  const previous = await readJson(sessionFile, {});
+  await writeJsonAtomic(sessionFile, { ...previous, ...patch }).catch(() => {});
+}
+
+// Apply one online master payload locally (website -> desktop).
+// Merge masters merge (salary preserved); replace masters replace.
+// LAN publish afterwards only where reconstruction is lossless
+// (Manpower/Machine/SAP/Z Summary) so other office PCs get it too.
+async function applyOnlineMaster(key, payload, info) {
+  const sourceName = info?.sourceFilename || MASTER_LABELS[key] || key;
+  const updatedAt = info?.updatedAt || new Date().toISOString();
+  if (key === "manpower") {
+    const existing = await loadManpowerData();
+    const merged = mergeManpowerData(existing, { rows: userUpdate.stripSalaryKeys(payload.rows || []) });
+    await saveManpowerData(merged.data, sourceName, { skipOnline: true });
+  } else if (key === "machineProfile") {
+    const existing = await loadMachineProfileData();
+    const merged = mergeMachineProfileData(existing, { rows: payload.rows || [] });
+    await saveMachineProfileData(merged.data, sourceName, { skipOnline: true });
+  } else if (key === "sapAssistant") {
+    const existing = await loadSapAssistantData();
+    const merged = mergeSapAssistantData(existing, payload);
+    await saveSapAssistantData(merged.data, sourceName, { skipOnline: true });
+  } else if (key === "diaWiseSummary") {
+    const snapshot = await loadCache();
+    snapshot.zSummary = payload.rows || [];
+    snapshot.zSummaryMeta = payload.meta || {
+      filename: sourceName, uploadedAt: updatedAt,
+      rowCount: snapshot.zSummary.length,
+      hasBoking: snapshot.zSummary.some((r) => r && (r.Boking === "MRP" || r.Boking === "TBC")),
+    };
+    snapshot.sources = snapshot.sources || {};
+    snapshot.sources.zSummary = { filename: sourceName, size: 0, modifiedAt: updatedAt };
+    snapshot.version = String(Date.now());
+    snapshot.updatedAt = new Date().toISOString();
+    await writeJsonAtomic(userFile("snapshot.json"), snapshot);
+    cachedSnapshot = null;
+    const localJson = userFile(path.join("master-files", "Z Summary.json"));
+    await writeJsonAtomic(localJson, { rows: snapshot.zSummary, meta: snapshot.zSummaryMeta });
+    await publishSharedMasterFile("diaWiseSummary", localJson, { skipOnline: true, publishedAt: updatedAt }).catch(() => {});
+  } else if (key === "summary" || key === "finishType") {
+    const snapshot = await loadCache();
+    snapshot[key] = payload.rows || [];
+    snapshot.sources = snapshot.sources || {};
+    snapshot.sources[key] = { filename: sourceName, sheet: payload.sheetName || "", modifiedAt: updatedAt };
+    snapshot.version = String(Date.now());
+    snapshot.updatedAt = new Date().toISOString();
+    await writeJsonAtomic(userFile("snapshot.json"), snapshot);
+    cachedSnapshot = null;
+  } else if (key === "fabricMaster") {
+    const index = JSON.parse(zlib.gunzipSync(Buffer.from(payload.gzipB64 || "", "base64")).toString("utf8"));
+    const columns = index.columns || payload.columns || [];
+    const rows = (index.rows || []).map((arr) => Object.fromEntries(columns.map((c, i) => [c, arr[i] ?? ""])));
+    const snapshot = await loadCache();
+    snapshot.materials = normalizeMaterialRows(rows);
+    snapshot.sources = snapshot.sources || {};
+    snapshot.sources.materials = { filename: sourceName, sheet: "Mastar file", modifiedAt: updatedAt };
+    snapshot.version = String(Date.now());
+    snapshot.updatedAt = new Date().toISOString();
+    await writeJsonAtomic(userFile("snapshot.json"), snapshot);
+    cachedSnapshot = null;
+  } else if (key === "codeRequirement") {
+    await writeLocalWorkbook(
+      userFile(path.join("master-files", "Code Requirement.xlsx")),
+      payload.sheetName || "Sheet1", payload.rows || []);
+  } else if (key === "zkng") {
+    const sheet = {};
+    let maxRow = 0;
+    let maxCol = 0;
+    for (const [ref, cell] of Object.entries(payload.cells || {})) {
+      sheet[ref] = { ...cell };
+      const pos = XLSX.utils.decode_cell(ref);
+      maxRow = Math.max(maxRow, pos.r);
+      maxCol = Math.max(maxCol, pos.c);
+    }
+    sheet["!ref"] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: maxRow, c: maxCol } });
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, sheet, payload.sheetName || "Sheet1");
+    const target = userFile(path.join("zkng", "ZKNG Master.xlsx"));
+    await fsp.mkdir(path.dirname(target), { recursive: true });
+    XLSX.writeFile(workbook, target);
+    await updateMasterSessionMeta("zkng", { masterFile: sourceName, masterUpdatedAt: updatedAt });
+  } else if (key === "routing") {
+    const aoa = [[], ["", "Link 1", "Link 2", "Link 3", "Unit", "Work Centre", "Control Key", "Operation Description", "Base Quantity"]];
+    for (const [link, entry] of Object.entries(payload.entries || {})) {
+      aoa.push(["", link, "", "", entry.unit || "", entry.workCentre || "", entry.controlKey || "", entry.operationDescription || "", entry.baseQuantity || ""]);
+    }
+    await writeLocalWorkbook(userFile(path.join("routing", "Routing Master.xlsx")), payload.sheetName || "Sheet1", aoa);
+    await updateMasterSessionMeta("routing", { masterFile: sourceName, masterUpdatedAt: updatedAt });
+  } else if (key === "lsmwBom") {
+    await updateMasterSessionMeta("lsmw-bom", { masterFile: sourceName, masterUpdatedAt: updatedAt });
+  } else if (key === "characteristics") {
+    await updateMasterSessionMeta("characteristics", { masterFile: sourceName, masterUpdatedAt: updatedAt });
+  } else if (key === "yarnBomCheck") {
+    const aoa = [["Fabric Type", "BOM COMPONENT", "YARN COUNT", "FIBRE TYPE", "SPECIAL TREATMENT", "BOM COLOR", "SAP Material Description"]];
+    for (const entry of payload.rows || []) {
+      aoa.push([entry.fabricType || "", entry.component || "", entry.count || "", entry.fibre || "", entry.treatment || "", entry.color || "", entry.sapDesc || ""]);
+    }
+    const target = userFile(path.join("yarn-master", "Yarn for BOM Check.xlsx"));
+    await writeLocalWorkbook(target, "Sheet1", aoa);
+    const stat = await fsp.stat(target).catch(() => null);
+    await writeJsonAtomic(userFile(path.join("yarn-master", "yarn-master.json")), {
+      ...(payload.meta || {}),
+      file: "Yarn for BOM Check.xlsx",
+      uploadedAt: updatedAt,
+      sourceFileName: sourceName,
+      size: stat?.size || 0,
+      mtimeMs: stat?.mtimeMs || Date.now(),
+    }).catch(() => {});
+  } else if (key === "departments") {
+    const names = (payload.rows || []).map((r) => r && r.name).filter(Boolean);
+    if (names.length) {
+      const cache = await readJson(userFile("access-cache.json"), null);
+      if (cache) {
+        cache.departments = names;
+        await writeJsonAtomic(userFile("access-cache.json"), cache).catch(() => {});
+      }
+    }
+  }
+  await noteMasterApplied(key, updatedAt, updatedAt);
+}
+
+async function applyOnlineMasterClear(key) {
+  const snapshotKeys = { diaWiseSummary: "zSummary", summary: "summary", finishType: "finishType", fabricMaster: "materials" };
+  if (snapshotKeys[key]) {
+    const snapshot = await loadCache();
+    snapshot[snapshotKeys[key]] = [];
+    if (key === "diaWiseSummary") snapshot.zSummaryMeta = null;
+    if (snapshot.sources) delete snapshot.sources[key === "fabricMaster" ? "materials" : key];
+    snapshot.version = String(Date.now());
+    snapshot.updatedAt = new Date().toISOString();
+    await writeJsonAtomic(userFile("snapshot.json"), snapshot);
+    cachedSnapshot = null;
+  }
+  const localFiles = {
+    manpower: path.join(MANPOWER_DIR, MANPOWER_MASTER_FILE),
+    machineProfile: path.join(MACHINE_PROFILE_DIR, MACHINE_PROFILE_MASTER_FILE),
+    sapAssistant: path.join(SAP_ASSISTANT_DIR, SAP_ASSISTANT_MASTER_FILE),
+    codeRequirement: path.join("master-files", "Code Requirement.xlsx"),
+    zkng: path.join("zkng", "ZKNG Master.xlsx"),
+    routing: path.join("routing", "Routing Master.xlsx"),
+    yarnBomCheck: path.join("yarn-master", "Yarn for BOM Check.xlsx"),
+    diaWiseSummary: path.join("master-files", "Z Summary.json"),
+  };
+  if (localFiles[key]) await fsp.unlink(userFile(localFiles[key])).catch(() => {});
+  if (key === "manpower") cachedManpower = null;
+  if (key === "machineProfile") cachedMachineProfile = null;
+  if (key === "sapAssistant") cachedSapAssistant = null;
+  await noteMasterApplied(key, new Date().toISOString(), "none");
+}
+
+let masterCheckInFlight = false;
+// The 5-second propagation check (renderer poll -> this IPC):
+// LAN manifest sync + queued publish retry + online versions apply.
+async function checkMasterUpdatesMain(event) {
+  const session = sessionForEvent(event, false);
+  if (!session || session.mustChangePassword) return { ok: true, changed: [] };
+  if (masterCheckInFlight) return { ok: true, changed: [], busy: true };
+  masterCheckInFlight = true;
+  try {
+    const access = await accessForEvent(event);
+    const changed = [];
+    const seen = new Set();
+    const markChanged = (key) => {
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      changed.push({ key, label: MASTER_LABELS[key] || key });
+    };
+    // 1) LAN share masters.
+    let config = await getConfig();
+    try {
+      const lan = await syncSharedMasterFiles(config, false);
+      for (const key of lan.masterKeys || []) markChanged(key);
+      if ((lan.masterKeys || []).length) {
+        await masterSyncConfigPatch((next) => { next.sharedMasterVersions = lan.versions; }).catch(() => {});
+        // Snapshot masters copied from the share need a snapshot reload.
+        if (lan.masterKeys.some((k) => ["fabricMaster", "summary", "finishType"].includes(k))) {
+          await updateFromShare(false).catch(() => {});
+        }
+      }
+    } catch { /* share unreachable: online path below still runs */ }
+    // 2) Queued online publishes/clears from this PC.
+    await retryPendingMasterPublish(access).catch(() => {});
+    // 3) Online versions.
+    const token = masterSessionToken();
+    config = await getConfig();
+    if (token) {
+      const versionsResult = await onlineApiGet(config, "/api/masters/versions", token, 8000);
+      if (versionsResult.reachable && versionsResult.data?.ok) {
+        const versions = versionsResult.data.versions || {};
+        const known = { ...(config.onlineMasterVersions || {}) };
+        const appliedAt = { ...(config.masterAppliedAt || {}) };
+        const pending = config.pendingMasterPublish || {};
+        for (const key of Object.keys(MASTER_LABELS)) {
+          const info = versions[key] || null;
+          const serverVersion = info ? (info.updatedAt || "uploaded") : "none";
+          if (known[key] === serverVersion) continue;
+          // A newer local upload still queued must not be overwritten
+          // by an older online master.
+          if (pending[key] && info
+            && Date.parse(pending[key].queuedAt) >= Date.parse(info.updatedAt || 0)) {
+            continue;
+          }
+          if (!info) {
+            if (known[key] === undefined) {
+              await noteMasterApplied(key, appliedAt[key] || new Date().toISOString(), "none");
+              continue;
+            }
+            if (known[key] !== "none") {
+              await applyOnlineMasterClear(key).catch(() => {});
+              markChanged(key);
+            }
+            continue;
+          }
+          const localAt = appliedAt[key] ? Date.parse(appliedAt[key]) : 0;
+          const serverAt = Date.parse(info.updatedAt || 0);
+          if (known[key] !== undefined && serverAt <= localAt) {
+            await noteMasterApplied(key, appliedAt[key], serverVersion);
+            continue;
+          }
+          if (known[key] === undefined && localAt && serverAt <= localAt) {
+            await noteMasterApplied(key, appliedAt[key], serverVersion);
+            continue;
+          }
+          const payloadResult = await onlineApiGet(config, `/api/masters/${key}`, token, 30000);
+          if (payloadResult.reachable && payloadResult.data?.ok && payloadResult.data.payload) {
+            await applyOnlineMaster(key, payloadResult.data.payload, {
+              ...info,
+              updatedAt: payloadResult.data.master?.updatedAt || info.updatedAt,
+              sourceFilename: payloadResult.data.master?.sourceFilename || info.sourceFilename,
+            });
+            markChanged(key);
+          }
+        }
+      }
+    }
+    const result = { ok: true, changed, onlineConnected: Boolean(token) };
+    if (changed.length) {
+      const snapshot = await loadCache();
+      const moduleAccess = await effectiveModuleAccessForAccess(access);
+      result.snapshot = sanitizeSnapshotForAccess(snapshot, access, moduleAccess);
+      result.codeRequirementPreview = moduleAccess.codeRequirement === false
+        ? { rows: [], file: "", sheetName: "" }
+        : loadCodeRequirementPreview();
+    }
+    return result;
+  } finally {
+    masterCheckInFlight = false;
+  }
+}
+
+async function publishSharedMasterFile(section, localPath, opts = {}) {
   const definition = SHARED_MASTER_FILES[section];
-  if (!definition) return { ok: true };
+  const onlineKey = MASTER_ONLINE_KEYS[section];
+  if (!definition) {
+    // No LAN file for this section: still publish online.
+    if (onlineKey && !opts.skipOnline) {
+      const online = await publishMasterOnline(onlineKey, opts).catch(() => null);
+      return { ok: true, online };
+    }
+    return { ok: true };
+  }
+  let lanResult;
   try {
     const config = await getConfig();
     const folder = path.join(config.sharePath, "ZBOM-Master-Files");
@@ -7642,35 +8401,127 @@ async function publishSharedMasterFile(section, localPath) {
     if (path.resolve(localPath).toLowerCase() !== path.resolve(destination).toLowerCase()) await fsp.copyFile(localPath, destination);
     const manifestPath = path.join(folder, "manifest.json");
     const manifest = await readJson(manifestPath, { files: {} });
-    const publishedAt = new Date().toISOString();
+    const publishedAt = opts.publishedAt || new Date().toISOString();
     manifest.files ||= {};
     manifest.files[section] = { file: definition.file, size: (await fsp.stat(destination)).size, publishedAt };
     manifest.updatedAt = publishedAt;
     await writeJsonAtomic(manifestPath, manifest);
-    return { ok: true, publishedAt };
+    // This PC already has the newest copy: record the version so the
+    // 5s poll does not re-copy it, and stamp appliedAt so an older
+    // online/share copy can never overwrite this upload.
+    await masterSyncConfigPatch((next) => {
+      next.sharedMasterVersions[section] = publishedAt;
+      if (onlineKey) next.masterAppliedAt[onlineKey] = publishedAt;
+    }).catch(() => {});
+    lanResult = { ok: true, publishedAt };
   } catch (error) {
-    return { ok: false, message: `Master file is active locally, but could not be published to users: ${error.message}` };
+    lanResult = { ok: false, message: `Master file is active locally, but could not be published to users: ${error.message}` };
   }
+  // Online publish (1.0.100) so website users receive it too. Even
+  // when the LAN share is unreachable the online path still runs.
+  if (onlineKey && !opts.skipOnline) {
+    const online = await publishMasterOnline(onlineKey, opts).catch(() => null);
+    lanResult.online = online;
+    if (online && !online.ok && online.message) {
+      lanResult.message = lanResult.ok ? online.message : `${lanResult.message} ${online.message}`;
+    }
+  }
+  return lanResult;
+}
+
+// LAN tombstone for a cleared master (1.0.100) + online clear.
+async function publishSharedMasterClear(section, opts = {}) {
+  const definition = SHARED_MASTER_FILES[section];
+  const onlineKey = MASTER_ONLINE_KEYS[section];
+  let lanOk = true;
+  if (definition) {
+    try {
+      const config = await getConfig();
+      const folder = path.join(config.sharePath, "ZBOM-Master-Files");
+      await fsp.mkdir(folder, { recursive: true });
+      const manifestPath = path.join(folder, "manifest.json");
+      const manifest = await readJson(manifestPath, { files: {} });
+      const publishedAt = new Date().toISOString();
+      manifest.files ||= {};
+      manifest.files[section] = { file: definition.file, cleared: true, publishedAt };
+      manifest.updatedAt = publishedAt;
+      await writeJsonAtomic(manifestPath, manifest);
+      await fsp.unlink(path.join(folder, definition.file)).catch(() => {});
+      await masterSyncConfigPatch((next) => {
+        next.sharedMasterVersions[section] = publishedAt;
+        if (onlineKey) next.masterAppliedAt[onlineKey] = publishedAt;
+      }).catch(() => {});
+    } catch { lanOk = false; }
+  }
+  let online = null;
+  if (onlineKey && !opts.skipOnline) online = await clearMasterOnline(onlineKey, opts).catch(() => null);
+  return { ok: lanOk, online };
 }
 
 async function syncSharedMasterFiles(config, force = false) {
   const folder = path.join(config.sharePath, "ZBOM-Master-Files");
   const manifest = await readJson(path.join(folder, "manifest.json"), null);
-  if (!manifest?.files) return { changes: [], versions: config.sharedMasterVersions || {} };
+  if (!manifest?.files) return { changes: [], masterKeys: [], versions: config.sharedMasterVersions || {} };
   const versions = { ...(config.sharedMasterVersions || {}) };
+  const appliedAt = { ...(config.masterAppliedAt || {}) };
   const changes = [];
+  const masterKeys = [];
   for (const [section, definition] of Object.entries(SHARED_MASTER_FILES)) {
     const entry = manifest.files[section];
     if (!entry?.file || (!force && versions[section] === entry.publishedAt)) continue;
+    const onlineKey = MASTER_ONLINE_KEYS[section];
+    const publishedMs = Date.parse(entry.publishedAt || 0) || 0;
+    // Never let an older share copy overwrite a newer local/online
+    // master (e.g. this PC uploaded while the share was unreachable).
+    if (!force && onlineKey && appliedAt[onlineKey]
+      && publishedMs && publishedMs < Date.parse(appliedAt[onlineKey])) {
+      versions[section] = entry.publishedAt;
+      continue;
+    }
+    const destination = userFile(path.join(...definition.local));
+    if (entry.cleared) {
+      await fsp.unlink(destination).catch(() => {});
+      versions[section] = entry.publishedAt;
+      if (onlineKey) {
+        await applyOnlineMasterClear(onlineKey).catch(() => {});
+        masterKeys.push(onlineKey);
+      }
+      changes.push(`${definition.file} cleared`);
+      continue;
+    }
     const source = path.join(folder, path.basename(entry.file));
     if (!fs.existsSync(source)) continue;
-    const destination = userFile(path.join(...definition.local));
     await fsp.mkdir(path.dirname(destination), { recursive: true });
     await fsp.copyFile(source, destination);
     versions[section] = entry.publishedAt || String((await fsp.stat(source)).mtimeMs);
+    if (section === "manpower") cachedManpower = null;
+    if (section === "machineProfile") cachedMachineProfile = null;
+    if (section === "sapAssistant") cachedSapAssistant = null;
+    if (section === "diaWiseSummary") {
+      // Z Summary JSON -> snapshot, so the open Dia module refreshes.
+      const data = await readJson(destination, null);
+      if (data && Array.isArray(data.rows)) {
+        const snapshot = await loadCache();
+        snapshot.zSummary = data.rows;
+        snapshot.zSummaryMeta = data.meta || snapshot.zSummaryMeta;
+        snapshot.sources = snapshot.sources || {};
+        snapshot.sources.zSummary = {
+          filename: data.meta?.filename || "Z Summary", size: 0,
+          modifiedAt: entry.publishedAt || new Date().toISOString(),
+        };
+        snapshot.version = String(Date.now());
+        snapshot.updatedAt = new Date().toISOString();
+        await writeJsonAtomic(userFile("snapshot.json"), snapshot);
+        cachedSnapshot = null;
+      }
+    }
+    if (onlineKey) {
+      masterKeys.push(onlineKey);
+      await noteMasterApplied(onlineKey, entry.publishedAt || new Date().toISOString()).catch(() => {});
+    }
     changes.push(`${definition.file} updated`);
   }
-  return { changes, versions };
+  return { changes, masterKeys, versions };
 }
 
 async function requireSecuredProcessor(event) {
@@ -7783,7 +8634,17 @@ async function clearMasterSection(section) {
     });
     clearedSnapshot = snapshot;
   }
-  return { ok: true, message: "Old master file and its cached data were cleared successfully.", snapshot: clearedSnapshot };
+  // Master propagation (1.0.100): clear reaches every other user too
+  // (LAN tombstone + online clear, queued when offline).
+  const clearSection = resolved.section === "diaWiseSummary" ? "summary" : resolved.section;
+  const cleared = await publishSharedMasterClear(clearSection).catch(() => null);
+  return {
+    ok: true,
+    message: "Old master file and its cached data were cleared successfully."
+      + (cleared?.online?.ok ? " Cleared for all users."
+        : cleared?.online?.message ? ` ${cleared.online.message}` : ""),
+    snapshot: clearedSnapshot,
+  };
 }
 
 async function uploadMasterSection(section, payload) {
@@ -7800,7 +8661,10 @@ async function uploadMasterSection(section, payload) {
   if (path.resolve(source).toLowerCase() !== path.resolve(resolved.target).toLowerCase()) {
     await fsp.copyFile(source, resolved.target);
   }
-  const published = await publishSharedMasterFile(resolved.section, resolved.target);
+  const publishSection = resolved.section === "diaWiseSummary" ? "summary" : resolved.section;
+  const published = await publishSharedMasterFile(publishSection, resolved.target, {
+    sourceFilename: path.basename(source),
+  });
   if (resolved.kind === "shared") {
     const config = await getConfig();
     await saveConfig({
@@ -7812,6 +8676,7 @@ async function uploadMasterSection(section, payload) {
     ok: update ? update.ok : true,
     message: update?.ok === false ? update.message : published.ok
       ? "New master file uploaded, activated and published to all users."
+        + (published.online && !published.online.ok && published.online.message ? ` ${published.online.message}` : "")
       : published.message,
     snapshot: update?.snapshot,
   };
@@ -10747,7 +11612,7 @@ function summarizeUserActivity(events) {
     const previous = await readJson(sessionFile, {});
     const next = { ...previous, masterFile: path.basename(source), masterUpdatedAt: new Date().toISOString() };
     await writeJsonAtomic(sessionFile, next);
-    return { ok: published.ok, message: published.ok ? `Characteristics Master updated: ${path.basename(source)}` : published.message, state: { ...next, masterReady: true, canManageMaster: true, canImport: true, ready: Boolean(next.ready) } };
+    return { ok: published.ok, message: published.ok ? `Characteristics Master updated: ${path.basename(source)}${onlinePublishNote(published)}` : published.message, state: { ...next, masterReady: true, canManageMaster: true, canImport: true, ready: Boolean(next.ready) } };
   });
   ipcMain.handle("erp:import-characteristics-material", async (event) => {
     const trialBlocked = trialGate();
@@ -10931,7 +11796,7 @@ function summarizeUserActivity(events) {
     return {
       ok: true,
       message: saved.published.ok
-        ? `SAP Assistant merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.`
+        ? `SAP Assistant merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.${onlinePublishNote(saved.published)}`
         : `SAP Assistant merged locally (${t.added} new, ${t.updated} updated), but could not be published to users: ${saved.published.message || "share unavailable"}`,
       result: mergeResult,
       state: { ...session, masterReady: true, canUpload: true, canDownload: true },
@@ -11110,7 +11975,7 @@ function summarizeUserActivity(events) {
     return {
       ok: true,
       message: saved.published.ok
-        ? `Manpower merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.`
+        ? `Manpower merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.${onlinePublishNote(saved.published)}`
         : `Manpower merged locally (${t.added} new, ${t.updated} updated), but could not be published to users: ${saved.published.message || "share unavailable"}`,
       result: mergeResult,
       state: { ...session, masterReady: true, canUpload: true },
@@ -11169,7 +12034,7 @@ function summarizeUserActivity(events) {
     const saved = await saveManpowerData(data, null);
     return {
       ok: true,
-      message: saved.published.ok ? "SOP saved." : `SOP saved locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
+      message: saved.published.ok ? `SOP saved.${onlinePublishNote(saved.published)}` : `SOP saved locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
       publishedOk: saved.published.ok,
     };
   });
@@ -11303,7 +12168,7 @@ function summarizeUserActivity(events) {
     });
     return {
       ok: true,
-      message: saved.published.ok ? (isAdd ? `Machine ${machine.workCenter} added.` : `Machine ${machine.workCenter} updated.`) : `Saved locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
+      message: saved.published.ok ? `${isAdd ? `Machine ${machine.workCenter} added.` : `Machine ${machine.workCenter} updated.`}${onlinePublishNote(saved.published)}` : `Saved locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
       machine,
     };
   });
@@ -11329,7 +12194,7 @@ function summarizeUserActivity(events) {
     });
     return {
       ok: true,
-      message: saved.published.ok ? `Machine ${workCenter} deleted.` : `Deleted locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
+      message: saved.published.ok ? `Machine ${workCenter} deleted.${onlinePublishNote(saved.published)}` : `Deleted locally, but could not be published to users: ${saved.published.message || "share unavailable"}`,
     };
   });
   ipcMain.handle("erp:upload-machine-profile-file", async (event, payload) => {
@@ -11378,7 +12243,7 @@ function summarizeUserActivity(events) {
     return {
       ok: true,
       message: saved.published.ok
-        ? `Machine Profile merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.`
+        ? `Machine Profile merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.${onlinePublishNote(saved.published)}`
         : `Machine Profile merged locally (${t.added} new, ${t.updated} updated), but could not be published to users: ${saved.published.message || "share unavailable"}`,
       result: mergeResult,
       state: { ...session, masterReady: true, canUpload: true },
@@ -11526,7 +12391,7 @@ function summarizeUserActivity(events) {
     const previous = await readJson(sessionFile, {});
     const next = { ...previous, masterFile: path.basename(source), masterUpdatedAt: new Date().toISOString() };
     await writeJsonAtomic(sessionFile, next);
-    return { ok: published.ok, message: published.ok ? `ROUTING Master updated and published to all users: ${path.basename(source)}` : published.message, state: { ...next, masterReady: true, canManageMaster: true, canImport: true, ready: Boolean(next.ready) } };
+    return { ok: published.ok, message: published.ok ? `ROUTING Master updated and published to all users: ${path.basename(source)}${onlinePublishNote(published)}` : published.message, state: { ...next, masterReady: true, canManageMaster: true, canImport: true, ready: Boolean(next.ready) } };
   });
   ipcMain.handle("erp:import-routing-material", async (event) => {
     const trialBlocked = trialGate();
@@ -11854,6 +12719,7 @@ function summarizeUserActivity(events) {
       }
     }
 
+    await attachOnlineMasterSyncToken(result.access).catch(() => {});
     // Remember Me: save the encrypted token only when the user asked for
     // it; signing in without it forgets any saved login on this computer.
     // A temporary-password sign-in never saves a login — the user must
@@ -11910,6 +12776,56 @@ function summarizeUserActivity(events) {
     if (!isMainTarget && !account) return { ok: false, message: "Select a valid account first." };
     const temp = tempPasswordForAccount(registry, account, isMainTarget);
     return { ok: true, ...tempCredentialStatus(temp) };
+  });
+  // Master propagation poll (1.0.100): renderer calls every 5s.
+  ipcMain.handle("erp:check-master-updates", async (event) => checkMasterUpdatesMain(event));
+  ipcMain.handle("erp:online-master-sync-status", async (event) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin") return { ok: false, connected: false };
+    return { ok: true, ...(await onlineMasterSyncStatus()) };
+  });
+  ipcMain.handle("erp:online-master-sync-connect", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin" || !adminAuthorized(event, access)) {
+      return { ok: false, message: "Only the Main Admin can connect Online Master Sync." };
+    }
+    const password = String(payload?.password || "");
+    if (!password) return { ok: false, message: "Enter the admin panel password." };
+    const config = await getConfig();
+    const device = await localDeviceIdentity().catch(() => ({}));
+    const result = await onlineApiPost(config, "/api/desktop-login", {
+      employeeId: "31001625",
+      password,
+      rememberMe: true,
+      deviceId: device.deviceId || "",
+      deviceName: device.deviceName || "",
+      deviceType: device.deviceType || "Desktop app",
+    });
+    if (!result.reachable) {
+      return { ok: false, message: "Could not reach the online service. Check the internet connection and try again." };
+    }
+    if (!result.data?.ok || !result.data?.token) {
+      return { ok: false, message: "That admin panel password was not accepted. Use the password you use for the admin panel." };
+    }
+    await saveOnlineMasterSyncToken(result.data.token);
+    if (currentActiveSession) currentActiveSession.masterSyncToken = result.data.token;
+    const retried = await retryPendingMasterPublish(access).catch(() => []);
+    const status = await onlineMasterSyncStatus();
+    return {
+      ok: true, ...status,
+      message: retried.length
+        ? `Online Master Sync connected. ${retried.length} waiting master update(s) published — all users receive them within seconds.`
+        : "Online Master Sync connected. Master uploads from this computer now reach every user within seconds.",
+    };
+  });
+  ipcMain.handle("erp:online-master-sync-disconnect", async (event) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin" || !adminAuthorized(event, access)) {
+      return { ok: false, message: "Only the Main Admin can disconnect Online Master Sync." };
+    }
+    await fsp.unlink(onlineMasterSyncFile()).catch(() => {});
+    if (currentActiveSession) delete currentActiveSession.masterSyncToken;
+    return { ok: true, connected: false, message: "Online Master Sync disconnected on this computer." };
   });
   ipcMain.handle("erp:register-account", async (_event, record) => registerUserAccount(record));
   ipcMain.handle("erp:logout", async (event) => {
@@ -12212,11 +13128,22 @@ function summarizeUserActivity(events) {
     snapshot.updatedAt = new Date().toISOString();
     await writeJsonAtomic(userFile("snapshot.json"), snapshot);
     cachedSnapshot = null;
+    // Master propagation (1.0.100): Z Summary previously stayed on
+    // this PC only. Publish to the office share + online so every
+    // other user receives it within seconds.
+    const localJson = userFile(path.join("master-files", "Z Summary.json"));
+    await writeJsonAtomic(localJson, { rows: snapshot.zSummary, meta: snapshot.zSummaryMeta });
+    const published = await publishSharedMasterFile("diaWiseSummary", localJson, {
+      sourceFilename: path.basename(source),
+    });
     const uploadAccess = await accessForEvent(event);
     const uploadModuleAccess = await effectiveModuleAccessForAccess(uploadAccess);
     return {
       ok: true,
-      message: `Z Summary uploaded: ${path.basename(source)} (${parsed.rows.length.toLocaleString()} rows).`,
+      message: `Z Summary uploaded: ${path.basename(source)} (${parsed.rows.length.toLocaleString()} rows).`
+        + (published.online?.ok
+          ? " Published — all users receive it within seconds."
+          : published.message ? ` ${published.message}` : " Published to office users."),
       snapshot: sanitizeSnapshotForAccess(snapshot, uploadAccess, uploadModuleAccess),
     };
   });
@@ -12299,7 +13226,7 @@ function summarizeUserActivity(events) {
     const previous = await readJson(sessionFile, {});
     const next = { ...previous, masterFile: path.basename(source), masterUpdatedAt: new Date().toISOString() };
     await writeJsonAtomic(sessionFile, next);
-    return { ok: published.ok, message: published.ok ? `ZKNG Master replaced and published to all users: ${path.basename(source)}` : published.message, state: { ...next, masterReady: true, zkngMasterReady: true, canManageMaster: true, canImport: true, ready: Boolean(next.ready), materialReady: Boolean(next.materialReady) } };
+    return { ok: published.ok, message: published.ok ? `ZKNG Master replaced and published to all users: ${path.basename(source)}${onlinePublishNote(published)}` : published.message, state: { ...next, masterReady: true, zkngMasterReady: true, canManageMaster: true, canImport: true, ready: Boolean(next.ready), materialReady: Boolean(next.materialReady) } };
   });
   ipcMain.handle("erp:import-zkng-material", async (event) => {
     const trialBlocked = trialGate();
@@ -12441,7 +13368,7 @@ function summarizeUserActivity(events) {
     const previous = await readJson(sessionFile, {});
     const next = { ...previous, masterFile: path.basename(source), masterUpdatedAt: new Date().toISOString() };
     await writeJsonAtomic(sessionFile, next);
-    return { ok: published.ok, message: published.ok ? `LSMW BOM Master replaced and published to all users: ${path.basename(source)}` : published.message, state: { ...next, masterReady: true, canManageMaster: true, canImport: true, ready: Boolean(next.ready) } };
+    return { ok: published.ok, message: published.ok ? `LSMW BOM Master replaced and published to all users: ${path.basename(source)}${onlinePublishNote(published)}` : published.message, state: { ...next, masterReady: true, canManageMaster: true, canImport: true, ready: Boolean(next.ready) } };
   });
   ipcMain.handle("erp:import-lsmw-bom-material", async (event) => {
     const trialBlocked = trialGate();
@@ -13511,7 +14438,7 @@ function summarizeUserActivity(events) {
     return {
       ok: published.ok,
       message: published.ok
-        ? `Yarn master replaced: ${meta.sourceFileName} (${meta.rows.toLocaleString()} rows, ${meta.components.toLocaleString()} components). BOM Check will use the new master.`
+        ? `Yarn master replaced: ${meta.sourceFileName} (${meta.rows.toLocaleString()} rows, ${meta.components.toLocaleString()} components). BOM Check will use the new master.${onlinePublishNote(published)}`
         : published.message,
       state,
     };

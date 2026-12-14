@@ -8575,6 +8575,9 @@ function setMaterialMenuExpanded(expanded) {
 
 function changeView(view, opts = {}) {
   if (!view) return;
+  if (view === "settings" && typeof refreshOnlineMasterSyncPanel === "function") {
+    refreshOnlineMasterSyncPanel().catch(() => {});
+  }
   // Guest lockdown (1.0.66): private views redirect to a public
   // calculator instead of rendering company data. This also covers
   // a denied/expired user who signs out — guest is narrower, never
@@ -10349,6 +10352,70 @@ async function updateData(force = false, silent = false) {
   return updateResult;
 }
 
+// Master propagation (1.0.100): every 5 seconds ask the main
+// process whether any master changed (office share or online).
+// When one did, refresh the open module and show a notice — no
+// restart or re-login needed.
+let masterPollRunning = false;
+async function pollMasterUpdates() {
+  if (masterPollRunning || !state.authenticated) return;
+  if (typeof window.erp.checkMasterUpdates !== "function") return;
+  masterPollRunning = true;
+  try {
+    const result = await window.erp.checkMasterUpdates();
+    const changed = (result && result.changed) || [];
+    if (!changed.length) return;
+    if (result.snapshot) {
+      state.snapshot = result.snapshot;
+      renderState();
+    }
+    if (result.codeRequirementPreview) {
+      state.codeRequirementPreview = result.codeRequirementPreview;
+      renderCodeRequirementPreview();
+    }
+    const keys = new Set(changed.map((c) => c.key));
+    const snapshotKeys = ["diaWiseSummary", "summary", "codeRequirement", "finishType", "fabricMaster", "departments"];
+    if (!result.snapshot && snapshotKeys.some((k) => keys.has(k))) {
+      await updateData(true, true);
+    }
+    if (keys.has("departments")) await refreshAccess().catch(() => {});
+    if (state.view === "manpower" && keys.has("manpower")) await refreshManpowerState();
+    if (state.view === "machineProfile" && keys.has("machineProfile")) await refreshMachineProfileState();
+    if (state.view === "sapAssistant" && keys.has("sapAssistant")) await refreshSapAssistantState();
+    if (state.view === "diaWiseSummary" && keys.has("diaWiseSummary")) renderDiaWiseSummary();
+    if (state.view === "summary" && keys.has("summary")) renderSummary();
+    if (state.view === "materials" && keys.has("fabricMaster")) renderMaterials();
+    if (state.view === "codeRequirement" && keys.has("codeRequirement")) renderCodeRequirementPreview();
+    if (state.view === "zkngMaterialUpload" && keys.has("zkng")) await refreshZkngState();
+    if (state.view === "routingUploadFormat" && keys.has("routing")) await refreshRoutingState();
+    if (state.view === "lsmwBomUpload" && keys.has("lsmwBom")) await refreshLsmwBomState();
+    if (state.view === "characteristicsUpload" && keys.has("characteristics")) await refreshCharacteristicsState();
+    if (state.view === "bomCheck" && (keys.has("yarnBomCheck") || keys.has("fabricMaster"))) await refreshBomCheckState();
+    showNotice(`Master updated: ${changed.map((c) => c.label).join(", ")}`, "success");
+  } catch (error) { /* next poll retries */ } finally {
+    masterPollRunning = false;
+  }
+}
+
+async function refreshOnlineMasterSyncPanel() {
+  const panel = $("#onlineMasterSyncPanel");
+  if (!panel) return;
+  const isMainAdmin = state.access?.role === "main_admin";
+  panel.classList.toggle("hidden", !isMainAdmin);
+  if (!isMainAdmin || typeof window.erp.onlineMasterSyncStatus !== "function") return;
+  const status = await window.erp.onlineMasterSyncStatus().catch(() => null);
+  const line = $("#onlineMasterSyncStatus");
+  if (!line || !status) return;
+  const pending = [...(status.pendingPublish || []), ...(status.pendingClear || [])];
+  line.textContent = status.connected
+    ? `Connected. Master uploads from this computer reach every user within seconds.${pending.length ? ` Waiting to publish: ${pending.join(", ")}.` : ""}`
+    : `Not connected yet. Office users still receive master uploads through the office network, but website users will not until you connect.${pending.length ? ` Waiting to publish: ${pending.join(", ")}.` : ""}`;
+  $("#onlineMasterSyncDisconnect")?.classList.toggle("hidden", !status.connected);
+  $("#onlineMasterSyncConnect")?.classList.toggle("hidden", Boolean(status.connected));
+  const passwordInput = $("#onlineMasterSyncPassword");
+  if (passwordInput) passwordInput.closest("label")?.classList.toggle("hidden", Boolean(status.connected));
+}
+
 async function updateEverything() {
   const dataResult = await updateData(true, false);
   if (!dataResult) return;
@@ -10544,6 +10611,8 @@ async function initialize() {
     }
   }).catch(() => {});
 
+  window.setTimeout(() => pollMasterUpdates().catch(() => {}), 1500);
+  window.setInterval(() => pollMasterUpdates().catch(() => {}), 5000);
   window.setInterval(() => {
     if ($("#autoUpdate")?.checked && state.authenticated) {
       updateData(false, true).catch(() => {});
@@ -12334,6 +12403,26 @@ $("#setAdminPassword")?.addEventListener("click", async () => {
   $("#newAdminPassword").value = "";
   $("#confirmAdminPassword").value = "";
   await refreshAccess();
+});
+$("#onlineMasterSyncConnect")?.addEventListener("click", async () => {
+  const input = $("#onlineMasterSyncPassword");
+  const button = $("#onlineMasterSyncConnect");
+  if (button) { button.disabled = true; button.textContent = "Connecting…"; }
+  try {
+    const result = await window.erp.onlineMasterSyncConnect(input?.value || "");
+    if (input) input.value = "";
+    showNotice(result.message || (result.ok ? "Connected." : "Could not connect."), result.ok ? "success" : "warning");
+    await refreshOnlineMasterSyncPanel();
+  } catch (error) {
+    showNotice(`Could not connect: ${error.message}`, "warning");
+  } finally {
+    if (button) { button.disabled = false; button.textContent = "Connect"; }
+  }
+});
+$("#onlineMasterSyncDisconnect")?.addEventListener("click", async () => {
+  const result = await window.erp.onlineMasterSyncDisconnect().catch(() => null);
+  showNotice(result?.message || "Disconnected.", result?.ok ? "success" : "warning");
+  await refreshOnlineMasterSyncPanel();
 });
 $("#changeOwnPassword")?.addEventListener("click", async () => {
   const currentPassword = $("#currentOwnPassword").value;

@@ -4157,11 +4157,41 @@ function mainAdminPermissions() {
 // 1.0.65 a guest session reaches only the public calculators, so
 // falling back to guest never widens access). Throws only on
 // database failure; the caller decides whether that is a 503 (signed-in) or guest fallback.
-async function resolveWebSession(db, req, nowFn = () => new Date()) {
+async function resolveWebSession(db, req, nowFn = () => new Date(), opts = {}) {
   const header = String((req.headers && req.headers.authorization) || "");
   const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
   const config = auth.loadAdminConfig();
   if (!token || !config.secret) return { kind: "guest" };
+  // Master propagation (1.0.100): the desktop app polls/publishes
+  // masters with its desktop_user token. Only the master endpoints
+  // opt in (opts.allowDesktopToken) — /api/state and the browser
+  // surfaces keep refusing desktop tokens exactly as before. The
+  // profile, company scope, permissions and single-device checks
+  // below are identical, so this never widens what the user may see.
+  const desktopPayload = opts.allowDesktopToken
+    ? auth.verifyDesktopToken(token, config.secret) : null;
+  if (desktopPayload && isMainAdminId(normalizeId(desktopPayload.u))) {
+    if (db && desktopPayload.sid) {
+      const adminSessionCheck = await sessionsModule.checkSession(db, desktopPayload, nowFn());
+      if (!adminSessionCheck.ok) {
+        return { kind: "guest", sessionRevoked: true, revokeMessage: adminSessionCheck.message };
+      }
+    }
+    const moduleAccess = effectiveModuleAccess(null, null, "31001625", "", true);
+    let scope = companyModule.squareScope(null);
+    if (db) scope = companyModule.squareScope(await companyModule.loadSquareCompany(db));
+    const access = auth.adminAccess(config.username);
+    access.company = companyModule.companyView(scope);
+    access.modulePermissions = mainAdminPermissions();
+    return {
+      kind: "main_admin", tokenKind: "desktop_user",
+      employeeId: "31001625", access, scope,
+      company: companyModule.companyView(scope),
+      moduleAccess, modulePermissions: access.modulePermissions,
+      lockedModules: [],
+      validity: { hasAccount: true, valid: true, expired: false, validUntil: "", daysLeft: 0, isMainAdmin: true },
+    };
+  }
   const adminPayload = auth.verifyTokenPayload(token, config.secret);
   const adminUsername = adminPayload && !mainAdminTokenInvalid(adminPayload, config)
     ? adminPayload.u : null;
@@ -4188,7 +4218,7 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
     access.company = companyModule.companyView(scope);
     access.modulePermissions = mainAdminPermissions();
     return {
-      kind: "main_admin",
+      kind: "main_admin", tokenKind: "main_admin",
       employeeId: "31001625",
       access,
       scope,
@@ -4199,7 +4229,7 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
       validity: { hasAccount: true, valid: true, expired: false, validUntil: "", daysLeft: 0, isMainAdmin: true },
     };
   }
-  const payload = auth.verifyWebToken(token, config.secret);
+  const payload = auth.verifyWebToken(token, config.secret) || desktopPayload;
   if (!payload) return { kind: "guest" };
   const employeeId = normalizeId(payload.u);
   const rows = await companyModule.selectRows(db, "profiles", {
@@ -4245,6 +4275,7 @@ async function resolveWebSession(db, req, nowFn = () => new Date()) {
     // only. Data gates refuse this kind; /api/state treats it as
     // guest; only web-change-password accepts the token itself.
     kind: payload.mustChangePassword === true ? "must_change_password" : "web_user",
+    tokenKind: desktopPayload ? "desktop_user" : "web_user",
     employeeId,
     profile,
     scope,
