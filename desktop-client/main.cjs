@@ -6188,6 +6188,26 @@ function sortManpowerGroups(groups) {
     (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }
 
+// Designation-wise order (1.0.105, user 2026-12-14): seniority order,
+// most senior at top, most junior at bottom — AGM, Sr. Manager,
+// Deputy Manager, Sr. Executive-I/II, Executive-I/II/III, Production
+// Officer, Asst. Production Officer, TO, ATO, Sr. Supervisor,
+// Supervisor, Asst. Supervisor, Fitters, Sr. Operator, Operator,
+// Jr. Operator, Helper last. Unknown designations sit between the
+// officer and supervisor blocks (rank 250) so a new title is visible,
+// never buried. Names matched case/spacing/punctuation-insensitively.
+const MP_DESIGNATION_RANK = {"chief executive officer": 10, "ceo": 10, "managing director": 20, "director": 30, "general manager": 40, "gm": 40, "assistant general manager": 50, "agm": 50, "senior manager": 60, "sr manager": 60, "manager": 70, "deputy manager": 80, "assistant manager": 90, "asst manager": 90, "senior executive i": 100, "sr executive i": 100, "senior executive 1": 100, "sr executive 1": 100, "senior executive ii": 110, "sr executive ii": 110, "senior executive 2": 110, "sr executive 2": 110, "senior executive iii": 120, "sr executive iii": 120, "senior executive 3": 120, "sr executive 3": 120, "executive i": 130, "executive 1": 130, "executive ii": 140, "executive 2": 140, "executive iii": 150, "executive 3": 150, "production officer": 160, "po": 160, "assistant production officer": 170, "asst production officer": 170, "technical officer": 180, "to": 180, "assistant technical officer": 190, "ato": 190, "senior supervisor": 300, "sr supervisor": 300, "supervisor": 310, "assistant supervisor": 320, "asst supervisor": 320, "senior knitting fitter": 330, "sr knitting fitter": 330, "knitting fitter": 340, "senior fitter": 350, "sr fitter": 350, "fitter": 360, "junior fitter": 370, "jr fitter": 370, "senior operator": 380, "sr operator": 380, "operator": 390, "knitting operator": 395, "junior operator": 400, "jr operator": 400, "helper": 410};
+function mpDesignationRank(key) {
+  const rank = MP_DESIGNATION_RANK[mpGroupNorm(key)];
+  return rank == null ? 250 : rank;
+}
+function sortManpowerDesignations(groups) {
+  return [...groups].sort((a, b) =>
+    mpDesignationRank(a.key) - mpDesignationRank(b.key) ||
+    b.rows - a.rows ||
+    (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
 // Serial-wise order (1.0.103, column G): people WITH a Serial come
 // first in natural order (1, 2, 10A, 20A, 40A, 90A ...), people with
 // a blank Serial after them; ties keep file order (sl). Serial falls
@@ -6303,7 +6323,7 @@ function aggregateManpower(rows, scope) {
     scope: hasScope ? { department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "" } : null,
     byFloor: group((r) => r.floor),
     byShift: group((r) => r.shift),
-    byDesignation: group((r) => r.designation),
+    byDesignation: sortManpowerDesignations(group((r) => r.designation)),
     byGroup: sortManpowerGroups(group((r) => r.group || MP_NO_GROUP)),
     bySupervisor: group((r) => r.supervisor || MP_NO_SUPERVISOR),
     byJoiningYear,
