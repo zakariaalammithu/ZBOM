@@ -8059,8 +8059,12 @@ async function publishMasterOnline(key, opts = {}) {
     return { ok: false, queued: false, message: `${label} has no data to publish online yet.` };
   }
   const config = await getConfig();
+  const plainPayload = JSON.stringify(built.payload);
+  const wirePayload = plainPayload.length > 900000 && !built.payload.gzipB64
+    ? { gzipPayloadB64: zlib.gzipSync(Buffer.from(plainPayload)).toString("base64") }
+    : built.payload;
   const result = await onlineApiPost(config, "/api/masters/publish", {
-    key, payload: built.payload,
+    key, payload: wirePayload,
     sourceFilename: opts.sourceFilename || built.sourceFilename || "",
   }, token, 30000);
   if (result.reachable && result.data?.ok) {

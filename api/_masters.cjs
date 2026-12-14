@@ -13,6 +13,7 @@
 // key server-side before storage, whatever the client sent.
 "use strict";
 
+const zlib = require("node:zlib");
 const auth = require("./_auth.cjs");
 const companyModule = require("./_company.cjs");
 
@@ -128,8 +129,22 @@ function masterRowCount(key, payload) {
 }
 
 // Returns { ok, payload, rowCount } or { ok:false, status, message }.
-function validateMasterPayload(key, payload) {
+function validateMasterPayload(key, payload, fromGzip) {
   if (!MASTER_DEFS[key]) return { ok: false, status: 404, message: "Unknown master." };
+  // Gzip transport (1.0.101): large masters (Yarn 36k rows, Circular
+  // Knitting Summary) exceed the ~3.8 MB request cap as plain JSON.
+  // Clients gzip the payload; the server stores the plain payload.
+  if (payload && typeof payload.gzipPayloadB64 === "string" && payload.gzipPayloadB64) {
+    if (payload.gzipPayloadB64.length > 3.9 * 1024 * 1024) {
+      return { ok: false, status: 413, message: "Master data is too large to save online even gzipped (limit about 3.9 MB)." };
+    }
+    try {
+      const inner = JSON.parse(zlib.gunzipSync(Buffer.from(payload.gzipPayloadB64, "base64"), { maxOutputLength: 40 * 1024 * 1024 }).toString("utf8"));
+      return validateMasterPayload(key, inner, true);
+    } catch (error) {
+      return { ok: false, status: 400, message: "Master data could not be decompressed." };
+    }
+  }
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return { ok: false, status: 400, message: "Master data is missing." };
   }
@@ -163,7 +178,7 @@ function validateMasterPayload(key, payload) {
   }
   const rowCount = masterRowCount(key, clean);
   if (!rowCount) return { ok: false, status: 400, message: "Master data has no rows — refusing to save an empty master." };
-  if (JSON.stringify(clean).length > MAX_MASTER_BYTES) {
+  if (!fromGzip && JSON.stringify(clean).length > MAX_MASTER_BYTES) {
     return { ok: false, status: 413, message: "Master data is too large to save from the panel (limit about 3.8 MB)." };
   }
   return { ok: true, payload: clean, rowCount };

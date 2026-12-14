@@ -1345,7 +1345,8 @@ nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11p
 
 /* 1.0.93: Dia Wise column filters + master upload Save bar */
 .dia-column-filter{width:100%;min-width:70px;margin-top:4px;padding:3px 6px;font-size:11px;border:1px solid #cbd5e1;border-radius:6px;box-sizing:border-box}
-.master-save-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:14px 0;padding:12px 14px;border:1px solid #93c5fd;background:#eff6ff;border-radius:10px}
+.master-save-bar{position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:9999;width:min(920px,calc(100vw - 32px));display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:14px 16px;border:2px solid #1663c7;background:#eff6ff;border-radius:12px;box-shadow:0 12px 32px rgba(15,23,42,.28)}
+.master-save-bar.master-save-error{border-color:#dc2626;background:#fef2f2}
 .master-save-bar span{flex:1;min-width:200px;font-size:13px}
 .master-save-bar .master-save-btn{background:#1663c7;color:#fff;border:0;padding:8px 22px;border-radius:8px;font-weight:600;cursor:pointer}
 .master-save-bar .master-save-cancel{background:#fff;border:1px solid #cbd5e1;padding:8px 16px;border-radius:8px;cursor:pointer}

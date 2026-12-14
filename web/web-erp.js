@@ -344,10 +344,15 @@
     try {
       var token = getToken();
       if (!token) return { ok: false, message: "not signed in" };
+      var wirePayload = payload;
+      var plain = JSON.stringify(payload);
+      if (plain.length > 900000 && !(payload && payload.gzipB64)) {
+        wirePayload = { gzipPayloadB64: await gzipTextToB64(plain) };
+      }
       var res = await fetch("/api/admin/masters/" + key, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
-        body: JSON.stringify({ payload: payload, sourceFilename: sourceFilename || "" })
+        body: JSON.stringify({ payload: wirePayload, sourceFilename: sourceFilename || "" })
       });
       var data = await res.json().catch(function () { return null; });
       if (!res.ok || !data || data.ok === false) {

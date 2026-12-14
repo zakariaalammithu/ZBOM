@@ -10805,9 +10805,10 @@ document.addEventListener("dblclick", (event) => {
 // selected file and changes nothing. There is no Save button before
 // a file is chosen.
 function masterUploadCall(button, options) {
-  if (button.classList.contains("master-file-action")) {
-    return window.erp.uploadMasterSection(button.dataset.masterSection, null, options);
-  }
+  // Dedicated id handlers first (1.0.101): Characteristics/ZKNG buttons
+  // also carry .master-file-action, and the generic master-section path
+  // cannot handle Characteristics on desktop (no target) and does not
+  // refresh ZKNG state — Save never appeared / data never updated.
   switch (button.id) {
     case "uploadZSummaryBtn": return window.erp.uploadZSummaryFile(options);
     case "uploadManpowerFile": return window.erp.uploadManpowerFile(options);
@@ -10818,11 +10819,20 @@ function masterUploadCall(button, options) {
     case "uploadZkngMaster": return window.erp.uploadZkngMaster(null, options);
     case "uploadYarnMaster": return window.erp.uploadYarnMaster(options);
     case "uploadLsmwBomMaster": return window.erp.uploadLsmwBomMaster(null, options);
-    default: return null;
+    default: {
+      if (!button.classList.contains("master-file-action")) return null;
+      const section = button.dataset.masterSection;
+      if (section === "diaWiseSummary") return window.erp.uploadZSummaryFile(options);
+      if (section === "routingUploadFormat") return window.erp.uploadRoutingMaster(null, options);
+      if (section === "zkngMaterialUpload") return window.erp.uploadZkngMaster(null, options);
+      if (section === "lsmwBomUpload") return window.erp.uploadLsmwBomMaster(null, options);
+      if (section === "characteristicsUpload") return window.erp.uploadCharacteristicsMaster(null, options);
+      return window.erp.uploadMasterSection(section, null, options);
+    }
   }
 }
 async function masterUploadAfter(button, result) {
-  if (button.classList.contains("master-file-action")) {
+  if (button.classList.contains("master-file-action") && !document.getElementById(button.id)?.matches("#uploadCharacteristicsMaster,#uploadZkngMaster")) {
     const control = button.closest(".master-file-control");
     const status = control?.querySelector(".master-file-status");
     if (status) {
@@ -10833,9 +10843,19 @@ async function masterUploadAfter(button, result) {
     }
     if (result?.snapshot) {
       state.snapshot = result.snapshot;
+      state.zSummaryDrilldown = null;
       renderState();
       renderCodeRequirementPreview();
     }
+    const section = button.dataset.masterSection;
+    if (result?.ok && section === "routingUploadFormat") await refreshRoutingState().catch(() => {});
+    if (result?.ok && section === "zkngMaterialUpload") await refreshZkngState().catch(() => {});
+    if (result?.ok && section === "lsmwBomUpload") await refreshLsmwBomState().catch(() => {});
+    if (result?.ok && section === "characteristicsUpload") await refreshCharacteristicsState().catch(() => {});
+    if (result?.state && section === "characteristicsUpload") { state.characteristics = result.state; renderCharacteristicsState(); }
+    if (result?.state && section === "routingUploadFormat") { state.routing = result.state; renderRoutingState(); }
+    if (result?.state && section === "zkngMaterialUpload") { state.zkng = result.state; renderZkngState(); }
+    if (result?.state && section === "lsmwBomUpload") { state.lsmwBom = result.state; renderLsmwBomState(); }
     return;
   }
   switch (button.id) {
@@ -10912,11 +10932,28 @@ document.addEventListener("click", async (event) => {
   button.disabled = false;
   if (!staged || staged.canceled) return; // chooser canceled: no Save bar, no change
   if (!staged.staged) {
-    showNotice(staged.message || "The file could not be read.", staged.ok ? "success" : "warning");
-    if (staged.ok) await masterUploadAfter(button, staged);
+    if (staged.ok) {
+      showNotice(staged.message || "Master file saved.", "success");
+      await masterUploadAfter(button, staged);
+    } else {
+      // Persistent, impossible-to-miss error bar (1.0.101): a transient
+      // notice was easy to miss, leaving the user thinking no Save
+      // button appeared and nothing updated.
+      const errBar = document.createElement("div");
+      errBar.className = "master-save-bar master-save-error";
+      const errText = document.createElement("span");
+      errText.textContent = `Upload failed: ${staged.message || "The file could not be read."} No data was changed. Please check the file and upload again.`;
+      const close = document.createElement("button");
+      close.type = "button";
+      close.className = "master-save-cancel";
+      close.textContent = "Close";
+      close.addEventListener("click", () => errBar.remove());
+      errBar.append(errText, close);
+      document.body.appendChild(errBar);
+      close.focus();
+    }
     return;
   }
-  const section = button.closest("section.view") || button.parentElement;
   const bar = document.createElement("div");
   bar.className = "master-save-bar";
   const text = document.createElement("span");
@@ -10950,8 +10987,11 @@ document.addEventListener("click", async (event) => {
     }
   });
   bar.append(text, save, cancel);
-  section.appendChild(bar);
-  bar.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  // Fixed to the bottom of the window (1.0.101): appending at the end
+  // of a long section (Dia Wise Summary detail table) hid the Save
+  // button far below the fold, so users never saw it and data never
+  // updated. Body-append also survives module re-renders/polling.
+  document.body.appendChild(bar);
   save.focus();
 }, true);
 
