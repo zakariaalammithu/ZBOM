@@ -3383,13 +3383,35 @@ function mergeManpowerData(existing, uploaded) {
 var MP_GROUP_ORDER = [
   "Head of Department",
   "Head of East Jamirdia",
-  "Knitting and Collar Production Planning",
+  "Knitting Production Planning",
   "Fabric Code Team",
   "Sample & Development",
   "SubContact"
 ];
 function mpGroupNorm(key) {
   return String(key == null ? "" : key).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
+}
+// "Knitting Production Planning" is group #3 (user 2026-12-14).
+// Faisal's Excel group/work place reads "Knitting and Collar
+// Production Planning" (also written with "&") — same group, shown
+// under the #3 display name everywhere in Group-wise.
+function mpGroupDisplay(key) {
+  var norm = mpGroupNorm(key);
+  if (norm === "knitting production planning" ||
+      norm === "knitting and collar production planning" ||
+      norm === "knitting collar production planning") {
+    return "Knitting Production Planning";
+  }
+  return String(key == null ? "" : key).trim();
+}
+// Bundled group (1.0.106, user Excel 2026-12-14): Faisal Reza
+// Shahajahan (31003612), "Knitting & Collar Production Planning"
+// (Group col I, Work Place col K). Fills only a blank master group;
+// the latest uploaded file always wins.
+var MP_BUNDLED_GROUPS = { "31003612": "Knitting & Collar Production Planning" };
+function mpEffectiveGroup(row) {
+  var g = String((row && row.group) || "").trim();
+  return g || MP_BUNDLED_GROUPS[String((row && row.id) || "")] || "";
 }
 function mpGroupRank(key) {
   var norm = mpGroupNorm(key);
@@ -3458,7 +3480,7 @@ function aggregateManpower(rows, scope) {
     byFloor: group(function (r) { return r.floor; }),
     byShift: group(function (r) { return r.shift; }),
     byDesignation: sortManpowerDesignations(group(function (r) { return r.designation; })),
-    byGroup: sortManpowerGroups(group(function (r) { return r.group || MP_NO_GROUP; })),
+    byGroup: sortManpowerGroups(group(function (r) { return mpGroupDisplay(mpEffectiveGroup(r)) || MP_NO_GROUP; })),
     bySupervisor: group(function (r) { return r.supervisor || MP_NO_SUPERVISOR; }),
     byJoiningYear: group(function (r) { return (r.joiningDate || "").slice(0, 4) || "Unknown"; }),
     bySection: group(function (r) { return r.section; }),
@@ -3621,7 +3643,7 @@ function filterManpowerPeople(rows, opts) {
     if (dg && (r.designation || "").trim() !== dg) return false;
     if (sv && (sv === MP_NO_SUPERVISOR ? (r.supervisor || "").trim() !== "" : (r.supervisor || "").trim() !== sv)) return false;
     if (sh && (r.shift || "").trim() !== sh) return false;
-    if (gr && (gr === MP_NO_GROUP ? (r.group || "").trim() !== "" : (r.group || "").trim() !== gr)) return false;
+    if (gr && (gr === MP_NO_GROUP ? mpEffectiveGroup(r) !== "" : mpGroupDisplay(mpEffectiveGroup(r)) !== mpGroupDisplay(gr))) return false;
     return manpowerRowMatches(r, opts && opts.query);
   }));
 }

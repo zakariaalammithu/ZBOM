@@ -6166,13 +6166,37 @@ const MP_NO_GROUP = "No group";
 const MP_GROUP_ORDER = [
   "Head of Department",
   "Head of East Jamirdia",
-  "Knitting and Collar Production Planning",
+  "Knitting Production Planning",
   "Fabric Code Team",
   "Sample & Development",
   "SubContact",
 ];
 function mpGroupNorm(key) {
   return String(key ?? "").toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
+}
+// "Knitting Production Planning" is group #3 (user 2026-12-14).
+// Faisal's Excel group/work place reads "Knitting and Collar
+// Production Planning" (also written with "&") — same group, shown
+// under the #3 display name everywhere in Group-wise.
+function mpGroupDisplay(key) {
+  const norm = mpGroupNorm(key);
+  if (norm === "knitting production planning" ||
+      norm === "knitting and collar production planning" ||
+      norm === "knitting collar production planning") {
+    return "Knitting Production Planning";
+  }
+  return String(key ?? "").trim();
+}
+// Bundled group (1.0.106, user Excel 2026-12-14): Faisal Reza
+// Shahajahan (31003612) is in "Knitting & Collar Production
+// Planning" in the Excel (Group col I and Work Place col K), but the
+// live master had not been Upload & Merged yet, so he did not appear
+// under the group. Fill only when the master group is blank; the
+// latest uploaded file always wins.
+const MP_BUNDLED_GROUPS = { "31003612": "Knitting & Collar Production Planning" };
+function mpEffectiveGroup(row) {
+  const g = String(row?.group ?? "").trim();
+  return g || MP_BUNDLED_GROUPS[String(row?.id ?? "")] || "";
 }
 function mpGroupRank(key) {
   const norm = mpGroupNorm(key);
@@ -6324,7 +6348,7 @@ function aggregateManpower(rows, scope) {
     byFloor: group((r) => r.floor),
     byShift: group((r) => r.shift),
     byDesignation: sortManpowerDesignations(group((r) => r.designation)),
-    byGroup: sortManpowerGroups(group((r) => r.group || MP_NO_GROUP)),
+    byGroup: sortManpowerGroups(group((r) => mpGroupDisplay(mpEffectiveGroup(r)) || MP_NO_GROUP)),
     bySupervisor: group((r) => r.supervisor || MP_NO_SUPERVISOR),
     byJoiningYear,
     bySection: group((r) => r.section),
@@ -6434,7 +6458,7 @@ function filterManpowerPeople(rows, { query, floor, department, designation, sup
     if (dg && (r.designation || "").trim() !== dg) return false;
     if (sv && (sv === MP_NO_SUPERVISOR ? (r.supervisor || "").trim() !== "" : (r.supervisor || "").trim() !== sv)) return false;
     if (sh && (r.shift || "").trim() !== sh) return false;
-    if (gr && (gr === MP_NO_GROUP ? (r.group || "").trim() !== "" : (r.group || "").trim() !== gr)) return false;
+    if (gr && (gr === MP_NO_GROUP ? mpEffectiveGroup(r) !== "" : mpGroupDisplay(mpEffectiveGroup(r)) !== mpGroupDisplay(gr))) return false;
     return manpowerRowMatches(r, query);
   }));
 }

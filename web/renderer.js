@@ -1809,6 +1809,14 @@ const MP_BUNDLED_PHOTOS = {"31001625": "data:image/jpeg;base64,/9j/4AAQSkZJRgABA
 // Upload & Merge. A Job Description from the latest uploaded file
 // always replaces the bundled one.
 const MP_BUNDLED_JOB_DESCRIPTIONS = {"31001625":"1.\tFabric Material Code Creation & ERP-CTM Support\r\n2.\tFabric Requirement Verification\r\n3.\tMaterial Characteristics & SAP Master Data\r\n4.\tBOM, Routing & Batch Assignment\r\n5.\tSAP Order & BOM Verification\r\n6.\tOrder Sheet Checking & Coordination\r\n7.\tYarn Allocation Support\r\n8.\tKnitting Order Summary & Production Balance Monitoring\r\n9.\tCross-Functional Coordination","31003612":"1. Prepare and execute daily, weekly, and monthly production plans for Knitting and Collar sections.\r\n2. Ensure timely fabric and collar production according to buyer requirements and delivery schedules.\r\n3. Allocate knitting machines, manpower, and production capacity based on order priorities.\r\n4. Monitor daily production targets and ensure achievement of planned production.\r\n5. Coordinate with Merchandising, Marketing, Dyeing, and other related departments to ensure smooth production flow.\r\n6. Monitor yarn availability, fabric requirements, and collar materials to avoid production delays.\r\n7. Ensure proper machine utilization and minimize machine downtime and production losses.\r\n8. Monitor fabric and collar quality and take necessary action to reduce defects and rejection.\r\n9. Analyze production performance, identify bottlenecks, and implement improvement plans to increase productivity.\r\n10. Lead and supervise the Knitting and Collar teams to ensure production efficiency, quality, and on-time delivery."};
+// Bundled Work Place (1.0.106, user Excel 2026-12-14): Faisal Reza
+// Shahajahan (31003612) — "Knitting & Collar Production Planning"
+// (Excel Work Place col K). Shown when the master Work Place is
+// blank; the latest uploaded file always wins.
+const MP_BUNDLED_WORK_PLACES = { "31003612": "Knitting & Collar Production Planning" };
+function mpWorkPlace(person) {
+  return (person && person.workPlace) || MP_BUNDLED_WORK_PLACES[String(person && person.id)] || "";
+}
 function mpJobDescription(person) {
   return (person && person.jobDescription) || MP_BUNDLED_JOB_DESCRIPTIONS[String(person && person.id)] || "";
 }
@@ -2033,7 +2041,7 @@ function renderManpowerPerson() {
         <div class="mp-profile-id">
           <h3>${escapeHtmlLocal(p.name || "")}</h3>
           <span class="mp-profile-line mp-profile-designation">${escapeHtmlLocal(p.designation || "—")}</span>
-          <span class="mp-profile-line mp-profile-workplace">${escapeHtmlLocal(p.workPlace || "—")}</span>
+          <span class="mp-profile-line mp-profile-workplace">${escapeHtmlLocal(mpWorkPlace(p) || "—")}</span>
           <span class="mp-profile-line mp-profile-empid">Employee ID ${escapeHtmlLocal(String(p.id))}</span>
           ${photoActionsHtml}
         </div>
@@ -2043,7 +2051,7 @@ function renderManpowerPerson() {
           ${field("Department", p.department)}
           ${field("Work Location", p.workLocation)}
           ${field("Floor", p.floor)}
-          ${field("Work Place / Job", p.workPlace)}
+          ${field("Work Place / Job", mpWorkPlace(p))}
           ${field("Shift", p.shift)}
         </div>
       </section>
