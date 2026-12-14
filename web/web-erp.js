@@ -1937,6 +1937,42 @@
     }
   }
 
+  // Person photos (1.0.104): Admin AND Sub Admin (power_user) may
+  // upload, one by one or bulk; Master User / Main Admin too.
+  async function mpCanEditPhoto() {
+    try {
+      var accessState = await getAccessState();
+      var role = accessState && accessState.access && accessState.access.role;
+      return ["power_user", "master_user", "admin", "main_admin", "company_admin"].includes(role);
+    } catch (error) { return false; }
+  }
+
+  // Photo saves publish through /api/masters/publish (upload-permission
+  // gate) so a Sub Admin save really reaches everyone — the panel
+  // route (/api/admin/masters) is Main-Admin authority only.
+  async function persistManpowerPhotos() {
+    try {
+      var token = getToken();
+      if (!token) return { ok: false, message: "not signed in" };
+      var payload = { rows: stripManpowerSalary(manpowerSession.data.rows) };
+      var plain = JSON.stringify(payload);
+      var wirePayload = plain.length > 900000 ? { gzipPayloadB64: await gzipTextToB64(plain) } : payload;
+      var res = await fetch("/api/masters/publish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
+        body: JSON.stringify({ key: "manpower", payload: wirePayload, sourceFilename: manpowerSession.meta ? manpowerSession.meta.filename : "" })
+      });
+      var data = await res.json().catch(function () { return null; });
+      if (!res.ok || !data || data.ok === false) {
+        return { ok: false, message: (data && data.message) || ("save failed (" + res.status + ")") };
+      }
+      if (data.master) noteMasterVersion("manpower", data.master.updatedAt);
+      return { ok: true, master: data.master };
+    } catch (error) {
+      return { ok: false, message: error && error.message ? error.message : String(error) };
+    }
+  }
+
   async function bomCheckV2AdminName() {
     try {
       var accessState = await getAccessState();
@@ -3171,7 +3207,7 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     id: at("ID"),
     name: at("EMPLOYEE NAME"),
     designation: at("DESIGNATION"),
-    department: at("DEPARTMENT"),
+    department: /circu+l+ar knitting/i.test(at("DEPARTMENT")) ? "Knitting" : at("DEPARTMENT"),
     workLocation: at("WORK LOCATION"),
     serial: serial,
     section: section,
@@ -3265,7 +3301,7 @@ function mergeManpowerData(existing, uploaded) {
   });
   var byKey = new Map(rows.map(function (r) { return [mpPersonKey(r), r]; }));
   var totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  var fields = ["name", "designation", "department", "workLocation", "serial", "section", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "jobDescription", "sop"];
+  var fields = ["name", "designation", "department", "workLocation", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "jobDescription", "sop"];
   (uploaded && uploaded.rows || []).forEach(function (incoming) {
     var key = mpPersonKey(incoming);
     if (!key) { totals.skipped += 1; return; }
@@ -3292,6 +3328,13 @@ function mergeManpowerData(existing, uploaded) {
       current.supervisor = incoming.supervisor || "";
       changed = true;
     }
+    // Serial (column G, 1.0.104): ordering-only, latest upload wins
+    // wholesale (blank included); file order follows latest upload.
+    if (Object.prototype.hasOwnProperty.call(incoming, "serial")) {
+      var nextSerial = incoming.serial || "";
+      if ((current.serial || "") !== nextSerial) { current.serial = nextSerial; current.section = nextSerial; changed = true; }
+    }
+    if (isFinite(Number(incoming.sl)) && Number(incoming.sl) > 0) current.sl = Number(incoming.sl);
     fields.forEach(function (field) {
       var next = incoming[field];
       if (next === "" || next === null || next === undefined) return;
@@ -4516,7 +4559,7 @@ async function ensureSapAssistantSeed() {
       masterReady: data.rows.length > 0,
       canUpload: isAdmin,
       canEditSop: isAdmin,
-      canEditPhoto: isAdmin,
+      canEditPhoto: await mpCanEditPhoto(),
       canDownload: isAdmin,
       salaryAllowed: false,
       masterFile: manpowerSession.meta ? manpowerSession.meta.filename : null,
@@ -4655,7 +4698,7 @@ async function ensureSapAssistantSeed() {
   // Stored in the Manpower master rows and persisted online, so every
   // user (web + desktop sync) sees it. Empty photo = remove.
   async function saveManpowerPhoto(payload) {
-    if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to change a person photo." };
+    if (!(await mpCanEditPhoto())) return { ok: false, message: "Access Restricted. Admin or Sub Admin only can change a person photo." };
     var photo = validMpPhoto(payload && payload.photo);
     if (payload && payload.photo && !photo) {
       return { ok: false, message: "That photo could not be used. Please choose a PNG, JPG or WebP image." };
@@ -4665,8 +4708,7 @@ async function ensureSapAssistantSeed() {
     manpowerSession.data.rows.forEach(function (r) { if (String(r.id) === String(payload && payload.id)) person = r; });
     if (!person) return { ok: false, message: "Person not found." };
     person.photo = photo;
-    var photoSaved = await persistMaster("manpower", { rows: stripManpowerSalary(manpowerSession.data.rows) },
-      manpowerSession.meta ? manpowerSession.meta.filename : "");
+    var photoSaved = await persistManpowerPhotos();
     return { ok: true, photo: photo, message: (photo ? "Photo saved." : "Photo removed.") + masterSavedNote(photoSaved) };
   }
 
@@ -4674,7 +4716,7 @@ async function ensureSapAssistantSeed() {
   // name. dryRun = preview only; Save applies all + one online persist.
   // Re-uploading the same ID replaces that person's photo.
   async function saveManpowerPhotos(payload) {
-    if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload person photos." };
+    if (!(await mpCanEditPhoto())) return { ok: false, message: "Access Restricted. Admin or Sub Admin only can upload person photos." };
     var items = payload && Array.isArray(payload.items) ? payload.items.slice(0, 2000) : [];
     if (!items.length) return { ok: false, message: "No photos were selected." };
     await ensureManpowerSeed();
@@ -4711,8 +4753,7 @@ async function ensureSapAssistantSeed() {
       return preview;
     }
     matched.forEach(function (entry) { entry.person.photo = entry.photo; });
-    var saved = await persistMaster("manpower", { rows: stripManpowerSalary(manpowerSession.data.rows) },
-      manpowerSession.meta ? manpowerSession.meta.filename : "");
+    var saved = await persistManpowerPhotos();
     preview.message = matchedCount + " photo(s) saved"
       + (unmatched.length ? ", " + unmatched.length + " unmatched skipped" : "")
       + "." + masterSavedNote(saved);

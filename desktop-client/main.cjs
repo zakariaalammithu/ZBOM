@@ -5967,7 +5967,9 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     id: at("ID"),
     name: at("EMPLOYEE NAME"),
     designation: at("DESIGNATION"),
-    department: at("DEPARTMENT"),
+    // User file spells it "Circullar Knitting" (1.0.104): normalize to
+    // the canonical "Knitting" so cards/filters keep matching.
+    department: /circu+l+ar knitting/i.test(at("DEPARTMENT")) ? "Knitting" : at("DEPARTMENT"),
     workLocation: at("WORK LOCATION"),
     serial,
     section,
@@ -6071,7 +6073,7 @@ function mergeManpowerData(existing, uploaded) {
   });
   const byKey = new Map(rows.map((r) => [mpPersonKey(r), r]));
   const totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  const fields = ["name", "designation", "department", "workLocation", "serial", "section", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "jobDescription", "sop"];
+  const fields = ["name", "designation", "department", "workLocation", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "jobDescription", "sop"];
   for (const incoming of (uploaded?.rows || [])) {
     const key = mpPersonKey(incoming);
     if (!key) { totals.skipped += 1; continue; }
@@ -6095,6 +6097,15 @@ function mergeManpowerData(existing, uploaded) {
       current.supervisor = incoming.supervisor || "";
       changed = true;
     }
+    // Serial (column G, 1.0.104) is ordering-only and the latest upload
+    // wins wholesale, blank included: removing a Serial in the file
+    // moves the person after the Serial rows. File order (sl) also
+    // follows the latest upload for ties within one Serial.
+    if (Object.prototype.hasOwnProperty.call(incoming, "serial")) {
+      const nextSerial = incoming.serial || "";
+      if ((current.serial || "") !== nextSerial) { current.serial = nextSerial; current.section = nextSerial; changed = true; }
+    }
+    if (Number.isFinite(Number(incoming.sl)) && Number(incoming.sl) > 0) current.sl = Number(incoming.sl);
     for (const field of fields) {
       const next = incoming[field];
       if (next === "" || next === null || next === undefined) continue;
@@ -8598,6 +8609,22 @@ async function requireSecuredProcessor(event) {
   const allowedRoles = new Set(["master_user", "admin", "main_admin"]);
   if (!allowedRoles.has(access.role)) {
     return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
+  }
+  return { ok: true, access };
+}
+
+
+// Person photos (1.0.104): Admin AND Sub Admin (power_user) may upload
+// photos one by one or in bulk, plus Master User / Main Admin.
+async function requirePhotoEditor(event) {
+  const session = sessionForEvent(event);
+  if (!session) return { ok: false, message: "Access Restricted. Please log in as Admin or Sub Admin to upload person photos." };
+  if (session.mustChangePassword) {
+    return { ok: false, code: "must-change-password", message: "Please set a new password first — a temporary-password sign-in can only change the password." };
+  }
+  const access = await getCurrentAccess(session.username);
+  if (!["power_user", "master_user", "admin", "main_admin"].includes(access.role)) {
+    return { ok: false, message: "Access Restricted. Admin or Sub Admin only can upload person photos." };
   }
   return { ok: true, access };
 }
@@ -11918,7 +11945,7 @@ function summarizeUserActivity(events) {
       masterReady: fs.existsSync(path.join(targetDir, MANPOWER_MASTER_FILE)) || fs.existsSync(path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE)),
       canUpload: ["master_user", "admin", "main_admin"].includes(access.role),
       canEditSop: ["master_user", "admin", "main_admin"].includes(access.role),
-      canEditPhoto: ["master_user", "admin", "main_admin"].includes(access.role),
+      canEditPhoto: ["power_user", "master_user", "admin", "main_admin"].includes(access.role),
       canDownload: ["master_user", "admin", "main_admin"].includes(access.role),
       salaryAllowed,
       // Salary years present in the data (["2026"], later ["2026","2027"]).
@@ -12112,12 +12139,8 @@ function summarizeUserActivity(events) {
     if (validityBlocked) return validityBlocked;
     const moduleDenied = await moduleAccessDenied(event, "manpower", "edit");
     if (moduleDenied) return moduleDenied;
-    const authorization = await requireSecuredProcessor(event);
+    const authorization = await requirePhotoEditor(event);
     if (!authorization.ok) return authorization;
-    const access = await accessForEvent(event);
-    if (!["master_user", "admin", "main_admin"].includes(access.role)) {
-      return { ok: false, message: "Access Restricted. Master User / Admin only can change a person photo." };
-    }
     const photo = validMpPhoto(payload?.photo);
     if (payload?.photo && !photo) {
       return { ok: false, message: "That photo could not be used. Please choose a PNG, JPG or WebP image." };
@@ -12148,12 +12171,8 @@ function summarizeUserActivity(events) {
     if (validityBlocked) return validityBlocked;
     const moduleDenied = await moduleAccessDenied(event, "manpower", "edit");
     if (moduleDenied) return moduleDenied;
-    const authorization = await requireSecuredProcessor(event);
+    const authorization = await requirePhotoEditor(event);
     if (!authorization.ok) return authorization;
-    const access = await accessForEvent(event);
-    if (!["master_user", "admin", "main_admin"].includes(access.role)) {
-      return { ok: false, message: "Access Restricted. Master User / Admin only can upload person photos." };
-    }
     const items = Array.isArray(payload?.items) ? payload.items.slice(0, 2000) : [];
     if (!items.length) return { ok: false, message: "No photos were selected." };
     const data = await loadManpowerData();

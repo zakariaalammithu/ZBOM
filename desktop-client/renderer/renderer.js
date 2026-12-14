@@ -4000,9 +4000,9 @@ function renderManpowerDashboard(agg, supervisorIds) {
   el.innerHTML = scopeNote +
     `<div class="mcp-groups">` +
     floorWise(agg.byDepartmentFloor) +
-    groupList("Designation-wise", agg.byDesignation, "designation") +
-    supervisorList(agg.bySupervisor) +
     groupList("Group-wise", agg.byGroup, "group") +
+    supervisorList(agg.bySupervisor) +
+    groupList("Designation-wise", agg.byDesignation, "designation") +
     `</div>`;
 }
 
@@ -4100,7 +4100,7 @@ function renderManpowerPeople() {
   if (!current.query && !state.manpowerScope) {
     if (countEl) countEl.textContent = "";
     if (tableEl) {
-      tableEl.innerHTML = `<tbody><tr><td colspan="8" class="mp-search-hint">Search by ID or name — type an ID (e.g. 31001625) or a name (e.g. Zakaria) to find one person, or click a card or a dashboard row above to browse a group.</td></tr></tbody>`;
+      tableEl.innerHTML = `<tbody><tr><td colspan="7" class="mp-search-hint">Search by ID or name — type an ID (e.g. 31001625) or a name (e.g. Zakaria) to find one person, or click a card or a dashboard row above to browse a group.</td></tr></tbody>`;
     }
     if (pagerEl) pagerEl.classList.add("hidden");
     return;
@@ -4121,10 +4121,10 @@ function renderManpowerPeople() {
   }
   const salaryAllowed = !!data.salaryAllowed;
   const salaryYear = mpLatestSalaryYear(data);
-  const head = `<thead><tr><th>Serial</th><th>ID</th><th>Name</th><th>Designation</th><th>Department</th><th>Floor</th><th>Shift</th>${salaryAllowed ? `<th>Salary ${escapeHtml(salaryYear)}</th>` : ""}</tr></thead>`;
+  const head = `<thead><tr><th>ID</th><th>Name</th><th>Designation</th><th>Department</th><th>Floor</th><th>Shift</th>${salaryAllowed ? `<th>Salary ${escapeHtml(salaryYear)}</th>` : ""}</tr></thead>`;
   const body = data.rows.length
-    ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtml(String(row.id))}"><td>${escapeHtml(row.serial ?? row.section ?? "")}</td><td>${escapeHtml(String(row.id))}</td><td>${escapeHtml(row.name || "")}</td><td>${escapeHtml(row.designation || "")}</td><td>${escapeHtml(row.department || "")}</td><td>${escapeHtml(row.floor || "")}</td><td>${escapeHtml(row.shift || "")}</td>${salaryAllowed ? `<td class="numeric-cell">${row.salary == null ? "" : Number(row.salary).toLocaleString()}</td>` : ""}</tr>`).join("")}</tbody>`
-    : `<tbody><tr><td colspan="${salaryAllowed ? 8 : 7}">${mpNoMatchText(current)}</td></tr></tbody>`;
+    ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtml(String(row.id))}"><td>${escapeHtml(String(row.id))}</td><td>${escapeHtml(row.name || "")}</td><td>${escapeHtml(row.designation || "")}</td><td>${escapeHtml(row.department || "")}</td><td>${escapeHtml(row.floor || "")}</td><td>${escapeHtml(row.shift || "")}</td>${salaryAllowed ? `<td class="numeric-cell">${row.salary == null ? "" : Number(row.salary).toLocaleString()}</td>` : ""}</tr>`).join("")}</tbody>`
+    : `<tbody><tr><td colspan="${salaryAllowed ? 7 : 6}">${mpNoMatchText(current)}</td></tr></tbody>`;
   if (tableEl) tableEl.innerHTML = head + body;
   if (pagerEl) {
     pagerEl.classList.toggle("hidden", !(data.pages > 1));
@@ -4173,9 +4173,8 @@ function mpServiceLength(joiningDate) {
     days += new Date(today.getFullYear(), today.getMonth(), 0).getDate();
   }
   if (months < 0) { years -= 1; months += 12; }
-  const totalDays = Math.round((today - join) / 86400000);
   const part = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
-  return `${part(years, "year")} ${part(months, "month")} ${part(days, "day")} (${totalDays.toLocaleString()} days)`;
+  return `${part(years, "year")} ${part(months, "month")} ${part(days, "day")}`;
 }
 
 function mpValidPhoto(value) {
@@ -4335,6 +4334,32 @@ function wireManpowerPhotoBulk() {
   }
 }
 
+// Profile photo zoom (1.0.104): click the photo -> large lightbox;
+// click anywhere, the × button, or Esc closes it.
+function mpZoomPhoto(photo, name) {
+  if (!photo) return;
+  document.querySelector(".mp-photo-lightbox")?.remove();
+  const box = document.createElement("div");
+  box.className = "mp-photo-lightbox";
+  box.setAttribute("role", "dialog");
+  box.setAttribute("aria-label", "Photo");
+  const img = document.createElement("img");
+  img.src = photo;
+  img.alt = name || "";
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "mp-photo-lightbox-close";
+  close.textContent = "×";
+  close.setAttribute("aria-label", "Close");
+  box.append(img, close);
+  const dismiss = () => { box.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = (event) => { if (event.key === "Escape") dismiss(); };
+  box.addEventListener("click", dismiss);
+  document.addEventListener("keydown", onKey);
+  document.body.appendChild(box);
+  close.focus();
+}
+
 function renderManpowerPerson() {
   const detail = state.manpowerPerson;
   const el = $("#manpowerDetail");
@@ -4351,9 +4376,14 @@ function renderManpowerPerson() {
   const avatarInner = personPhoto
     ? `<img class="mp-profile-avatar-img" src="${personPhoto}" alt="">`
     : escapeHtml(initials(p.name || "User"));
-  const avatarHtml = canEditPhoto
-    ? `<button type="button" class="mp-profile-avatar mp-profile-avatar-btn" id="manpowerPhotoBtn" title="Change photo" aria-label="Change photo">${avatarInner}</button>`
-    : `<span class="mp-profile-avatar" aria-hidden="true">${avatarInner}</span>`;
+  // Clicking the photo zooms it (lightbox) for everyone; editors
+  // change it with the Add/Change Photo button below the name.
+  // With no photo yet, an editor clicking the initials adds one.
+  const avatarHtml = personPhoto
+    ? `<button type="button" class="mp-profile-avatar mp-profile-avatar-btn" id="manpowerPhotoZoomBtn" title="Zoom photo" aria-label="Zoom photo">${avatarInner}</button>`
+    : canEditPhoto
+      ? `<button type="button" class="mp-profile-avatar mp-profile-avatar-btn" id="manpowerPhotoBtn" title="Add photo" aria-label="Add photo">${avatarInner}</button>`
+      : `<span class="mp-profile-avatar" aria-hidden="true">${avatarInner}</span>`;
   const photoActionsHtml = canEditPhoto
     ? `<div class="mp-photo-actions"><button type="button" class="btn" id="manpowerChangePhoto">${personPhoto ? "Change Photo" : "Add Photo"}</button>${personPhoto ? `<button type="button" class="btn" id="manpowerRemovePhoto">Remove Photo</button>` : ""}<input type="file" id="manpowerPhotoInput" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" hidden></div>`
     : "";
@@ -4394,22 +4424,21 @@ function renderManpowerPerson() {
           ${field("Department", p.department)}
           ${field("Work Location", p.workLocation)}
           ${field("Floor", p.floor)}
-          ${field("Serial (G)", p.serial ?? p.section)}
-          ${field("Group (I)", p.group)}
+          ${field("Group", p.group)}
           ${field("Work Place / Job", p.workPlace)}
           ${field("Shift", p.shift)}
         </div>
       </section>
       <section class="mp-profile-section"><h4>Contact &amp; Dates</h4>
         <div class="mp-detail-grid">
-          ${field("Phone", p.phone)}
-          ${field("Joining Date", p.joiningDate)}
           <div class="mp-detail-field"><small>Service Length</small><strong>${escapeHtml(mpServiceLength(p.joiningDate))}</strong></div>
+          ${field("Joining Date", p.joiningDate)}
+          ${field("Phone", p.phone)}
         </div>
       </section>
       ${salarySection}
       <section class="mp-profile-section"><h4>Supervisor</h4>
-        <div class="mp-detail-field"><small>Supervisor (J)</small><strong>${supervisorHtml}</strong></div>
+        <div class="mp-detail-field"><small>Supervisor</small><strong>${supervisorHtml}</strong></div>
       </section>
       <section class="mp-profile-section"><h4>Job Description</h4>
         <div class="mp-detail-field">${p.jobDescription ? `<p class="mp-long-text">${escapeHtml(p.jobDescription)}</p>` : `<p class="z-summary-note">No Job Description yet.</p>`}</div>
@@ -4434,6 +4463,7 @@ function renderManpowerPerson() {
   const photoInput = $("#manpowerPhotoInput");
   const openPhotoPicker = () => photoInput?.click();
   $("#manpowerPhotoBtn")?.addEventListener("click", openPhotoPicker);
+  $("#manpowerPhotoZoomBtn")?.addEventListener("click", () => mpZoomPhoto(personPhoto, p.name));
   $("#manpowerChangePhoto")?.addEventListener("click", openPhotoPicker);
   photoInput?.addEventListener("change", async () => {
     const file = photoInput.files && photoInput.files[0];
