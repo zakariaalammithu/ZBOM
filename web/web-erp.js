@@ -3376,6 +3376,37 @@ function mergeManpowerData(existing, uploaded) {
   return { data: { rows: rows, meta: (existing && existing.meta) || emptyManpowerData().meta }, result: { totals: totals } };
 }
 
+// Group-wise box order (1.0.105, user 2026-12-14): rank order, not
+// count. These six groups first in this exact order, then every other
+// group (count desc, as before), and Machine Operator (M/C Operator)
+// always last. Names matched case/spacing-insensitively.
+var MP_GROUP_ORDER = [
+  "Head of Department",
+  "Head of East Jamirdia",
+  "Knitting and Collar Production Planning",
+  "Fabric Code Team",
+  "Sample & Development",
+  "SubContact"
+];
+function mpGroupNorm(key) {
+  return String(key == null ? "" : key).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
+}
+function mpGroupRank(key) {
+  var norm = mpGroupNorm(key);
+  for (var i = 0; i < MP_GROUP_ORDER.length; i += 1) {
+    if (mpGroupNorm(MP_GROUP_ORDER[i]) === norm) return i;
+  }
+  if (norm === "m c operator" || norm === "mc operator" || norm === "machine operator") return 1000;
+  return 100;
+}
+function sortManpowerGroups(groups) {
+  return groups.slice().sort(function (a, b) {
+    return mpGroupRank(a.key) - mpGroupRank(b.key) ||
+      b.rows - a.rows ||
+      (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  });
+}
+
 function aggregateManpower(rows, scope) {
   var list = Array.isArray(rows) ? rows : [];
   var s = scope || {};
@@ -3410,7 +3441,7 @@ function aggregateManpower(rows, scope) {
     byFloor: group(function (r) { return r.floor; }),
     byShift: group(function (r) { return r.shift; }),
     byDesignation: group(function (r) { return r.designation; }),
-    byGroup: group(function (r) { return r.group || MP_NO_GROUP; }),
+    byGroup: sortManpowerGroups(group(function (r) { return r.group || MP_NO_GROUP; })),
     bySupervisor: group(function (r) { return r.supervisor || MP_NO_SUPERVISOR; }),
     byJoiningYear: group(function (r) { return (r.joiningDate || "").slice(0, 4) || "Unknown"; }),
     bySection: group(function (r) { return r.section; }),

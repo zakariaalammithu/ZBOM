@@ -6159,6 +6159,35 @@ function mergeManpowerData(existing, uploaded) {
 const MP_NO_SUPERVISOR = "No supervisor";
 const MP_NO_GROUP = "No group";
 
+// Group-wise box order (1.0.105, user 2026-12-14): rank order, not
+// count. These six groups first in this exact order, then every other
+// group (count desc, as before), and Machine Operator (M/C Operator)
+// always last. Names matched case/spacing-insensitively.
+const MP_GROUP_ORDER = [
+  "Head of Department",
+  "Head of East Jamirdia",
+  "Knitting and Collar Production Planning",
+  "Fabric Code Team",
+  "Sample & Development",
+  "SubContact",
+];
+function mpGroupNorm(key) {
+  return String(key ?? "").toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
+}
+function mpGroupRank(key) {
+  const norm = mpGroupNorm(key);
+  const idx = MP_GROUP_ORDER.findIndex((g) => mpGroupNorm(g) === norm);
+  if (idx >= 0) return idx;
+  if (norm === "m c operator" || norm === "mc operator" || norm === "machine operator") return 1000;
+  return 100;
+}
+function sortManpowerGroups(groups) {
+  return [...groups].sort((a, b) =>
+    mpGroupRank(a.key) - mpGroupRank(b.key) ||
+    b.rows - a.rows ||
+    (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
 // Serial-wise order (1.0.103, column G): people WITH a Serial come
 // first in natural order (1, 2, 10A, 20A, 40A, 90A ...), people with
 // a blank Serial after them; ties keep file order (sl). Serial falls
@@ -6275,7 +6304,7 @@ function aggregateManpower(rows, scope) {
     byFloor: group((r) => r.floor),
     byShift: group((r) => r.shift),
     byDesignation: group((r) => r.designation),
-    byGroup: group((r) => r.group || MP_NO_GROUP),
+    byGroup: sortManpowerGroups(group((r) => r.group || MP_NO_GROUP)),
     bySupervisor: group((r) => r.supervisor || MP_NO_SUPERVISOR),
     byJoiningYear,
     bySection: group((r) => r.section),
