@@ -2413,9 +2413,10 @@ function renderSummary() {
   );
   $("#summaryMatches").textContent = `${state.filteredSummary.length.toLocaleString()} matching records`;
   renderTable($("#summaryTable"), state.filteredSummary, "summary");
-  const running = state.filteredSummary.reduce((sum, row) => sum + numberFrom(row, ["Knitted Qty."]), 0);
-  const balance = state.filteredSummary.reduce((sum, row) => sum + numberFrom(row, ["Balance Qty."]), 0);
-  $("#runningTotal").textContent = running.toLocaleString();
+  // Negative (over-knit) balance counts as 0 (1.0.109/1.0.110), same
+  // as Dia Wise Summary, so both modules show the SAME qty from the
+  // same file. Detail rows still show the negative honestly.
+  const balance = state.filteredSummary.reduce((sum, row) => sum + Math.max(0, numberFrom(row, ["Balance Qty."])), 0);
   $("#balanceTotal").textContent = balance.toLocaleString();
   updateSummaryFieldFilterButtons();
   renderSummaryCategoryOptions();
