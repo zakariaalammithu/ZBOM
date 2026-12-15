@@ -1816,6 +1816,13 @@ const MP_BUNDLED_JOB_DESCRIPTIONS = {"31001625":"1.\tFabric Material Code Creati
 // (Excel Work Place col K). Shown when the master Work Place is
 // blank; the latest uploaded file always wins.
 const MP_BUNDLED_WORK_PLACES = { "31003612": "Knitting & Collar Production Planning" };
+// Bundled IP Numbers (1.0.110, user Excel 01-Manpower.xlsx col Q
+// 2026-12-15): shown when the master IP Number is blank (live master
+// not yet Upload & Merged with the new file); latest upload wins.
+const MP_BUNDLED_IP_NUMBERS = {"31000083": "31611", "31000240": "31606", "31000769": "31606", "31001070": "31742", "31001073": "31507", "31001625": "31655", "31001851": "31108", "31003612": "31609", "31004992": "31108", "31005843": "31106", "31006155": "31107", "31006360": "32100", "31006361": "31110", "31007767": "31742", "31008145": "31409", "32000880": "31109", "32001571": "31620", "32002078": "32100", "32002683": "31742", "33054067": "31106"};
+function mpIpNumber(person) {
+  return (person && person.ipNumber) || MP_BUNDLED_IP_NUMBERS[String(person && person.id)] || "";
+}
 function mpWorkPlace(person) {
   return (person && person.workPlace) || MP_BUNDLED_WORK_PLACES[String(person && person.id)] || "";
 }
@@ -2165,7 +2172,7 @@ function renderManpowerPerson() {
           <div class="mp-detail-field"><small>Service Length</small><strong>${escapeHtmlLocal(mpServiceLength(p.joiningDate))}</strong></div>
           ${field("Joining Date", p.joiningDate)}
           ${field("Phone", p.phone)}
-          ${field("IP Number", p.ipNumber)}
+          ${field("IP Number", mpIpNumber(p))}
         </div>
       </section>
       <section class="mp-profile-section"><h4>Supervisor</h4>
