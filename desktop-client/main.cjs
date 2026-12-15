@@ -5761,6 +5761,7 @@ const MP_HEADER_ALIASES = {
   "JOINING DATE": ["JOINING", "DATE OF JOINING"],
   Sellary: ["SALARY"],
   "Phone number": ["PHONE", "MOBILE NUMBER"],
+  "IP Number": ["IP NUMBER", "IP", "TELEPHONE NUMBER", "TELEPHONE", "EXTENSION"],
   SOP: ["SOP"],
   Photo: ["PHOTO", "PHOTO DATA"],
   "Photo Updated At": ["PHOTO UPDATED AT"],
@@ -5991,6 +5992,7 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     salaryYears: latestYear,
     salaryByYear,
     phone: at("Phone number"),
+    ipNumber: at("IP Number"),
     jobDescription: at("Job Description"),
     sop: at("SOP"),
     // Photo key exists ONLY when the file has a Photo column: a blank
@@ -6081,7 +6083,7 @@ function mergeManpowerData(existing, uploaded) {
   });
   const byKey = new Map(rows.map((r) => [mpPersonKey(r), r]));
   const totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  const fields = ["name", "designation", "department", "workLocation", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "jobDescription", "sop"];
+  const fields = ["name", "designation", "department", "workLocation", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "ipNumber", "jobDescription", "sop"];
   for (const incoming of (uploaded?.rows || [])) {
     const key = mpPersonKey(incoming);
     if (!key) { totals.skipped += 1; continue; }
@@ -6495,7 +6497,7 @@ function manpowerMasterHeader(rows) {
   return [
     "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
     "Serial", "Floor", "Group", "Supervisor", "Work Place", "shift",
-    "JOINING DATE", ...years.map((y) => `Salary ${y}`), "Phone number", "Job Description", "SOP", "Photo", "Photo Updated At",
+    "JOINING DATE", ...years.map((y) => `Salary ${y}`), "Phone number", "IP Number", "Job Description", "SOP", "Photo", "Photo Updated At",
   ];
 }
 
@@ -6520,6 +6522,7 @@ function manpowerToAoA(rows) {
       r.joiningDate ?? "",
       ...years.map((y) => r.salaryByYear?.[y] ?? ""),
       r.phone ?? "",
+      r.ipNumber ?? "",
       r.jobDescription ?? "",
       r.sop ?? "",
       validMpPhoto(r.photo),

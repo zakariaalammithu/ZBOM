@@ -3062,6 +3062,7 @@ var MP_HEADER_ALIASES = {
   "JOINING DATE": ["JOINING", "DATE OF JOINING"],
   Sellary: ["SALARY"],
   "Phone number": ["PHONE", "MOBILE NUMBER"],
+  "IP Number": ["IP NUMBER", "IP", "TELEPHONE NUMBER", "TELEPHONE", "EXTENSION"],
   SOP: ["SOP"],
   Photo: ["PHOTO", "PHOTO DATA"],
   "Photo Updated At": ["PHOTO UPDATED AT"]
@@ -3268,6 +3269,7 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     salaryYears: latestYear,
     salaryByYear: salaryByYear,
     phone: at("Phone number"),
+    ipNumber: at("IP Number"),
     jobDescription: at("Job Description"),
     sop: at("SOP")
   };
@@ -3348,7 +3350,7 @@ function mergeManpowerData(existing, uploaded) {
   });
   var byKey = new Map(rows.map(function (r) { return [mpPersonKey(r), r]; }));
   var totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  var fields = ["name", "designation", "department", "workLocation", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "jobDescription", "sop"];
+  var fields = ["name", "designation", "department", "workLocation", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "ipNumber", "jobDescription", "sop"];
   (uploaded && uploaded.rows || []).forEach(function (incoming) {
     var key = mpPersonKey(incoming);
     if (!key) { totals.skipped += 1; return; }
@@ -3722,7 +3724,7 @@ function manpowerMasterHeader(rows) {
     "JOINING DATE"
   ];
   years.forEach(function (y) { header.push("Salary " + y); });
-  header.push("Phone number", "Job Description", "SOP", "Photo", "Photo Updated At");
+  header.push("Phone number", "IP Number", "Job Description", "SOP", "Photo", "Photo Updated At");
   return header;
 }
 
@@ -3749,7 +3751,7 @@ function manpowerToAoA(rows) {
     years.forEach(function (y) {
       row.push((r.salaryByYear && r.salaryByYear[y] != null) ? r.salaryByYear[y] : "");
     });
-    row.push(r.phone == null ? "" : r.phone, r.jobDescription == null ? "" : r.jobDescription, r.sop == null ? "" : r.sop, validMpPhoto(r.photo), r.photoUpdatedAt || "");
+    row.push(r.phone == null ? "" : r.phone, r.ipNumber == null ? "" : r.ipNumber, r.jobDescription == null ? "" : r.jobDescription, r.sop == null ? "" : r.sop, validMpPhoto(r.photo), r.photoUpdatedAt || "");
     aoa.push(row);
   });
   return aoa;

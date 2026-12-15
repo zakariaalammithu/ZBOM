@@ -2165,6 +2165,7 @@ function renderManpowerPerson() {
           <div class="mp-detail-field"><small>Service Length</small><strong>${escapeHtmlLocal(mpServiceLength(p.joiningDate))}</strong></div>
           ${field("Joining Date", p.joiningDate)}
           ${field("Phone", p.phone)}
+          ${field("IP Number", p.ipNumber)}
         </div>
       </section>
       <section class="mp-profile-section"><h4>Supervisor</h4>

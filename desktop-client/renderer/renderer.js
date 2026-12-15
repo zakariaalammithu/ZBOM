@@ -4589,6 +4589,7 @@ function renderManpowerPerson() {
           <div class="mp-detail-field"><small>Service Length</small><strong>${escapeHtml(mpServiceLength(p.joiningDate))}</strong></div>
           ${field("Joining Date", p.joiningDate)}
           ${field("Phone", p.phone)}
+          ${field("IP Number", p.ipNumber)}
         </div>
       </section>
       ${salarySection}
