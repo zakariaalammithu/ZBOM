@@ -5650,14 +5650,16 @@ function aggregateZSummary(rows) {
       const key = String(keyOf(row) ?? "").trim() || "Unclassified";
       const entry = map.get(key) || { key, rows: 0, kg: 0 };
       entry.rows += 1;
-      entry.kg += Number(row["Balance Qty."]) || 0;
+      // Negative (over-knit) balance counts as 0 in every total
+      // (1.0.109): detail rows still show the negative honestly.
+      entry.kg += Math.max(0, Number(row["Balance Qty."]) || 0);
       map.set(key, entry);
     }
     return [...map.values()].sort((a, b) => b.kg - a.kg || b.rows - a.rows || (a.key < b.key ? -1 : 1));
   };
   return {
     totalRows: list.length,
-    totalKg: list.reduce((s, r) => s + (Number(r["Balance Qty."]) || 0), 0),
+    totalKg: list.reduce((s, r) => s + Math.max(0, Number(r["Balance Qty."]) || 0), 0),
     totalKnittedKg: list.reduce((s, r) => s + (Number(r["Knitted Qty."]) || 0), 0),
     byBooking: group((r) => r.Boking),
     byBuyer: group((r) => r.Buyer),
@@ -5851,7 +5853,7 @@ function renderZSummaryDrilldown(drill, agg) {
   const rows = state.snapshot.zSummary || [];
   const keyOf = drill.dim === "buyer" ? ((r) => r.Buyer) : drill.dim === "booking" ? ((r) => r.Boking) : zSummaryDiaBucket;
   const groupRows = rows.filter((r) => (String(keyOf(r) ?? "").trim() || "Unclassified") === drill.key);
-  const subKg = groupRows.reduce((s, r) => s + (Number(r["Balance Qty."]) || 0), 0);
+  const subKg = groupRows.reduce((s, r) => s + Math.max(0, Number(r["Balance Qty."]) || 0), 0);
   const shown = groupRows.slice(0, 500);
   const dimLabel = drill.dim === "buyer" ? "Buyer" : drill.dim === "booking" ? "Booking" : "Dia (M/C Dia)";
   drillEl.classList.remove("hidden");
@@ -5926,10 +5928,10 @@ function renderDiaWiseSummary() {
   // Totals are ALWAYS recomputed from the rows actually loaded (the
   // uploaded file), never from a cached/seed Total row (1.0.93: the
   // heading stayed at the seed 2598 Ton after a new upload).
-  const totalFor = (column) => rows.reduce((sum, row) => sum + diaNumber(row, column), 0);
+  const totalFor = (column) => rows.reduce((sum, row) => sum + Math.max(0, diaNumber(row, column)), 0);
   const zRows = state.snapshot.zSummary || [];
   $("#diaKnittingBalance").textContent = zRows.length
-    ? formatTons2(zRows.reduce((sum, row) => sum + (Number(row["Balance Qty."]) || 0), 0))
+    ? formatTons2(zRows.reduce((sum, row) => sum + Math.max(0, Number(row["Balance Qty."]) || 0), 0))
     : formatTons(totalFor("Knitting Balance"));
 
   const balanceGrid = $("#diaBalanceGrid");
@@ -10758,8 +10760,8 @@ async function exportCurrent(format) {
     rows,
     format,
     tableType,
-    diaTotals: tableType === "diaWiseSummary" ? DIA_BALANCE_COLUMNS.map((column) => ({ label: column, value: rows.reduce((sum, row) => sum + diaNumber(row, column), 0) })) : undefined,
-    knittingBalance: tableType === "diaWiseSummary" ? rows.reduce((sum, row) => sum + diaNumber(row, "Knitting Balance"), 0) : undefined,
+    diaTotals: tableType === "diaWiseSummary" ? DIA_BALANCE_COLUMNS.map((column) => ({ label: column, value: rows.reduce((sum, row) => sum + Math.max(0, diaNumber(row, column)), 0) })) : undefined,
+    knittingBalance: tableType === "diaWiseSummary" ? rows.reduce((sum, row) => sum + Math.max(0, diaNumber(row, "Knitting Balance")), 0) : undefined,
     defaultName: tableType === "summary"
       ? `Zbom-${(state.departments[0] || "Circular Knitting").replace(/\s+/g, "")}`
       : tableType === "diaWiseSummary"
