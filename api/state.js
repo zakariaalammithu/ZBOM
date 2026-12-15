@@ -129,6 +129,7 @@ module.exports = async (req, res) => {
       });
       if (masterKey === "versions") await masterHandlers.getMasterVersions(req, res);
       else if (masterKey === "publish") await masterHandlers.publishMaster(req, res);
+      else if (masterKey === "own-photo") await masterHandlers.saveOwnPhoto(req, res);
       else if (masterKey === "clear") await masterHandlers.clearMasterOnline(req, res);
       else await masterHandlers.getMaster(req, res, masterKey);
       return;
@@ -226,7 +227,7 @@ module.exports = async (req, res) => {
     }
   }
   sendJson(res, 200, {
-    appVersion: "1.0.106",
+    appVersion: "1.0.107",
     phase: 1,
     online: true,
     config: { autoUpdate: false },

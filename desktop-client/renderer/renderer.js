@@ -51,7 +51,9 @@ const state = {
   reviewsData: null,
   reviewsSelectedStars: 0,
   profileImageDataUrl: "",
+  profileImageUpdatedAt: "",
   profileImagesByUser: {},
+  profilePhotosById: {},
   codeRequirementPreview: { rows: [], file: "", sheetName: "" },
   appVersion: "0.0.0",
   filteredMaterials: [],
@@ -861,6 +863,12 @@ function messageInitials(name) {
   const second = parts.length > 1 ? (parts[parts.length - 1][0] || "") : "";
   return (first + second).toUpperCase();
 }
+function messageAvatarHtml(employeeId, name) {
+  const photo = photoForEmployee(employeeId);
+  if (photo) return `<span class="message-avatar"><img class="message-avatar-img" src="${photo}" alt=""></span>`;
+  return `<span class="message-avatar">${escapeHtml(messageInitials(name || "?"))}</span>`;
+}
+
 function messageTimeShort(at) {
   const d = new Date(at);
   if (isNaN(d.getTime())) return "";
@@ -1853,6 +1861,13 @@ function renderUserMessagesList() {
     list.innerHTML = `<div class="user-messages-empty" style="padding:20px"><b>No users found</b><p>${search ? "Try a different search." : "No other users yet."}</p></div>`;
     return;
   }
+  const missingPhotoIds = items.filter((i) => i.kind !== "group"
+    && !state.profilePhotosById[String(i.id || "").toLowerCase()]).map((i) => i.id);
+  if (missingPhotoIds.length) {
+    fetchProfilePhotos(missingPhotoIds).then((changed) => {
+      if (changed && state.view === "userMessages") renderUserMessagesList();
+    }).catch(() => {});
+  }
   list.innerHTML = items.map((item) => {
     if (item.kind === "group") {
       const selected = item.id === state.userMessagesSelectedGroupId;
@@ -1864,7 +1879,7 @@ function renderUserMessagesList() {
     }
     const selected = item.id === state.userMessagesSelectedId;
     return `<div class="user-messages-user-row ${selected ? "selected" : ""}" data-user-messages-open="${escapeHtml(item.id)}">`
-      + `<span class="message-avatar">${escapeHtml(messageInitials(item.name))}</span>`
+      + messageAvatarHtml(item.id, item.name)
       + `<div class="user-messages-user-row-main"><div class="user-messages-user-row-top"><b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.when)}</small></div>`
       + `<small class="preview${item.unread ? " unread" : ""}">${escapeHtml(item.preview)}</small>`
       + `<small>${escapeHtml(item.meta)}${item.unread ? ` <span class="message-unread-count">${item.unread}</span>` : ""}</small></div></div>`;
@@ -2289,7 +2304,14 @@ function renderUserMessagesThread() {
   syncUserMessagesComposerBlocked();
   if (head) head.textContent = peer ? (peer.fullName || peer.employeeId || "") : "Select a user to start messaging";
   if (meta) meta.textContent = peer ? ([peer.designation, peer.department, peer.employeeId ? `ID ${peer.employeeId}` : ""].filter(Boolean).join(" · ") || peer.employeeId || "") : "Messages are saved on the office network — the other user sees them when they open ZBOM.";
-  if (avatar) avatar.textContent = peer ? messageInitials(peer.fullName || "?") : "?";
+  if (avatar) {
+    const peerPhoto = peer ? photoForEmployee(peer.employeeId) : "";
+    if (peerPhoto) avatar.innerHTML = `<img class="message-avatar-img" src="${peerPhoto}" alt="">`;
+    else avatar.textContent = peer ? messageInitials(peer.fullName || "?") : "?";
+    if (peer?.employeeId) fetchProfilePhotos([peer.employeeId]).then((changed) => {
+      if (changed && state.userMessagesSelectedId) renderUserMessagesThread();
+    }).catch(() => {});
+  }
   if (!thread) return;
   const me = userMessagesMyId();
   if (!userMessagesCanChat()) {
@@ -4249,6 +4271,109 @@ function mpPhotoDataUrl(file) {
 }
 
 
+
+// Profile <-> Manpower photo sync (1.0.107): one shared photo per
+// Employee ID. The Manpower master photo is canonical; changing the
+// profile photo writes through to Manpower, and a Manpower photo
+// change updates header/profile/Messages. Last change wins by
+// photoUpdatedAt timestamp.
+function ownEmployeeId() {
+  return String(state.access?.employeeId || state.access?.username || "").trim();
+}
+function mpPhotoDataUrlFromUrl(dataUrl) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onerror = () => resolve("");
+    img.onload = () => {
+      try {
+        const side = Math.min(img.width, img.height);
+        const sx = Math.round((img.width - side) / 2);
+        const sy = Math.round((img.height - side) / 2);
+        for (const size of [256, 192, 160, 128]) {
+          const canvas = document.createElement("canvas");
+          canvas.width = size; canvas.height = size;
+          canvas.getContext("2d").drawImage(img, sx, sy, side, side, 0, 0, size, size);
+          for (const quality of [0.82, 0.7, 0.58, 0.46]) {
+            const url = canvas.toDataURL("image/jpeg", quality);
+            if (url.length <= 30000) { resolve(url); return; }
+          }
+        }
+        resolve("");
+      } catch { resolve(""); }
+    };
+    img.src = String(dataUrl || "");
+  });
+}
+async function fetchProfilePhotos(ids) {
+  const wanted = [...new Set((ids || []).map((id) =>
+    String(id || "").trim().toLowerCase()).filter(Boolean))];
+  if (!wanted.length || typeof window.erp?.getProfilePhotos !== "function") return false;
+  try {
+    const result = await window.erp.getProfilePhotos({ ids: wanted });
+    if (!result?.ok) return false;
+    let changed = false;
+    for (const [id, entry] of Object.entries(result.photos || {})) {
+      const prev = state.profilePhotosById[id];
+      if (!prev || prev.photo !== entry.photo || prev.photoUpdatedAt !== entry.photoUpdatedAt) {
+        state.profilePhotosById[id] = entry;
+        changed = true;
+      }
+    }
+    return changed;
+  } catch { return false; }
+}
+function photoForEmployee(id) {
+  const entry = state.profilePhotosById[String(id || "").trim().toLowerCase()];
+  return entry ? (mpValidPhoto(entry.photo) || MP_BUNDLED_PHOTOS[String(id)] || "") : "";
+}
+async function refreshOwnProfilePhotoFromManpower() {
+  const own = ownEmployeeId();
+  if (!own || !state.authenticated) return;
+  await fetchProfilePhotos([own]);
+  const entry = state.profilePhotosById[own.toLowerCase()];
+  if (!entry) return;
+  const manpowerTs = String(entry.photoUpdatedAt || "");
+  const localTs = String(state.profileImageUpdatedAt || "");
+  // Manpower wins when it is newer (or there is no local timestamp);
+  // a newer local profile photo was already written through.
+  if (!localTs || manpowerTs >= localTs) {
+    const photo = mpValidPhoto(entry.photo) || MP_BUNDLED_PHOTOS[own] || "";
+    if (state.profileImageDataUrl !== photo) {
+      state.profileImageDataUrl = photo;
+      if (state.access?.username) state.profileImagesByUser[state.access.username] = photo;
+      renderProfileImage();
+    }
+    if (manpowerTs) state.profileImageUpdatedAt = manpowerTs;
+  }
+}
+async function syncProfilePhotoToManpower(imageDataUrl) {
+  const own = ownEmployeeId();
+  if (!own || typeof window.erp?.saveManpowerPhoto !== "function") return { ok: false };
+  const photo = await mpPhotoDataUrlFromUrl(imageDataUrl);
+  if (!photo) return { ok: false, message: "photo resize failed" };
+  const result = await window.erp.saveManpowerPhoto({ id: own, photo });
+  if (result?.ok) {
+    state.profilePhotosById[own.toLowerCase()] = { photo, photoUpdatedAt: new Date().toISOString() };
+    state.profileImageUpdatedAt = state.profilePhotosById[own.toLowerCase()].photoUpdatedAt;
+    if (state.manpowerPerson?.person
+      && String(state.manpowerPerson.person.id) === own) {
+      state.manpowerPerson.person.photo = photo;
+      renderManpowerPerson();
+    }
+  }
+  return result || { ok: false };
+}
+function noteManpowerPhotoChanged(id, photo) {
+  const key = String(id || "").trim().toLowerCase();
+  state.profilePhotosById[key] = { photo: photo || "", photoUpdatedAt: new Date().toISOString() };
+  if (key && key === ownEmployeeId().toLowerCase()) {
+    state.profileImageDataUrl = photo || "";
+    state.profileImageUpdatedAt = state.profilePhotosById[key].photoUpdatedAt;
+    if (state.access?.username) state.profileImagesByUser[state.access.username] = photo || "";
+    renderProfileImage();
+  }
+}
+
 // Bulk person photos (1.0.102): select many images, a zip, or a whole
 // folder; file name must start with the Employee ID (31001625.jpg).
 // Preview matched/unmatched first; Save appears only after selection,
@@ -4508,6 +4633,7 @@ function renderManpowerPerson() {
       const result = await window.erp.saveManpowerPhoto({ id: p.id, photo });
       if (result?.ok) {
         state.manpowerPerson.person.photo = photo;
+        noteManpowerPhotoChanged(p.id, photo);
         renderManpowerPerson();
         showNotice(result.message || "Photo saved.");
       } else {
@@ -4522,6 +4648,7 @@ function renderManpowerPerson() {
       const result = await window.erp.saveManpowerPhoto({ id: p.id, photo: "" });
       if (result?.ok) {
         state.manpowerPerson.person.photo = "";
+        noteManpowerPhotoChanged(p.id, "");
         renderManpowerPerson();
         showNotice(result.message || "Photo removed.");
       } else {
@@ -10005,7 +10132,20 @@ function applyPermissionUi() {
   }
 }
 // --- Allow-based Permissions panel (Batch D, 1.0.71) ---
-let permissionsPanelState = { modules: [], actions: [], explicit: null, effective: null };
+let permissionsPanelState = { modules: [], actions: [], explicit: null, effective: null, loadedEmployeeId: "" };
+function setPermissionsSaveStatus(message, kind) {
+  const box = $("#permissionsSaveStatus");
+  if (!box) return;
+  box.textContent = message || "";
+  box.className = "permissions-save-status" + (kind ? " " + kind : "") + (message ? "" : " hidden");
+}
+function resetPermissionsSaveButton() {
+  const btn = $("#permissionsSaveBtn");
+  if (!btn) return;
+  btn.disabled = false;
+  btn.textContent = "Save Permissions";
+  btn.classList.remove("permissions-saved");
+}
 function renderPermissionsMatrix() {
   const box = $("#permissionsMatrix");
   if (!box || !permissionsPanelState.modules.length) return;
@@ -10057,6 +10197,7 @@ async function loadPermissionsPanel() {
   permissionsPanelState = {
     modules: result.modules || [], actions: result.actions || [],
     explicit: result.explicit || {}, effective: result.effective || null,
+    loadedEmployeeId: employeeId,
   };
   if (note) note.textContent = result.note || "";
   renderPermissionsMatrix();
@@ -10095,13 +10236,55 @@ async function previewPermissionsPanel() {
 }
 async function savePermissionsPanel() {
   const employeeId = ($("#permissionsEmployeeId")?.value || "").trim().toLowerCase();
-  const note = $("#permissionsNote");
-  if (typeof window.erp?.setPermissions !== "function") return;
-  const result = await window.erp.setPermissions({
-    employeeId, matrix: readPermissionsMatrix(),
-  });
-  if (note) note.textContent = (result && result.message) || "Permissions saved.";
-  if (result && result.ok) await loadPermissionsPanel();
+  const btn = $("#permissionsSaveBtn");
+  // 1.0.107: clear save feedback. Before, the success text went into
+  // the small note above the matrix and loadPermissionsPanel()
+  // overwrote it instantly, so Save looked like it did nothing.
+  if (!employeeId) {
+    setPermissionsSaveStatus("✗ Write the Employee ID and press Load Permissions first — nothing was saved.", "error");
+    showNotice("Write the Employee ID and press Load Permissions first — nothing was saved.", "warning");
+    $("#permissionsEmployeeId")?.focus();
+    return;
+  }
+  if (permissionsPanelState.loadedEmployeeId !== employeeId) {
+    setPermissionsSaveStatus(`✗ Press Load Permissions for user ${employeeId} first, then change Allow/Deny and Save — nothing was saved.`, "error");
+    showNotice(`Press Load Permissions for user ${employeeId} first — nothing was saved.`, "warning");
+    return;
+  }
+  if (typeof window.erp?.setPermissions !== "function") {
+    setPermissionsSaveStatus("✗ Permissions cannot be saved here. Use the Admin Panel.", "error");
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = "Saving…"; btn.classList.remove("permissions-saved"); }
+  setPermissionsSaveStatus("Saving…", "info");
+  let result;
+  try {
+    result = await window.erp.setPermissions({
+      employeeId, matrix: readPermissionsMatrix(),
+    });
+  } catch (error) {
+    result = { ok: false, message: error?.message || String(error) };
+  }
+  if (!result || !result.ok) {
+    resetPermissionsSaveButton();
+    const msg = (result && result.message) || "Save failed.";
+    setPermissionsSaveStatus(`✗ Could not save: ${msg} Nothing was changed.`, "error");
+    showNotice(`Could not save permissions: ${msg}`, "warning");
+    return;
+  }
+  // Reload first so "Effective now" shows the saved state, THEN show
+  // the confirmation (the reload must not overwrite it).
+  await loadPermissionsPanel();
+  const time = new Date().toLocaleTimeString();
+  setPermissionsSaveStatus(`✓ Saved OK — permissions for user ${employeeId} saved at ${time}. The Effective now column above is updated.`, "success");
+  showNotice(`✓ Permissions saved for user ${employeeId}.`, "success");
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = "✓ Saved";
+    btn.classList.add("permissions-saved");
+    window.clearTimeout(savePermissionsPanel.timer);
+    savePermissionsPanel.timer = window.setTimeout(resetPermissionsSaveButton, 5000);
+  }
 }
 document.addEventListener("click", (event) => {
   if (event.target?.id === "permissionsLoadBtn") loadPermissionsPanel();
@@ -10528,7 +10711,11 @@ async function refreshAccess() {
   if (latest.profileImageDataUrl !== undefined) {
     state.profileImagesByUser[state.access.username] = latest.profileImageDataUrl || "";
   }
+  if (latest.profileImageUpdatedAt !== undefined) {
+    state.profileImageUpdatedAt = latest.profileImageUpdatedAt || "";
+  }
   state.profileImageDataUrl = state.profileImagesByUser[state.access.username] || "";
+  refreshOwnProfilePhotoFromManpower().catch(() => {});
   renderAccess();
   if (state.view === "department") renderDepartmentStatus(state.department);
   renderOverviewStatus();
@@ -10702,6 +10889,7 @@ async function pollMasterUpdates() {
       await updateData(true, true);
     }
     if (keys.has("departments")) await refreshAccess().catch(() => {});
+    if (keys.has("manpower")) await refreshOwnProfilePhotoFromManpower();
     if (state.view === "manpower" && keys.has("manpower")) await refreshManpowerState();
     if (state.view === "machineProfile" && keys.has("machineProfile")) await refreshMachineProfileState();
     if (state.view === "sapAssistant" && keys.has("sapAssistant")) await refreshSapAssistantState();
@@ -10873,7 +11061,9 @@ async function initialize() {
     state.usageAnalytics = initial.usageAnalytics || state.usageAnalytics;
     state.authenticated = initial.authenticated;
     state.profileImageDataUrl = initial.profileImageDataUrl || "";
+    state.profileImageUpdatedAt = initial.profileImageUpdatedAt || "";
     if (state.access?.username) state.profileImagesByUser[state.access.username] = state.profileImageDataUrl;
+    refreshOwnProfilePhotoFromManpower().catch(() => {});
     state.codeRequirementPreview = initial.codeRequirementPreview || state.codeRequirementPreview;
     state.moduleAccess = initial.moduleAccess || state.moduleAccess || {};
     state.modulePermissions = initial.modulePermissions || state.modulePermissions;
@@ -12823,11 +13013,19 @@ $("#changeOwnPassword")?.addEventListener("click", async () => {
 async function selectProfilePhoto() {
   const result = await window.erp.chooseProfileImage();
   if (result.canceled) return;
-  showNotice(result.message, result.ok ? "success" : "warning");
-  if (result.ok) {
-    state.profileImageDataUrl = result.imageDataUrl;
-    state.profileImagesByUser[state.access.username] = result.imageDataUrl;
-    renderProfileImage();
+  if (!result.ok) { showNotice(result.message, "warning"); return; }
+  state.profileImageDataUrl = result.imageDataUrl;
+  state.profileImageUpdatedAt = new Date().toISOString();
+  state.profileImagesByUser[state.access.username] = result.imageDataUrl;
+  renderProfileImage();
+  // 1.0.107: profile photo change also updates the Manpower photo
+  // (same Employee ID) so it shows everywhere for every user.
+  const synced = await syncProfilePhotoToManpower(result.imageDataUrl).catch(() => null);
+  if (synced?.ok) {
+    showNotice("Your profile photo was updated everywhere (profile + Manpower).", "success");
+  } else {
+    showNotice("Profile photo updated on this computer, but the Manpower photo could not be updated"
+      + (synced?.message ? `: ${synced.message}` : "") + ".", "warning");
   }
 }
 // Header profile dropdown (1.0.18): click the avatar + name in the

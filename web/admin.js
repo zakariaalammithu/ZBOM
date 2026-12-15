@@ -1481,6 +1481,7 @@
         permState.explicit[mod.id] = { view: data.settings[mod.id] ? "allow" : "deny" };
       });
       permState.effective = null;
+      permState.loadedKey = ""; permState.loadedMode = "company";
       $("permNote").textContent = "Company module switches: Allow = module enabled for the whole company, Deny = closed for everyone except the Main Admin. Only the View column is used here.";
       renderPermMatrix(); renderPermDiff(null);
       return;
@@ -1493,6 +1494,7 @@
     permState.modules = result.modules; permState.actions = result.actions;
     permState.explicit = result.explicit;
     permState.effective = result.effective || null;
+    permState.loadedKey = key; permState.loadedMode = permState.mode;
     $("permNote").textContent = result.note || "";
     renderPermMatrix(); renderPermDiff(null);
   }
@@ -1518,33 +1520,75 @@
     });
     renderPermMatrix(); renderPermDiff(data.diff);
   }
+  function setPermSaveStatus(message, kind) {
+    var box = $("permSaveStatus");
+    if (!box) return;
+    box.textContent = message || "";
+    box.className = "banner " + (kind || "ok") + (message ? "" : " hidden");
+  }
   async function savePermissions() {
+    // 1.0.107: visible save feedback beside the button (the top
+    // panelMessage is far from this card and easy to miss).
+    var btn = $("permSaveBtn");
+    var key = permKey();
+    if (permState.mode !== "company" && !key) {
+      setPermSaveStatus("✗ Write the " + (permState.mode === "user" ? "Employee ID" : "department name") + " and press Load first — nothing was saved.", "err");
+      return;
+    }
+    if (permState.loadedMode !== permState.mode
+        || (permState.mode !== "company" && permState.loadedKey !== key)) {
+      setPermSaveStatus("✗ Press Load first, then change Allow/Deny and Save — nothing was saved.", "err");
+      return;
+    }
     var matrix = readPermMatrix();
     var data;
-    if (permState.mode === "company") {
-      var settings = {};
-      permState.modules.forEach(function (mod) {
-        settings[mod.id] = !(matrix[mod.id] && matrix[mod.id].view === "deny");
-      });
-      data = await apiJson("/api/admin/company-modules", { method: "POST", body: { settings: settings } });
-      panelMessage("Company module switches saved.", "ok");
-    } else if (permState.mode === "department") {
-      data = await apiJson("/api/admin/department-permissions", {
-        method: "POST", body: { department: permKey(), matrix: matrix },
-      });
-      panelMessage(data.message || "Department permissions saved.", "ok");
-    } else {
-      data = await apiJson("/api/admin/permissions", {
-        method: "POST", body: { employeeId: permKey().toLowerCase(), matrix: matrix },
-      });
-      permState.effective = data.effective;
-      renderPermDiff(data.diff);
-      panelMessage(data.message || "Permissions saved.", "ok");
+    var savedMessage;
+    if (btn) { btn.disabled = true; btn.textContent = "Saving…"; btn.classList.remove("saved"); }
+    setPermSaveStatus("Saving…", "warn");
+    try {
+      if (permState.mode === "company") {
+        var settings = {};
+        permState.modules.forEach(function (mod) {
+          settings[mod.id] = !(matrix[mod.id] && matrix[mod.id].view === "deny");
+        });
+        data = await apiJson("/api/admin/company-modules", { method: "POST", body: { settings: settings } });
+        savedMessage = "Company module switches saved.";
+      } else if (permState.mode === "department") {
+        data = await apiJson("/api/admin/department-permissions", {
+          method: "POST", body: { department: key, matrix: matrix },
+        });
+        savedMessage = data.message || "Department permissions saved.";
+      } else {
+        data = await apiJson("/api/admin/permissions", {
+          method: "POST", body: { employeeId: key.toLowerCase(), matrix: matrix },
+        });
+        permState.effective = data.effective;
+        renderPermDiff(data.diff);
+        savedMessage = data.message || "Permissions saved.";
+      }
+    } catch (error) {
+      if (btn) { btn.disabled = false; btn.textContent = "Save Permissions"; }
+      setPermSaveStatus("✗ Could not save: " + (error && error.message ? error.message : error) + " Nothing was changed.", "err");
+      throw error;
     }
     await refreshAll();
     await loadPermissions().catch(function () {});
+    // Confirmation AFTER the reload so nothing overwrites it, and the
+    // Effective now column already shows the saved state.
+    var time = new Date().toLocaleTimeString();
+    setPermSaveStatus("✓ Saved OK — " + savedMessage + " (" + time + ") The Effective now column above is updated.", "ok");
+    panelMessage("✓ " + savedMessage, "ok");
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "✓ Saved";
+      btn.classList.add("saved");
+      window.clearTimeout(savePermissions.timer);
+      savePermissions.timer = window.setTimeout(function () {
+        btn.textContent = "Save Permissions";
+        btn.classList.remove("saved");
+      }, 5000);
+    }
   }
-
   async function signIn() {
     var email = $("loginEmail").value.trim();
     var password = $("loginPassword").value;

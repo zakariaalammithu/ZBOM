@@ -477,6 +477,70 @@ function createMasterHandlers(deps = {}) {
     sendJson(res, 200, { ok: true, master: masterView(saved || { key, row_count: checked.rowCount, source_filename: body.sourceFilename || "", updated_at: nowIso, updated_by: actor }) });
   };
 
+  // POST /api/masters/own-photo { photo, photoUpdatedAt } (1.0.107):
+  // a signed-in user changes ONLY their own Manpower photo (profile
+  // photo sync). Server finds the row by the session Employee ID —
+  // the client cannot name another person. Last change wins by
+  // timestamp: an older timestamp never overwrites a newer photo.
+  const saveOwnPhoto = async (req, res) => {
+    if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end("Method Not Allowed"); return; }
+    const resolved = await resolveMasterSession(req);
+    if (resolved.error) { sendJson(res, resolved.error.status, resolved.error.payload); return; }
+    const session = resolved.session;
+    const employeeId = String(session.employeeId
+      || (session.access && (session.access.employeeId || session.access.username)) || "").trim();
+    if (session.kind === "guest" || !employeeId) {
+      sendJson(res, 401, { ok: false, code: "sign-in-required", message: "Sign in to change your photo." });
+      return;
+    }
+    if (!db) { sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(null) }); return; }
+    const raw = await readBody(req, 65536);
+    let body = null;
+    try { body = raw ? JSON.parse(raw) : null; } catch (error) { body = null; }
+    const photo = body && typeof body.photo === "string" ? body.photo.trim() : "";
+    if (photo && !(photo.length <= 32000
+      && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(photo))) {
+      sendJson(res, 400, { ok: false, message: "That photo could not be used. Please choose a PNG, JPG or WebP image." });
+      return;
+    }
+    const ts = body && typeof body.photoUpdatedAt === "string" && body.photoUpdatedAt
+      ? body.photoUpdatedAt : nowFn().toISOString();
+    const existing = await findMasterRow("manpower", session.scope);
+    if (!existing || !existing.payload || !Array.isArray(existing.payload.rows)) {
+      sendJson(res, 404, { ok: false, message: "Manpower master is not uploaded yet." });
+      return;
+    }
+    const payload = JSON.parse(JSON.stringify(existing.payload));
+    const person = payload.rows.find((r) =>
+      String(r && r.id || "").trim().toLowerCase() === employeeId.toLowerCase());
+    if (!person) {
+      sendJson(res, 404, { ok: false, message: "Your Employee ID was not found in Manpower." });
+      return;
+    }
+    if (person.photoUpdatedAt && String(person.photoUpdatedAt) > ts) {
+      sendJson(res, 200, { ok: true, photo: person.photo || "", photoUpdatedAt: person.photoUpdatedAt, message: "A newer photo already exists; kept the newer one." });
+      return;
+    }
+    person.photo = photo;
+    person.photoUpdatedAt = ts;
+    const checked = validateMasterPayload("manpower", payload);
+    if (!checked.ok) { sendJson(res, checked.status, { ok: false, message: checked.message }); return; }
+    const nowIso = nowFn().toISOString();
+    let saved;
+    try {
+      saved = await saveMasterRow("manpower", session.scope, {
+        payload: checked.payload, row_count: checked.rowCount,
+        source_filename: existing.source_filename || "",
+        updated_at: nowIso, updated_by: employeeId,
+      });
+    } catch (error) {
+      console.log("ZBOM own-photo save failed: " + error.message);
+      sendJson(res, 503, { ok: false, message: "Photo could not be saved online right now.", ...supabaseDiag(error) });
+      return;
+    }
+    sendJson(res, 200, { ok: true, photo, photoUpdatedAt: ts, master: masterView(saved) });
+  };
+
   // POST /api/masters/clear { key } — desktop Clear publishing online
   // (1.0.100), same upload gate as publish.
   const clearMasterOnline = async (req, res) => {
@@ -831,7 +895,7 @@ function createMasterHandlers(deps = {}) {
     });
   };
 
-  return { listMasters, saveMaster, getMaster, getMasterVersions, publishMaster, clearMasterOnline, exportSealedMaster, importMasterDiff, importMasterConfirm, clearMaster };
+  return { listMasters, saveMaster, getMaster, getMasterVersions, publishMaster, saveOwnPhoto, clearMasterOnline, exportSealedMaster, importMasterDiff, importMasterConfirm, clearMaster };
 }
 
 module.exports = {

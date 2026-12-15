@@ -4503,6 +4503,7 @@ async function chooseProfileImage(username) {
   const config = await getConfig();
   await saveConfig({
     profileImageFiles: { ...(config.profileImageFiles || {}), [normalized]: destination },
+    profileImageUpdatedAt: { ...(config.profileImageUpdatedAt || {}), [normalized]: new Date().toISOString() },
   });
   return { ok: true, imageDataUrl: await profileImageDataUrl(normalized), message: "Your profile photo was updated." };
 }
@@ -5762,6 +5763,7 @@ const MP_HEADER_ALIASES = {
   "Phone number": ["PHONE", "MOBILE NUMBER"],
   SOP: ["SOP"],
   Photo: ["PHOTO", "PHOTO DATA"],
+  "Photo Updated At": ["PHOTO UPDATED AT"],
 };
 
 // Person photo (1.0.102): a small data URL stored in the Manpower
@@ -5994,7 +5996,7 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     // Photo key exists ONLY when the file has a Photo column: a blank
     // cell in a ZBOM master means "photo removed" (merge erases), while
     // an old upload without the column must never erase photos.
-    ...(headerMap.has("Photo") ? { photo: validMpPhoto(at("Photo")) } : {}),
+    ...(headerMap.has("Photo") ? { photo: validMpPhoto(at("Photo")), photoUpdatedAt: at("Photo Updated At") || "" } : {}),
   };
 }
 
@@ -6117,11 +6119,20 @@ function mergeManpowerData(existing, uploaded) {
       if (next === "" || next === null || next === undefined) continue;
       if (mpFieldChanged(current[field], next)) { current[field] = next; changed = true; }
     }
-    // Photo (1.0.102): explicit key replaces wholesale, blank included
-    // (removal propagates); absent key leaves the photo untouched.
+    // Photo (1.0.102; timestamp 1.0.107): explicit key replaces
+    // wholesale, blank included (removal propagates); absent key
+    // leaves the photo untouched. When BOTH sides carry a
+    // photoUpdatedAt, the newer change wins (profile <-> Manpower
+    // last-change-wins), so an older master copy cannot resurrect
+    // a photo that was changed later elsewhere.
     if (Object.prototype.hasOwnProperty.call(incoming, "photo")) {
       const nextPhoto = validMpPhoto(incoming.photo);
-      if ((current.photo || "") !== nextPhoto) { current.photo = nextPhoto; changed = true; }
+      const nextTs = String(incoming.photoUpdatedAt || "");
+      const curTs = String(current.photoUpdatedAt || "");
+      if (!nextTs || !curTs || nextTs >= curTs) {
+        if ((current.photo || "") !== nextPhoto) { current.photo = nextPhoto; changed = true; }
+        if (nextTs && curTs !== nextTs) { current.photoUpdatedAt = nextTs; changed = true; }
+      }
     }
     const incomingYears = incoming.salaryByYear && typeof incoming.salaryByYear === "object" ? incoming.salaryByYear : {};
     for (const [year, next] of Object.entries(incomingYears)) {
@@ -6484,7 +6495,7 @@ function manpowerMasterHeader(rows) {
   return [
     "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
     "Serial", "Floor", "Group", "Supervisor", "Work Place", "shift",
-    "JOINING DATE", ...years.map((y) => `Salary ${y}`), "Phone number", "Job Description", "SOP", "Photo",
+    "JOINING DATE", ...years.map((y) => `Salary ${y}`), "Phone number", "Job Description", "SOP", "Photo", "Photo Updated At",
   ];
 }
 
@@ -6512,6 +6523,7 @@ function manpowerToAoA(rows) {
       r.jobDescription ?? "",
       r.sop ?? "",
       validMpPhoto(r.photo),
+      r.photoUpdatedAt ?? "",
     ]);
   }
   return aoa;
@@ -9103,6 +9115,7 @@ app.whenReady().then(async () => {
       departmentFiles: guestLike ? [] : departmentFiles,
       authenticated: adminAuthorized(event, access),
       profileImageDataUrl: guestLike ? "" : profileImage,
+      profileImageUpdatedAt: guestLike ? "" : (config.profileImageUpdatedAt?.[String(access.username || "").toLowerCase()] || ""),
       codeRequirementPreview: guestLike || moduleAccess.codeRequirement === false
         ? { rows: [], file: "", sheetName: "" }
         : codeRequirementPreview,
@@ -9124,6 +9137,7 @@ app.whenReady().then(async () => {
       departmentFiles: guestLike ? [] : await loadDepartmentFiles(config, access.departments),
       authenticated: adminAuthorized(event, access),
       profileImageDataUrl: guestLike ? "" : await profileImageDataUrl(access.username),
+      profileImageUpdatedAt: guestLike ? "" : (config.profileImageUpdatedAt?.[String(access.username || "").toLowerCase()] || ""),
       moduleAccess,
       modulePermissions: await effectivePermissionsForAccess(access),
       lockedModules,
@@ -12243,10 +12257,18 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "manpower", "edit");
-    if (moduleDenied) return moduleDenied;
-    const authorization = await requirePhotoEditor(event);
-    if (!authorization.ok) return authorization;
+    // 1.0.107: a user may change their OWN photo (profile photo sync);
+    // anyone else's photo still needs Admin/Sub Admin.
+    const accessSelf = await accessForEvent(event);
+    const isSelfPhoto = String(payload?.id || "").trim().toLowerCase()
+      === String(accessSelf.employeeId || accessSelf.username || "").trim().toLowerCase()
+      && Boolean(payload?.id);
+    if (!isSelfPhoto) {
+      const moduleDenied = await moduleAccessDenied(event, "manpower", "edit");
+      if (moduleDenied) return moduleDenied;
+      const authorization = await requirePhotoEditor(event);
+      if (!authorization.ok) return authorization;
+    }
     const photo = validMpPhoto(payload?.photo);
     if (payload?.photo && !photo) {
       return { ok: false, message: "That photo could not be used. Please choose a PNG, JPG or WebP image." };
@@ -12255,6 +12277,7 @@ function summarizeUserActivity(events) {
     const person = data.rows.find((r) => String(r.id) === String(payload?.id));
     if (!person) return { ok: false, message: "Person not found." };
     person.photo = photo;
+    person.photoUpdatedAt = new Date().toISOString();
     const saved = await saveManpowerData(data, null);
     return {
       ok: true,
@@ -12270,6 +12293,19 @@ function summarizeUserActivity(events) {
   // 31001625.jpg). dryRun = preview only (matched/unmatched, nothing
   // saved); Save applies all in ONE master save + publish. Re-uploading
   // the same ID replaces that person's photo.
+  // Profile photos by Employee ID (1.0.107): Manpower master photo is
+  // the shared photo everywhere (header, Messages, Manpower).
+  ipcMain.handle("erp:get-profile-photos", async (event, payload) => {
+    const wanted = new Set((Array.isArray(payload?.ids) ? payload.ids : [])
+      .map((id) => String(id || "").trim().toLowerCase()).filter(Boolean));
+    const data = await loadManpowerData();
+    const photos = {};
+    for (const r of data.rows || []) {
+      const key = String(r.id || "").trim().toLowerCase();
+      if (wanted.has(key)) photos[key] = { photo: validMpPhoto(r.photo), photoUpdatedAt: r.photoUpdatedAt || "" };
+    }
+    return { ok: true, photos };
+  });
   ipcMain.handle("erp:save-manpower-photos", async (event, payload) => {
     const trialBlocked = trialGate();
     if (trialBlocked) return trialBlocked;
@@ -12305,7 +12341,7 @@ function summarizeUserActivity(events) {
     };
     if (payload?.dryRun) return { ...preview, message: `${seen.size} photo(s) matched, ${unmatched.length} unmatched.` };
     if (!matched.length) return { ok: false, ...preview, message: "No photo matched an Employee ID. File name must start with the Employee ID, e.g. 31001625.jpg." };
-    for (const entry of matched) entry.person.photo = entry.photo;
+    for (const entry of matched) { entry.person.photo = entry.photo; entry.person.photoUpdatedAt = new Date().toISOString(); }
     const saved = await saveManpowerData(data, null);
     return {
       ...preview,
