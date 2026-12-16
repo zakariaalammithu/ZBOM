@@ -3563,7 +3563,7 @@ function manpowerDirectory(rows) {
     if (seniorHeads.length >= 3) return;
     if (deptHeadRow && p.id === deptHeadRow.id) return;
     if (seniorHeads.some(function (h) { return h.id === p.id; })) return;
-    if (mpDesignationRank(p.designation) <= 130) seniorHeads.push(p);
+    if (mpDesignationRank(p.designation) <= 80) seniorHeads.push(p); // 1.0.114: top row only AGM/Sr Manager/Deputy Manager level (user removed Sr. Executive-II from senior row)
   });
   var teamRank = function (name) {
     var n = mpGroupNorm(name);
