@@ -1167,6 +1167,11 @@ function createMessageHandlers(deps = {}) {
         peer = await resolveOutOfDirectoryPeer(session, peerId);
       }
       if (!peer) return { status: 404, payload: { ok: false, message: "That user was not found." } };
+      // Privacy (1.0.113): explicit participant check — a direct
+      // thread is readable ONLY by its two participants.
+      if (conv && !(await membersOf(conv.id)).includes(me)) {
+        return { status: 404, payload: { ok: false, message: "That user was not found." } };
+      }
       const blockedByMe = (await myBlockedIds(session)).has(peerId);
       if (!conv) {
         return { status: 200, payload: { ok: true, peer, blockedByMe, conversation: { key: pairKey(me, peerId), participants: [me, peerId].sort(), messages: [] } } };

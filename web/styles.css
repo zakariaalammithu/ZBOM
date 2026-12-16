@@ -1409,3 +1409,14 @@ nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11p
 .mp-dir-floor-body{display:flex;flex-direction:column;align-items:center;gap:4px;padding:16px 14px;text-align:center}
 .mp-dir-floor-line{margin:5px 0 0;font-size:12px;color:#3c4c5c}
 @media(max-width:700px){.mp-dir-teams{grid-template-columns:repeat(auto-fill,minmax(128px,1fr))}.mp-dir-head{min-width:140px}}
+
+/* Messages privacy + WhatsApp polish (1.0.113) */
+.user-messages-tabs{display:flex;gap:8px;padding:10px 12px 0}
+.user-messages-tab{flex:1;border:1px solid #cfe3d6;background:#f2f8f4;color:#14532d;border-radius:20px;padding:8px 10px;font-weight:700;cursor:pointer}
+.user-messages-tab.active{background:#00a884;border-color:#00a884;color:#fff}
+.user-messages-privacy{margin:8px 12px 0;padding:8px 10px;background:#e7f6ec;border:1px solid #bfe3cd;border-radius:8px;color:#14532d;font-size:10px}
+.user-messages-users{border-radius:12px;overflow:hidden}
+.user-messages-chat{border-radius:12px;overflow:hidden}
+.user-messages-user-row{border-radius:10px;margin:4px 6px;border-bottom:0}
+.user-messages-user-row:hover{background:#f0f2f5}
+.user-messages-user-row.selected{background:#e7f6ec;box-shadow:inset 3px 0 #00a884}

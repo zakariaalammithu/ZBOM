@@ -1828,11 +1828,16 @@ function renderUserMessagesList() {
   // Unified list: 1:1 chats + groups, most recent message first (users
   // with no conversation yet sort last, by name).
   const items = [];
+  const listTab = state.userMessagesListTab === "new" ? "new" : "chats";
+  document.querySelectorAll("[data-msg-list-tab]").forEach((b) => b.classList.toggle("active", b.dataset.msgListTab === listTab));
   for (const u of state.userMessagesUsers) {
     if (search && !`${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search)) continue;
     const conv = userMessagesConversationFor(u.employeeId);
+    // Privacy (1.0.113): Chats shows ONLY my own conversations;
+    // New Chat is the directory and never shows message previews.
+    if (listTab === "chats" && !(conv && (conv.messageCount > 0 || conv.lastMessageAt))) continue;
     const last = stripMessageFormatting(conv?.lastMessage || "");
-    const preview = last ? `${conv.lastMessageFrom === me ? "You: " : ""}${last}` : (u.designation || u.department || u.employeeId || "");
+    const preview = listTab === "chats" && last ? `${conv.lastMessageFrom === me ? "You: " : ""}${last}` : (u.designation || u.department || u.employeeId || "");
     items.push({
       kind: "chat", id: u.employeeId, name: u.fullName || u.employeeId,
       unread: conv?.unread || 0, lastMessageAt: conv?.lastMessageAt || "",
@@ -1840,7 +1845,7 @@ function renderUserMessagesList() {
       meta: [u.designation, u.department, u.employeeId ? `ID ${u.employeeId}` : "", isUserMessageBlocked(u.employeeId) ? "🚫 Blocked" : ""].filter(Boolean).join(" · "),
     });
   }
-  for (const g of state.userMessagesGroups || []) {
+  for (const g of listTab === "chats" ? (state.userMessagesGroups || []) : []) {
     const memberText = (g.members || []).map((m) => `${m.fullName || ""} ${m.employeeId || ""}`).join(" ");
     if (search && !`${g.name || ""} ${memberText}`.toLowerCase().includes(search)) continue;
     let preview = stripMessageFormatting(g.lastMessage || "");
@@ -1858,7 +1863,7 @@ function renderUserMessagesList() {
   items.sort((a, b) => String(b.lastMessageAt || "").localeCompare(String(a.lastMessageAt || ""))
     || String(a.name || "").localeCompare(String(b.name || ""), undefined, { sensitivity: "base" }));
   if (!items.length) {
-    list.innerHTML = `<div class="user-messages-empty" style="padding:20px"><b>No users found</b><p>${search ? "Try a different search." : "No other users yet."}</p></div>`;
+    list.innerHTML = `<div class="user-messages-empty" style="padding:20px"><b>${listTab === "chats" ? "No chats yet" : "No users found"}</b><p>${search ? "Try a different search." : listTab === "chats" ? "Tap New Chat to message someone. Your messages are private — only you and the other person can see them." : "No other users yet."}</p></div>`;
     return;
   }
   const missingPhotoIds = items.filter((i) => i.kind !== "group"
@@ -12832,6 +12837,11 @@ document.addEventListener("click", (event) => {
   }
 });
 $("#userMessagesSearch")?.addEventListener("input", () => renderUserMessagesList());
+document.querySelectorAll("[data-msg-list-tab]").forEach((b) => b.addEventListener("click", () => {
+  state.userMessagesListTab = b.dataset.msgListTab === "new" ? "new" : "chats";
+  const s = $("#userMessagesSearch"); if (s) s.placeholder = state.userMessagesListTab === "new" ? "Search users…" : "Search chats…";
+  renderUserMessagesList();
+}));
 $("#userMessagesMenuBtn")?.addEventListener("click", (event) => { event.stopPropagation(); toggleUserMessagesMenu(); });
 $("#userMessagesMenuNewGroup")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesGroupPanel("create"); });
 $("#userMessagesMenuBlocked")?.addEventListener("click", () => { toggleUserMessagesMenu(false); openUserMessagesBlockedPanel(); });

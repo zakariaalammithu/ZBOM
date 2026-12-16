@@ -10184,6 +10184,12 @@ app.whenReady().then(async () => {
     if (!conversation) {
       conversation = { participants: [me, peerId].sort(), messages: [] };
     }
+    // Privacy (1.0.113): explicit participant check — only the two
+    // participants can read a direct thread.
+    const parts = (conversation.participants || []).map((id) => String(id).toLowerCase());
+    if (!parts.includes(me) || !parts.includes(peerId)) {
+      return { ok: false, message: "That user was not found." };
+    }
     // Opening the conversation marks the peer's messages as read for me.
     let changed = false;
     const readNow = new Date().toISOString();
