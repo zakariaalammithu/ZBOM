@@ -1420,3 +1420,13 @@ nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11p
 .user-messages-user-row{border-radius:10px;margin:4px 6px;border-bottom:0}
 .user-messages-user-row:hover{background:#f0f2f5}
 .user-messages-user-row.selected{background:#e7f6ec;box-shadow:inset 3px 0 #00a884}
+
+/* 1.0.114 compact Knitting Team top (user 2026-12-16) */
+#manpower .section-head{margin:0 0 6px;padding:0}
+#manpower .section-head h2{font-size:19px;margin:0}
+#manpower .section-actions .btn{padding:5px 10px;font-size:12px}
+#manpowerCards{margin-bottom:6px;gap:6px}
+#manpowerCards article{padding:6px 10px}
+#manpowerCards strong{font-size:16px;margin-top:2px}
+#manpowerCards span{margin-top:1px}
+.mp-directory{padding:12px;margin:6px 0}
