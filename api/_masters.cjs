@@ -9,7 +9,7 @@
 // uploaded dataset; the web app falls back to its bundled seed when no
 // upload exists or this endpoint errors — never a blank page.
 //
-// Salary hard rule: Manpower payloads are stripped of every salary-ish
+// Salary hard rule: Knitting Team payloads are stripped of every salary-ish
 // key server-side before storage, whatever the client sent.
 "use strict";
 
@@ -23,7 +23,7 @@ const MASTER_DEFS = {
   // Access Management Batch A1 (1.0.65): NO master is public-read.
   // Guests get only the public calculators (no private API); every
   // master below requires sign-in plus its module rule.
-  manpower: { label: "Manpower", publicRead: false },
+  manpower: { label: "Knitting Team", publicRead: false },
   machineProfile: { label: "Machine Profile", publicRead: false },
   sapAssistant: { label: "SAP Assistant", publicRead: false },
   // Dia Wise stored data is grant-locked like desktop (1.0.60): the
@@ -32,7 +32,7 @@ const MASTER_DEFS = {
   diaWiseSummary: { label: "Dia Wise Summary (Z Summary)", publicRead: false },
   // Frozen seed masters (1.0.64, parity Batch D): desktop REPLACES
   // these master files wholesale (no merge — merge-only masters are
-  // SAP Assistant / Manpower / Machine Profile above). The browser
+  // SAP Assistant / Knitting Team / Machine Profile above). The browser
   // parses the uploaded workbook into the same compact shape the
   // bundled seed JSON uses and POSTs it here; reads serve the upload,
   // seed fallback when none. Upload stays Main-Admin-only through
@@ -478,7 +478,7 @@ function createMasterHandlers(deps = {}) {
   };
 
   // POST /api/masters/own-photo { photo, photoUpdatedAt } (1.0.107):
-  // a signed-in user changes ONLY their own Manpower photo (profile
+  // a signed-in user changes ONLY their own Knitting Team photo (profile
   // photo sync). Server finds the row by the session Employee ID —
   // the client cannot name another person. Last change wins by
   // timestamp: an older timestamp never overwrites a newer photo.
@@ -507,14 +507,14 @@ function createMasterHandlers(deps = {}) {
       ? body.photoUpdatedAt : nowFn().toISOString();
     const existing = await findMasterRow("manpower", session.scope);
     if (!existing || !existing.payload || !Array.isArray(existing.payload.rows)) {
-      sendJson(res, 404, { ok: false, message: "Manpower master is not uploaded yet." });
+      sendJson(res, 404, { ok: false, message: "Knitting Team master is not uploaded yet." });
       return;
     }
     const payload = JSON.parse(JSON.stringify(existing.payload));
     const person = payload.rows.find((r) =>
       String(r && r.id || "").trim().toLowerCase() === employeeId.toLowerCase());
     if (!person) {
-      sendJson(res, 404, { ok: false, message: "Your Employee ID was not found in Manpower." });
+      sendJson(res, 404, { ok: false, message: "Your Employee ID was not found in Knitting Team." });
       return;
     }
     if (person.photoUpdatedAt && String(person.photoUpdatedAt) > ts) {
@@ -652,7 +652,7 @@ function createMasterHandlers(deps = {}) {
       // The office desktop watcher applies sealed files for the four
       // bridge masters only; the Batch D frozen masters are
       // website-only until the desktop watcher learns them.
-      sendJson(res, 409, { ok: false, message: MASTER_DEFS[key].label + " is a website master — the sealed office bridge covers Manpower, Machine Profile, SAP Assistant and Dia Wise Summary only." });
+      sendJson(res, 409, { ok: false, message: MASTER_DEFS[key].label + " is a website master — the sealed office bridge covers Knitting Team, Machine Profile, SAP Assistant and Dia Wise Summary only." });
       return;
     }
     if (!signUpdateFile || !signingKeyPem()) {

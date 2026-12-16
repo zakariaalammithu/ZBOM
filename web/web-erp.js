@@ -1982,7 +1982,7 @@
   }
 
   // Own profile photo (1.0.107): server updates only the caller's
-  // own Manpower row, so a normal user needs no master permission.
+  // own Knitting Team row, so a normal user needs no master permission.
   async function persistOwnPhoto(photo, photoUpdatedAt) {
     try {
       var token = getToken();
@@ -2003,8 +2003,8 @@
     }
   }
 
-  // Profile photos by Employee ID (1.0.107): Manpower master photo is
-  // the shared photo everywhere (header, Messages, Manpower).
+  // Profile photos by Employee ID (1.0.107): Knitting Team master photo is
+  // the shared photo everywhere (header, Messages, Knitting Team).
   async function getProfilePhotos(payload) {
     await ensureManpowerSeed();
     var wanted = {};
@@ -3018,11 +3018,11 @@ function sapAssistantSheetPage(input, id, query, page, pageSize) {
   }
   return null;
 }// SAP-ASSISTANT-ENGINE-END
-// Manpower engine (1.0.29). SAME logic as manpower-engine-web.js
+// Knitting Team engine (1.0.29). SAME logic as manpower-engine-web.js
 // (ES5 source) and manpower-engine-proto.mjs — keep the three in sync.
 // Auto-inlined from manpower-engine-web.js; edit that file and re-inline.
 // MANPOWER-ENGINE-START
-// Manpower engine — WEB copy (ES5 style, like the rest of web-erp.js).
+// Knitting Team engine — WEB copy (ES5 style, like the rest of web-erp.js).
 // SAME logic as manpower-engine-proto.mjs and the block in
 // desktop-client/main.cjs — keep the three in sync. This file is the
 // editable source for the web copy: after editing, inline it into
@@ -3068,7 +3068,7 @@ var MP_HEADER_ALIASES = {
   "Photo Updated At": ["PHOTO UPDATED AT"]
 };
 
-// Person photo (1.0.102): small data URL in the Manpower master (Photo
+// Person photo (1.0.102): small data URL in the Knitting Team master (Photo
 // column), travels with master sync. Cap keeps it inside Excel's
 // 32,767-char cell limit; anything else is dropped, never stored.
 function validMpPhoto(value) {
@@ -4623,7 +4623,7 @@ async function ensureSapAssistantSeed() {
   }
 
 
-  // Manpower session (1.0.29): bundled seed + in-memory admin merge, like
+  // Knitting Team session (1.0.29): bundled seed + in-memory admin merge, like
   // SAP Assistant. VIEW needs sign-in + module access (1.0.65). UPLOAD and
   // SOP edit are admin-only. SALARY IS
   // NEVER HERE: the seed has no salary column (refused at load if one
@@ -4636,7 +4636,7 @@ async function ensureSapAssistantSeed() {
   function mpSeedToData(seed) {
     var columns = seed.columns || [];
     var hasSalary = columns.some(function (c) { return String(c).toLowerCase().indexOf("salar") >= 0; });
-    if (hasSalary) throw new Error("Manpower seed contains a salary column — refusing to load.");
+    if (hasSalary) throw new Error("Knitting Team seed contains a salary column — refusing to load.");
     var rows = (seed.rows || []).map(function (arr, i) {
       // No salary keys at all on web — not even null (a key named
       // "salary" must never appear in a web row object).
@@ -4664,7 +4664,7 @@ async function ensureSapAssistantSeed() {
         }
         var seed = await fetchMasterJson("/api/seed/manpower.json");
         var data = mpSeedToData(seed);
-        if (!data.rows.length) throw new Error("Manpower seed is empty.");
+        if (!data.rows.length) throw new Error("Knitting Team seed is empty.");
         manpowerSession.data = data;
         manpowerSession.meta = { filename: seed.file || "Manpawer.xlsx", uploadedAt: seed.generatedAt || null, size: 0 };
       } catch (error) {
@@ -4749,14 +4749,14 @@ async function ensureSapAssistantSeed() {
   async function uploadManpowerFile(options) {
     try {
       requireSheetJS();
-      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload a Manpower file." };
+      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to upload a Knitting Team file." };
       var chosen = await masterFileForUpload("manpower", ".xlsx,.xls", options);
       if (chosen.result) return chosen.result;
       var file = chosen.file;
       var grids = await readManpowerWorkbookGrid(file);
       var parsed = parseManpowerGrids(grids);
       if (!parsed.ok) return { ok: false, message: parsed.message };
-      if (chosen.stageOnly) return stagedMasterResult("manpower", file, masterFilePreview(file, Number(parsed.rows ? parsed.rows.length : Object.keys(parsed.tables || {}).reduce(function (n, id) { return n + ((parsed.tables[id] && parsed.tables[id].rows) ? parsed.tables[id].rows.length : 0); }, 0)).toLocaleString() + " Manpower rows"));
+      if (chosen.stageOnly) return stagedMasterResult("manpower", file, masterFilePreview(file, Number(parsed.rows ? parsed.rows.length : Object.keys(parsed.tables || {}).reduce(function (n, id) { return n + ((parsed.tables[id] && parsed.tables[id].rows) ? parsed.tables[id].rows.length : 0); }, 0)).toLocaleString() + " Knitting Team rows"));
       // SALARY NEVER REACHES THE WEB STORE: strip it right after parsing.
       parsed.rows = stripManpowerSalary(parsed.rows);
       await ensureManpowerSeed();
@@ -4774,7 +4774,7 @@ async function ensureSapAssistantSeed() {
       var t = merged.result.totals;
       return {
         ok: true,
-        message: "Manpower merged: " + t.added + " new, " + t.updated + " updated, " + t.unchanged + " unchanged, " + t.skipped + " skipped." + masterSavedNote(await persistMaster("manpower", { rows: stripManpowerSalary(manpowerSession.data.rows) }, file.name)),
+        message: "Knitting Team merged: " + t.added + " new, " + t.updated + " updated, " + t.unchanged + " unchanged, " + t.skipped + " skipped." + masterSavedNote(await persistMaster("manpower", { rows: stripManpowerSalary(manpowerSession.data.rows) }, file.name)),
         result: merged.result,
         state: await getManpowerState()
       };
@@ -4795,15 +4795,15 @@ async function ensureSapAssistantSeed() {
 
   async function downloadManpowerMaster() {
     try {
-      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to download the Manpower master." };
+      if (!(await bomCheckV2IsAdmin())) return { ok: false, message: "Access Restricted. Please sign in as Admin to download the Knitting Team master." };
       await ensureManpowerSeed();
       var rows = manpowerSession.data.rows;
-      if (!rows.length) return { ok: false, message: "No Manpower data is available yet." };
+      if (!rows.length) return { ok: false, message: "No Knitting Team data is available yet." };
       var XLSXLib = requireSheetJS();
       var wb = XLSXLib.utils.book_new();
       XLSXLib.utils.book_append_sheet(wb, XLSXLib.utils.aoa_to_sheet(manpowerToAoA(stripManpowerSalary(rows))), "2027");
       await downloadXlsxWorkbook(wb, "Manpower.xlsx");
-      return { ok: true, message: "Manpower master downloaded: Manpower.xlsx", path: "Manpower.xlsx" };
+      return { ok: true, message: "Knitting Team master downloaded: Manpower.xlsx", path: "Manpower.xlsx" };
     } catch (error) {
       return { ok: false, message: error && error.message ? error.message : String(error) };
     }
@@ -4822,7 +4822,7 @@ async function ensureSapAssistantSeed() {
   }
 
   // Person photo (1.0.102): admin changes/removes a person's photo.
-  // Stored in the Manpower master rows and persisted online, so every
+  // Stored in the Knitting Team master rows and persisted online, so every
   // user (web + desktop sync) sees it. Empty photo = remove.
   async function saveManpowerPhoto(payload) {
     // 1.0.107: own photo allowed (profile sync); others Admin/Sub Admin.
@@ -4897,10 +4897,10 @@ async function ensureSapAssistantSeed() {
   }
 
   // Machine Profile session (1.0.33): bundled seed + in-memory admin merge,
-  // like Manpower / SAP Assistant. VIEW needs sign-in + module access
+  // like Knitting Team / SAP Assistant. VIEW needs sign-in + module access
   // (1.0.65). UPLOAD, Add/Edit/Delete are admin-only. A reload drops
   // uploads and edits (documented web
-  // limit, same as Manpower / SAP Assistant).
+  // limit, same as Knitting Team / SAP Assistant).
   var machineProfileSeedState = { tried: false, loading: null };
   var machineProfileSession = { data: emptyMachineProfileData(), meta: null, lastUpload: null };
 
@@ -5769,7 +5769,7 @@ function applyBundledMachineStatusRemarks(rows) {
   // the first real upload after that is always detected.
   var masterPollInFlight = false;
   var MASTER_LABELS = {
-    manpower: "Manpower", machineProfile: "Machine Profile",
+    manpower: "Knitting Team", machineProfile: "Machine Profile",
     sapAssistant: "SAP Assistant", diaWiseSummary: "Dia Wise Summary (Z Summary)",
     zkng: "ZKNG Master", lsmwBom: "LSMW BOM Master", routing: "ROUTING Master",
     characteristics: "Characteristics Master", finishType: "Finish Type Short Name",

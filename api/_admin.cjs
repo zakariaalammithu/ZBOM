@@ -216,10 +216,10 @@ async function identifierConflict(db, { username = "", employeeId = "", exceptPr
 // user rule: say an account exists ONLY when a real account truly
 // exists). Real = active AND sign-in-able: a password credential or a
 // live (unused, unexpired) temporary password. Inactive rows,
-// password-less placeholders (pre-entered Manpower people, unfinished
+// password-less placeholders (pre-entered Knitting Team people, unfinished
 // imports), expired/used temp credentials are NOT accounts yet —
 // creation completes/reactivates/converts them instead of falsely
-// saying "already exists". A Manpower person record is never an
+// saying "already exists". A Knitting Team person record is never an
 // account and is never consulted here.
 function isRealProfile(row, nowMs = Date.now()) {
   if (!row || row.active === false) return false;

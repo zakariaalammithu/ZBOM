@@ -2,7 +2,7 @@
 // (1.0.65, Access Management Batch A1).
 //
 // These files used to live under web/masters-data/ and were public
-// static assets: anyone could fetch Manpower (with phone numbers),
+// static assets: anyone could fetch Knitting Team (with phone numbers),
 // Machine Profile, SAP Assistant, Finish Type, Code Requirement,
 // ROUTING lookup and the ZKNG template directly, bypassing every
 // module gate. They now live under api/masters-data/ (files under
@@ -17,7 +17,7 @@
 // bytes. Signed-in users get the same module rule as the uploaded
 // masters (moduleDataGate: denied module 403, expired validity
 // 403). Main Admin is never gated. Salary is not in any seed
-// (Manpower seed has no salary column — verified by tests) and is
+// (Knitting Team seed has no salary column — verified by tests) and is
 // stripped again here as defence in depth for the manpower seed.
 "use strict";
 
@@ -30,7 +30,7 @@ const SEED_DIR = path.join(__dirname, "masters-data");
 
 // name -> { file, moduleId, label, contentType }
 const SEED_DEFS = {
-  "manpower.json": { file: "manpower.json", moduleId: "manpower", label: "Manpower", contentType: "application/json; charset=utf-8" },
+  "manpower.json": { file: "manpower.json", moduleId: "manpower", label: "Knitting Team", contentType: "application/json; charset=utf-8" },
   "machine-profile.json": { file: "machine-profile.json", moduleId: "machineProfile", label: "Machine Profile", contentType: "application/json; charset=utf-8" },
   "sap-assistant.json": { file: "sap-assistant.json", moduleId: "sapAssistant", label: "SAP Assistant", contentType: "application/json; charset=utf-8" },
   "finish-type.json": { file: "finish-type.json", moduleId: "finishType", label: "Finish Type Short Name", contentType: "application/json; charset=utf-8" },

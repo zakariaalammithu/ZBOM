@@ -87,10 +87,10 @@ function usernameConflictInRegistry(registry, username, exceptAccount = null) {
 // active AND somebody can actually sign in with it: a password
 // credential, or a live (unused, unexpired) temporary password.
 // Anything else — an inactive record, an admin-created placeholder
-// with no password yet (e.g. a Manpower person pre-entered in Account
+// with no password yet (e.g. a Knitting Team person pre-entered in Account
 // Management), an expired/used temp credential — is NOT an account
 // yet: registration completes/reactivates it instead of falsely
-// saying "already created". A Manpower person record is never an
+// saying "already created". A Knitting Team person record is never an
 // account and is never consulted here.
 function isRealDesktopAccount(account, nowMs = Date.now()) {
   if (!account || account.active === false) return false;
@@ -142,7 +142,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "sapAssistant", label: "SAP Assistant", section: "Fabric Material Code" },
   { id: "summary", label: "Circular Knitting Summary", section: "Circular Knitting" },
   { id: "diaWiseSummary", label: "Dia Wise Summary", section: "Circular Knitting" },
-  { id: "manpower", label: "Manpower", section: "Circular Knitting" },
+  { id: "manpower", label: "Knitting Team", section: "Circular Knitting" },
   { id: "machineProfile", label: "Machine Profile", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
   { id: "ydStripeCalculator", label: "YD Stripe Calculator", section: "Circular Knitting" },
@@ -2112,7 +2112,7 @@ async function moduleAccessDenied(event, moduleId, action = "view") {
 const GRANT_MODULES = [
   { id: "materials", label: "Fabric Material Code" },
   { id: "diaWiseSummary", label: "Dia Wise Summary" },
-  // Manpower Salary grants were REMOVED in 1.0.66: salary is visible
+  // Knitting Team Salary grants were REMOVED in 1.0.66: salary is visible
   // to the Main Admin only. Legacy manpowerSalary* ids still stored
   // in module-grants.json are dropped by normalizeModuleGrants and
   // never reveal salary (see LEGACY_SALARY_GRANT_IDS).
@@ -2831,13 +2831,13 @@ async function applyUserUpdateFile(buffer, source) {
 // format string. Apply merges into the LAN-share master using the
 // SAME merge functions as a desktop upload (merge-only, blank never
 // erases, supervisor-J wholesale, Machine column-V authoritative, SAP
-// drop-by-name); Manpower salary on the share is preserved because
+// drop-by-name); Knitting Team salary on the share is preserved because
 // the sealed payload carries no salary and the merge never erases it.
 // Queued when the office network is unreachable — never applied to
 // the local cache alone.
 // ---------------------------------------------------------------------------
 const MASTER_BRIDGE_LABELS = {
-  manpower: "Manpower",
+  manpower: "Knitting Team",
   machineProfile: "Machine Profile",
   sapAssistant: "SAP Assistant",
   diaWiseSummary: "Dia Wise Summary (Z Summary)",
@@ -2986,7 +2986,7 @@ async function applyMasterUpdateFile(buffer, source) {
 }
 
 // Office -> panel: write the current office master data to Downloads
-// for the Main Admin to import into the web panel. Manpower salary is
+// for the Main Admin to import into the web panel. Knitting Team salary is
 // stripped before the file is written (buildMasterStateExport).
 async function exportMasterStateFile(access, master) {
   if (!userUpdate.MASTER_KEYS.includes(master)) {
@@ -5709,35 +5709,35 @@ function sapGuideLineMatches(row, query) {
 }
 // SAP-ASSISTANT-ENGINE-END
 
-// Manpower engine (1.0.29). SAME logic as manpower-engine-proto.mjs
+// Knitting Team engine (1.0.29). SAME logic as manpower-engine-proto.mjs
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
-// Manpower engine (1.0.29). SAME logic as manpower-engine-proto.mjs
+// Knitting Team engine (1.0.29). SAME logic as manpower-engine-proto.mjs
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
-// Manpower engine (1.0.29). SAME logic as manpower-engine-proto.mjs
+// Knitting Team engine (1.0.29). SAME logic as manpower-engine-proto.mjs
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
-// Manpower engine (1.0.31). SAME logic as manpower-engine-proto.mjs
+// Knitting Team engine (1.0.31). SAME logic as manpower-engine-proto.mjs
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
-// Manpower engine (1.0.31). SAME logic as manpower-engine-proto.mjs
+// Knitting Team engine (1.0.31). SAME logic as manpower-engine-proto.mjs
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
-// Manpower engine (1.0.31). SAME logic as manpower-engine-proto.mjs
+// Knitting Team engine (1.0.31). SAME logic as manpower-engine-proto.mjs
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
-// Manpower engine (1.0.47). SAME logic as manpower-engine-proto.mjs
+// Knitting Team engine (1.0.47). SAME logic as manpower-engine-proto.mjs
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
-// Manpower engine (1.0.50). SAME logic as manpower-engine-proto.mjs
+// Knitting Team engine (1.0.50). SAME logic as manpower-engine-proto.mjs
 // and parseManpowerGrids() in web/web-erp.js — keep the three in sync.
 // Auto-generated from the proto by extract-manpower-engine-for-main.mjs; do not
 // hand-edit this block — edit the proto and re-extract.
@@ -5767,7 +5767,7 @@ const MP_HEADER_ALIASES = {
   "Photo Updated At": ["PHOTO UPDATED AT"],
 };
 
-// Person photo (1.0.102): a small data URL stored in the Manpower
+// Person photo (1.0.102): a small data URL stored in the Knitting Team
 // master itself (Photo column), so it travels with LAN + online master
 // sync to every user. Renderer resizes to <=256px JPEG; the cap keeps
 // the value inside Excel's 32,767-char cell limit. Anything else is
@@ -6124,7 +6124,7 @@ function mergeManpowerData(existing, uploaded) {
     // Photo (1.0.102; timestamp 1.0.107): explicit key replaces
     // wholesale, blank included (removal propagates); absent key
     // leaves the photo untouched. When BOTH sides carry a
-    // photoUpdatedAt, the newer change wins (profile <-> Manpower
+    // photoUpdatedAt, the newer change wins (profile <-> Knitting Team
     // last-change-wins), so an older master copy cannot resurrect
     // a photo that was changed later elsewhere.
     if (Object.prototype.hasOwnProperty.call(incoming, "photo")) {
@@ -6607,7 +6607,7 @@ function mcpParseDia(value) {
 
 // A date is a CALENDAR date (no time component): the parsed value must
 // equal the date Excel shows, in EVERY timezone. Same approach as the
-// Manpower joining-date fix (1.0.31): SheetJS (cellDates: true) builds
+// Knitting Team joining-date fix (1.0.31): SheetJS (cellDates: true) builds
 // the Date from the Excel serial using LOCAL time components, landing
 // within ~1 minute of midnight on the intended date — shift 12h forward
 // so local getters land near local noon on that date in every timezone.
@@ -7510,7 +7510,7 @@ function readWorkbook(filePath, kind = "") {
 // Any rewrite changes mtime/size, so the cache re-reads.
 let cachedSnapshot = null; // { key, value }
 
-// Manpower storage (desktop, 1.0.29): the merged master lives at
+// Knitting Team storage (desktop, 1.0.29): the merged master lives at
 // userFile("manpower")/Manpower.xlsx and is published to the LAN share
 // (ZBOM-Master-Files) so other machines pick it up on launch. A
 // timestamped backup of the previous merged file is kept (last 5).
@@ -7594,7 +7594,7 @@ async function saveManpowerData(data, sourceFilename, opts = {}) {
   return { published, session: next };
 }
 
-// Machine Profile persistence (desktop, 1.0.45). Mirrors the Manpower
+// Machine Profile persistence (desktop, 1.0.45). Mirrors the Knitting Team
 // pattern: a LAN-share-backed master (publishSharedMasterFile + backups,
 // last 5) with a bundled seed master under seed-data/ ("Machine
 // Profile.xlsx", 322 machines, 12 Inactive from the file's M/C Status
@@ -7940,7 +7940,7 @@ const MASTER_ONLINE_KEYS = {
   diaWiseSummary: "diaWiseSummary",
 };
 const MASTER_LABELS = {
-  manpower: "Manpower", machineProfile: "Machine Profile",
+  manpower: "Knitting Team", machineProfile: "Machine Profile",
   sapAssistant: "SAP Assistant", diaWiseSummary: "Dia Wise Summary (Z Summary)",
   zkng: "ZKNG Master", lsmwBom: "LSMW BOM Master", routing: "ROUTING Master",
   characteristics: "Characteristics Master", finishType: "Finish Type Short Name",
@@ -8329,7 +8329,7 @@ async function updateMasterSessionMeta(dir, patch) {
 // Apply one online master payload locally (website -> desktop).
 // Merge masters merge (salary preserved); replace masters replace.
 // LAN publish afterwards only where reconstruction is lossless
-// (Manpower/Machine/SAP/Z Summary) so other office PCs get it too.
+// (Knitting Team/Machine/SAP/Z Summary) so other office PCs get it too.
 async function applyOnlineMaster(key, payload, info) {
   const sourceName = info?.sourceFilename || MASTER_LABELS[key] || key;
   const updatedAt = info?.updatedAt || new Date().toISOString();
@@ -12069,7 +12069,7 @@ function summarizeUserActivity(events) {
     return { ok: true, path: destination, message: `SAP Assistant master downloaded: ${path.basename(destination)}` };
   });
 
-  // Manpower (1.0.29): searchable people for signed-in users (guests
+  // Knitting Team (1.0.29): searchable people for signed-in users (guests
   // get only the public calculators since 1.0.66); Module Access deny
   // rules can still hide it. UPLOAD merges into the shared master and
   // is Master User / Admin only. SALARY is Main-Admin-only (1.0.66):
@@ -12181,10 +12181,10 @@ function summarizeUserActivity(events) {
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
     const chosen = await chooseMasterUploadFile("manpower", payload, {
-      title: "Select Manpower File (merge — existing data is kept)",
+      title: "Select Knitting Team File (merge — existing data is kept)",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
-    }, parsedRowsPreview(readManpowerWorkbook, "Manpower"));
+    }, parsedRowsPreview(readManpowerWorkbook, "Knitting Team"));
     if (chosen.result) return chosen.result;
     const source = chosen.source;
     let parsed;
@@ -12213,8 +12213,8 @@ function summarizeUserActivity(events) {
     return {
       ok: true,
       message: saved.published.ok
-        ? `Manpower merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.${onlinePublishNote(saved.published)}`
-        : `Manpower merged locally (${t.added} new, ${t.updated} updated), but could not be published to users: ${saved.published.message || "share unavailable"}`,
+        ? `Knitting Team merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.${onlinePublishNote(saved.published)}`
+        : `Knitting Team merged locally (${t.added} new, ${t.updated} updated), but could not be published to users: ${saved.published.message || "share unavailable"}`,
       result: mergeResult,
       state: { ...session, masterReady: true, canUpload: true },
     };
@@ -12231,13 +12231,13 @@ function summarizeUserActivity(events) {
     const targetDir = userFile(MANPOWER_DIR);
     const source = path.join(targetDir, MANPOWER_MASTER_FILE);
     const seedPath = path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE);
-    if (!fs.existsSync(source) && !fs.existsSync(seedPath)) return { ok: false, message: "No Manpower master file is available yet. Upload a file first." };
+    if (!fs.existsSync(source) && !fs.existsSync(seedPath)) return { ok: false, message: "No Knitting Team master file is available yet. Upload a file first." };
     // The export is GENERATED from the loaded data, never a copy of the
     // stored master: salary is Main-Admin-only (1.0.66), so an Admin /
     // Master download contains no salary column at all.
     const scope = await manpowerSalaryScope(event);
     const data = await loadManpowerData();
-    if (!data.rows.length) return { ok: false, message: "No Manpower data is available yet." };
+    if (!data.rows.length) return { ok: false, message: "No Knitting Team data is available yet." };
     const rows = stripManpowerSalaryScoped(data.rows, scope);
     const downloadsFolder = app.getPath("downloads");
     const parsedName = path.parse(MANPOWER_MASTER_FILE);
@@ -12254,7 +12254,7 @@ function summarizeUserActivity(events) {
     } catch (error) {
       return { ok: false, message: `Could not write the download: ${error.message}` };
     }
-    return { ok: true, path: destination, message: `Manpower master downloaded: ${path.basename(destination)}` };
+    return { ok: true, path: destination, message: `Knitting Team master downloaded: ${path.basename(destination)}` };
   });
   ipcMain.handle("erp:save-manpower-sop", async (event, payload) => {
     const trialBlocked = trialGate();
@@ -12321,8 +12321,8 @@ function summarizeUserActivity(events) {
   // 31001625.jpg). dryRun = preview only (matched/unmatched, nothing
   // saved); Save applies all in ONE master save + publish. Re-uploading
   // the same ID replaces that person's photo.
-  // Profile photos by Employee ID (1.0.107): Manpower master photo is
-  // the shared photo everywhere (header, Messages, Manpower).
+  // Profile photos by Employee ID (1.0.107): Knitting Team master photo is
+  // the shared photo everywhere (header, Messages, Knitting Team).
   ipcMain.handle("erp:get-profile-photos", async (event, payload) => {
     const wanted = new Set((Array.isArray(payload?.ids) ? payload.ids : [])
       .map((id) => String(id || "").trim().toLowerCase()).filter(Boolean));

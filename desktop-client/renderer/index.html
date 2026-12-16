@@ -39,7 +39,7 @@
         <button data-view="summary" id="primarySummaryNav" class="expanded" aria-expanded="true" aria-controls="summarySubmodules"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></svg></i> <span>Circular Knitting</span><em class="nav-expand-arrow">›</em></button>
         <div class="submodule-group" id="summarySubmodules">
           <button class="submodule-nav" data-view="diaWiseSummary"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12c.552 0 1.005-.449.95-.998a10 10 0 0 0-8.953-8.951c-.55-.055-.998.398-.998.95v8a1 1 0 0 0 1 1z" /><path d="M21.21 15.89A10 10 0 1 1 8 2.83" /></svg></i> Dia Wise Summary</button>
-<button class="submodule-nav" data-view="manpower"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg></i> Manpower</button>
+<button class="submodule-nav" data-view="manpower"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg></i> Knitting Team</button>
 <button class="submodule-nav" data-view="machineProfile"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 20a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8l-7 5V8l-7 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z" /><path d="M17 18h1" /><path d="M12 18h1" /><path d="M7 18h1" /></svg></i> Machine Profile</button>
           <button class="submodule-nav" data-view="productionCalculation"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="16" height="20" x="4" y="2" rx="2" /><line x1="8" x2="16" y1="6" y2="6" /><line x1="16" x2="16" y1="14" y2="18" /><path d="M16 10h.01" /><path d="M12 10h.01" /><path d="M8 10h.01" /><path d="M12 14h.01" /><path d="M8 14h.01" /><path d="M12 18h.01" /><path d="M8 18h.01" /></svg></i> Production Calculation</button>
           <button class="submodule-nav" data-view="ydStripeCalculator"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2" /><path d="M21 9H3" /><path d="M21 15H3" /></svg></i> YD Stripe Calculator</button>
@@ -426,10 +426,10 @@
       <section class="view" id="manpower">
         <div class="section-head">
           <div>
-            <h2>Manpower</h2>
+            <h2>Knitting Team</h2>
           </div>
           <div class="section-actions">
-            <button class="btn primary hidden" id="uploadManpowerFile" type="button" title="Merge a Manpower file into the shared master (key = ID)">Upload Manpower File</button>
+            <button class="btn primary hidden" id="uploadManpowerFile" type="button" title="Merge a Knitting Team file into the shared master (key = ID)">Upload Knitting Team File</button>
             <button class="btn hidden" id="uploadManpowerPhotos" type="button" title="Upload many person photos at once — file name must start with the Employee ID, e.g. 31001625.jpg (images or a zip)">Upload Photos</button>
             <button class="btn hidden" id="uploadManpowerPhotoFolder" type="button" title="Upload a whole folder of person photos — file name must start with the Employee ID, e.g. 31001625.jpg">Photo Folder</button>
             <input type="file" id="manpowerPhotosInput" accept=".png,.jpg,.jpeg,.webp,.zip,image/png,image/jpeg,image/webp,application/zip" multiple hidden>
@@ -929,7 +929,7 @@
           <div class="settings-actions"><button class="primary" id="updateNow">Update Now</button><button class="secondary" id="checkOnlineUpdate">Check for updates</button></div>
         </div>
         <div class="panel settings main-admin-only" id="onlineMasterSyncPanel">
-          <div class="panel-title"><div><h3>Online Master Sync</h3><p>When connected, every master file uploaded from this computer (Z Summary, Manpower, Machine Profile and all others) reaches every user — office and website — within seconds.</p></div></div>
+          <div class="panel-title"><div><h3>Online Master Sync</h3><p>When connected, every master file uploaded from this computer (Z Summary, Knitting Team, Machine Profile and all others) reaches every user — office and website — within seconds.</p></div></div>
           <p class="module-access-note" id="onlineMasterSyncStatus">Checking…</p>
           <div class="self-password-form" id="onlineMasterSyncForm">
             <label>Admin panel password<div class="password-input"><input type="password" id="onlineMasterSyncPassword" autocomplete="current-password"><button type="button" class="toggle-password" data-password-target="onlineMasterSyncPassword" title="Show password" aria-label="Show password">◉</button></div></label>
@@ -949,12 +949,12 @@
           </div>
           <small class="security-note">Export current user state writes the office account list (no passwords) to Downloads, for the Main Admin to import into the web panel.</small>
           <div class="settings-actions">
-            <button class="secondary main-admin-only export-master-state" data-master="manpower">Export Manpower for panel…</button>
+            <button class="secondary main-admin-only export-master-state" data-master="manpower">Export Knitting Team for panel…</button>
             <button class="secondary main-admin-only export-master-state" data-master="machineProfile">Export Machine Profile for panel…</button>
             <button class="secondary main-admin-only export-master-state" data-master="sapAssistant">Export SAP Assistant for panel…</button>
             <button class="secondary main-admin-only export-master-state" data-master="diaWiseSummary">Export Dia Wise for panel…</button>
           </div>
-          <small class="security-note">Export a master for the panel writes the current office master data (Manpower without salary) to Downloads, for the Main Admin to import into the web panel so the website shows the office data.</small>
+          <small class="security-note">Export a master for the panel writes the current office master data (Knitting Team without salary) to Downloads, for the Main Admin to import into the web panel so the website shows the office data.</small>
         </div>
         <div class="panel software-admin main-admin-only">
           <div class="panel-title"><div><h3>Software Auto Update</h3><p>Main Admin publishes an approved installer; every ZBOM client detects it automatically.</p></div><span id="currentAppVersion">Current version</span></div>
