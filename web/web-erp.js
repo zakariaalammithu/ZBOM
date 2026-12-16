@@ -4143,6 +4143,7 @@ function aggregateMachineProfile(rows, scope) {
     flat: flat.length,
     active: active.length,
     inactive: list.length - active.length,
+    attention: list.filter((r) => (r.status || "Active") === "Inactive" || mcpCellText(r.remarks) !== "" || mcpCellText(r.statusRaw) !== "").length,
     scopeTotal: scoped.length,
     scope: (s.department || s.floor || s.status) ? { department: s.department || "", floor: s.floor || "", status: s.status || "" } : null,
     byType: mcpGroupCounts(scoped, "type"),
@@ -4180,9 +4181,11 @@ function filterMachines(rows, filters) {
         if (r.diaInches === null || Math.abs(r.diaInches - want) > 0.001) return false;
       } else if (mcpGroupKey(r.dia) !== mcpGroupKey(f.dia)) return false;
     }
-    if (f.status && (r.status || "Active") !== f.status) return false;
+    if (f.status === "Attention") {
+      if ((r.status || "Active") !== "Inactive" && mcpCellText(r.remarks) === "" && mcpCellText(r.statusRaw) === "") return false;
+    } else if (f.status && (r.status || "Active") !== f.status) return false;
     if (q) {
-      var hay = [r.workCenter, r.mcNumber, r.machineSerial, r.model, r.type, r.brand].map(function (v) { return normMcpText(v); }).join(" ");
+      var hay = [r.workCenter, r.mcNumber, r.machineSerial, r.model, r.type, r.brand, r.remarks, r.statusRaw].map(function (v) { return normMcpText(v); }).join(" ");
       if (hay.indexOf(q) < 0) return false;
     }
     return true;
@@ -4911,6 +4914,27 @@ async function ensureSapAssistantSeed() {
     return { rows: rows, meta: { sourceFile: seed.file || null, updatedAt: seed.generatedAt || null } };
   }
 
+
+// Bundled Machine Profile Remarks / M/C Status (1.0.111, user file
+// Machine_Profile.xlsx 2026-12-16: col V = M/C Status, col X = Remarks,
+// 41 machines). Fill blanks only, so the details show after update even
+// before the file is Upload & Merged; uploaded values always win.
+const MCP_BUNDLED_STATUS_REMARKS = {"CKMC1004": {"statusRaw": "Electrical Problem from- 01.11.2025", "remarks": "Motherboad Problem & Stitch Cam Problem That’S Why Needle Butt Decay Problem"}, "CKMC1029": {"statusRaw": "Electrical Problem from- 01.01.2025", "remarks": "Motherboad , Relay Card & Take Down Controller Problem"}, "CKMC1009": {"statusRaw": "Electrical Problem from- 30.03.2026", "remarks": "Motherboad & Stripping  Controller Problem"}, "CKMC1017": {"statusRaw": "", "remarks": "Reversing Magnet Problem; Only 2 Finger Can Run Out Of 4 Finger"}, "CKMC1018": {"statusRaw": "Electrical Problem from- 12.11.2025", "remarks": "Motherboad & Reversing Magnet Problem"}, "CKMC1027": {"statusRaw": "", "remarks": "Reversing Magnet Problem; Only 1 Finger Can Run Out Of 4 Finger"}, "CKMC1032": {"statusRaw": "", "remarks": "Take Down R/R Tention Not Work Properly"}, "CKMC1016": {"statusRaw": "", "remarks": "Only Specific Prog Can Do Due To Jacquard Controlling Problem That'S Why Some Time Miss Command Create & Complex Design Not Possible To Knit"}, "CKMC1025": {"statusRaw": "Electrical Problem from- 09.07.2026", "remarks": "Electrical Card Problem & Zero Sensor Problem"}, "CKMC1033": {"statusRaw": "Electrical Problem from- 20.09.2026", "remarks": "Stipping Controller & Cpu Card Problem.Only Specific Prog Can Do Due To Jacquard Controlling Problem That'S Why Some Time Miss Command Create & Complex Design Not Possible To Knit"}, "CKMC1038": {"statusRaw": "Electrical Problem from- 01.11.2026", "remarks": "Only Specific Prog Can Do Due To Jacquard Controlling Problem That'S Why Some Time Miss Command Create & Complex Design Not Possible To Knit; Reversing Magnet Problem That’S Why Only One Finger Working Out Of 4 Finger"}, "CKMC1042": {"statusRaw": "", "remarks": "Only Specific Prog Can Do Due To Cam ,Positive Feeder, Cylinder , Yarn Carrier Corrosion   & M/C Main Bearing Problem  That’S Why Line Mark ,Pine Hole,Berry Mark Problem Create; Only  Pipping Run"}, "CKMC1046": {"statusRaw": "", "remarks": "Only Specific Prog Can Do Due To Cam ,Positive Feeder, Cylinder,Yarn Carrier Corrosion  & M/C Main Bearing Problem  That’S Why Line Mark ,Pine Hole,Berry Mark Problem Create; Only Puma Plated Pipping Run"}, "CKMC1048": {"statusRaw": "", "remarks": "Lycra S/Jersy Fabric Line Mark Problem Due Cylinder Corrosion Problem"}, "CKMC1049": {"statusRaw": "", "remarks": "Lycra S/Jersy Fabric Line Mark Problem Due Cylinder Corrosion Problem"}, "CKMC1051": {"statusRaw": "", "remarks": "Lycra S/Jersy Fabric Line Mark Problem Due Cylinder Corrosion Problem"}, "CKMC1052": {"statusRaw": "", "remarks": "Lycra S/Jersy Fabric Line Mark Problem Due Cylinder Corrosion Problem;"}, "CKMC1053": {"statusRaw": "", "remarks": "Bird'S Eye Fabric Not Possible To Knit Due Cylinder Corrosion Problem"}, "CKMC1054": {"statusRaw": "", "remarks": "Bird'S Eye Fabric Not Possible To Knit Due Cylinder Corrosion Problem"}, "CKMC1055": {"statusRaw": "", "remarks": "Bird'S Eye Fabric Not Possible To Knit Due Cylinder Corrosion Problem;"}, "CKMC1044": {"statusRaw": "", "remarks": "Only Specific Prog Can Do Due To Cam ,Positive Feeder, Yarn Carrier Corrosion   & M/C Main Bearing Problem ; Only P/Interlock & Puma Plated Pipping Run"}, "CKMC1045": {"statusRaw": "", "remarks": "Only Specific Prog Can Do Due To Cam ,Positive Feeder, Cylinder, Yarn Carrier Corrosion    & M/C Main Bearing Problem ;Only P/Interlock & Puma Plated Pipping Run"}, "CKMC1030": {"statusRaw": "", "remarks": "Only Specific Prog Can Do Due To Cam ,Positive Feeder, Cylinder, Yarn Carrier Corrosion    & M/C Main Bearing Problem"}, "CKMC1036": {"statusRaw": "", "remarks": "Only Specific Prog Can Do Due To Cam ,Positive Feeder, Cylinder, Yarn Carrier Corrosion    & M/C Main Bearing Problem"}, "CKMC1041": {"statusRaw": "", "remarks": "Only Specific Prog Can Do Due To Cam ,Positive Feeder, Cylinder, Yarn Carrier Corrosion    & M/C Main Bearing Problem"}, "CKMC1047": {"statusRaw": "", "remarks": "Only Specific Prog Can Do Due To Cam ,Positive Feeder, Cylinder, Yarn Carrier Corrosion    & M/C Main Bearing Problem"}, "CKMC2003": {"statusRaw": "Electrical Problem from- 04.02.2018", "remarks": "Monitor Card Problem & Mother Boad Problem"}, "CKMC2004": {"statusRaw": "Electrical Problem from- 29.10.2020", "remarks": "Monitor Card Problem"}, "CKMC2005": {"statusRaw": "Electrical Problem from- 06.01.2018", "remarks": "Monitor Card Problem & Mother Boad Problem"}, "CKMC2006": {"statusRaw": "", "remarks": "Small Dia M/C"}, "CKMC2039": {"statusRaw": "", "remarks": "Higher Stitch Length Not Possible For Pipping Rib Due To M/C Capacity Limitation"}, "CKMC2040": {"statusRaw": "", "remarks": "Higher Stitch Length Not Possible For Pipping Rib Due To M/C Capacity Limitation & Gear Box Problem"}, "CKMC2017": {"statusRaw": "", "remarks": "2 Ply Prog Specially Above 400 Gsm Not Possible Due Take Down Issue"}, "CKMC2018": {"statusRaw": "", "remarks": "2 Ply Prog Specially Above 400 Gsm Not Possible Due Take Down Issue"}, "CKMC2021": {"statusRaw": "", "remarks": "2 Ply Prog Specially Above 400 Gsm Not Possible Due Take Down Issue"}, "CKMC3018": {"statusRaw": "", "remarks": "Wear Track Problem( One Kind Of Bearing)& Gear Box Problem"}, "CKMC3015": {"statusRaw": "", "remarks": "Take Up R/R Problem Only For Polyester Pk Fabric"}, "CKMC3071": {"statusRaw": "", "remarks": "Cam Box Defact//Specific Fabric Only Ok"}, "CKMC3072": {"statusRaw": "", "remarks": "Cam Box Defact & Positive Feeder Defact //Specific Fabric Only Ok"}, "CKMC3070": {"statusRaw": "Electrical Problem from- 21.11.2025", "remarks": "Motherboad Problem"}, "FKMC2043": {"statusRaw": "Electrical Problem from- 31.08.2026", "remarks": "Motherboad Problem"}};
+function applyBundledMachineStatusRemarks(rows) {
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const d = MCP_BUNDLED_STATUS_REMARKS[String(row?.workCenter || "").trim().toUpperCase()];
+    if (!d) continue;
+    if (!String(row.remarks || "").trim() && d.remarks) row.remarks = d.remarks;
+    if (!String(row.statusRaw || "").trim() && d.statusRaw && (row.status || "Active") === "Inactive") {
+      row.statusRaw = d.statusRaw;
+      const parsed = mcpParseStoppedStatus(d.statusRaw);
+      if (!row.stopReason) row.stopReason = parsed.stopReason;
+      if (!row.stoppedSince) row.stoppedSince = parsed.stoppedSince;
+    }
+  }
+  return rows;
+}
+
   async function ensureMachineProfileSeed() {
     if ((machineProfileSession.data.rows || []).length) return;
     if (machineProfileSeedState.tried) return;
@@ -4920,7 +4944,7 @@ async function ensureSapAssistantSeed() {
         var serverMaster = await fetchServerMaster("machineProfile");
         if (serverMaster && serverMaster.denied) { machineProfileSeedState.tried = true; return; }
         if (serverMaster && Array.isArray(serverMaster.payload.rows) && serverMaster.payload.rows.length) {
-          machineProfileSession.data = { rows: serverMaster.payload.rows, meta: { sourceFile: serverMaster.master.sourceFilename, updatedAt: serverMaster.master.updatedAt } };
+          machineProfileSession.data = { rows: applyBundledMachineStatusRemarks(serverMaster.payload.rows), meta: { sourceFile: serverMaster.master.sourceFilename, updatedAt: serverMaster.master.updatedAt } };
           machineProfileSession.meta = { filename: serverMaster.master.sourceFilename || "Machine_profile.xls", uploadedAt: serverMaster.master.updatedAt, size: 0 };
           machineProfileSeedState.tried = true;
           return;
@@ -4928,6 +4952,7 @@ async function ensureSapAssistantSeed() {
         var seed = await fetchMasterJson("/api/seed/machine-profile.json");
         var data = mcpSeedToData(seed);
         if (!data.rows.length) throw new Error("Machine Profile seed is empty.");
+        data.rows = applyBundledMachineStatusRemarks(data.rows);
         machineProfileSession.data = data;
         machineProfileSession.meta = { filename: seed.file || "Machine_profile.xls", uploadedAt: seed.generatedAt || null, size: 0 };
       } catch (error) {

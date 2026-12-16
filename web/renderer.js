@@ -4426,6 +4426,7 @@ function renderMachineProfileDashboard(agg) {
     card("Flat Knitting", agg.flat || 0, "Department = Flat Knitting", { department: "Flat Knitting" }, !!scope && scope.department === "Flat Knitting" && !scope.floor) +
     card("Active", agg.active || 0, "Ready for work", { status: "Active" }, !!scope && scope.status === "Active") +
     card("Inactive", agg.inactive || 0, "Excluded from the calculator", { status: "Inactive" }, !!scope && scope.status === "Inactive") +
+    card("Needs Attention", agg.attention || 0, "Inactive or has Remarks \u2014 click \u26A0 in the list", { status: "Attention" }, !!scope && scope.status === "Attention") +
     `</div>` +
     scopeNote +
     `<div class="mcp-groups">` +
@@ -4522,7 +4523,7 @@ function renderMachineProfileMachines() {
   if (countEl) countEl.textContent = `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "machine" : "machines"}${deptSuffix}`;
   const head = `<thead><tr><th>Work Center</th><th>Type</th><th>Dia</th><th>Gauge</th><th>Brand</th><th>Model</th><th>Floor</th><th>Feeder</th><th>Capacity (${capUnit})</th><th>Status</th></tr></thead>`;
   const body = data.rows.length
-    ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mcp-machine="${escapeHtmlLocal(String(row.workCenter))}"><td><button type="button" class="mp-link" data-mcp-machine="${escapeHtmlLocal(String(row.workCenter))}">${escapeHtmlLocal(String(row.workCenter))}</button></td><td>${escapeHtmlLocal(row.type || "")}</td><td>${escapeHtmlLocal(row.dia || "")}</td><td class="numeric-cell">${row.gauge == null ? "" : row.gauge}</td><td>${escapeHtmlLocal(row.brand || "")}</td><td>${escapeHtmlLocal(row.model || "")}</td><td>${escapeHtmlLocal(row.floor || "")}</td><td class="numeric-cell">${row.feeder == null ? "" : row.feeder}</td><td class="numeric-cell">${row.capacityKg == null ? "" : Number(row.capacityKg).toLocaleString()}</td><td>${mcpStatusCell(row.status)}</td></tr>`).join("")}</tbody>`
+    ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mcp-machine="${escapeHtmlLocal(String(row.workCenter))}"><td><button type="button" class="mp-link" data-mcp-machine="${escapeHtmlLocal(String(row.workCenter))}">${escapeHtmlLocal(String(row.workCenter))}</button></td><td>${escapeHtmlLocal(row.type || "")}</td><td>${escapeHtmlLocal(row.dia || "")}</td><td class="numeric-cell">${row.gauge == null ? "" : row.gauge}</td><td>${escapeHtmlLocal(row.brand || "")}</td><td>${escapeHtmlLocal(row.model || "")}</td><td>${escapeHtmlLocal(row.floor || "")}</td><td class="numeric-cell">${row.feeder == null ? "" : row.feeder}</td><td class="numeric-cell">${row.capacityKg == null ? "" : Number(row.capacityKg).toLocaleString()}</td><td>${mcpStatusCell(row)}</td></tr>`).join("")}</tbody>`
     : `<tbody><tr><td colspan="10">No machines match these filters. Try clearing a filter or switching tab.</td></tr></tbody>`;
   if (tableEl) tableEl.innerHTML = head + body;
   if (pagerEl) {
@@ -4552,10 +4553,72 @@ async function selectMachineProfileMachine(workCenter) {
   }
 }
 
-function mcpStatusCell(status) {
+function mcpHasAttention(m) {
+  return !!m && ((m.status || "Active") === "Inactive" || String(m.remarks || "").trim() !== "" || String(m.statusRaw || "").trim() !== "");
+}
+
+function mcpStatusBadge(status) {
   const s = status || "Active";
-  if (s === "Inactive") return `<span class="mcp-status-badge mcp-status-inactive">Inactive</span>`;
-  return escapeHtmlLocal(s);
+  return s === "Inactive"
+    ? `<span class="mcp-status-badge mcp-status-inactive">\u25CF Inactive</span>`
+    : `<span class="mcp-status-badge mcp-status-active">\u25CF Active</span>`;
+}
+
+function mcpStatusCell(row) {
+  const badge = mcpStatusBadge(row?.status);
+  if (!mcpHasAttention(row)) return badge;
+  const title = (row.status || "Active") === "Inactive" ? "Why is this machine inactive?" : "Why is production low / limited?";
+  return `<span class="mcp-status-cell">${badge}<button type="button" class="mcp-attention-btn" data-mcp-attention="${escapeHtmlLocal(String(row.workCenter))}" title="${title}" aria-label="${title} ${escapeHtmlLocal(String(row.workCenter))}">\u26A0</button></span>`;
+}
+
+// Click the \u26A0 icon: why the machine is inactive / why production is
+// low — M/C Status (file column V) + Remarks detail (column X).
+function mcpShowAttention(workCenter) {
+  const rows = state.machineProfileList?.data?.rows || [];
+  const m = rows.find((r) => String(r.workCenter) === String(workCenter)) || state.machineProfileDetail?.machine;
+  if (!m) return;
+  document.querySelector(".mcp-attention-overlay")?.remove();
+  const inactive = (m.status || "Active") === "Inactive";
+  const overlay = document.createElement("div");
+  overlay.className = "mcp-attention-overlay";
+  overlay.innerHTML = `
+    <div class="mcp-attention-dialog" role="dialog" aria-modal="true" aria-label="Machine status detail">
+      <div class="mcp-attention-head">
+        <h3>${escapeHtmlLocal(String(m.workCenter))} ${mcpStatusBadge(m.status)}</h3>
+        <button type="button" class="mcp-attention-close" aria-label="Close">\u00D7</button>
+      </div>
+      <p class="mcp-attention-sub">${escapeHtmlLocal([m.type, m.dia, m.brand, m.floor].filter(Boolean).join(" \u00B7 "))}</p>
+      ${inactive ? `<div class="mcp-attention-block mcp-attention-bad"><small>Why inactive \u2014 M/C Status</small><strong>${escapeHtmlLocal(m.statusRaw || m.stopReason || "Inactive")}</strong>${m.stoppedSince ? `<span>Stopped since ${mcpFormatDateLong(m.stoppedSince)}</span>` : ""}</div>` : ""}
+      ${String(m.remarks || "").trim() ? `<div class="mcp-attention-block mcp-attention-warn"><small>${inactive ? "Detail \u2014 Remarks" : "Why production is low / limited \u2014 Remarks"}</small><strong>${escapeHtmlLocal(m.remarks)}</strong></div>` : ""}
+      ${!inactive && !String(m.remarks || "").trim() ? `<div class="mcp-attention-block"><small>Status</small><strong>Active \u2014 no remarks in the profile file.</strong></div>` : ""}
+      <div class="mcp-detail-actions"><button type="button" class="btn primary" data-mcp-attention-open="${escapeHtmlLocal(String(m.workCenter))}">Open full profile</button></div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const close = () => { overlay.remove(); document.removeEventListener("keydown", onKey); };
+  const onKey = (e) => { if (e.key === "Escape") close(); };
+  document.addEventListener("keydown", onKey);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay || e.target.closest(".mcp-attention-close")) { close(); return; }
+    const open = e.target.closest("[data-mcp-attention-open]");
+    if (open) { close(); selectMachineProfileMachine(open.dataset.mcpAttentionOpen); }
+  });
+  overlay.querySelector(".mcp-attention-close")?.focus();
+}
+
+function mcpStatusRemarksPanel(m) {
+  const inactive = (m.status || "Active") === "Inactive";
+  const remarks = String(m.remarks || "").trim();
+  const cls = inactive ? "mcp-panel-bad" : remarks ? "mcp-panel-warn" : "mcp-panel-ok";
+  return `<div class="mcp-status-panel ${cls}">
+    <div class="mcp-status-panel-head"><h4>Status &amp; Remarks</h4>${mcpStatusBadge(m.status)}</div>
+    <div class="mcp-status-panel-grid">
+      <div><small>Status</small><strong>${inactive ? "Inactive \u2014 production is fully stopped" : "Active"}</strong></div>
+      <div><small>M/C Status</small><strong>${escapeHtmlLocal(m.statusRaw || "\u2014")}</strong></div>
+      ${inactive && m.stopReason ? `<div><small>Stop reason</small><strong>${escapeHtmlLocal(m.stopReason)}</strong></div>` : ""}
+      ${inactive && m.stoppedSince ? `<div><small>Stopped since</small><strong>${mcpFormatDateLong(m.stoppedSince)}</strong></div>` : ""}
+    </div>
+    <div class="mcp-status-panel-remarks"><small>Remarks \u2014 why stopped / why production is low</small><strong>${escapeHtmlLocal(remarks || "No remarks for this machine.")}</strong></div>
+  </div>`;
 }
 
 function mcpFormatDateLong(isoDate) {
@@ -4588,11 +4651,9 @@ function renderMachineProfileDetail() {
     ? `<div class="mcp-inactive-banner">\u26A0 This machine is Inactive \u2014 production is fully stopped.${m.stopReason ? ` Reason: ${escapeHtmlLocal(m.stopReason)}.` : ""}${m.stoppedSince ? ` Stopped since ${mcpFormatDateLong(m.stoppedSince)}.` : ""}</div>`
     : "";
   el.innerHTML = `
-    <div class="mp-detail-head"><h3>${escapeHtmlLocal(String(m.workCenter))}</h3><span>${escapeHtmlLocal(m.type || "")} · ${escapeHtmlLocal(m.dia || "")} · ${escapeHtmlLocal(m.brand || "")}</span></div>
-    ${inactiveBanner}
+    <div class="mp-detail-head"><h3>${escapeHtmlLocal(String(m.workCenter))}</h3><span>${escapeHtmlLocal(m.type || "")} · ${escapeHtmlLocal(m.dia || "")} · ${escapeHtmlLocal(m.brand || "")} · ${escapeHtmlLocal(m.floor || "")}</span>${mcpStatusBadge(m.status)}</div>
+    ${mcpStatusRemarksPanel(m)}
     <div class="mp-detail-grid">
-      ${mcpField("Company Name", m.company)}
-      ${mcpField("Department", m.department)}
       ${mcpField("Floor", m.floor)}
       ${mcpField("Work Center (Machine ID)", m.workCenter)}
       ${mcpField("M/C Number", m.mcNumber)}
@@ -4612,12 +4673,7 @@ function renderMachineProfileDetail() {
       ${mcpField("Asset", m.asset)}
       ${mcpField("Standard RPM", m.stdRpm)}
       ${mcpField("Running RPM", m.runRpm)}
-      ${mcpField("Status", m.status || "Active")}
-      ${mcpField("M/C Status", m.statusRaw)}
-      ${m.status === "Inactive" ? mcpField("Stop reason", m.stopReason) : ""}
-      ${m.status === "Inactive" ? mcpField("Stopped since", mcpFormatDateLong(m.stoppedSince)) : ""}
     </div>
-    <div class="mp-detail-field"><small>Remarks</small><strong>${escapeHtmlLocal(m.remarks || "—")}</strong></div>
     <div class="mcp-detail-actions">
       <button type="button" class="btn" id="mcpBackToList">← Back to list</button>
       ${canEdit ? `<button type="button" class="btn primary" id="mcpEditMachine">Edit</button><button type="button" class="btn danger" id="mcpDeleteMachine">Delete</button>` : `<p class="z-summary-note">Add / Edit / Delete is for Master User / Admin only.</p>`}
@@ -4663,7 +4719,6 @@ function renderMachineProfileForm(el, form) {
   el.innerHTML = `
     <div class="mp-detail-head"><h3>${isAdd ? "Add a machine" : `Edit ${escapeHtmlLocal(String(form.workCenter))}`}</h3><span>${isAdd ? "Work Center is the unique Machine ID — a duplicate is rejected." : "Blank never erases on import; here a blank clears the field."}</span></div>
     <div class="mcp-form-grid">
-      ${mcpFormInput("mcpF_company", "Company Name", m.company)}
       <label class="mcp-form-field"><span>Department</span><select id="mcpF_department"><option value="Knitting"${m.department === "Knitting" ? " selected" : ""}>Knitting (Circular)</option><option value="Flat Knitting"${m.department === "Flat Knitting" ? " selected" : ""}>Flat Knitting</option></select></label>
       ${mcpFormInput("mcpF_floor", "Floor *", m.floor)}
       ${mcpFormInput("mcpF_workCenter", "Work Center (Machine ID) *", m.workCenter, isAdd ? "" : "readonly")}
@@ -4700,7 +4755,7 @@ function renderMachineProfileForm(el, form) {
     const val = (id) => $(`#${id}`)?.value ?? "";
     const num = (id) => { const v = val(id).trim(); return v === "" ? null : Number(v); };
     const machine = {
-      company: val("mcpF_company").trim(),
+      company: m.company || "",
       department: val("mcpF_department"),
       floor: val("mcpF_floor").trim(),
       workCenter: val("mcpF_workCenter").trim().toUpperCase(),
@@ -13064,6 +13119,8 @@ $("#machineProfile")?.addEventListener("click", (event) => {
     } catch {}
     return;
   }
+  const attentionBtn = event.target.closest("[data-mcp-attention]");
+  if (attentionBtn) { mcpShowAttention(attentionBtn.dataset.mcpAttention); return; }
   const row = event.target.closest("[data-mcp-machine]");
   if (row) selectMachineProfileMachine(row.dataset.mcpMachine);
 });
