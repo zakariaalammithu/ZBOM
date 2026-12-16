@@ -3065,6 +3065,8 @@ var MP_HEADER_ALIASES = {
   "IP Number": ["IP NUMBER", "IP", "TELEPHONE NUMBER", "TELEPHONE", "EXTENSION"],
   SOP: ["SOP"],
   Photo: ["PHOTO", "PHOTO DATA"],
+  "Team Head": ["TEAM HEAD", "TEAMHEAD"],
+  Email: ["EMAIL", "E-MAIL", "EMAIL ADDRESS", "MAIL"],
   "Photo Updated At": ["PHOTO UPDATED AT"]
 };
 
@@ -3224,10 +3226,14 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
   };
   var workLocationIdx = headerMap.get("WORK LOCATION");
   var floorIdx = headerMap.get("Floor");
+  var hasTeamHeadCol = headerMap.has("Team Head");
   var serial = headerMap.has("Serial") ? at("Serial")
+    : hasTeamHeadCol ? undefined
     : workLocationIdx !== undefined && cells[workLocationIdx + 1] !== undefined
       ? mpCellText(cells[workLocationIdx + 1]) : "";
-  var section = serial;
+  var section = serial || "";
+  var teamHead = hasTeamHeadCol
+    ? /team\s*head|^head$|^yes$|^true$|^1$/i.test(at("Team Head")) : undefined;
   var group = headerMap.has("Group") ? at("Group")
     : floorIdx !== undefined && cells[floorIdx + 1] !== undefined
       ? mpCellText(cells[floorIdx + 1]) : "";
@@ -3257,7 +3263,6 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     designation: at("DESIGNATION"),
     department: /circu+l+ar knitting/i.test(at("DEPARTMENT")) ? "Knitting" : at("DEPARTMENT"),
     workLocation: at("WORK LOCATION"),
-    serial: serial,
     section: section,
     floor: at("Floor"),
     group: group,
@@ -3270,11 +3275,14 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     salaryByYear: salaryByYear,
     phone: at("Phone number"),
     ipNumber: at("IP Number"),
+    email: at("Email"),
     jobDescription: at("Job Description"),
     sop: at("SOP")
   };
   // Photo key only when the file has a Photo column: blank cell in a
   // ZBOM master = removed; old upload without the column never erases.
+  if (serial !== undefined) row.serial = serial;
+  if (teamHead !== undefined) row.teamHead = teamHead;
   if (headerMap.has("Photo")) { row.photo = validMpPhoto(at("Photo")); row.photoUpdatedAt = at("Photo Updated At") || ""; }
   return row;
 }
@@ -3350,7 +3358,7 @@ function mergeManpowerData(existing, uploaded) {
   });
   var byKey = new Map(rows.map(function (r) { return [mpPersonKey(r), r]; }));
   var totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  var fields = ["name", "designation", "department", "workLocation", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "ipNumber", "jobDescription", "sop"];
+  var fields = ["name", "designation", "department", "workLocation", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "ipNumber", "email", "jobDescription", "sop"];
   (uploaded && uploaded.rows || []).forEach(function (incoming) {
     var key = mpPersonKey(incoming);
     if (!key) { totals.skipped += 1; return; }
@@ -3382,6 +3390,10 @@ function mergeManpowerData(existing, uploaded) {
     if (Object.prototype.hasOwnProperty.call(incoming, "serial")) {
       var nextSerial = incoming.serial || "";
       if ((current.serial || "") !== nextSerial) { current.serial = nextSerial; current.section = nextSerial; changed = true; }
+    }
+    if (Object.prototype.hasOwnProperty.call(incoming, "teamHead")) {
+      var nextHead = !!incoming.teamHead;
+      if (!!current.teamHead !== nextHead) { current.teamHead = nextHead; changed = true; }
     }
     if (isFinite(Number(incoming.sl)) && Number(incoming.sl) > 0) current.sl = Number(incoming.sl);
     fields.forEach(function (field) {
@@ -3438,9 +3450,11 @@ var MP_GROUP_ORDER = [
   "Head of Department",
   "Head of East Jamirdia",
   "Knitting Production Planning",
+  "SAP Fabric Code Team",
   "Fabric Code Team",
   "Sample & Development",
-  "SubContact"
+  "SubContact",
+  "Subcontract"
 ];
 function mpGroupNorm(key) {
   return String(key == null ? "" : key).toLowerCase().replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
@@ -3500,6 +3514,97 @@ function sortManpowerDesignations(groups) {
   });
 }
 
+// Team Directory (1.0.113, user design 2026-12-16): Department Head
+// first, then senior heads, Department Teams (Group-wise cards with
+// the Team Head marked in column G of 01-Knitting_Team.xlsx), and
+// Knitting Floor Teams (Unit-1/2/3 + Flat Knitting with Floor
+// Incharge, Shift Incharge and M/C Operator counts). Everything is
+// derived from the uploaded file, so the latest Excel upload changes
+// the directory. Bundled Team Head IDs (user Excel 2026-12-16) apply
+// only when the master has no teamHead marking yet; an uploaded
+// Team Head column always wins wholesale.
+var MP_BUNDLED_TEAM_HEADS = { "31001625": 1, "31004992": 1, "31007767": 1, "31000769": 1, "31005843": 1, "31006391": 1, "31007728": 1, "31000240": 1, "31000485": 1, "31000599": 1, "31006108": 1, "32001284": 1 };
+function mpIsTeamHead(row) {
+  if (row && Object.prototype.hasOwnProperty.call(row, "teamHead")) return !!row.teamHead;
+  return !!MP_BUNDLED_TEAM_HEADS[String(row && row.id)];
+}
+function mpPersonSummary(row) {
+  if (!row) return null;
+  return {
+    id: row.id, name: row.name || "", designation: row.designation || "",
+    group: mpGroupDisplay(mpEffectiveGroup(row)), floor: row.floor || "",
+    photo: validMpPhoto(row.photo), teamHead: mpIsTeamHead(row)
+  };
+}
+function mpSenioritySort(rows) {
+  return (rows || []).slice().sort(function (a, b) {
+    return mpDesignationRank(a.designation) - mpDesignationRank(b.designation) ||
+      mpNaturalCompare(mpSerialOf(a).toUpperCase(), mpSerialOf(b).toUpperCase()) ||
+      (a.sl || 0) - (b.sl || 0);
+  });
+}
+var MP_TEAM_ORDER = ["SAP Fabric Code Team", "Fabric Code Team", "Sample & Development", "Technical", "Yarn Dyed", "Subcontract", "SubContact", "Excel Order Sheet", "Order Sheet", "Knitting Online", "Online", "Fabric Delivery", "Delivery", "Yarn Received & Delivery", "Yarn", "Knitting SOP & Job Card", "Knitting SOP", "Finishing Job Card", "Barcode Operator"];
+var MP_TEAM_EXCLUDE = { "head of department": 1, "head of east jamirdia": 1, "knitting production planning": 1, "floor inchange": 1, "floor incharge": 1, "shift incharge": 1, "m c operator": 1, "mc operator": 1, "machine operator": 1, "no group": 1, "": 1 };
+function manpowerDirectory(rows) {
+  var list = Array.isArray(rows) ? rows : [];
+  var byGroup = {};
+  list.forEach(function (r) {
+    var g = mpGroupDisplay(mpEffectiveGroup(r)) || MP_NO_GROUP;
+    (byGroup[g] || (byGroup[g] = [])).push(r);
+  });
+  var senior = mpSenioritySort(list);
+  var deptHeadRow = (byGroup["Head of Department"] || [])[0] || senior[0] || null;
+  var seniorHeads = [];
+  ["Head of East Jamirdia", "Knitting Production Planning"].forEach(function (g) {
+    var p = mpSenioritySort(byGroup[g] || [])[0];
+    if (p && (!deptHeadRow || p.id !== deptHeadRow.id)) seniorHeads.push(p);
+  });
+  senior.forEach(function (p) {
+    if (seniorHeads.length >= 3) return;
+    if (deptHeadRow && p.id === deptHeadRow.id) return;
+    if (seniorHeads.some(function (h) { return h.id === p.id; })) return;
+    if (mpDesignationRank(p.designation) <= 130) seniorHeads.push(p);
+  });
+  var teamRank = function (name) {
+    var n = mpGroupNorm(name);
+    for (var i = 0; i < MP_TEAM_ORDER.length; i += 1) if (mpGroupNorm(MP_TEAM_ORDER[i]) === n) return i;
+    return 100;
+  };
+  var teams = Object.keys(byGroup)
+    .filter(function (g) { return !MP_TEAM_EXCLUDE[mpGroupNorm(g)]; })
+    .map(function (g) {
+      var members = byGroup[g];
+      var head = mpSenioritySort(members.filter(mpIsTeamHead))[0] || mpSenioritySort(members)[0] || null;
+      return { name: g, rows: members.length, head: mpPersonSummary(head) };
+    })
+    .sort(function (a, b) { return teamRank(a.name) - teamRank(b.name) || b.rows - a.rows || (a.name < b.name ? -1 : 1); });
+  var floorOrder = ["Unit-1", "Unit-2", "Unit-3", "Flat Knitting"];
+  var floorsSeen = {};
+  list.forEach(function (r) { if (r.floor) floorsSeen[String(r.floor).trim()] = 1; });
+  var floorNames = floorOrder.filter(function (f) { return floorsSeen[f]; })
+    .concat(Object.keys(floorsSeen).filter(function (f) { return floorOrder.indexOf(f) < 0; }).sort(mpNaturalCompare));
+  var floors = floorNames.map(function (floor) {
+    var inFloor = list.filter(function (r) { return String(r.floor || "").trim() === floor; });
+    var grp = function (names) {
+      return inFloor.filter(function (r) { return names.indexOf(mpGroupNorm(mpEffectiveGroup(r))) >= 0; });
+    };
+    var incharge = mpSenioritySort(grp(["floor inchange", "floor incharge"]))[0] || null;
+    var shift = mpSenioritySort(grp(["shift incharge"]));
+    return {
+      floor: floor, rows: inFloor.length,
+      incharge: mpPersonSummary(incharge),
+      shiftIncharges: shift.map(mpPersonSummary),
+      mcOperators: grp(["m c operator", "mc operator", "machine operator"]).length
+    };
+  });
+  return {
+    departmentHead: mpPersonSummary(deptHeadRow),
+    seniorHeads: seniorHeads.map(mpPersonSummary),
+    teams: teams,
+    floors: floors
+  };
+}
+
 function aggregateManpower(rows, scope) {
   var list = Array.isArray(rows) ? rows : [];
   var s = scope || {};
@@ -3538,7 +3643,8 @@ function aggregateManpower(rows, scope) {
     bySupervisor: group(function (r) { return r.supervisor || MP_NO_SUPERVISOR; }),
     byJoiningYear: group(function (r) { return (r.joiningDate || "").slice(0, 4) || "Unknown"; }),
     bySection: group(function (r) { return r.section; }),
-    byDepartmentFloor: manpowerDepartmentFloors(list)
+    byDepartmentFloor: manpowerDepartmentFloors(list),
+    directory: manpowerDirectory(list),
   };
 }
 
@@ -3720,11 +3826,11 @@ function manpowerMasterHeader(rows) {
   var years = manpowerSalaryYears(rows);
   var header = [
     "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
-    "Serial", "Floor", "Group", "Supervisor", "Work Place", "shift",
+    "Serial", "Team Head", "Floor", "Group", "Supervisor", "Work Place", "shift",
     "JOINING DATE"
   ];
   years.forEach(function (y) { header.push("Salary " + y); });
-  header.push("Phone number", "IP Number", "Job Description", "SOP", "Photo", "Photo Updated At");
+  header.push("Phone number", "IP Number", "Email", "Job Description", "SOP", "Photo", "Photo Updated At");
   return header;
 }
 
@@ -3741,6 +3847,7 @@ function manpowerToAoA(rows) {
       r.department == null ? "" : r.department,
       r.workLocation == null ? "" : r.workLocation,
       r.serial != null ? r.serial : r.section == null ? "" : r.section,
+      r.teamHead ? "Team Head" : "",
       r.floor == null ? "" : r.floor,
       r.group == null ? "" : r.group,
       r.supervisor == null ? "" : r.supervisor,
@@ -3751,7 +3858,7 @@ function manpowerToAoA(rows) {
     years.forEach(function (y) {
       row.push((r.salaryByYear && r.salaryByYear[y] != null) ? r.salaryByYear[y] : "");
     });
-    row.push(r.phone == null ? "" : r.phone, r.ipNumber == null ? "" : r.ipNumber, r.jobDescription == null ? "" : r.jobDescription, r.sop == null ? "" : r.sop, validMpPhoto(r.photo), r.photoUpdatedAt || "");
+    row.push(r.phone == null ? "" : r.phone, r.ipNumber == null ? "" : r.ipNumber, r.email == null ? "" : r.email, r.jobDescription == null ? "" : r.jobDescription, r.sop == null ? "" : r.sop, validMpPhoto(r.photo), r.photoUpdatedAt || "");
     aoa.push(row);
   });
   return aoa;

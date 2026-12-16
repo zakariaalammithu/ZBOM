@@ -1566,6 +1566,67 @@ function applyManpowerScope(want) {
   refreshManpowerState();
 }
 
+// Team Directory (1.0.113, user design 2026-12-16): Department Head
+// first, senior heads, Department Teams cards (Team Head photo from
+// column G marking) and Knitting Floor Teams cards. Clicking a person
+// photo/box opens their detail; View Team / View Floor scopes the
+// people list below. Existing dashboard boxes stay below unchanged.
+function mpDirectoryAvatar(person, cls) {
+  const photo = mpPersonPhoto(person);
+  const inner = photo
+    ? `<img src="${photo}" alt="">`
+    : escapeHtml(initials(person?.name || "User"));
+  return `<button type="button" class="mp-dir-avatar ${cls || ""}" data-mp-person="${escapeHtml(String(person?.id ?? ""))}" title="${escapeHtml(person?.name || "")}" aria-label="${escapeHtml(person?.name || "")}">${inner}</button>`;
+}
+function renderManpowerDirectory(agg) {
+  const dir = agg?.directory;
+  if (!dir || (!dir.departmentHead && !dir.teams?.length)) return "";
+  const tab = state.manpowerDirectoryTab === "floor" ? "floor" : "department";
+  const headCard = (p, role) => p ? `
+    <article class="mp-dir-head">
+      ${mpDirectoryAvatar(p, "mp-dir-avatar-lg")}
+      <button type="button" class="mp-dir-head-name" data-mp-person="${escapeHtml(String(p.id))}">${escapeHtml(p.name)}</button>
+      <span class="mp-dir-head-role">${escapeHtml(role || p.designation || "")}</span>
+      ${role && p.designation ? `<span class="mp-dir-head-desig">${escapeHtml(p.designation)}</span>` : ""}
+    </article>` : "";
+  const teamCards = (dir.teams || []).map((t) => `
+    <article class="mp-dir-team">
+      ${t.head ? mpDirectoryAvatar(t.head) : `<span class="mp-dir-avatar mp-dir-avatar-empty" aria-hidden="true">👥</span>`}
+      <h5>${escapeHtml(t.name)}</h5>
+      ${t.head ? `<button type="button" class="mp-dir-team-head" data-mp-person="${escapeHtml(String(t.head.id))}">${escapeHtml(t.head.name)}</button><span class="mp-dir-team-head-role">${t.head.teamHead ? "Team Head" : escapeHtml(t.head.designation || "")}</span>` : ""}
+      <span class="mp-dir-team-count">${Number(t.rows).toLocaleString()} ${t.rows === 1 ? "Member" : "Members"}</span>
+      <button type="button" class="btn mp-dir-view" data-mp-scope='${escapeHtml(JSON.stringify({ group: t.name }))}'>View Team</button>
+    </article>`).join("");
+  const floorCards = (dir.floors || []).map((f) => `
+    <article class="mp-dir-floor">
+      <header>${escapeHtml(f.floor)}</header>
+      <div class="mp-dir-floor-body">
+        ${f.incharge ? `${mpDirectoryAvatar(f.incharge)}
+        <button type="button" class="mp-dir-head-name" data-mp-person="${escapeHtml(String(f.incharge.id))}">${escapeHtml(f.incharge.name)}</button>
+        <span class="mp-dir-head-role">Floor Incharge</span>` : `<span class="mp-dir-head-role">Floor Incharge —</span>`}
+        <p class="mp-dir-floor-line"><b>Shift Incharge:</b> ${f.shiftIncharges?.length ? escapeHtml(f.shiftIncharges.slice(0, 3).map((s) => s.name).join(", ")) + (f.shiftIncharges.length > 3 ? ` +${f.shiftIncharges.length - 3} more` : "") : "—"}</p>
+        <p class="mp-dir-floor-line"><b>M/C Operator:</b> ${Number(f.mcOperators || 0).toLocaleString()} Members</p>
+        <p class="mp-dir-floor-line"><b>Total:</b> ${Number(f.rows || 0).toLocaleString()} people</p>
+        <button type="button" class="btn mp-dir-view" data-mp-scope='${escapeHtml(JSON.stringify({ floor: f.floor }))}'>View Floor</button>
+      </div>
+    </article>`).join("");
+  return `
+  <section class="mp-directory" aria-label="Team Directory">
+    <div class="mp-dir-head-row">
+      <div><h3>Team Directory</h3><p>Our Team, Our Strength</p></div>
+      <div class="mp-dir-tabs" role="tablist">
+        <button type="button" role="tab" aria-selected="${tab === "department"}" class="mp-dir-tab${tab === "department" ? " active" : ""}" data-mp-dir-tab="department">👥 Department Teams</button>
+        <button type="button" role="tab" aria-selected="${tab === "floor"}" class="mp-dir-tab${tab === "floor" ? " active" : ""}" data-mp-dir-tab="floor">🏭 Knitting Floor Teams</button>
+      </div>
+    </div>
+    <div class="mp-dir-dept-head">${headCard(dir.departmentHead, "Head of Department")}</div>
+    <div class="mp-dir-senior">${(dir.seniorHeads || []).map((p) => headCard(p, p.group || "")).join("")}</div>
+    ${tab === "department"
+      ? `<div class="mp-dir-teams">${teamCards}</div>`
+      : `<h4 class="mp-dir-floors-title">🏭 Knitting Floor Teams</h4><div class="mp-dir-floors">${floorCards}</div>`}
+  </section>`;
+}
+
 function renderManpowerDashboard(agg, supervisorIds) {
   const el = $("#manpowerDashboard");
   if (!el) return;
@@ -1622,7 +1683,7 @@ function renderManpowerDashboard(agg, supervisorIds) {
   const scopeNote = scope
     ? `<p class="mcp-scope-note">Showing ${escapeHtmlLocal(scopeParts.join(" · "))} · ${Number(agg.scopeTotal || 0).toLocaleString()} ${agg.scopeTotal === 1 ? "person" : "people"} — click the selected row or card again, or "Clear", to show all people.</p>`
     : "";
-  el.innerHTML = scopeNote +
+  el.innerHTML = renderManpowerDirectory(agg) + scopeNote +
     `<div class="mcp-groups">` +
     floorWise(agg.byDepartmentFloor) +
     groupList("Group-wise", agg.byGroup, "group") +
@@ -1823,6 +1884,10 @@ const MP_BUNDLED_IP_NUMBERS = {"31000083": "31611", "31000240": "31606", "310007
 function mpIpNumber(person) {
   return (person && person.ipNumber) || MP_BUNDLED_IP_NUMBERS[String(person && person.id)] || "";
 }
+// Bundled Emails (1.0.113, user Excel 01-Knitting_Team.xlsx col P):
+// shown when master Email is blank; latest upload wins.
+const MP_BUNDLED_EMAILS = {"31006155":"mabud-sflfu@squaregroup.com","32000880":"aliahmed@squaregroup.com","31003612":"faisal-sflfu@squaregroup.com","31001625":"zakaria-sflfu@squaregroup.com","31004992":"skfl-knitting@squaregroup.com","31007767":"abubakar-sflfu@squaregroup.com","33054067":"saiful-sflfu1@squaregroup.com","31005843":"dyedyarn-sflfu@squaregroup.com","32002078":"tanjir-sflfu@squaregroup.com"};
+function mpEmail(person) { return (person && person.email) || MP_BUNDLED_EMAILS[String(person && person.id)] || ""; }
 function mpWorkPlace(person) {
   return (person && person.workPlace) || MP_BUNDLED_WORK_PLACES[String(person && person.id)] || "";
 }
@@ -2173,6 +2238,7 @@ function renderManpowerPerson() {
           ${field("Joining Date", p.joiningDate)}
           ${field("Phone", p.phone)}
           ${field("IP Number", mpIpNumber(p))}
+          ${field("Email", mpEmail(p))}
         </div>
       </section>
       <section class="mp-profile-section"><h4>Supervisor</h4>
@@ -12921,6 +12987,12 @@ $("#manpowerNextPage")?.addEventListener("click", () => {
   }
 });
 $("#manpower")?.addEventListener("click", (event) => {
+  const dirTab = event.target.closest("[data-mp-dir-tab]");
+  if (dirTab) {
+    state.manpowerDirectoryTab = dirTab.dataset.mpDirTab === "floor" ? "floor" : "department";
+    renderManpowerDashboard(state.manpower?.agg, state.manpower?.supervisorIds);
+    return;
+  }
   const personBtn = event.target.closest("[data-mp-person]");
   if (personBtn) {
     selectManpowerPerson(personBtn.dataset.mpPerson);
