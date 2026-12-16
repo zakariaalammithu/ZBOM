@@ -1593,7 +1593,7 @@ function renderManpowerDirectory(agg) {
     <article class="mp-dir-team">
       ${t.head ? mpDirectoryAvatar(t.head) : `<span class="mp-dir-avatar mp-dir-avatar-empty" aria-hidden="true">👥</span>`}
       <h5>${escapeHtml(t.name)}</h5>
-      ${t.head ? `<button type="button" class="mp-dir-team-head" data-mp-person="${escapeHtml(String(t.head.id))}">${escapeHtml(t.head.name)}</button><span class="mp-dir-team-head-role">${t.head.teamHead ? "Team Head" : escapeHtml(t.head.designation || "")}</span>` : ""}
+      ${t.head ? `<button type="button" class="mp-dir-team-head" data-mp-person="${escapeHtml(String(t.head.id))}">${escapeHtml(t.head.name)}</button>` : ""}
       <span class="mp-dir-team-count">${Number(t.rows).toLocaleString()} ${t.rows === 1 ? "Member" : "Members"}</span>
       <button type="button" class="btn mp-dir-view" data-mp-scope='${escapeHtml(JSON.stringify({ group: t.name }))}'>View Team</button>
     </article>`).join("");
