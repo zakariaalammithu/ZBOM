@@ -6240,7 +6240,7 @@ function replaceManpowerData(existing, uploaded) {
       if (!validMpPhoto(person.photo) && validMpPhoto(cur.photo)) {
         person.photo = cur.photo; person.photoUpdatedAt = cur.photoUpdatedAt || "";
       }
-      ["sop", "jobDescription", "ipNumber", "email"].forEach(function (f) {
+      ["sop", "jobDescription", "ipNumber", "email", "phone"].forEach(function (f) {
         if (!String(person[f] || "").trim() && String(cur[f] || "").trim()) person[f] = cur[f];
       });
       if (!Object.keys(person.salaryByYear || {}).length && Object.keys(cur.salaryByYear || {}).length
@@ -6473,7 +6473,42 @@ function manpowerDirectory(rows) {
     .map(function (g) {
       var members = byGroup[g];
       var head = mpSenioritySort(members.filter(mpIsTeamHead))[0] || null; // 1.0.115: marked Team Head only, never guessed
-      return { name: g, rows: members.length, head: mpPersonSummary(head) };
+      var entry = { name: g, rows: members.length, head: mpPersonSummary(head) };
+      // 1.0.116 Technical floor split (user 2026-12-17): Technical is
+      // shown as 4 floor Management Profile Cards. Floor head = G-marked
+      // Team Head in that floor; if none marked (Excel has none for
+      // Technical), the member named as Supervisor by the other members
+      // of that floor whose own supervisor is outside the floor team —
+      // taken from the Excel Supervisor column, never guessed.
+      if (mpGroupNorm(g) === "technical") {
+        entry.floorSplit = ["Unit-1", "Unit-2", "Unit-3", "Flat Knitting"].map(function (floor) {
+          var inFloor = members.filter(function (r) { return String(r.floor || "").trim() === floor; });
+          var fhead = mpSenioritySort(inFloor.filter(mpIsTeamHead))[0] || null;
+          if (!fhead && inFloor.length) {
+            var names = {};
+            inFloor.forEach(function (r) { names[String(r.name || "").trim().toLowerCase()] = r; });
+            var reports = {};
+            inFloor.forEach(function (r) {
+              var sup = String(r.supervisor || "").trim().toLowerCase();
+              if (sup && names[sup] && names[sup].id !== r.id) reports[sup] = (reports[sup] || 0) + 1;
+            });
+            var cands = Object.keys(reports).map(function (k) { return names[k]; }).filter(function (r) {
+              var own = String(r.supervisor || "").trim().toLowerCase();
+              return !own || own === String(r.name || "").trim().toLowerCase() || !names[own];
+            }).sort(function (a, b) {
+              return (reports[String(b.name).trim().toLowerCase()] || 0) - (reports[String(a.name).trim().toLowerCase()] || 0);
+            });
+            fhead = cands[0] || null;
+          }
+          return {
+            floor: floor,
+            displayName: floor === "Unit-1" ? "Floor 1" : floor === "Unit-2" ? "Floor 2" : floor === "Unit-3" ? "Floor 3" : floor,
+            rows: inFloor.length,
+            head: mpPersonSummary(fhead)
+          };
+        }).filter(function (f) { return f.rows > 0; });
+      }
+      return entry;
     })
     .sort(function (a, b) { return teamRank(a.name) - teamRank(b.name) || b.rows - a.rows || (a.name < b.name ? -1 : 1); });
   var floorOrder = ["Unit-1", "Unit-2", "Unit-3", "Flat Knitting"];
@@ -7704,6 +7739,7 @@ let cachedSnapshot = null; // { key, value }
 const MANPOWER_DIR = "manpower";
 const MANPOWER_MASTER_FILE = "Manpower.xlsx";
 const MANPOWER_BACKUPS_KEEP = 5;
+const MP_BUNDLED_SEED_STAMP = "2026-12-17T13:14:46+06:00"; // bundled Excel 01-Knitting_Team.xlsx (2026-12-17)
 
 function readManpowerWorkbook(workbook) {
   const grids = workbook.SheetNames.map((name) => ({
@@ -7738,7 +7774,31 @@ async function loadManpowerData() {
     const workbook = XLSX.readFile(sourcePath, { cellDates: true, dense: true });
     const parsed = readManpowerWorkbook(workbook);
     if (!parsed.ok) return emptyManpowerData();
-    const data = { rows: parsed.rows, meta: { sourceFile: MANPOWER_MASTER_FILE, updatedAt: null } };
+    let rows = parsed.rows;
+    // Bundled Excel refresh (1.0.116, user 2026-12-17): the Excel the
+    // user handed over is bundled as the seed (salary/phone stripped).
+    // A live master saved BEFORE the seed stamp is stale (old group
+    // names/designations), so the seed replaces it in memory —
+    // preserving photo/salary/phone/SOP from the master. A master
+    // saved/uploaded AFTER the stamp always wins, so a newer admin
+    // upload is never rolled back. Persisting happens on the next
+    // admin save/upload, which then publishes the refreshed data.
+    if (sourcePath === masterPath && rows.length) {
+      const session = await readJson(userFile(path.join(MANPOWER_DIR, "session.json")), {});
+      const config = await getConfig().catch(() => ({}));
+      const masterStamp = [session.masterUpdatedAt, config?.sharedMasterVersions?.manpower]
+        .filter(Boolean).sort().pop() || "";
+      if (!masterStamp || masterStamp <= MP_BUNDLED_SEED_STAMP) {
+        try {
+          const seedWb = XLSX.readFile(path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE), { cellDates: true, dense: true });
+          const seedParsed = readManpowerWorkbook(seedWb);
+          if (seedParsed.ok && seedParsed.rows.length) {
+            rows = replaceManpowerData({ rows }, seedParsed).data.rows;
+          }
+        } catch { /* seed unreadable: keep master */ }
+      }
+    }
+    const data = { rows, meta: { sourceFile: MANPOWER_MASTER_FILE, updatedAt: null } };
     cachedManpower = { key, data };
     return JSON.parse(JSON.stringify(data));
   } catch {

@@ -3493,7 +3493,7 @@ function replaceManpowerData(existing, uploaded) {
       if (!validMpPhoto(person.photo) && validMpPhoto(cur.photo)) {
         person.photo = cur.photo; person.photoUpdatedAt = cur.photoUpdatedAt || "";
       }
-      ["sop", "jobDescription", "ipNumber", "email"].forEach(function (f) {
+      ["sop", "jobDescription", "ipNumber", "email", "phone"].forEach(function (f) {
         if (!String(person[f] || "").trim() && String(cur[f] || "").trim()) person[f] = cur[f];
       });
       if (!Object.keys(person.salaryByYear || {}).length && Object.keys(cur.salaryByYear || {}).length
@@ -3642,7 +3642,42 @@ function manpowerDirectory(rows) {
     .map(function (g) {
       var members = byGroup[g];
       var head = mpSenioritySort(members.filter(mpIsTeamHead))[0] || null; // 1.0.115: marked Team Head only, never guessed
-      return { name: g, rows: members.length, head: mpPersonSummary(head) };
+      var entry = { name: g, rows: members.length, head: mpPersonSummary(head) };
+      // 1.0.116 Technical floor split (user 2026-12-17): Technical is
+      // shown as 4 floor Management Profile Cards. Floor head = G-marked
+      // Team Head in that floor; if none marked (Excel has none for
+      // Technical), the member named as Supervisor by the other members
+      // of that floor whose own supervisor is outside the floor team —
+      // taken from the Excel Supervisor column, never guessed.
+      if (mpGroupNorm(g) === "technical") {
+        entry.floorSplit = ["Unit-1", "Unit-2", "Unit-3", "Flat Knitting"].map(function (floor) {
+          var inFloor = members.filter(function (r) { return String(r.floor || "").trim() === floor; });
+          var fhead = mpSenioritySort(inFloor.filter(mpIsTeamHead))[0] || null;
+          if (!fhead && inFloor.length) {
+            var names = {};
+            inFloor.forEach(function (r) { names[String(r.name || "").trim().toLowerCase()] = r; });
+            var reports = {};
+            inFloor.forEach(function (r) {
+              var sup = String(r.supervisor || "").trim().toLowerCase();
+              if (sup && names[sup] && names[sup].id !== r.id) reports[sup] = (reports[sup] || 0) + 1;
+            });
+            var cands = Object.keys(reports).map(function (k) { return names[k]; }).filter(function (r) {
+              var own = String(r.supervisor || "").trim().toLowerCase();
+              return !own || own === String(r.name || "").trim().toLowerCase() || !names[own];
+            }).sort(function (a, b) {
+              return (reports[String(b.name).trim().toLowerCase()] || 0) - (reports[String(a.name).trim().toLowerCase()] || 0);
+            });
+            fhead = cands[0] || null;
+          }
+          return {
+            floor: floor,
+            displayName: floor === "Unit-1" ? "Floor 1" : floor === "Unit-2" ? "Floor 2" : floor === "Unit-3" ? "Floor 3" : floor,
+            rows: inFloor.length,
+            head: mpPersonSummary(fhead)
+          };
+        }).filter(function (f) { return f.rows > 0; });
+      }
+      return entry;
     })
     .sort(function (a, b) { return teamRank(a.name) - teamRank(b.name) || b.rows - a.rows || (a.name < b.name ? -1 : 1); });
   var floorOrder = ["Unit-1", "Unit-2", "Unit-3", "Flat Knitting"];
@@ -4835,15 +4870,27 @@ async function ensureSapAssistantSeed() {
       try {
         var serverMaster = await fetchServerMaster("manpower");
         if (serverMaster && serverMaster.denied) { manpowerSeedState.tried = true; return; }
+        var seed = await fetchMasterJson("/api/seed/manpower.json").catch(function () { return null; });
         if (serverMaster && Array.isArray(serverMaster.payload.rows) && serverMaster.payload.rows.length
           && !serverMaster.payload.rows.some(function (r) { return Object.keys(r || {}).some(function (k) { return /salar|sellary/i.test(k); }); })) {
           manpowerSession.uploadHistory = Array.isArray(serverMaster.payload.uploadHistory) ? serverMaster.payload.uploadHistory : [];
-          manpowerSession.data = { rows: serverMaster.payload.rows, meta: { sourceFile: serverMaster.master.sourceFilename, updatedAt: serverMaster.master.updatedAt } };
-          manpowerSession.meta = { filename: serverMaster.master.sourceFilename || "Manpawer.xlsx", uploadedAt: serverMaster.master.updatedAt, size: 0 };
+          // Bundled Excel refresh (1.0.116): a server master saved
+          // before the bundled seed stamp is stale — seed replaces it
+          // in memory (photo/SOP preserved). A newer admin upload
+          // (updatedAt after the stamp) always wins.
+          var seedData = seed ? mpSeedToData(seed) : null;
+          if (seedData && seedData.rows.length
+            && String(serverMaster.master.updatedAt || "") <= String(seed.generatedAt || "")) {
+            manpowerSession.data = replaceManpowerData({ rows: serverMaster.payload.rows }, seedData).data;
+            manpowerSession.meta = { filename: seed.file || "01-Knitting_Team.xlsx", uploadedAt: seed.generatedAt || null, size: 0 };
+          } else {
+            manpowerSession.data = { rows: serverMaster.payload.rows, meta: { sourceFile: serverMaster.master.sourceFilename, updatedAt: serverMaster.master.updatedAt } };
+            manpowerSession.meta = { filename: serverMaster.master.sourceFilename || "Manpawer.xlsx", uploadedAt: serverMaster.master.updatedAt, size: 0 };
+          }
           manpowerSeedState.tried = true;
           return;
         }
-        var seed = await fetchMasterJson("/api/seed/manpower.json");
+        if (!seed) throw new Error("Knitting Team seed unavailable.");
         var data = mpSeedToData(seed);
         if (!data.rows.length) throw new Error("Knitting Team seed is empty.");
         manpowerSession.data = data;
