@@ -3759,7 +3759,7 @@ function aggregateManpower(rows, scope) {
   // Profile's agg.circular / agg.flat): Knitting = Circular Knitting.
   var circular = 0, flat = 0;
   list.forEach(function (r) {
-    var d = (r.department || "").trim();
+    var d = mpDeptKeyNorm(r);
     if (d === "Knitting") circular += 1;
     else if (d === "Flat Knitting") flat += 1;
   });
@@ -3769,7 +3769,7 @@ function aggregateManpower(rows, scope) {
     flat: flat,
     scopeTotal: scoped.length,
     scope: hasScope ? { department: s.department || "", floor: s.floor || "", floorTeam: s.floorTeam || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" } : null,
-    byFloor: group(function (r) { return r.floor; }),
+    byFloor: group(function (r) { return mpFloorKeyNorm(r); }),
     byShift: group(function (r) { return r.shift; }),
     byDesignation: sortManpowerDesignations(group(function (r) { return r.designation; })),
     byGroup: sortManpowerGroups(group(function (r) { return mpGroupDisplay(mpEffectiveGroup(r)) || MP_NO_GROUP; })),
@@ -3778,7 +3778,7 @@ function aggregateManpower(rows, scope) {
     bySection: group(function (r) { return r.section; }),
     byDepartmentFloor: manpowerDepartmentFloors(list),
     byWorkLocation: group(function (r) { return r.workLocation; }),
-    byDepartment: group(function (r) { return r.department; }),
+    byDepartment: group(function (r) { return mpDeptKeyNorm(r); }),
     directory: manpowerDirectory(list),
   };
 }
@@ -3883,10 +3883,12 @@ function mpNaturalCompare(a, b) {
 // (Circular knitting) first, Flat Knitting second, anything else after
 // by rows desc — each with its floors nested underneath, floors in
 // natural order. Built from the data, never hardcoded.
+function mpFloorKeyNorm(r) { var f = ((r && r.floor) || "").trim(); return /^flat/i.test(f) ? "Flat Knitting" : (f || "Unclassified"); }
+function mpDeptKeyNorm(r) { var d = ((r && r.department) || "").trim(); if (/^flat/i.test(d) || mpFloorKeyNorm(r) === "Flat Knitting") return "Flat Knitting"; return d || "Unclassified"; }
 function manpowerDepartmentFloors(rows) {
   var list = Array.isArray(rows) ? rows : [];
-  var deptKey = function (r) { return (r.department || "").trim() || "Unclassified"; };
-  var floorKey = function (r) { return (r.floor || "").trim() || "Unclassified"; };
+  var deptKey = mpDeptKeyNorm;
+  var floorKey = mpFloorKeyNorm;
   var rank = function (key) { return key === "Knitting" ? 0 : key === "Flat Knitting" ? 1 : 2; };
   var deptCounts = {};
   list.forEach(function (r) {
@@ -3939,8 +3941,8 @@ function filterManpowerPeople(rows, opts) {
   var ftIds = ft ? mpFloorTeamIds(rows, ft) : null;
   return sortManpowerBySerial((Array.isArray(rows) ? rows : []).filter(function (r) {
     if (ftIds && !ftIds[String(r.id)]) return false;
-    if (f && (r.floor || "").trim() !== f) return false;
-    if (d && (r.department || "").trim() !== d) return false;
+    if (f && mpFloorKeyNorm(r) !== (/^flat/i.test(f) ? "Flat Knitting" : f)) return false;
+    if (d && mpDeptKeyNorm(r) !== (/^flat/i.test(d) ? "Flat Knitting" : d)) return false;
     if (dg && (r.designation || "").trim() !== dg) return false;
     if (sv && (sv === MP_NO_SUPERVISOR ? (r.supervisor || "").trim() !== "" : (r.supervisor || "").trim() !== sv)) return false;
     if (sh && (r.shift || "").trim() !== sh) return false;

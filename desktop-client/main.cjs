@@ -6374,10 +6374,12 @@ function mpNaturalCompare(a, b) {
 // Built from the data (never hardcoded), so a new floor or a new
 // department appears automatically. Shape: [{ department (display),
 // rows, floors: [{ key (display), rows }] }].
+function mpFloorKeyNorm(r) { var f = ((r && r.floor) || "").trim(); return /^flat/i.test(f) ? "Flat Knitting" : (f || "Unclassified"); }
+function mpDeptKeyNorm(r) { var d = ((r && r.department) || "").trim(); if (/^flat/i.test(d) || mpFloorKeyNorm(r) === "Flat Knitting") return "Flat Knitting"; return d || "Unclassified"; }
 function manpowerDepartmentFloors(rows) {
   const list = Array.isArray(rows) ? rows : [];
-  const deptKey = (r) => (r.department || "").trim() || "Unclassified";
-  const floorKey = (r) => (r.floor || "").trim() || "Unclassified";
+  const deptKey = mpDeptKeyNorm;
+  const floorKey = mpFloorKeyNorm;
   const rank = (key) => (key === "Knitting" ? 0 : key === "Flat Knitting" ? 1 : 2);
   const deptCounts = new Map();
   for (const r of list) {
@@ -6591,7 +6593,7 @@ function aggregateManpower(rows, scope) {
   // Profile's agg.circular / agg.flat): Knitting = Circular Knitting.
   let circular = 0, flat = 0;
   for (const r of list) {
-    const d = (r.department || "").trim();
+    const d = mpDeptKeyNorm(r);
     if (d === "Knitting") circular += 1;
     else if (d === "Flat Knitting") flat += 1;
   }
@@ -6601,7 +6603,7 @@ function aggregateManpower(rows, scope) {
     flat,
     scopeTotal: scoped.length,
     scope: hasScope ? { department: s.department || "", floor: s.floor || "", floorTeam: s.floorTeam || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" } : null,
-    byFloor: group((r) => r.floor),
+    byFloor: group((r) => mpFloorKeyNorm(r)),
     byShift: group((r) => r.shift),
     byDesignation: sortManpowerDesignations(group((r) => r.designation)),
     byGroup: sortManpowerGroups(group((r) => mpGroupDisplay(mpEffectiveGroup(r)) || MP_NO_GROUP)),
@@ -6610,7 +6612,7 @@ function aggregateManpower(rows, scope) {
     bySection: group((r) => r.section),
     byDepartmentFloor: manpowerDepartmentFloors(list),
     byWorkLocation: group((r) => r.workLocation),
-    byDepartment: group((r) => r.department),
+    byDepartment: group((r) => mpDeptKeyNorm(r)),
     directory: manpowerDirectory(list),
   };
 }
@@ -6717,8 +6719,8 @@ function filterManpowerPeople(rows, { query, floor, floorTeam, department, desig
   const ftIds = ft ? mpFloorTeamIds(rows, ft) : null;
   return sortManpowerBySerial((Array.isArray(rows) ? rows : []).filter((r) => {
     if (ftIds && !ftIds[String(r.id)]) return false;
-    if (f && (r.floor || "").trim() !== f) return false;
-    if (d && (r.department || "").trim() !== d) return false;
+    if (f && mpFloorKeyNorm(r) !== (/^flat/i.test(f) ? "Flat Knitting" : f)) return false;
+    if (d && mpDeptKeyNorm(r) !== (/^flat/i.test(d) ? "Flat Knitting" : d)) return false;
     if (dg && (r.designation || "").trim() !== dg) return false;
     if (sv && (sv === MP_NO_SUPERVISOR ? (r.supervisor || "").trim() !== "" : (r.supervisor || "").trim() !== sv)) return false;
     if (sh && (r.shift || "").trim() !== sh) return false;
