@@ -4016,7 +4016,7 @@ function renderManpowerDirectory(agg) {
     <article class="mp-dir-team">
       ${t.head ? mpDirectoryAvatar(t.head) : `<span class="mp-dir-avatar mp-dir-avatar-empty" aria-hidden="true">👥</span>`}
       <h5>${escapeHtml(t.name)}</h5>
-      ${t.head ? `<button type="button" class="mp-dir-team-head" data-mp-person="${escapeHtml(String(t.head.id))}">${escapeHtml(t.head.name)}</button><span class="mp-dir-head-desig">${escapeHtml(t.head.designation || "")}</span>` : ""}
+      ${t.head ? `<button type="button" class="mp-dir-team-head" data-mp-person="${escapeHtml(String(t.head.id))}">${escapeHtml(t.head.name)}</button><span class="mp-dir-head-desig">${escapeHtml(t.head.designation || "")}</span>` : `<span class="mp-dir-team-head-blank" aria-hidden="true"></span><span class="mp-dir-head-desig" aria-hidden="true"></span>`}
       <span class="mp-dir-team-count">${Number(t.rows).toLocaleString()} ${t.rows === 1 ? "Member" : "Members"}</span>
       <button type="button" class="btn mp-dir-view" data-mp-exclusive="1" data-mp-scope='${escapeHtml(JSON.stringify({ group: t.name }))}'>View Team</button>
     </article>`).join("");
@@ -4158,6 +4158,7 @@ function renderManpowerFloorFilter(mp) {
   fillMpFilter("#manpowerFilterTeam", mp.agg?.byGroup, "All teams");
   fillMpFilter("#manpowerFilterDesignation", mp.agg?.byDesignation, "All designations");
   fillMpFilter("#manpowerFilterWorkLocation", mp.agg?.byWorkLocation, "All work locations");
+  fillMpFilter("#manpowerFilterShift", mp.agg?.byShift, "All shifts");
   if (sel.value !== current && state.manpowerScope) {
     const next = { ...state.manpowerScope, floor: "" };
     state.manpowerScope = (!next.department && !next.designation && !next.supervisor && !next.shift && !next.group) ? null : next;
@@ -4213,6 +4214,7 @@ function mpNoMatchText(current) {
   if (flt.group) scopeParts.push(`Team ${flt.group}`);
   if (flt.designation) scopeParts.push(flt.designation);
   if (flt.workLocation) scopeParts.push(flt.workLocation);
+  if (flt.shift) scopeParts.push(`${flt.shift} shift`);
   const scopeLabel = scopeParts.length ? ` (${scopeParts.join(" · ")})` : "";
   if (current.query) return `No one matches "${escapeHtml(current.query)}"${scopeLabel}. Check the ID or the spelling of the name.`;
   return `No one${scopeLabel}.`;
@@ -4247,7 +4249,7 @@ function renderManpowerPeople() {
   if (scope?.supervisor) scopeParts.push(`Supervisor ${scope.supervisor}`);
   if (scope?.shift) scopeParts.push(scope.shift);
   if (scope?.group) scopeParts.push(`Team ${scope.group}`);
-  const flt2 = state.manpowerFilters || {}; if (flt2.group) scopeParts.push(`Team ${flt2.group}`); if (flt2.designation) scopeParts.push(flt2.designation); if (flt2.workLocation) scopeParts.push(flt2.workLocation); if (flt2.department) scopeParts.push(flt2.department);
+  const flt2 = state.manpowerFilters || {}; if (flt2.group) scopeParts.push(`Team ${flt2.group}`); if (flt2.designation) scopeParts.push(flt2.designation); if (flt2.workLocation) scopeParts.push(flt2.workLocation); if (flt2.department) scopeParts.push(flt2.department); if (flt2.shift) scopeParts.push(`${flt2.shift} shift`);
   const scopeSuffix = scopeParts.length ? ` · ${scopeParts.join(" · ")}` : "";
   if (countEl) {
     countEl.textContent = current.query
@@ -14099,7 +14101,7 @@ $("#manpowerFloor")?.addEventListener("change", () => {
   state.manpowerPeople.page = 1;
   refreshManpowerState();
 });
-[["#manpowerFilterDepartment", "department"], ["#manpowerFilterTeam", "group"], ["#manpowerFilterDesignation", "designation"], ["#manpowerFilterWorkLocation", "workLocation"]].forEach(([sel, key]) => {
+[["#manpowerFilterDepartment", "department"], ["#manpowerFilterTeam", "group"], ["#manpowerFilterDesignation", "designation"], ["#manpowerFilterWorkLocation", "workLocation"], ["#manpowerFilterShift", "shift"]].forEach(([sel, key]) => {
   $(sel)?.addEventListener("change", () => {
     state.manpowerFilters = { ...(state.manpowerFilters || {}), [key]: $(sel).value || "" };
     state.manpowerPeople.page = 1;
@@ -14113,7 +14115,7 @@ $("#manpowerClearFilter")?.addEventListener("click", () => {
   if (f) f.value = "";
   state.manpowerPeople.query = "";
   state.manpowerFilters = {};
-  ["#manpowerFilterDepartment", "#manpowerFilterTeam", "#manpowerFilterDesignation", "#manpowerFilterWorkLocation"].forEach((sel) => { const el = $(sel); if (el) el.value = ""; });
+  ["#manpowerFilterDepartment", "#manpowerFilterTeam", "#manpowerFilterDesignation", "#manpowerFilterWorkLocation", "#manpowerFilterShift"].forEach((sel) => { const el = $(sel); if (el) el.value = ""; });
   state.manpowerScope = null;
   state.manpowerPeople.page = 1;
   refreshManpowerState();
