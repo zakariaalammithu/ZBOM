@@ -1395,7 +1395,7 @@ nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11p
 .mp-dir-teams{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}
 .mp-dir-team{display:flex;flex-direction:column;align-items:center;gap:4px;text-align:center;padding:16px 10px;border:1px solid #d8e6dc;border-radius:12px;background:#fbfdfc}
 .mp-dir-team:hover{border-color:#1e7d46;box-shadow:0 4px 14px #1e7d461f}
-.mp-dir-team h5{margin:6px 0 2px;font-size:13px;font-weight:700;color:#0d4d2a;min-height:32px;display:flex;align-items:center;justify-content:center;text-align:center;background:linear-gradient(180deg,#d9f2e2,#bfe8cf);border:1px solid #8fd0a8;border-radius:999px;padding:4px 12px;box-shadow:inset 0 1px 0 #ffffff99}
+.mp-dir-team h5{margin:6px 0 2px;font-size:13px;font-weight:700;color:#0d4d2a;width:100%;height:42px;box-sizing:border-box;display:flex;align-items:center;justify-content:center;text-align:center;background:linear-gradient(180deg,#d9f2e2,#bfe8cf);border:1px solid #8fd0a8;border-radius:999px;padding:4px 8px;box-shadow:inset 0 1px 0 #ffffff99;line-height:1.15}
 .mp-dir-team-head{border:0;background:transparent;font-weight:600;color:var(--ink);cursor:pointer;padding:1px 3px;font-size:12px}
 .mp-dir-team-head:hover{color:#1e7d46;text-decoration:underline}
 .mp-dir-team-head-role{color:#1e7d46;font-size:10px;font-weight:600}

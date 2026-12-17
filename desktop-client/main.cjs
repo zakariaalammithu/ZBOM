@@ -6443,6 +6443,37 @@ function mpSenioritySort(rows) {
 }
 var MP_TEAM_ORDER = ["SAP Fabric Code Team", "Fabric Code Team", "Sample & Development", "Technical", "Yarn Dyed", "Subcontract", "SubContact", "Excel Order Sheet", "Order Sheet", "Knitting Online", "Online", "Fabric Delivery", "Delivery", "Yarn Received & Delivery", "Yarn", "Knitting SOP & Job Card", "Knitting SOP", "Finishing Job Card", "Barcode Operator"];
 var MP_TEAM_EXCLUDE = { "head of department": 1, "head of east jamirdia": 1, "knitting production planning": 1, "floor inchange": 1, "floor incharge": 1, "shift incharge": 1, "m c operator": 1, "mc operator": 1, "machine operator": 1, "no group": 1, "": 1 };
+
+// View Floor team (user 2026-12-17): only the Floor Incharge and the
+// people under them in the Excel Supervisor column (direct reports
+// plus their chain, same floor only) — not everyone sitting on that
+// floor (department head, planning, other teams stay out).
+function mpFloorTeamIds(rows, floor) {
+  var list = Array.isArray(rows) ? rows : [];
+  var inFloor = list.filter(function (r) { return String(r.floor || "").trim() === floor; });
+  var incharge = mpSenioritySort(inFloor.filter(function (r) {
+    var g = mpGroupNorm(mpEffectiveGroup(r));
+    return g === "floor inchange" || g === "floor incharge";
+  }))[0] || null;
+  if (!incharge) return {};
+  var ids = {};
+  ids[String(incharge.id)] = 1;
+  var queue = [String(incharge.name || "").trim().toLowerCase()];
+  var seenNames = {};
+  while (queue.length) {
+    var name = queue.shift();
+    if (!name || seenNames[name]) continue;
+    seenNames[name] = 1;
+    inFloor.forEach(function (r) {
+      if (String(r.supervisor || "").trim().toLowerCase() === name && !ids[String(r.id)]) {
+        ids[String(r.id)] = 1;
+        queue.push(String(r.name || "").trim().toLowerCase());
+      }
+    });
+  }
+  return ids;
+}
+
 function manpowerDirectory(rows) {
   var list = Array.isArray(rows) ? rows : [];
   var byGroup = {};
@@ -6524,7 +6555,7 @@ function manpowerDirectory(rows) {
     var incharge = mpSenioritySort(grp(["floor inchange", "floor incharge"]))[0] || null;
     var shift = mpSenioritySort(grp(["shift incharge"]));
     return {
-      floor: floor, displayName: floor === "Unit-1" ? "Floor 1" : floor === "Unit-2" ? "Floor 2" : floor === "Unit-3" ? "Floor 3" : floor, rows: inFloor.length,
+      floor: floor, displayName: floor === "Unit-1" ? "Floor 1" : floor === "Unit-2" ? "Floor 2" : floor === "Unit-3" ? "Floor 3" : floor, rows: Object.keys(mpFloorTeamIds(list, floor)).length, floorTotal: inFloor.length,
       incharge: mpPersonSummary(incharge),
       shiftIncharges: shift.map(mpPersonSummary),
       mcOperators: grp(["m c operator", "mc operator", "machine operator"]).length
@@ -6541,9 +6572,9 @@ function manpowerDirectory(rows) {
 function aggregateManpower(rows, scope) {
   const list = Array.isArray(rows) ? rows : [];
   const s = scope || {};
-  const hasScope = !!(s.department || s.floor || s.designation || s.supervisor || s.shift || s.group || s.workLocation);
+  const hasScope = !!(s.department || s.floor || s.floorTeam || s.designation || s.supervisor || s.shift || s.group || s.workLocation);
   const scoped = hasScope
-    ? filterManpowerPeople(list, { query: "", department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" })
+    ? filterManpowerPeople(list, { query: "", department: s.department || "", floor: s.floor || "", floorTeam: s.floorTeam || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" })
     : list;
   const group = (keyOf) => {
     const map = new Map();
@@ -6569,7 +6600,7 @@ function aggregateManpower(rows, scope) {
     circular,
     flat,
     scopeTotal: scoped.length,
-    scope: hasScope ? { department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" } : null,
+    scope: hasScope ? { department: s.department || "", floor: s.floor || "", floorTeam: s.floorTeam || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" } : null,
     byFloor: group((r) => r.floor),
     byShift: group((r) => r.shift),
     byDesignation: sortManpowerDesignations(group((r) => r.designation)),
@@ -6674,7 +6705,7 @@ function manpowerRowMatches(row, query) {
 // Empty query + no filters matches everything (the renderer still
 // shows the hint and makes no call in that case). A supervisor filter
 // of "No supervisor" matches people with a blank supervisor.
-function filterManpowerPeople(rows, { query, floor, department, designation, supervisor, shift, group, team, workLocation } = {}) {
+function filterManpowerPeople(rows, { query, floor, floorTeam, department, designation, supervisor, shift, group, team, workLocation } = {}) {
   const f = (floor || "").trim();
   const d = (department || "").trim();
   const dg = (designation || "").trim();
@@ -6682,7 +6713,10 @@ function filterManpowerPeople(rows, { query, floor, department, designation, sup
   const sh = (shift || "").trim();
   const gr = (group || team || "").trim();
   const wl = (workLocation || "").trim();
+  const ft = (floorTeam || "").trim();
+  const ftIds = ft ? mpFloorTeamIds(rows, ft) : null;
   return sortManpowerBySerial((Array.isArray(rows) ? rows : []).filter((r) => {
+    if (ftIds && !ftIds[String(r.id)]) return false;
     if (f && (r.floor || "").trim() !== f) return false;
     if (d && (r.department || "").trim() !== d) return false;
     if (dg && (r.designation || "").trim() !== dg) return false;
