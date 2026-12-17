@@ -1818,7 +1818,7 @@ async function handleUserMessageOption(action, m, btn) {
 function renderUserMessagesList() {
   const list = $("#userMessagesList");
   const countEl = $("#userMessagesCount");
-  if (countEl) countEl.textContent = state.userMessagesUsers.length ? `${state.userMessagesUsers.length} users` : "";
+  if (countEl) countEl.textContent = ""; // privacy: never show total user count
   if (!list) return;
   if (!userMessagesCanChat()) {
     list.innerHTML = `<div class="user-messages-empty" style="padding:20px"><b>Sign in to message other users</b><p>Messages are only available to signed-in users.</p></div>`;
@@ -1830,6 +1830,15 @@ function renderUserMessagesList() {
   // with no conversation yet sort last, by name).
   const items = [];
   const listTab = state.userMessagesListTab === "new" ? "new" : "chats";
+  // Privacy (1.0.117): New Chat never lists all accounts. It stays
+  // empty until the user searches by name or ID (min 3 characters);
+  // only matching people are shown.
+  if (listTab === "new" && search.length < 3) {
+    document.querySelectorAll("[data-msg-list-tab]").forEach((b) => b.classList.toggle("active", b.dataset.msgListTab === listTab));
+    if (countEl) countEl.textContent = "";
+    list.innerHTML = `<div class="user-messages-empty" style="padding:20px"><b>Search by name or ID</b><p>Type at least 3 characters to find a person. The full user list is private and is never shown.</p></div>`;
+    return;
+  }
   document.querySelectorAll("[data-msg-list-tab]").forEach((b) => b.classList.toggle("active", b.dataset.msgListTab === listTab));
   for (const u of state.userMessagesUsers) {
     if (search && !`${u.fullName || ""} ${u.employeeId || ""} ${u.department || ""} ${u.designation || ""}`.toLowerCase().includes(search)) continue;
