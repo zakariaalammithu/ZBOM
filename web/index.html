@@ -401,17 +401,8 @@
           <div>
             <h2>Knitting Team</h2>
           </div>
-          <div class="section-actions">
-            <button class="btn primary hidden" id="uploadManpowerFile" type="button" title="Replace Knitting Team directory from Excel (Admin only) into this browser session (key = ID)">Upload Knitting Team File</button>
-            <button class="btn hidden" id="uploadManpowerPhotos" type="button" title="Upload many person photos at once — file name must start with the Employee ID, e.g. 31001625.jpg (images or a zip)">Upload Photos</button>
-            <button class="btn hidden" id="uploadManpowerPhotoFolder" type="button" title="Upload a whole folder of person photos — file name must start with the Employee ID, e.g. 31001625.jpg">Photo Folder</button>
-            <input type="file" id="manpowerPhotosInput" accept=".png,.jpg,.jpeg,.webp,.zip,image/png,image/jpeg,image/webp,application/zip" multiple hidden>
-            <input type="file" id="manpowerPhotoFolderInput" accept="image/png,image/jpeg,image/webp" webkitdirectory hidden>
-            <button class="btn hidden" id="downloadManpowerMaster" type="button">Download Master</button>
-          </div>
+          
         </div>
-        <div id="manpowerUploadResult" class="upload-result hidden"></div>
-        <div id="manpowerPhotoBulk" class="upload-result hidden"></div>
         <div class="z-summary-cards" id="manpowerCards"></div>
         <div id="manpowerDashboard"></div>
         <div class="z-summary-panel">
@@ -422,6 +413,18 @@
           <div class="sap-pager hidden" id="manpowerPager"><button type="button" id="manpowerPrevPage">‹ Prev</button><span id="manpowerPageInfo"></span><button type="button" id="manpowerNextPage">Next ›</button></div>
         </div>
         <div class="z-summary-panel" id="manpowerDetail"><p class="z-summary-empty">Click a person to see their detail here.</p></div>
+      
+        <!-- Admin buttons at very bottom (user 2026-12-17) -->
+        <div id="manpowerUploadResult" class="upload-result hidden"></div>
+        <div id="manpowerPhotoBulk" class="upload-result hidden"></div>
+        <div class="mp-admin-actions">
+            <button class="btn primary hidden" id="uploadManpowerFile" type="button" title="Replace Knitting Team directory from Excel (Admin only) into this browser session (key = ID)">Upload Knitting Team File</button>
+            <button class="btn hidden" id="uploadManpowerPhotos" type="button" title="Upload many person photos at once — file name must start with the Employee ID, e.g. 31001625.jpg (images or a zip)">Upload Photos</button>
+            <button class="btn hidden" id="uploadManpowerPhotoFolder" type="button" title="Upload a whole folder of person photos — file name must start with the Employee ID, e.g. 31001625.jpg">Photo Folder</button>
+            <input type="file" id="manpowerPhotosInput" accept=".png,.jpg,.jpeg,.webp,.zip,image/png,image/jpeg,image/webp,application/zip" multiple hidden>
+            <input type="file" id="manpowerPhotoFolderInput" accept="image/png,image/jpeg,image/webp" webkitdirectory hidden>
+            <button class="btn hidden" id="downloadManpowerMaster" type="button">Download Master</button>
+          </div>
       </section>
       <section class="view" id="machineProfile">
         <div class="section-head">
