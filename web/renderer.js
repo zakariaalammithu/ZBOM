@@ -1912,7 +1912,7 @@ function renderManpowerPeople() {
       else tableEl.innerHTML = mgmtHtml;
       if (state.mpScrollMgmt) {
         state.mpScrollMgmt = false;
-        requestAnimationFrame(() => (panelEl || tableEl)?.scrollIntoView({ behavior: "smooth", block: "start" }));
+        requestAnimationFrame(() => (panelEl || tableEl)?.scrollIntoView({ behavior: "auto", block: "start" }));
       }
     } else {
       const panelEl = $("#manpowerMgmtPanel"); if (panelEl) panelEl.innerHTML = "";
@@ -13256,9 +13256,13 @@ $("#manpower")?.addEventListener("click", (event) => {
   if (scopeEl) {
     try {
       // View Team / View Floor (1.0.115): exclusive — show that team/floor only.
-      if (scopeEl.dataset.mpExclusive) { state.manpowerScope = null; state.manpowerFilters = {}; state.manpowerPeople.data = null; state.mpScrollMgmt = true; renderManpowerPeople(); }
+      const exclusive = !!scopeEl.dataset.mpExclusive;
+      if (exclusive) { state.manpowerScope = null; state.manpowerFilters = {}; state.manpowerPeople.query = ""; const sq = $("#manpowerSearch"); if (sq) sq.value = ""; state.manpowerPeople.data = null; state.mpScrollMgmt = true; renderManpowerPeople(); }
       applyManpowerScope(JSON.parse(scopeEl.dataset.mpScope || "{}"));
-      document.querySelector("#manpowerTable")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      // Exclusive View Team/View Floor: panel renders at top and scrolls
+      // there after load — do not scroll to the table below (that raced
+      // and hid the management panel, user 2026-12-17).
+      if (!exclusive) document.querySelector("#manpowerTable")?.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch {}
     return;
   }
