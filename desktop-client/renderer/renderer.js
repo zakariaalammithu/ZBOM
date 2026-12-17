@@ -4433,6 +4433,31 @@ function mpIsMcOperator(person) {
     norm(person.workPlace) === "m/c operator" ||
     norm(person.designation) === "m/c operator";
 }
+// Bundled Flat Knitting Operator Job Description (user request
+// 2026-12-17): like the M/C Operator JD, adapted for collar/cuff
+// flat knitting — shown for Flat Knitting M/C Operators (93 people)
+// when the master has no Job Description. Uploaded Excel / admin
+// edit always wins.
+const MP_FLAT_OPERATOR_JOB_DESCRIPTION = `প্রথমে ডিউটিতে এসে মেশিন ভালভাবে বুঝে নিতে হবে।
+মেশিনের প্রত্যেকটা নিডল ও সিংকার চেক দিতে হবে।
+মেশিনের ক্যারেজ, ক্যাম ও বেল্ট ঠিক আছে কিনা চেক দিতে হবে।
+ওয়েল ঠিক মতো পাস হচ্ছে কিনা অথবা ওয়েল পরিমাণ মত আছে কিনা চেক দিতে হবে।
+সুতার লট, কাউন্ট, কালার ও ব্যাচ অর্ডার অনুযায়ী ঠিক আছে কিনা চেক দিতে হবে।
+কলার/কাফের সাইজ, মেজারমেন্ট ও জিএসএম ঠিক আছে কিনা চেক দিতে হবে।
+সুতার কোনের পেছনে গিট দিয়ে মেশিন চালাতে হবে।
+সুতা ছিঁড়ে গেলে গিট দিতে হবে, প্যাঁচানো যাবে না।
+ইলেকট্রিক্যাল বা মেকানিক্যাল সমস্যা হলে তাৎক্ষণিক ফিটারম্যানকে জানাতে হবে।
+হ্যান্ডেল টান দিয়ে দেখতে হবে মেশিন ঠিক আছে কিনা।
+মেশিন সব সময় পরিষ্কার করে চালাতে হবে।
+সুতা ছিঁড়ে গেলে ৩০ সেকেন্ডের মধ্যে সুতা গিট দিয়ে মেশিন চালাতে হবে।
+কলার/কাফে হোল, ড্রপ স্টিচ বা দাগ থাকলে সঙ্গে সঙ্গে সুপারভাইজারকে জানাতে হবে।
+সর্বক্ষণিক কলার/কাফের কোয়ালিটি সম্পর্কে সজাগ দৃষ্টি রাখতে হবে।`;
+function mpIsFlatOperator(person) {
+  if (!person || !mpIsMcOperator(person)) return false;
+  const norm = (v) => String(v || "").trim().toLowerCase().replace(/\s+/g, " ");
+  const places = [person.floor, person.workLocation, person.department].map(norm).join(" | ");
+  return places.includes("flat");
+}
 // Bundled Job Description (user request 2026-12-17): Sr. Executive-I,
 // Collar Flat Knitting — shown when the master has no Job Description
 // for that person. A Job Description from the latest uploaded file or
@@ -4457,8 +4482,9 @@ function mpIsCollarFlatSrExecutive(person) {
 function mpJobDescription(person) {
   return (person && person.jobDescription) ||
     MP_BUNDLED_JOB_DESCRIPTIONS[String(person && person.id)] ||
+    (mpIsFlatOperator(person) ? MP_FLAT_OPERATOR_JOB_DESCRIPTION :
     (mpIsMcOperator(person) ? MP_MC_OPERATOR_JOB_DESCRIPTION :
-    (mpIsCollarFlatSrExecutive(person) ? MP_COLLAR_FLAT_SR_EXECUTIVE_JOB_DESCRIPTION : ""));
+    (mpIsCollarFlatSrExecutive(person) ? MP_COLLAR_FLAT_SR_EXECUTIVE_JOB_DESCRIPTION : "")));
 }
 
 // Photo corrections (1.0.116, user 2026-12-17): Md. Saiful Islam
