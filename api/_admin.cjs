@@ -4302,6 +4302,15 @@ async function resolveWebSession(db, req, nowFn = () => new Date(), opts = {}) {
 // online for anyone, Main Admin included.
 function moduleDataGate(session, moduleId, label, action = "view") {
   if (session && session.kind === "main_admin") return null;
+  // Knitting Team admin-only (1.0.115 user spec): upload/edit/download/
+  // delete of team data + photos is Admin only at API level too,
+  // whatever the permission matrix says. View stays permission-based.
+  if (moduleId === "manpower" && action !== "view") {
+    const role = session && session.access && session.access.role;
+    if (!["admin", "main_admin", "company_admin"].includes(role)) {
+      return { status: 403, payload: { ok: false, code: "admin-only", message: "Access Restricted. Admin only can upload or download Knitting Team data and photos." } };
+    }
+  }
   if (!session || session.kind === "guest") {
     return {
       status: 401,

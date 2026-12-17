@@ -98,6 +98,7 @@ const state = {
   sapAssistantSheet: { id: null, query: "", page: 1, data: null },
   manpower: null,
   manpowerPeople: { query: "", page: 1, data: null },
+  manpowerFilters: {},
   // Dashboard scope (1.0.47): null = all people; { department, floor,
   // designation, supervisor, shift } = a dashboard click. The boxes
   // keep global counts; only the people list below changes.
@@ -1515,7 +1516,7 @@ function renderManpowerState() {
   if (resultEl) {
     if (last) {
       resultEl.classList.remove("hidden");
-      resultEl.innerHTML = `<b>Last merge — ${escapeHtmlLocal(last.filename || "")}</b><span>${Number(last.added || 0).toLocaleString()} new · ${Number(last.updated || 0).toLocaleString()} updated · ${Number(last.unchanged || 0).toLocaleString()} unchanged · ${Number(last.skipped || 0).toLocaleString()} skipped${last.at ? ` · ${formatDate(last.at)}` : ""}</span>`;
+      resultEl.innerHTML = `<b>Last Excel replace — ${escapeHtmlLocal(last.filename || "")}</b><span>${Number(last.added || 0).toLocaleString()} new · ${Number(last.updated || 0).toLocaleString()} updated · ${Number(last.unchanged || 0).toLocaleString()} unchanged · ${Number(last.removed || 0).toLocaleString()} removed · ${Number(last.skipped || 0).toLocaleString()} skipped${last.at ? ` · ${formatDate(last.at)}` : ""}</span>`;
     } else {
       resultEl.classList.add("hidden");
       resultEl.innerHTML = "";
@@ -1593,21 +1594,19 @@ function renderManpowerDirectory(agg) {
     <article class="mp-dir-team">
       ${t.head ? mpDirectoryAvatar(t.head) : `<span class="mp-dir-avatar mp-dir-avatar-empty" aria-hidden="true">👥</span>`}
       <h5>${escapeHtml(t.name)}</h5>
-      ${t.head ? `<button type="button" class="mp-dir-team-head" data-mp-person="${escapeHtml(String(t.head.id))}">${escapeHtml(t.head.name)}</button>` : ""}
+      ${t.head ? `<button type="button" class="mp-dir-team-head" data-mp-person="${escapeHtml(String(t.head.id))}">${escapeHtml(t.head.name)}</button><span class="mp-dir-head-desig">${escapeHtml(t.head.designation || "")}</span>` : ""}
       <span class="mp-dir-team-count">${Number(t.rows).toLocaleString()} ${t.rows === 1 ? "Member" : "Members"}</span>
-      <button type="button" class="btn mp-dir-view" data-mp-scope='${escapeHtml(JSON.stringify({ group: t.name }))}'>View Team</button>
+      <button type="button" class="btn mp-dir-view" data-mp-exclusive="1" data-mp-scope='${escapeHtml(JSON.stringify({ group: t.name }))}'>View Team</button>
     </article>`).join("");
   const floorCards = (dir.floors || []).map((f) => `
     <article class="mp-dir-floor">
-      <header>${escapeHtml(f.floor)}</header>
+      <header>${escapeHtml(f.displayName || f.floor)}</header>
       <div class="mp-dir-floor-body">
         ${f.incharge ? `${mpDirectoryAvatar(f.incharge)}
         <button type="button" class="mp-dir-head-name" data-mp-person="${escapeHtml(String(f.incharge.id))}">${escapeHtml(f.incharge.name)}</button>
-        <span class="mp-dir-head-role">Floor Incharge</span>` : `<span class="mp-dir-head-role">Floor Incharge —</span>`}
-        <p class="mp-dir-floor-line"><b>Shift Incharge:</b> ${f.shiftIncharges?.length ? escapeHtml(f.shiftIncharges.slice(0, 3).map((s) => s.name).join(", ")) + (f.shiftIncharges.length > 3 ? ` +${f.shiftIncharges.length - 3} more` : "") : "—"}</p>
-        <p class="mp-dir-floor-line"><b>M/C Operator:</b> ${Number(f.mcOperators || 0).toLocaleString()} Members</p>
-        <p class="mp-dir-floor-line"><b>Total:</b> ${Number(f.rows || 0).toLocaleString()} people</p>
-        <button type="button" class="btn mp-dir-view" data-mp-scope='${escapeHtml(JSON.stringify({ floor: f.floor }))}'>View Floor</button>
+        <span class="mp-dir-head-role">Floor Incharge</span>` : `<span class="mp-dir-avatar mp-dir-avatar-empty" aria-hidden="true">👤</span><span class="mp-dir-head-role">Floor Incharge —</span>`}
+        <p class="mp-dir-floor-line"><b>Total:</b> ${Number(f.rows || 0).toLocaleString()} People</p>
+        <button type="button" class="btn mp-dir-view" data-mp-exclusive="1" data-mp-scope='${escapeHtml(JSON.stringify({ floor: f.floor }))}'>View Floor</button>
       </div>
     </article>`).join("");
   return `
@@ -1678,7 +1677,8 @@ function renderManpowerDashboard(agg, supervisorIds) {
   if (scope?.designation) scopeParts.push(scope.designation);
   if (scope?.supervisor) scopeParts.push(`Supervisor ${scope.supervisor}`);
   if (scope?.shift) scopeParts.push(scope.shift);
-  if (scope?.group) scopeParts.push(`Group ${scope.group}`);
+  if (scope?.group) scopeParts.push(`Team ${scope.group}`);
+  if (scope?.workLocation) scopeParts.push(scope.workLocation);
   const scopeNote = scope
     ? `<p class="mcp-scope-note">Showing ${escapeHtmlLocal(scopeParts.join(" · "))} · ${Number(agg.scopeTotal || 0).toLocaleString()} ${agg.scopeTotal === 1 ? "person" : "people"} — click the selected row or card again, or "Clear", to show all people.</p>`
     : "";
@@ -1720,6 +1720,18 @@ function renderManpowerFloorFilter(mp) {
   const current = state.manpowerScope?.floor || "";
   sel.innerHTML = `<option value="">All floors</option>` + floors.map((f) => `<option value="${escapeHtmlLocal(f)}">${escapeHtmlLocal(f)}</option>`).join("");
   sel.value = floors.includes(current) ? current : "";
+  // 1.0.115 combined filters: department / team / designation / work location.
+  const fillMpFilter = (id, entries, allLabel) => {
+    const el = $(id); if (!el) return;
+    const cur = el.value || "";
+    const keys = (entries || []).map((e) => e.key).filter(Boolean);
+    el.innerHTML = `<option value="">${allLabel}</option>` + keys.map((k) => `<option value="${escapeHtmlLocal(k)}">${escapeHtmlLocal(k)}</option>`).join("");
+    el.value = keys.includes(cur) ? cur : "";
+  };
+  fillMpFilter("#manpowerFilterDepartment", mp.agg?.byDepartment, "All departments");
+  fillMpFilter("#manpowerFilterTeam", mp.agg?.byGroup, "All teams");
+  fillMpFilter("#manpowerFilterDesignation", mp.agg?.byDesignation, "All designations");
+  fillMpFilter("#manpowerFilterWorkLocation", mp.agg?.byWorkLocation, "All work locations");
   if (sel.value !== current && state.manpowerScope) {
     const next = { ...state.manpowerScope, floor: "" };
     state.manpowerScope = (!next.department && !next.designation && !next.supervisor && !next.shift && !next.group) ? null : next;
@@ -1731,13 +1743,13 @@ async function loadManpowerPeople() {
   if (!current) return;
   const scope = state.manpowerScope || null;
   // Empty search and no scope shows the hint, not all 573 people — no fetch call.
-  if (!current.query && !scope) {
+  if (!current.query && !scope && !Object.values(state.manpowerFilters || {}).some(Boolean)) {
     current.data = { ok: true, total: 0, page: 1, pageSize: 100, pages: 1, rows: [] };
     renderManpowerPeople();
     return;
   }
   try {
-    const result = await window.erp.getManpowerPeople({ query: current.query, ...(scope || {}), page: current.page, pageSize: 100 });
+    const result = await window.erp.getManpowerPeople({ query: current.query, ...(scope || {}), ...(state.manpowerFilters || {}), page: current.page, pageSize: 100 });
     if (!result?.ok) {
       showNotice(result?.message || "Could not load people.", "warning");
       return;
@@ -1759,7 +1771,12 @@ function mpNoMatchText(current) {
   if (scope?.designation) scopeParts.push(scope.designation);
   if (scope?.supervisor) scopeParts.push(`Supervisor ${scope.supervisor}`);
   if (scope?.shift) scopeParts.push(scope.shift);
-  if (scope?.group) scopeParts.push(`Group ${scope.group}`);
+  if (scope?.group) scopeParts.push(`Team ${scope.group}`);
+  const flt = state.manpowerFilters || {};
+  if (flt.department) scopeParts.push(flt.department);
+  if (flt.group) scopeParts.push(`Team ${flt.group}`);
+  if (flt.designation) scopeParts.push(flt.designation);
+  if (flt.workLocation) scopeParts.push(flt.workLocation);
   const scopeLabel = scopeParts.length ? ` (${scopeParts.join(" · ")})` : "";
   if (current.query) return `No one matches "${escapeHtmlLocal(current.query)}"${scopeLabel}. Check the ID or the spelling of the name.`;
   return `No one${scopeLabel}.`;
@@ -1777,10 +1794,10 @@ function renderManpowerPeople() {
     if (pagerEl) pagerEl.classList.add("hidden");
     return;
   }
-  if (!current.query && !state.manpowerScope) {
+  if (!current.query && !state.manpowerScope && !Object.values(state.manpowerFilters || {}).some(Boolean)) {
     if (countEl) countEl.textContent = "";
     if (tableEl) {
-      tableEl.innerHTML = `<tbody><tr><td colspan="7" class="mp-search-hint">Search by ID or name — type an ID (e.g. 31001625) or a name (e.g. Zakaria) to find one person, or click a card or a dashboard row above to browse a group.</td></tr></tbody>`;
+      tableEl.innerHTML = `<p class="mp-search-hint">Search by name, ID, department, team, designation, floor or work location — or click View Team / View Floor above.</p>`;
     }
     if (pagerEl) pagerEl.classList.add("hidden");
     return;
@@ -1792,18 +1809,37 @@ function renderManpowerPeople() {
   if (scope?.designation) scopeParts.push(scope.designation);
   if (scope?.supervisor) scopeParts.push(`Supervisor ${scope.supervisor}`);
   if (scope?.shift) scopeParts.push(scope.shift);
-  if (scope?.group) scopeParts.push(`Group ${scope.group}`);
+  if (scope?.group) scopeParts.push(`Team ${scope.group}`);
+  const flt2 = state.manpowerFilters || {}; if (flt2.group) scopeParts.push(`Team ${flt2.group}`); if (flt2.designation) scopeParts.push(flt2.designation); if (flt2.workLocation) scopeParts.push(flt2.workLocation); if (flt2.department) scopeParts.push(flt2.department);
   const scopeSuffix = scopeParts.length ? ` · ${scopeParts.join(" · ")}` : "";
   if (countEl) {
     countEl.textContent = current.query
       ? `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"} matching "${current.query}"${scopeSuffix}`
       : `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"}${scopeSuffix}`;
   }
-  const head = `<thead><tr><th>ID</th><th>Name</th><th>Designation</th><th>Department</th><th>Floor</th><th>Shift</th></tr></thead>`;
-  const body = data.rows.length
-    ? `<tbody>${data.rows.map((row) => `<tr class="z-summary-row" tabindex="0" data-mp-person="${escapeHtmlLocal(String(row.id))}"><td>${escapeHtmlLocal(String(row.id))}</td><td>${escapeHtmlLocal(row.name || "")}</td><td>${escapeHtmlLocal(row.designation || "")}</td><td>${escapeHtmlLocal(row.department || "")}</td><td>${escapeHtmlLocal(row.floor || "")}</td><td>${escapeHtmlLocal(row.shift || "")}</td></tr>`).join("")}</tbody>`
-    : `<tbody><tr><td colspan="6">${mpNoMatchText(current)}</td></tr></tbody>`;
-  if (tableEl) tableEl.innerHTML = head + body;
+  // Employee profile cards (1.0.115): View Team / View Floor / search /
+  // filters all land here. Photo or name click opens the full profile.
+  const mpCard = (row) => {
+    const photo = mpPersonPhoto(row);
+    const avatar = photo ? `<img src="${photo}" alt="">` : escapeHtmlLocal(initials(row.name || "User"));
+    const line = (label, value) => value ? `<p><span>${label}</span><b>${escapeHtmlLocal(String(value))}</b></p>` : "";
+    return `<article class="mp-person-card">
+      <button type="button" class="mp-dir-avatar mp-person-avatar" data-mp-person="${escapeHtmlLocal(String(row.id))}" aria-label="${escapeHtmlLocal(row.name || "")}">${avatar}</button>
+      <button type="button" class="mp-dir-head-name" data-mp-person="${escapeHtmlLocal(String(row.id))}">${escapeHtmlLocal(row.name || "")}</button>
+      <span class="mp-person-id">ID ${escapeHtmlLocal(String(row.id))}</span>
+      <span class="mp-dir-head-desig">${escapeHtmlLocal(row.designation || "")}</span>
+      <div class="mp-person-meta">
+        ${line("Department", row.department)}${line("Team", row.group)}${line("Floor", row.floor)}
+        ${line("Work Location", row.workLocation)}${line("Shift", row.shift)}${line("Supervisor", row.supervisor)}
+        
+      </div>
+    </article>`;
+  };
+  if (tableEl) {
+    tableEl.innerHTML = data.rows.length
+      ? `<div class="mp-person-grid">${data.rows.map(mpCard).join("")}</div>`
+      : `<p class="mp-search-hint">${mpNoMatchText(current)}</p>`;
+  }
   if (pagerEl) {
     pagerEl.classList.toggle("hidden", !(data.pages > 1));
     const info = $("#manpowerPageInfo");
@@ -12971,12 +13007,21 @@ $("#manpowerFloor")?.addEventListener("change", () => {
   state.manpowerPeople.page = 1;
   refreshManpowerState();
 });
+[["#manpowerFilterDepartment", "department"], ["#manpowerFilterTeam", "group"], ["#manpowerFilterDesignation", "designation"], ["#manpowerFilterWorkLocation", "workLocation"]].forEach(([sel, key]) => {
+  $(sel)?.addEventListener("change", () => {
+    state.manpowerFilters = { ...(state.manpowerFilters || {}), [key]: $(sel).value || "" };
+    state.manpowerPeople.page = 1;
+    loadManpowerPeople();
+  });
+});
 $("#manpowerClearFilter")?.addEventListener("click", () => {
   const s = $("#manpowerSearch");
   if (s) s.value = "";
   const f = $("#manpowerFloor");
   if (f) f.value = "";
   state.manpowerPeople.query = "";
+  state.manpowerFilters = {};
+  ["#manpowerFilterDepartment", "#manpowerFilterTeam", "#manpowerFilterDesignation", "#manpowerFilterWorkLocation"].forEach((sel) => { const el = $(sel); if (el) el.value = ""; });
   state.manpowerScope = null;
   state.manpowerPeople.page = 1;
   refreshManpowerState();
@@ -13016,7 +13061,10 @@ $("#manpower")?.addEventListener("click", (event) => {
   const scopeEl = event.target.closest("[data-mp-scope]");
   if (scopeEl) {
     try {
+      // View Team / View Floor (1.0.115): exclusive — show that team/floor only.
+      if (scopeEl.dataset.mpExclusive) { state.manpowerScope = null; state.manpowerFilters = {}; }
       applyManpowerScope(JSON.parse(scopeEl.dataset.mpScope || "{}"));
+      document.querySelector("#manpowerTable")?.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch {}
     return;
   }

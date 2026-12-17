@@ -6188,6 +6188,74 @@ function mergeManpowerData(existing, uploaded) {
 const MP_NO_SUPERVISOR = "No supervisor";
 const MP_NO_GROUP = "No group";
 
+
+// Complete replacement (1.0.115, user spec 2026-12-17): the uploaded
+// Excel is the master source. Employees/teams absent from the file are
+// REMOVED from the directory, new ones added, same Employee ID updates
+// in place (never a duplicate). Photos and admin-written SOP/Job
+// Description (and IP/Email when the file cell is blank) are preserved
+// so a replace never loses them; every other field takes the file
+// value wholesale, blank included. Login accounts/permissions/audit
+// live outside this data and are untouched.
+function manpowerReplacePreview(existing, uploaded) {
+  var base = existing && Array.isArray(existing.rows) ? existing.rows : [];
+  var incoming = uploaded && Array.isArray(uploaded.rows) ? uploaded.rows : [];
+  var baseByKey = {};
+  base.forEach(function (r) { baseByKey[mpPersonKey(r)] = r; });
+  var seen = {};
+  var totals = { added: 0, updated: 0, unchanged: 0, removed: 0, skipped: 0, duplicates: 0 };
+  var removedNames = [];
+  var fields = ["name", "designation", "department", "workLocation", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "phone"];
+  incoming.forEach(function (row) {
+    var key = mpPersonKey(row);
+    if (!key || !row.name) { totals.skipped += 1; return; }
+    if (seen[key]) { totals.duplicates += 1; return; }
+    seen[key] = 1;
+    var cur = baseByKey[key];
+    if (!cur) { totals.added += 1; return; }
+    var changed = fields.some(function (f) { return mpFieldChanged(cur[f], row[f]); })
+      || (!!cur.teamHead !== !!row.teamHead && Object.prototype.hasOwnProperty.call(row, "teamHead"));
+    totals[changed ? "updated" : "unchanged"] += 1;
+  });
+  base.forEach(function (r) {
+    if (!seen[mpPersonKey(r)]) { totals.removed += 1; if (removedNames.length < 10) removedNames.push((r.name || "") + " (" + r.id + ")"); }
+  });
+  return { totals: totals, removedNames: removedNames, total: Object.keys(seen).length };
+}
+function replaceManpowerData(existing, uploaded) {
+  var base = existing && Array.isArray(existing.rows) ? existing.rows : [];
+  var baseByKey = {};
+  base.forEach(function (r) { baseByKey[mpPersonKey(r)] = r; });
+  var preview = manpowerReplacePreview(existing, uploaded);
+  var seen = {};
+  var rows = [];
+  (uploaded && uploaded.rows || []).forEach(function (incoming) {
+    var key = mpPersonKey(incoming);
+    if (!key || !incoming.name || seen[key]) return;
+    seen[key] = 1;
+    var person = {};
+    Object.keys(incoming).forEach(function (k) { person[k] = incoming[k]; });
+    var cur = baseByKey[key];
+    if (cur) {
+      if (!validMpPhoto(person.photo) && validMpPhoto(cur.photo)) {
+        person.photo = cur.photo; person.photoUpdatedAt = cur.photoUpdatedAt || "";
+      }
+      ["sop", "jobDescription", "ipNumber", "email"].forEach(function (f) {
+        if (!String(person[f] || "").trim() && String(cur[f] || "").trim()) person[f] = cur[f];
+      });
+      if (!Object.keys(person.salaryByYear || {}).length && Object.keys(cur.salaryByYear || {}).length
+          && !(incoming.salary !== null && incoming.salary !== undefined && incoming.salary !== "")) {
+        person.salaryByYear = cur.salaryByYear; person.salary = cur.salary; person.salaryYears = cur.salaryYears;
+      }
+    }
+    if ("photo" in person) person.photo = validMpPhoto(person.photo);
+    person.sl = rows.length + 1;
+    rows.push(person);
+  });
+  return { data: { rows: rows, meta: (existing && existing.meta) || emptyManpowerData().meta },
+    result: { totals: preview.totals, removedNames: preview.removedNames } };
+}
+
 // Group-wise box order (1.0.105, user 2026-12-14): rank order, not
 // count. These six groups first in this exact order, then every other
 // group (count desc, as before), and Machine Operator (M/C Operator)
@@ -6353,7 +6421,7 @@ function manpowerDepartmentFloors(rows) {
 // the directory. Bundled Team Head IDs (user Excel 2026-12-16) apply
 // only when the master has no teamHead marking yet; an uploaded
 // Team Head column always wins wholesale.
-var MP_BUNDLED_TEAM_HEADS = { "31001625": 1, "31004992": 1, "31007767": 1, "31000769": 1, "31005843": 1, "31006391": 1, "31007728": 1, "31000240": 1, "31000485": 1, "31000599": 1, "31006108": 1, "32001284": 1 };
+var MP_BUNDLED_TEAM_HEADS = { "31001625": 1, "31004992": 1, "31007767": 1, "31005843": 1, "31006391": 1, "31000240": 1, "31000599": 1 }; // latest Excel 2026-12-17: only these 7 marked // latest Excel 2026-12-17: only these 7 marked
 function mpIsTeamHead(row) {
   if (row && Object.prototype.hasOwnProperty.call(row, "teamHead")) return !!row.teamHead;
   return !!MP_BUNDLED_TEAM_HEADS[String(row && row.id)];
@@ -6362,7 +6430,7 @@ function mpPersonSummary(row) {
   if (!row) return null;
   return {
     id: row.id, name: row.name || "", designation: row.designation || "",
-    group: mpGroupDisplay(mpEffectiveGroup(row)), floor: row.floor || "",
+    group: mpGroupDisplay(mpEffectiveGroup(row)), floor: row.floor || "", department: row.department || "", workLocation: row.workLocation || "", shift: row.shift || "", supervisor: row.supervisor || "",
     photo: validMpPhoto(row.photo), teamHead: mpIsTeamHead(row)
   };
 }
@@ -6404,7 +6472,7 @@ function manpowerDirectory(rows) {
     .filter(function (g) { return !MP_TEAM_EXCLUDE[mpGroupNorm(g)]; })
     .map(function (g) {
       var members = byGroup[g];
-      var head = mpSenioritySort(members.filter(mpIsTeamHead))[0] || mpSenioritySort(members)[0] || null;
+      var head = mpSenioritySort(members.filter(mpIsTeamHead))[0] || null; // 1.0.115: marked Team Head only, never guessed
       return { name: g, rows: members.length, head: mpPersonSummary(head) };
     })
     .sort(function (a, b) { return teamRank(a.name) - teamRank(b.name) || b.rows - a.rows || (a.name < b.name ? -1 : 1); });
@@ -6421,7 +6489,7 @@ function manpowerDirectory(rows) {
     var incharge = mpSenioritySort(grp(["floor inchange", "floor incharge"]))[0] || null;
     var shift = mpSenioritySort(grp(["shift incharge"]));
     return {
-      floor: floor, rows: inFloor.length,
+      floor: floor, displayName: floor === "Unit-1" ? "Floor 1" : floor === "Unit-2" ? "Floor 2" : floor === "Unit-3" ? "Floor 3" : floor, rows: inFloor.length,
       incharge: mpPersonSummary(incharge),
       shiftIncharges: shift.map(mpPersonSummary),
       mcOperators: grp(["m c operator", "mc operator", "machine operator"]).length
@@ -6438,9 +6506,9 @@ function manpowerDirectory(rows) {
 function aggregateManpower(rows, scope) {
   const list = Array.isArray(rows) ? rows : [];
   const s = scope || {};
-  const hasScope = !!(s.department || s.floor || s.designation || s.supervisor || s.shift || s.group);
+  const hasScope = !!(s.department || s.floor || s.designation || s.supervisor || s.shift || s.group || s.workLocation);
   const scoped = hasScope
-    ? filterManpowerPeople(list, { query: "", department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "" })
+    ? filterManpowerPeople(list, { query: "", department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" })
     : list;
   const group = (keyOf) => {
     const map = new Map();
@@ -6466,7 +6534,7 @@ function aggregateManpower(rows, scope) {
     circular,
     flat,
     scopeTotal: scoped.length,
-    scope: hasScope ? { department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "" } : null,
+    scope: hasScope ? { department: s.department || "", floor: s.floor || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" } : null,
     byFloor: group((r) => r.floor),
     byShift: group((r) => r.shift),
     byDesignation: sortManpowerDesignations(group((r) => r.designation)),
@@ -6475,6 +6543,8 @@ function aggregateManpower(rows, scope) {
     byJoiningYear,
     bySection: group((r) => r.section),
     byDepartmentFloor: manpowerDepartmentFloors(list),
+    byWorkLocation: group((r) => r.workLocation),
+    byDepartment: group((r) => r.department),
     directory: manpowerDirectory(list),
   };
 }
@@ -6559,8 +6629,9 @@ function manpowerRowMatches(row, query) {
   if (!q) return true;
   const id = normMpText(row.id);
   if (id && (id === q || id.startsWith(q))) return true;
-  const name = normMpText(row.name);
-  return !!name && name.includes(q);
+  const hay = [row.name, row.department, mpEffectiveGroup(row), row.designation, row.floor, row.workLocation, row.workPlace]
+    .map((v) => normMpText(v)).join(" | ");
+  return hay.includes(q);
 }
 
 // People listing: ID/name search AND optional exact department /
@@ -6568,13 +6639,14 @@ function manpowerRowMatches(row, query) {
 // Empty query + no filters matches everything (the renderer still
 // shows the hint and makes no call in that case). A supervisor filter
 // of "No supervisor" matches people with a blank supervisor.
-function filterManpowerPeople(rows, { query, floor, department, designation, supervisor, shift, group } = {}) {
+function filterManpowerPeople(rows, { query, floor, department, designation, supervisor, shift, group, team, workLocation } = {}) {
   const f = (floor || "").trim();
   const d = (department || "").trim();
   const dg = (designation || "").trim();
   const sv = (supervisor || "").trim();
   const sh = (shift || "").trim();
-  const gr = (group || "").trim();
+  const gr = (group || team || "").trim();
+  const wl = (workLocation || "").trim();
   return sortManpowerBySerial((Array.isArray(rows) ? rows : []).filter((r) => {
     if (f && (r.floor || "").trim() !== f) return false;
     if (d && (r.department || "").trim() !== d) return false;
@@ -6582,6 +6654,7 @@ function filterManpowerPeople(rows, { query, floor, department, designation, sup
     if (sv && (sv === MP_NO_SUPERVISOR ? (r.supervisor || "").trim() !== "" : (r.supervisor || "").trim() !== sv)) return false;
     if (sh && (r.shift || "").trim() !== sh) return false;
     if (gr && (gr === MP_NO_GROUP ? mpEffectiveGroup(r) !== "" : mpGroupDisplay(mpEffectiveGroup(r)) !== mpGroupDisplay(gr))) return false;
+    if (wl && (r.workLocation || "").trim() !== wl) return false;
     return manpowerRowMatches(r, query);
   }));
 }
@@ -8856,6 +8929,20 @@ async function requirePhotoEditor(event) {
   const access = await getCurrentAccess(session.username);
   if (!["power_user", "master_user", "admin", "main_admin"].includes(access.role)) {
     return { ok: false, message: "Access Restricted. Admin or Sub Admin only can upload person photos." };
+  }
+  return { ok: true, access };
+}
+
+// Knitting Team admin-only (1.0.115 user spec): only Admin/Main Admin
+// see and use Upload Knitting Team File / Upload Photos / Photo Folder /
+// Download Master, enforced in IPC too. Own profile photo stays allowed.
+async function requireTeamAdmin(event) {
+  const session = sessionForEvent(event);
+  if (!session) return { ok: false, message: "Access Restricted. Admin only." };
+  if (session.mustChangePassword) return { ok: false, code: "must-change-password", message: "Please set a new password first." };
+  const access = await getCurrentAccess(session.username);
+  if (!["admin", "main_admin"].includes(access.role)) {
+    return { ok: false, message: "Access Restricted. Admin only can upload or download Knitting Team data and photos." };
   }
   return { ok: true, access };
 }
@@ -12209,10 +12296,10 @@ function summarizeUserActivity(events) {
     return {
       ok: true,
       masterReady: fs.existsSync(path.join(targetDir, MANPOWER_MASTER_FILE)) || fs.existsSync(path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE)),
-      canUpload: ["master_user", "admin", "main_admin"].includes(access.role),
-      canEditSop: ["master_user", "admin", "main_admin"].includes(access.role),
-      canEditPhoto: ["power_user", "master_user", "admin", "main_admin"].includes(access.role),
-      canDownload: ["master_user", "admin", "main_admin"].includes(access.role),
+      canUpload: ["admin", "main_admin"].includes(access.role),
+      canEditSop: ["admin", "main_admin"].includes(access.role),
+      canEditPhoto: ["admin", "main_admin"].includes(access.role),
+      canDownload: ["admin", "main_admin"].includes(access.role),
       salaryAllowed,
       // Salary years present in the data (["2026"], later ["2026","2027"]).
       // Year labels only — no values; the renderer uses the latest year
@@ -12296,13 +12383,20 @@ function summarizeUserActivity(events) {
     if (validityBlocked) return validityBlocked;
     const moduleDenied = await moduleAccessDenied(event, "manpower", "upload");
     if (moduleDenied) return moduleDenied;
-    const authorization = await requireSecuredProcessor(event);
+    const authorization = await requireTeamAdmin(event);
     if (!authorization.ok) return authorization;
     const chosen = await chooseMasterUploadFile("manpower", payload, {
-      title: "Select Knitting Team File (merge — existing data is kept)",
+      title: "Select Knitting Team File (replace — Excel is the master)",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
-    }, parsedRowsPreview(readManpowerWorkbook, "Knitting Team"));
+    }, async (source) => {
+      const parsedPreview = readManpowerWorkbook(XLSX.readFile(source, { cellDates: true, dense: true }));
+      if (!parsedPreview.ok) return parsedPreview;
+      const current = await loadManpowerData();
+      const pv = manpowerReplacePreview(current, parsedPreview);
+      const t = pv.totals;
+      return `${pv.total.toLocaleString()} people — Save REPLACES the directory: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.removed} removed${pv.removedNames.length ? ` (${pv.removedNames.join(", ")}${t.removed > pv.removedNames.length ? ", …" : ""})` : ""}${t.duplicates ? `, ${t.duplicates} duplicate IDs ignored` : ""}${t.skipped ? `, ${t.skipped} skipped` : ""}. Photos and written SOPs are kept; previous master is backed up.`;
+    });
     if (chosen.result) return chosen.result;
     const source = chosen.source;
     let parsed;
@@ -12314,25 +12408,23 @@ function summarizeUserActivity(events) {
     }
     if (!parsed.ok) return { ok: false, message: parsed.message };
     const existing = await loadManpowerData();
-    const { data, result: mergeResult } = mergeManpowerData(existing, parsed);
-    const saved = await saveManpowerData(data, path.basename(source));
+    const { data, result: mergeResult } = replaceManpowerData(existing, parsed);
+    const saved = await saveManpowerData(data, path.basename(source)); // backs up previous master first
     const sessionFile = path.join(userFile(MANPOWER_DIR), "session.json");
     const session = await readJson(sessionFile, {});
-    session.lastUpload = {
-      filename: path.basename(source),
-      at: new Date().toISOString(),
-      added: mergeResult.totals.added,
-      updated: mergeResult.totals.updated,
-      unchanged: mergeResult.totals.unchanged,
-      skipped: mergeResult.totals.skipped,
-    };
-    await writeJsonAtomic(sessionFile, session);
     const t = mergeResult.totals;
+    session.lastUpload = {
+      filename: path.basename(source), at: new Date().toISOString(),
+      added: t.added, updated: t.updated, unchanged: t.unchanged,
+      removed: t.removed, skipped: t.skipped, total: data.rows.length,
+    };
+    session.uploadHistory = [...(Array.isArray(session.uploadHistory) ? session.uploadHistory : []), session.lastUpload].slice(-20);
+    await writeJsonAtomic(sessionFile, session);
     return {
       ok: true,
       message: saved.published.ok
-        ? `Knitting Team merged: ${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.skipped} skipped.${onlinePublishNote(saved.published)}`
-        : `Knitting Team merged locally (${t.added} new, ${t.updated} updated), but could not be published to users: ${saved.published.message || "share unavailable"}`,
+        ? `Knitting Team replaced from Excel: ${data.rows.length} people (${t.added} new, ${t.updated} updated, ${t.unchanged} unchanged, ${t.removed} removed, ${t.skipped} skipped).${onlinePublishNote(saved.published)}`
+        : `Knitting Team replaced locally (${data.rows.length} people, ${t.removed} removed), but could not be published to users: ${saved.published.message || "share unavailable"}`,
       result: mergeResult,
       state: { ...session, masterReady: true, canUpload: true },
     };
@@ -12344,7 +12436,7 @@ function summarizeUserActivity(events) {
     if (validityBlocked) return validityBlocked;
     const moduleDenied = await moduleAccessDenied(event, "manpower", "download");
     if (moduleDenied) return moduleDenied;
-    const authorization = await requireSecuredProcessor(event);
+    const authorization = await requireTeamAdmin(event);
     if (!authorization.ok) return authorization;
     const targetDir = userFile(MANPOWER_DIR);
     const source = path.join(targetDir, MANPOWER_MASTER_FILE);
@@ -12381,7 +12473,7 @@ function summarizeUserActivity(events) {
     if (validityBlocked) return validityBlocked;
     const moduleDenied = await moduleAccessDenied(event, "manpower", "edit");
     if (moduleDenied) return moduleDenied;
-    const authorization = await requireSecuredProcessor(event);
+    const authorization = await requireTeamAdmin(event);
     if (!authorization.ok) return authorization;
     const data = await loadManpowerData();
     const person = data.rows.find((r) => String(r.id) === String(payload?.id));
@@ -12412,7 +12504,7 @@ function summarizeUserActivity(events) {
     if (!isSelfPhoto) {
       const moduleDenied = await moduleAccessDenied(event, "manpower", "edit");
       if (moduleDenied) return moduleDenied;
-      const authorization = await requirePhotoEditor(event);
+      const authorization = await requireTeamAdmin(event);
       if (!authorization.ok) return authorization;
     }
     const photo = validMpPhoto(payload?.photo);
@@ -12459,7 +12551,7 @@ function summarizeUserActivity(events) {
     if (validityBlocked) return validityBlocked;
     const moduleDenied = await moduleAccessDenied(event, "manpower", "edit");
     if (moduleDenied) return moduleDenied;
-    const authorization = await requirePhotoEditor(event);
+    const authorization = await requireTeamAdmin(event);
     if (!authorization.ok) return authorization;
     const items = Array.isArray(payload?.items) ? payload.items.slice(0, 2000) : [];
     if (!items.length) return { ok: false, message: "No photos were selected." };
