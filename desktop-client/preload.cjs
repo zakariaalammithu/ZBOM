@@ -144,6 +144,8 @@ contextBridge.exposeInMainWorld("erp", {
   saveManpowerPhoto: (payload) => ipcRenderer.invoke("erp:save-manpower-photo", payload),
   saveManpowerPhotos: (payload) => ipcRenderer.invoke("erp:save-manpower-photos", payload),
   getProfilePhotos: (payload) => ipcRenderer.invoke("erp:get-profile-photos", payload),
+  getKnittingSopState: () => ipcRenderer.invoke("erp:get-knitting-sop-state"),
+  saveKnittingSopState: (payload) => ipcRenderer.invoke("erp:save-knitting-sop-state", payload),
   getMachineProfileState: (payload) => ipcRenderer.invoke("erp:get-machine-profile-state", payload),
   getMachineProfileMachines: (payload) => ipcRenderer.invoke("erp:get-machine-profile-machines", payload),
   getMachineProfileMachine: (payload) => ipcRenderer.invoke("erp:get-machine-profile-machine", payload),

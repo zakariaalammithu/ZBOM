@@ -58,6 +58,7 @@ const MASTER_DEFS = {
   fabricMaster: { label: "Fabric Master", publicRead: false },
   // Department list managed in-app (1.0.64): rows of {name}.
   departments: { label: "Departments", publicRead: false },
+  knittingSop: { label: "Knitting SOP", publicRead: false },
 };
 
 // Safe diagnostic for 503 bodies (1.0.62) -- duplicated 4-liner from
@@ -190,8 +191,11 @@ function validateMasterPayload(key, payload, fromGzip) {
   } else if (!Array.isArray(clean.rows)) {
     return { ok: false, status: 400, message: MASTER_DEFS[key].label + " data shape is invalid." };
   }
+  if (key === "knittingSop" && (!Array.isArray(clean.rows) || clean.rows.some((r) => !r || typeof r !== "object" || !r.fields || typeof r.fields !== "object"))) {
+    return { ok: false, status: 400, message: "Knitting SOP data shape is invalid." };
+  }
   const rowCount = masterRowCount(key, clean);
-  if (!rowCount) return { ok: false, status: 400, message: "Master data has no rows — refusing to save an empty master." };
+  if (!rowCount && key !== "knittingSop") return { ok: false, status: 400, message: "Master data has no rows — refusing to save an empty master." };
   if (!fromGzip && JSON.stringify(clean).length > MAX_MASTER_BYTES) {
     return { ok: false, status: 413, message: "Master data is too large to save from the panel (limit about 3.8 MB)." };
   }
@@ -234,6 +238,7 @@ const MASTER_MODULE_IDS = {
   yarnBomCheck: "lsmwBomUpload",
   fabricMaster: "materials",
   departments: "department",
+  knittingSop: "knittingSop",
 };
 
 function createMasterHandlers(deps = {}) {

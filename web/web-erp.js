@@ -6051,7 +6051,7 @@ function applyBundledMachineStatusRemarks(rows) {
     characteristics: "Characteristics Master", finishType: "Finish Type Short Name",
     summary: "Circular Knitting Summary", codeRequirement: "Code Requirement File",
     yarnBomCheck: "Yarn for BOM Check", fabricMaster: "Fabric Master",
-    departments: "Departments",
+    departments: "Departments", knittingSop: "Knitting SOP",
   };
   async function forceReloadMaster(key, versionInfo) {
     if (key === "manpower") {
@@ -6597,6 +6597,35 @@ function applyBundledMachineStatusRemarks(rows) {
     };
   }
 
+
+  // Knitting SOP (1.0.122): whole SOP dataset in Supabase masters
+  // (key knittingSop), read gated view, save via publish (upload gate).
+  var knittingSopCache = null;
+  async function getKnittingSopState() {
+    var gate = await requireModuleAccess("knittingSop", "Knitting SOP");
+    if (gate) return gate;
+    var data = await fetchServerMaster("knittingSop");
+    if (data && data.denied) return { ok: false, message: data.message || "Access Denied." };
+    knittingSopCache = (data && data.payload) || { rows: [] };
+    return { ok: true, payload: knittingSopCache, master: data && data.master };
+  }
+  async function saveKnittingSopState(payload) {
+    var gate = await requireModuleAccess("knittingSop", "Knitting SOP");
+    if (gate) return gate;
+    var body = { key: "knittingSop", payload: (payload && payload.payload) || payload, sourceFilename: "Knitting SOP" };
+    var plain = JSON.stringify(body.payload);
+    if (plain.length > 900000) body.payload = { gzipPayloadB64: await gzipTextToB64(plain) };
+    try {
+      var res = await fetch("/api/masters/publish", { method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + getToken() },
+        body: JSON.stringify(body) });
+      var data = await res.json().catch(function () { return null; });
+      if (!res.ok || !data || data.ok === false) return { ok: false, message: (data && data.message) || ("save failed (" + res.status + ")") };
+      if (data.master) noteMasterVersion("knittingSop", data.master.updatedAt);
+      knittingSopCache = (payload && payload.payload) || payload;
+      return { ok: true, master: data.master, message: "Saved online — other users receive it within seconds." };
+    } catch (error) { return { ok: false, message: error.message }; }
+  }
   window.erp = {
     // ---- real in Phase 1 (API-backed) ----
     getState: getState,
@@ -6624,6 +6653,8 @@ function applyBundledMachineStatusRemarks(rows) {
     saveManpowerPhoto,
     saveManpowerPhotos,
     getProfilePhotos,
+    getKnittingSopState,
+    saveKnittingSopState,
     getMachineProfileState,
     getMachineProfileMachines,
     getMachineProfileMachine,

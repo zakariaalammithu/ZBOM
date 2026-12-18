@@ -8207,6 +8207,7 @@ const SHARED_MASTER_FILES = {
   summary: { local: ["master-files", "Circular Knitting.xlsx"], file: "Circular Knitting.xlsx" },
   finishType: { local: ["master-files", "Finish Type Short Name.xlsx"], file: "Finish Type Short Name.xlsx" },
   diaWiseSummary: { local: ["master-files", "Z Summary.json"], file: "Z Summary.json" },
+  knittingSop: { local: ["knitting-sop", "Knitting SOP.json"], file: "Knitting SOP.json" },
 };
 // Desktop section id -> online master key (api/_masters.cjs).
 const MASTER_ONLINE_KEYS = {
@@ -8223,6 +8224,7 @@ const MASTER_ONLINE_KEYS = {
   summary: "summary",
   finishType: "finishType",
   diaWiseSummary: "diaWiseSummary",
+  knittingSop: "knittingSop",
 };
 const MASTER_LABELS = {
   manpower: "Knitting Team", machineProfile: "Machine Profile",
@@ -8231,7 +8233,7 @@ const MASTER_LABELS = {
   characteristics: "Characteristics Master", finishType: "Finish Type Short Name",
   summary: "Circular Knitting Summary", codeRequirement: "Code Requirement File",
   yarnBomCheck: "Yarn for BOM Check", fabricMaster: "Fabric Master",
-  departments: "Departments",
+  departments: "Departments", knittingSop: "Knitting SOP",
 };
 
 // ---------------------------------------------------------------------------
@@ -8490,6 +8492,11 @@ async function buildOnlineMasterPayload(key) {
       sourceFilename: meta?.sourceFileName || path.basename(localFile),
     };
   }
+  if (key === "knittingSop") {
+    const data = await readJson(userFile(path.join("knitting-sop", "Knitting SOP.json")), null);
+    if (!data || !Array.isArray(data.rows)) return null;
+    return { payload: data, sourceFilename: "Knitting SOP.json" };
+  }
   if (key === "departments") {
     const config = await getConfig();
     const registry = await loadAccessRegistry(config, true);
@@ -8716,6 +8723,10 @@ async function applyOnlineMaster(key, payload, info) {
       size: stat?.size || 0,
       mtimeMs: stat?.mtimeMs || Date.now(),
     }).catch(() => {});
+  } else if (key === "knittingSop") {
+    const localJson = userFile(path.join("knitting-sop", "Knitting SOP.json"));
+    await writeJsonAtomic(localJson, payload);
+    await publishSharedMasterFile("knittingSop", localJson, { skipOnline: true, publishedAt: updatedAt }).catch(() => {});
   } else if (key === "departments") {
     const names = (payload.rows || []).map((r) => r && r.name).filter(Boolean);
     if (names.length) {
@@ -8750,6 +8761,7 @@ async function applyOnlineMasterClear(key) {
     routing: path.join("routing", "Routing Master.xlsx"),
     yarnBomCheck: path.join("yarn-master", "Yarn for BOM Check.xlsx"),
     diaWiseSummary: path.join("master-files", "Z Summary.json"),
+    knittingSop: path.join("knitting-sop", "Knitting SOP.json"),
   };
   if (localFiles[key]) await fsp.unlink(userFile(localFiles[key])).catch(() => {});
   if (key === "manpower") cachedManpower = null;
@@ -12693,6 +12705,39 @@ function summarizeUserActivity(events) {
   // deny rules can hide it). Add/Edit/Delete/Import are Master User /
   // Admin only. Work Center is the unique Machine ID; a duplicate is
   // rejected. Status comes from the source file (column V, "M/C Status").
+  ipcMain.handle("erp:get-knitting-sop-state", async (event) => {
+    const moduleDenied = await moduleAccessDenied(event, "knittingSop");
+    if (moduleDenied) return moduleDenied;
+    const access = await accessForEvent(event);
+    if (!access || access.role === "guest" || access.role === "free_user") return { ok: false, message: "Sign in to access Knitting SOP." };
+    const data = await readJson(userFile(path.join("knitting-sop", "Knitting SOP.json")), { rows: [] });
+    return { ok: true, payload: data };
+  });
+  ipcMain.handle("erp:save-knitting-sop-state", async (event, payload) => {
+    const moduleDenied = await moduleAccessDenied(event, "knittingSop");
+    if (moduleDenied) return moduleDenied;
+    const access = await accessForEvent(event);
+    const canSave = ["power_user","master_user","department_head","admin","main_admin"].includes(access.role)
+      || (access.permissions || []).includes("upload") || (access.permissions || []).includes("edit");
+    if (!canSave) return { ok: false, message: "Access Restricted. Authorized users only can save Knitting SOP records; master upload is Admin only." };
+    const data = payload?.payload || payload;
+    if (!data || !Array.isArray(data.rows) || data.rows.some((r) => !r || typeof r !== "object" || !r.fields)) {
+      return { ok: false, message: "Knitting SOP data shape is invalid. Nothing was saved." };
+    }
+    const localJson = userFile(path.join("knitting-sop", "Knitting SOP.json"));
+    // Backup before every save (last 5, local).
+    const prev = await readJson(localJson, null);
+    if (prev) {
+      const bdir = userFile(path.join("knitting-sop", "backups"));
+      await fsp.mkdir(bdir, { recursive: true }).catch(() => {});
+      await writeJsonAtomic(path.join(bdir, "sop-" + Date.now() + ".json"), prev).catch(() => {});
+      const files = (await fsp.readdir(bdir).catch(() => [])).sort();
+      for (const old of files.slice(0, Math.max(0, files.length - 5))) await fsp.unlink(path.join(bdir, old)).catch(() => {});
+    }
+    await writeJsonAtomic(localJson, data);
+    const published = await publishSharedMasterFile("knittingSop", localJson, { sourceFilename: "Knitting SOP.json" });
+    return { ok: true, message: published?.message || "Saved — office users receive it via the shared folder, website users online." };
+  });
   ipcMain.handle("erp:get-machine-profile-state", async (event, payload) => {
     const moduleDenied = await moduleAccessDenied(event, "machineProfile");
     if (moduleDenied) return moduleDenied;
