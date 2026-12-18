@@ -4391,6 +4391,9 @@ function aggregateMachineProfile(rows, scope) {
   return {
     total: list.length,
     circular: circular.length,
+    circularActive: circular.filter((r) => (r.status || "Active") === "Active").length,
+    circularInactive: circular.filter((r) => (r.status || "Active") !== "Active").length,
+    circularAttention: circular.filter((r) => (r.status || "Active") === "Inactive" || mcpCellText(r.remarks) !== "" || mcpCellText(r.statusRaw) !== "").length,
     flat: flat.length,
     active: active.length,
     inactive: list.length - active.length,

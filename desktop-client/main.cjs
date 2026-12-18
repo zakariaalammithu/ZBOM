@@ -144,6 +144,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "diaWiseSummary", label: "Dia Wise Summary", section: "Circular Knitting" },
   { id: "manpower", label: "Knitting Team", section: "Circular Knitting" },
   { id: "machineProfile", label: "Machine Profile", section: "Circular Knitting" },
+  { id: "knittingSop", label: "Knitting SOP", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
   { id: "ydStripeCalculator", label: "YD Stripe Calculator", section: "Circular Knitting" },
   { id: "fleeceCalculation", label: "Fabric Yarn Calculation", section: "Circular Knitting" },
@@ -7231,6 +7232,9 @@ function aggregateMachineProfile(rows, scope) {
   return {
     total: list.length,
     circular: circular.length,
+    circularActive: circular.filter((r) => (r.status || "Active") === "Active").length,
+    circularInactive: circular.filter((r) => (r.status || "Active") !== "Active").length,
+    circularAttention: circular.filter((r) => (r.status || "Active") === "Inactive" || mcpCellText(r.remarks) !== "" || mcpCellText(r.statusRaw) !== "").length,
     flat: flat.length,
     active: active.length,
     inactive: list.length - active.length,

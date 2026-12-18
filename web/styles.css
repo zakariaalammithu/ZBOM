@@ -1468,3 +1468,38 @@ nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11p
 .mp-mgmt-members .mp-person-card{flex:0 1 230px;width:230px;max-width:100%}
 .mp-mgmt-floor-head{background:#14532d;color:#fff;text-align:center;font-weight:700;font-size:15px;padding:10px}
 .mp-admin-actions{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 4px}
+
+/* Circular Knitting Dashboard (preview) */
+#circularDashboard{margin-bottom:12px}
+.ckd-hero{display:grid;grid-template-columns:1.4fr 1fr;gap:10px;margin-bottom:10px}
+.ckd-balance{background:linear-gradient(135deg,#e9730c,#c54f00);color:#fff;border-radius:6px;padding:18px 20px;display:grid;gap:4px;align-content:center}
+.ckd-balance small{font-size:12px;font-weight:700}
+.ckd-balance strong{font-size:32px;font-weight:700;line-height:1.1}
+.ckd-balance span{font-size:11px;opacity:.92}
+.ckd-booking{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.ckd-booking article{background:#fff;border:1px solid var(--line,#d9e0e5);border-left:3px solid #0a6ed1;border-radius:6px;padding:14px;display:grid;gap:3px;align-content:center}
+.ckd-booking small{font-size:11px;font-weight:600;color:#52616e}
+.ckd-booking strong{font-size:22px}
+.ckd-booking span{font-size:10px;color:#52616e}
+.ckd-panels{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px}
+.ckd-panel{background:#fff;border:1px solid var(--line,#d9e0e5);border-radius:6px;padding:14px 16px}
+.ckd-panel h3{margin:0 0 10px;font-size:13px}
+.ckd-dia-row{display:grid;grid-template-columns:92px 1fr auto;gap:4px 10px;align-items:center;padding:5px 0;font-size:11px}
+.ckd-dia-row small{grid-column:2;color:#52616e;font-size:9px}
+.ckd-bar{height:10px;background:#eef2f5;border-radius:99px;overflow:hidden}
+.ckd-bar i{display:block;height:100%;background:linear-gradient(90deg,#0a6ed1,#107e3e);border-radius:99px}
+.ckd-machine-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.ckd-machine-grid article{background:#f8fafb;border:1px solid #e3eaef;border-radius:6px;padding:10px;text-align:center}
+.ckd-machine-grid small{display:block;font-size:9px;font-weight:600;color:#52616e}
+.ckd-machine-grid strong{font-size:20px}
+.ckd-good{color:#107e3e}.ckd-bad{color:#bb0000}.ckd-warn{color:#e9730c}
+.ckd-floors{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.ckd-floors span{background:#eef6ee;border:1px solid #cfe3cf;border-radius:99px;padding:4px 10px;font-size:10px}
+.ckd-empty{color:#52616e;font-size:11px;line-height:1.5;margin:4px 0}
+.ckd-shortcuts{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.ckd-shortcuts button{text-align:left;background:#fff;border:1px solid var(--line,#d9e0e5);border-radius:6px;padding:13px 14px;cursor:pointer;display:grid;gap:3px}
+.ckd-shortcuts button:hover{border-color:#107e3e;box-shadow:0 2px 8px rgba(16,126,62,.14)}
+.ckd-shortcuts b{font-size:12px;color:#0b3d24}
+.ckd-shortcuts small{font-size:10px;color:#52616e}
+@media(max-width:1100px){.ckd-shortcuts{grid-template-columns:repeat(2,1fr)}.ckd-machine-grid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:760px){.ckd-hero,.ckd-panels{grid-template-columns:1fr}.ckd-shortcuts{grid-template-columns:1fr}}

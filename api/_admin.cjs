@@ -48,7 +48,7 @@ const MODULE_ACCESS_MODULE_IDS = [
   "materials", "codeRequirement", "zkngMaterialUpload",
   "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload",
   "sapAssistant", "summary", "diaWiseSummary", "manpower",
-  "machineProfile", "productionCalculation", "ydStripeCalculator",
+  "machineProfile", "knittingSop", "productionCalculation", "ydStripeCalculator",
   "fleeceCalculation",
 ];
 // Salary grants were removed in 1.0.66: salary is Main-Admin-only

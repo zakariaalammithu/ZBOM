@@ -5110,6 +5110,94 @@ function renderActiveMaterialFilters() {
   }));
 }
 
+
+// ---- Circular Knitting Dashboard (preview, user 2026-12-18) ----
+// Clicking Circular Knitting opens this dashboard instead of the old
+// duplicate search page (that search stays available via the
+// "Search Orders" shortcut below). Balance figures reuse
+// aggregateZSummary() so they match Dia Wise Summary exactly
+// (negative over-knit rows count as 0 in totals, 1.0.109 rule).
+function renderCircularDashboard() {
+  const el = $("#circularDashboard");
+  if (!el) return;
+  const wrap = $("#summarySearchWrap");
+  if (wrap) wrap.classList.toggle("hidden", !state.circularSearchOpen);
+  const zRows = state.snapshot.zSummary || [];
+  const summaryRows = state.snapshot.summary || [];
+  const agg = aggregateZSummary(zRows);
+  const meta = state.snapshot.zSummaryMeta || null;
+  const fallbackKg = summaryRows.reduce((s, r) => s + Math.max(0, Number(r["Balance Qty."]) || 0), 0);
+  const hasBalance = zRows.length > 0 || summaryRows.length > 0;
+  const balanceKg = zRows.length ? agg.totalKg : fallbackKg;
+  const mrp = agg.byBooking.find((g) => g.key === "MRP");
+  const tbc = agg.byBooking.find((g) => g.key === "TBC");
+  const diaMax = Math.max(1, ...agg.byDia.map((g) => g.kg));
+  const mp = state.machineProfile || null;
+  const mAgg = mp && mp.agg ? mp.agg : null;
+  if (!mAgg && !state.circularMachineRequested
+      && window.erp && typeof window.erp.getMachineProfileState === "function") {
+    state.circularMachineRequested = true;
+    refreshMachineProfileState().then(() => {
+      if (state.view === "summary") renderCircularDashboard();
+    }).catch(() => {});
+  }
+  const circularFloors = mAgg && Array.isArray(mAgg.byDepartmentFloor)
+    ? ((mAgg.byDepartmentFloor.find((d) => d.department === "Knitting") || {}).floors || [])
+    : [];
+  const esc = escapeHtmlLocal;
+  const diaRows = zRows.length
+    ? agg.byDia.map((g) => `<div class="ckd-dia-row"><span>${esc(g.key)}</span><div class="ckd-bar"><i style="width:${Math.max(2, Math.round((g.kg / diaMax) * 100))}%"></i></div><b>${esc(formatTons2(g.kg))}</b><small>${Number(g.rows).toLocaleString()} rows</small></div>`).join("")
+    : `<p class="ckd-empty">No Z Summary data yet — upload the latest Z Summary file in Dia Wise Summary to see MRP / TBC and DIA balances here.</p>`;
+  const machineBody = mAgg
+    ? `<div class="ckd-machine-grid">
+        <article><small>Circular Machines</small><strong>${Number(mAgg.circular || 0).toLocaleString()}</strong></article>
+        <article><small>Active</small><strong class="ckd-good">${Number(mAgg.circularActive ?? mAgg.active ?? 0).toLocaleString()}</strong></article>
+        <article><small>Inactive</small><strong class="ckd-bad">${Number(mAgg.circularInactive ?? mAgg.inactive ?? 0).toLocaleString()}</strong></article>
+        <article><small>Needs Attention</small><strong class="ckd-warn">${Number(mAgg.circularAttention ?? mAgg.attention ?? 0).toLocaleString()}</strong></article>
+      </div>
+      ${circularFloors.length ? `<div class="ckd-floors">${circularFloors.map((f) => `<span>${esc(f.label || f.key)} <b>${Number(f.rows ?? f.count ?? f.total ?? 0).toLocaleString()}</b></span>`).join("")}</div>` : ""}`
+    : `<p class="ckd-empty">Machine status is loading…</p>`;
+  const shortcuts = [
+    ["diaWiseSummary", "Dia Wise Summary", "MRP / TBC, buyer and DIA balances"],
+    ["manpower", "Knitting Team", "Team directory and floor teams"],
+    ["machineProfile", "Machine Profile", "Machines, status and remarks"],
+    ["knittingSop", "Knitting SOP", "Standard Operating Procedures"],
+    ["productionCalculation", "Production Calculation", "Machine-wise production plan"],
+    ["ydStripeCalculator", "YD Stripe Calculator", "Yarn-dyed stripe composition"],
+    ["fleeceCalculation", "Fabric Yarn Calculation", "Yarn composition by fabric"],
+  ];
+  el.innerHTML = `
+    <div class="ckd-hero">
+      <div class="ckd-balance">
+        <small>Knitting Balance Quantity</small>
+        <strong>${hasBalance ? esc(formatTons2(balanceKg)) : "No data yet"}</strong>
+        <span>${zRows.length
+          ? `${agg.totalRows.toLocaleString()} order rows${meta && meta.filename ? ` · ${esc(meta.filename)}` : ""}`
+          : summaryRows.length
+            ? `${summaryRows.length.toLocaleString()} Circular Knitting Summary rows`
+            : "Upload the latest Z Summary / Circular Knitting file to see the balance here."}</span>
+      </div>
+      <div class="ckd-booking">
+        <article><small>MRP Balance</small><strong>${zRows.length ? esc(formatTons2(mrp ? mrp.kg : 0)) : "—"}</strong><span>${mrp ? `${Number(mrp.rows).toLocaleString()} rows` : "No Z Summary data"}</span></article>
+        <article><small>TBC Balance</small><strong>${zRows.length ? esc(formatTons2(tbc ? tbc.kg : 0)) : "—"}</strong><span>${tbc ? `${Number(tbc.rows).toLocaleString()} rows` : "No Z Summary data"}</span></article>
+      </div>
+    </div>
+    <div class="ckd-panels">
+      <section class="ckd-panel"><h3>DIA-wise Balance</h3>${diaRows}</section>
+      <section class="ckd-panel"><h3>Machine Status</h3>${machineBody}</section>
+    </div>
+    <div class="ckd-shortcuts">
+      ${shortcuts.map(([view, label, note]) => `<button type="button" data-go="${view}"><b>${esc(label)}</b><small>${esc(note)}</small></button>`).join("")}
+      <button type="button" id="circularSearchToggle"><b>${state.circularSearchOpen ? "Hide Order Search" : "Search Orders"}</b><small>Buyer, order, style and material search</small></button>
+    </div>`;
+  const toggle = $("#circularSearchToggle");
+  if (toggle) toggle.onclick = () => {
+    state.circularSearchOpen = !state.circularSearchOpen;
+    renderCircularDashboard();
+    if (state.circularSearchOpen) $("#summarySearchWrap")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+}
+
 function renderSummary() {
   const columnFilters = $$("[data-summary-column]")
     .map((input) => ({
@@ -9468,6 +9556,8 @@ function changeView(view, opts = {}) {
     if (view === "materials") renderMaterials();
     if (view === "codeRequirement") renderCodeRequirementPreview();
     if (view === "summary") {
+      state.circularSearchOpen = false;
+      renderCircularDashboard();
       if (!state.summaryOptionsReady) {
         populateSummarySearchOptions();
         state.summaryOptionsReady = true;
@@ -11254,7 +11344,7 @@ async function pollMasterUpdates() {
     if (state.view === "machineProfile" && keys.has("machineProfile")) await refreshMachineProfileState();
     if (state.view === "sapAssistant" && keys.has("sapAssistant")) await refreshSapAssistantState();
     if (state.view === "diaWiseSummary" && keys.has("diaWiseSummary")) renderDiaWiseSummary();
-    if (state.view === "summary" && keys.has("summary")) renderSummary();
+    if (state.view === "summary" && keys.has("summary")) { renderCircularDashboard(); renderSummary(); }
     if (state.view === "materials" && keys.has("fabricMaster")) renderMaterials();
     if (state.view === "codeRequirement" && keys.has("codeRequirement")) renderCodeRequirementPreview();
     if (state.view === "zkngMaterialUpload" && keys.has("zkng")) await refreshZkngState();
@@ -11854,12 +11944,9 @@ document.addEventListener("click", async (event) => {
     if (!opening) return;
   }
   if (btn.id === "primarySummaryNav") {
-    const group = $("#summarySubmodules");
-    const opening = Boolean(group && group.classList.contains("hidden"));
-    setNavGroupExpanded("primarySummaryNav", "summarySubmodules", opening);
-    // Same collapse rule as the material group (see above): an expand
-    // click falls through to changeView("summary") below.
-    if (!opening) return;
+    // Circular Knitting opens its Dashboard (user 2026-12-18): always
+    // expand the group and fall through to changeView("summary").
+    setNavGroupExpanded("primarySummaryNav", "summarySubmodules", true);
   }
   if (btn.id === "administrationNav") {
     const group = $("#administrationSubmodules");

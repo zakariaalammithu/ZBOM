@@ -68,6 +68,7 @@ const PERMISSION_MODULES = [
   { id: "diaWiseSummary", label: "Dia Wise Summary", grantLocked: true },
   { id: "manpower", label: "Knitting Team" },
   { id: "machineProfile", label: "Machine Profile" },
+  { id: "knittingSop", label: "Knitting SOP" },
   { id: "productionCalculation", label: "Production Calculation", calculator: true },
   { id: "ydStripeCalculator", label: "YD Stripe Calculator", calculator: true },
   { id: "fleeceCalculation", label: "Fabric Yarn Calculation", calculator: true },
