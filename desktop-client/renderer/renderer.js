@@ -426,6 +426,9 @@ function ensureTrialForFileOp() {
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
+// Alias used by shared desktop/web snippets (web defines it separately);
+// missing here made Circular Knitting Dashboard render blank on desktop.
+const escapeHtmlLocal = escapeHtml;
 
 // ---- Account Validity (3-month default) + Recovery ----
 // A signed-in user whose account validity ended can still sign in, but
