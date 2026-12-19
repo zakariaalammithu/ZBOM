@@ -7249,7 +7249,7 @@ function renderMachineProfileDashboard(agg) {
     card("Flat Knitting", agg.flat || 0, "Department = Flat Knitting", { department: "Flat Knitting" }, !!scope && scope.department === "Flat Knitting" && !scope.floor) +
     card("Active", agg.active || 0, "Ready for work", { status: "Active" }, !!scope && scope.status === "Active") +
     card("Inactive", agg.inactive || 0, "Excluded from the calculator", { status: "Inactive" }, !!scope && scope.status === "Inactive") +
-    card("Needs Attention", agg.attention || 0, "Inactive or has Remarks \u2014 click \u26A0 in the list", { status: "Attention" }, !!scope && scope.status === "Attention") +
+    card("Needs Attention", agg.attention || 0, "Inactive, M/C Status or Remarks \u2014 click \u26A0 in the list", { status: "Attention" }, !!scope && scope.status === "Attention") +
     `</div>` +
     scopeNote +
     `<div class="mcp-groups">` +
@@ -7412,8 +7412,9 @@ function mcpShowAttention(workCenter) {
       </div>
       <p class="mcp-attention-sub">${escapeHtml([m.type, m.dia, m.brand, m.floor].filter(Boolean).join(" \u00B7 "))}</p>
       ${inactive ? `<div class="mcp-attention-block mcp-attention-bad"><small>Why inactive \u2014 M/C Status</small><strong>${escapeHtml(m.statusRaw || m.stopReason || "Inactive")}</strong>${m.stoppedSince ? `<span>Stopped since ${mcpFormatDateLong(m.stoppedSince)}</span>` : ""}</div>` : ""}
+      ${!inactive && String(m.statusRaw || "").trim() ? `<div class="mcp-attention-block mcp-attention-warn"><small>M/C Status</small><strong>${escapeHtml(m.statusRaw)}</strong></div>` : ""}
       ${String(m.remarks || "").trim() ? `<div class="mcp-attention-block mcp-attention-warn"><small>${inactive ? "Detail \u2014 Remarks" : "Why production is low / limited \u2014 Remarks"}</small><strong>${escapeHtml(m.remarks)}</strong></div>` : ""}
-      ${!inactive && !String(m.remarks || "").trim() ? `<div class="mcp-attention-block"><small>Status</small><strong>Active \u2014 no remarks in the profile file.</strong></div>` : ""}
+      ${!inactive && !String(m.remarks || "").trim() && !String(m.statusRaw || "").trim() ? `<div class="mcp-attention-block"><small>Status</small><strong>Active \u2014 no remarks in the profile file.</strong></div>` : ""}
       <div class="mcp-detail-actions"><button type="button" class="btn primary" data-mcp-attention-open="${escapeHtml(String(m.workCenter))}">Open full profile</button></div>
     </div>`;
   document.body.appendChild(overlay);
