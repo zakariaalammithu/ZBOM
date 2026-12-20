@@ -12,10 +12,10 @@
   var TECH_FIELDS = ["Machine Type","M/C Dia (inch)","Gauge","Stitch Length (mm)","Feeder","Target GSM","Knitting Programmer","Technical Remarks"];
   var ACTUAL_FIELDS = ["Actual GSM","Actual Finish Dia","Actual Shrinkage L (%)","Actual Shrinkage W (%)","Actual Shrinkage SP (%)","Production Result","Technical Remarks"];
   var STATUSES = ["Draft","Submitted","Under Review","Correction Required","Recommended","Pending Approval","Approved","Rejected","Archived"];
-  var DEFAULT_BUYERS = ["All Buyers / General","Tommy Hilfiger","M&S","Puma","Hugo Boss","Other Buyers"];
+  var DEFAULT_BUYERS = []; /* Buyer names never shown on screen; only inside filter menu */
   var MATCH = [["Customer Name",18],["Fabric Type",14],["Fabrication",14],["Fabric Composition",12],["Design/Jacquard Design",8],["Yarn Count & Process-1",10],["Fiber Type",6],["Gauge",6],["Target GSM",6],["Finish Type",3],["Finish Dia",3]];
-  var state = null, access = null, buyerTab = "All", selectedUid = "", editingUid = "", pendingUpload = null, loaded = false, notice = "";
-  var filters = {};
+  var state = null, access = null, selectedUid = "", editingUid = "", pendingUpload = null, loaded = false, notice = "";
+  var filters = {}; var openFilter = ""; var filterSearch = "";
   function $(s, r) { return (r || document).querySelector(s); }
   function esc(v) { return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) { return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
   function norm(v) { return String(v == null ? "" : v).trim().toLowerCase().replace(/\s+/g, " "); }
@@ -61,12 +61,15 @@
   }
   function filtered() {
     return state.rows.filter(function (r) {
-      if (buyerTab !== "All" && norm(f(r, "Customer Name")) !== norm(buyerTab)) return false;
       for (var k in filters) {
-        var q = norm(filters[k]); if (!q) continue;
-        var v = k === "q" ? norm(FIELDS.map(function (x) { return f(r, x); }).join(" ") + " " + JSON.stringify(r.extra || {}))
-          : k === "SOP Status" ? norm(statusOf(r)) : norm(f(r, k));
-        if (v.indexOf(q) < 0) return false;
+        if (k === "q") {
+          var q = norm(filters[k]); if (!q) continue;
+          var v = norm(FIELDS.map(function (x) { return f(r, x); }).join(" ") + " " + JSON.stringify(r.extra || {}));
+          if (v.indexOf(q) < 0) return false;
+        } else if (Array.isArray(filters[k]) && filters[k].length) {
+          var val = k === "SOP Status" ? statusOf(r) : String(f(r, k) == null ? "" : f(r, k)).trim();
+          if (filters[k].map(norm).indexOf(norm(val)) < 0) return false;
+        }
       }
       return true;
     }).sort(function (a, b) { return String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")); });
@@ -115,13 +118,13 @@
     var sim = similar(r.fields, r.uid);
     var extra = Object.keys(r.extra || {});
     return '<div class="z-summary-panel ksop-details" id="ksopDetails">' +
-      "<h3>" + esc(f(r, "SOP ID") || r.uid) + " — " + esc(f(r, "Customer Name")) + " / " + esc(f(r, "Sales Order")) + " / " + esc(f(r, "Style Number")) + "</h3>" +
+      "<h3>" + esc(f(r, "SOP ID") || r.uid) + " — " + esc(f(r, "Sales Order")) + " / " + esc(f(r, "Style Number")) + "</h3>" +
       '<p>Status: <b>' + esc(statusOf(r)) + "</b> · Version " + esc(f(r, "Version") || "1.0") + " · Created by " + esc(r.createdByName || f(r, "Created By") || "—") + "</p>" +
       '<div class="ksop-actions">' + workflowButtons(r) +
       (canEdit() && statusOf(r) !== "Approved" ? '<button class="secondary" data-ksop-edit="' + r.uid + '">Edit / Actual Result</button>' : "") +
       (canEdit() ? '<button class="secondary" data-ksop-similar="' + r.uid + '">Find Previous Similar Orders</button>' : "") +
       '<button class="secondary" data-ksop-close="1">Close</button></div>' +
-      "<h4>1. Order Information</h4>" + fieldGrid(r, ORDER_FIELDS) +
+      "<h4>1. Order Information</h4>" + fieldGrid(r, ORDER_FIELDS.filter(function (k) { return k !== "Customer Name"; })) +
       "<h4>2. Fabric &amp; Material Details</h4>" + fieldGrid(r, ["Finish Material","Grey Material","Description","Material Type","Group","Fabric Type","Fabrication","Design/Jacquard Design","Fabric Composition","GSM Target","Finish Type","Yarn Count & Process-1","Fiber Type","Special Treatment","Color/Color Code","Color Combo","Repeat Size","Finish Dia","Shrinkage L (%)","Shrinkage W (%)","Shrinkage SP (%)"]) +
       "<h4>3. Knitting Technical Settings — Machine Dia &amp; Stitch Length</h4>" +
       '<div class="ksop-key"><div><span>M/C Dia</span><b>' + esc(f(r, "M/C Dia (inch)") || "—") + '</b></div><div><span>Stitch Length</span><b>' + esc(f(r, "Stitch Length (mm)") || "—") + '</b></div><div><span>Machine Type / Gauge</span><b>' + esc((f(r, "Machine Type") || "—") + " / " + (f(r, "Gauge") || "—")) + "</b></div></div>" +
@@ -148,7 +151,7 @@
       var r = x.r, prevGsm = num(f(r, "Target GSM")) || num(f(r, "GSM Target")), newGsm = num(target["Target GSM"]) || num(target["GSM Target"]);
       var diff = (prevGsm != null && newGsm != null) ? (newGsm - prevGsm) : null;
       return "<tr><td><b>" + x.m.score + "%</b><br><small>" + esc(x.m.why.join("; ")) + (x.m.miss.length ? "<br>Differs: " + esc(x.m.miss.join(", ")) : "") + "</small></td>" +
-        "<td>" + esc(f(r, "Customer Name")) + "<br>" + esc(f(r, "Sales Order")) + "<br>" + esc(f(r, "Style Number")) + "</td>" +
+        "<td>" + esc(f(r, "Sales Order")) + "<br>" + esc(f(r, "Style Number")) + "</td>" +
         "<td>" + esc(f(r, "Fabric Type")) + " / " + esc(f(r, "Fabrication")) + "<br>" + esc(f(r, "Fabric Composition")) + "<br>" + esc(f(r, "Yarn Count & Process-1")) + "</td>" +
         "<td>Target " + esc(prevGsm == null ? "—" : prevGsm) + "<br>Actual " + esc(f(r, "Actual GSM") || "—") + (diff == null ? "" : "<br>GSM diff: " + (diff > 0 ? "+" : "") + diff) + "</td>" +
         "<td><b>Dia " + esc(f(r, "M/C Dia (inch)") || "—") + "</b><br><b>SL " + esc(f(r, "Stitch Length (mm)") || "—") + "</b><br>Gauge " + esc(f(r, "Gauge") || "—") + "</td>" +
@@ -184,11 +187,42 @@
       ["Pending Approval", c(function (r) { return ["Recommended","Pending Approval"].indexOf(statusOf(r)) >= 0; })],
       ["Successful Production", c(function (r) { return /successful/i.test(String(f(r, "Production Result"))); })],
       ["Correction / Revision Required", c(function (r) { return statusOf(r) === "Correction Required"; })]];
-    var buyerCounts = buyers().map(function (b) { return b + ": " + c(function (r) { return norm(f(r, "Customer Name")) === norm(b); }); }).join(" · ");
     var recent = rows.slice().sort(function (a, b) { return String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")); }).slice(0, 5)
       .map(function (r) { return esc(f(r, "SOP ID") || f(r, "Sales Order")) + " (" + esc(statusOf(r)) + ", " + esc(String(r.updatedAt || "").slice(0, 10)) + ")"; }).join(" · ");
     return '<div class="ksop-cards">' + cards.map(function (x) { return '<div class="ksop-card"><span>' + x[0] + "</span><b>" + x[1] + "</b></div>"; }).join("") + "</div>" +
-      '<p class="z-summary-note">Buyer-wise: ' + esc(buyerCounts || "—") + (recent ? "<br>Recent updates: " + recent : "") + "</p>";
+      (recent ? '<p class="z-summary-note">Recent updates: ' + recent + "</p>" : "");
+  }
+
+  var FILTER_KEYS = ["Customer Name","Sales Order","Style Number","Fabric Type","Fabrication","Target GSM","Machine Type","M/C Dia (inch)","Stitch Length (mm)","Yarn Count & Process-1","Gauge","SOP Status"];
+  function filterValues(k) {
+    var set = {};
+    state.rows.forEach(function (r) { var v = k === "SOP Status" ? statusOf(r) : String(f(r, k) == null ? "" : f(r, k)).trim(); if (v) set[v] = 1; });
+    return Object.keys(set).sort(function (a, b) { return a.localeCompare(b, undefined, { numeric: true }); });
+  }
+  function filterMenuHtml() {
+    if (!openFilter) return "";
+    var k = openFilter, sel = filters[k] || [], q = norm(filterSearch);
+    var vals = filterValues(k).filter(function (v) { return !q || norm(v).indexOf(q) >= 0; });
+    return '<div class="ksop-filtermenu" id="ksopFilterMenu"><b>' + esc(k) + '</b>' +
+      '<input id="ksopFilterSearch" placeholder="Search…" value="' + esc(filterSearch) + '">' +
+      '<div class="ksop-filtervals">' + (vals.length ? vals.map(function (v) {
+        var checked = !sel.length || sel.map(norm).indexOf(norm(v)) >= 0;
+        return '<label><input type="checkbox" data-ksop-fval="' + esc(v) + '"' + (checked ? " checked" : "") + "> " + esc(v) + "</label>";
+      }).join("") : '<p class="z-summary-empty">No values.</p>') + "</div>" +
+      '<div class="ksop-actions"><button class="secondary" id="ksopFilterAll">Select All</button>' +
+      '<button class="secondary" id="ksopFilterClear">Clear Filter</button>' +
+      '<button class="primary" id="ksopFilterOk">OK</button></div></div>';
+  }
+  function filtersHtml() {
+    var chips = FILTER_KEYS.filter(function (k) { return Array.isArray(filters[k]) && filters[k].length; })
+      .map(function (k) { return '<span class="ksop-chip">' + esc(k) + " (" + filters[k].length + ') <button data-ksop-unchip="' + esc(k) + '" title="Remove filter">×</button></span>'; }).join("");
+    return '<div class="ksop-filters"><input id="ksopQ" placeholder="Search SOP ID, order, style, fabric…" value="' + esc(filters.q || "") + '">' +
+      FILTER_KEYS.map(function (k) {
+        var n = Array.isArray(filters[k]) ? filters[k].length : 0;
+        return '<button class="secondary ksop-filterbtn' + (n ? " active" : "") + '" data-ksop-openfilter="' + esc(k) + '">' + esc(k) + (n ? " (" + n + ")" : "") + " ▼</button>";
+      }).join("") +
+      '<button class="secondary" id="ksopClearFilters">Clear All Filters</button></div>' +
+      (chips ? '<div class="ksop-chips">' + chips + "</div>" : "") + filterMenuHtml();
   }
   function render() {
     var root = $("#knittingSop"); if (!root || !state) return;
@@ -196,31 +230,24 @@
     var list = filtered();
     var sel = state.rows.filter(function (r) { return r.uid === selectedUid; })[0];
     var editing = editingUid === "new" ? null : state.rows.filter(function (r) { return r.uid === editingUid; })[0];
-    var filterKeys = ["Customer Name","Sales Order","Style Number","Fabric Type","Fabrication","Target GSM","Machine Type","M/C Dia (inch)","Stitch Length (mm)","Yarn Count & Process-1","Gauge","SOP Status"];
-    root.innerHTML =
-      '<div class="dia-summary-heading"><div><span>CIRCULAR KNITTING</span><h2>Knitting SOP</h2><p>Buyer-wise &amp; Order-wise Technical Reference — previous approved Machine Dia &amp; Stitch Length for new orders. No auto stitch-length calculation.</p></div></div>' +
-      '<p id="ksopNotice" class="ksop-notice">' + esc(notice) + "</p>" + dashboardHtml() +
-      '<div class="ksop-actions">' +
+    var actionsHtml = '<div class="ksop-actions ksop-bottom-actions">' +
       (admin ? '<label class="secondary ksop-filebtn">Upload Knitting SOP Master<input type="file" id="ksopUpload" accept=".xlsx,.xls,.csv" class="hidden"></label>' : "") +
       (admin ? '<button class="secondary" id="ksopDownloadMaster">Download Master Excel</button><button class="secondary" id="ksopDownloadExample">Download Example Excel</button><button class="secondary" id="ksopHistoryBtn">Upload History</button><button class="secondary" id="ksopConfigBtn">Workflow / Field Mapping</button>' : "") +
       (edit ? '<button class="primary" id="ksopNew">+ New SOP</button>' : "") +
       '<button class="secondary" id="ksopExport">Export Filtered Excel</button></div>' +
-      (admin ? "" : '<p class="z-summary-note">Master Excel upload / replace is Admin only.' + (edit ? " You can create and work on SOP records." : " You can view and search SOP records.") + "</p>") +
-      '<div class="ksop-tabs"><button data-ksop-buyer="All" class="' + (buyerTab === "All" ? "active" : "") + '">All Buyers</button>' +
-      buyers().map(function (b) { return '<button data-ksop-buyer="' + esc(b) + '" class="' + (buyerTab === b ? "active" : "") + '">' + esc(b) + "</button>"; }).join("") +
-      (admin ? '<button id="ksopAddBuyer">+ Buyer</button>' : "") + "</div>" +
-      '<div class="ksop-filters"><input id="ksopQ" placeholder="Search SOP ID, order, style, fabric…" value="' + esc(filters.q || "") + '">' +
-      filterKeys.map(function (k) { return '<input data-ksop-filter="' + esc(k) + '" placeholder="' + esc(k) + '" value="' + esc(filters[k] || "") + '">'; }).join("") +
-      '<button class="secondary" id="ksopClearFilters">Clear Filters</button></div>' +
-      '<div id="ksopUploadPreview"></div><div id="ksopExtraPanel"></div>' +
+      (admin ? "" : '<p class="z-summary-note">Master Excel upload / replace is Admin only.' + (edit ? " You can create and work on SOP records." : " You can view and search SOP records.") + "</p>");
+    root.innerHTML =
+      '<div class="dia-summary-heading"><div><span>CIRCULAR KNITTING</span><h2>Knitting SOP</h2><p>Order-wise Technical Reference — previous approved Machine Dia &amp; Stitch Length for new orders. No auto stitch-length calculation.</p></div></div>' +
+      '<p id="ksopNotice" class="ksop-notice">' + esc(notice) + "</p>" + dashboardHtml() +
+      filtersHtml() +
       (editingUid ? formHtml(editing) : "") +
       '<div class="z-summary-panel"><p><b>' + list.length + " SOP record(s)</b></p>" +
-      (list.length ? '<div class="table-scroll"><table class="ksop-table"><thead><tr><th>SOP ID / Status</th><th>Buyer / Order / Style</th><th>Fabric</th><th>GSM Target / Actual</th><th>M/C Dia</th><th>Stitch Length</th><th>Gauge</th><th>Result</th><th></th></tr></thead><tbody>' +
+      (list.length ? '<div class="table-scroll"><table class="ksop-table"><thead><tr><th>SOP ID / Status</th><th>Order / Style</th><th>Fabric</th><th>GSM Target / Actual</th><th>M/C Dia</th><th>Stitch Length</th><th>Gauge</th><th>Result</th><th></th></tr></thead><tbody>' +
         list.map(function (r) {
-          return "<tr><td><b>" + esc(f(r, "SOP ID") || "—") + "</b><br>" + esc(statusOf(r)) + " · v" + esc(f(r, "Version") || "1.0") + "</td><td>" + esc(f(r, "Customer Name")) + "<br>" + esc(f(r, "Sales Order")) + " / " + esc(f(r, "Style Number")) + "</td><td>" + esc(f(r, "Fabric Type")) + "<br><small>" + esc(f(r, "Fabrication")) + "</small></td><td>" + esc(f(r, "Target GSM") || f(r, "GSM Target") || "—") + " / " + esc(f(r, "Actual GSM") || "—") + "</td><td><b>" + esc(f(r, "M/C Dia (inch)") || "—") + "</b></td><td><b>" + esc(f(r, "Stitch Length (mm)") || "—") + "</b></td><td>" + esc(f(r, "Gauge") || "—") + "</td><td>" + esc(f(r, "Production Result") || "—") + '</td><td><button class="secondary" data-ksop-open="' + r.uid + '">Open</button></td></tr>';
+          return "<tr><td><b>" + esc(f(r, "SOP ID") || "—") + "</b><br>" + esc(statusOf(r)) + " · v" + esc(f(r, "Version") || "1.0") + "</td><td>" + esc(f(r, "Sales Order")) + " / " + esc(f(r, "Style Number")) + "</td><td>" + esc(f(r, "Fabric Type")) + "<br><small>" + esc(f(r, "Fabrication")) + "</small></td><td>" + esc(f(r, "Target GSM") || f(r, "GSM Target") || "—") + " / " + esc(f(r, "Actual GSM") || "—") + "</td><td><b>" + esc(f(r, "M/C Dia (inch)") || "—") + "</b></td><td><b>" + esc(f(r, "Stitch Length (mm)") || "—") + "</b></td><td>" + esc(f(r, "Gauge") || "—") + "</td><td>" + esc(f(r, "Production Result") || "—") + '</td><td><button class="secondary" data-ksop-open="' + r.uid + '">Open</button></td></tr>';
         }).join("") + "</tbody></table></div>"
         : '<p class="z-summary-empty">No SOP records yet.' + (admin ? " Upload the Knitting SOP Master Excel, or create a manual entry." : "") + "</p>") + "</div>" +
-      detailsHtml(sel);
+      detailsHtml(sel) + '<div id="ksopUploadPreview"></div><div id="ksopExtraPanel"></div>' + actionsHtml;
     bind();
   }
   function downloadExcel(rows, name, extraSheets) {
@@ -295,8 +322,8 @@
       }).join("") : "") +
       (v.errors.length ? '<p class="ksop-error"><b>Errors (fix before save):</b><br>' + v.errors.map(esc).join("<br>") + "</p>" : "") +
       (v.warnings.length ? '<p class="ksop-warn"><b>Warnings:</b><br>' + v.warnings.map(esc).join("<br>") + "</p>" : "") +
-      '<div class="table-scroll"><table class="ksop-table"><thead><tr><th>Row</th><th>SOP ID</th><th>Buyer</th><th>Order</th><th>Style</th><th>Dia</th><th>SL</th><th>Status</th></tr></thead><tbody>' +
-      v.records.slice(0, 50).map(function (r) { return "<tr><td>" + r.rowNo + "</td><td>" + esc(r.fields["SOP ID"]) + "</td><td>" + esc(r.fields["Customer Name"]) + "</td><td>" + esc(r.fields["Sales Order"]) + "</td><td>" + esc(r.fields["Style Number"]) + "</td><td>" + esc(r.fields["M/C Dia (inch)"]) + "</td><td>" + esc(r.fields["Stitch Length (mm)"]) + "</td><td>" + esc(r.fields["SOP Status"]) + "</td></tr>"; }).join("") +
+      '<div class="table-scroll"><table class="ksop-table"><thead><tr><th>Row</th><th>SOP ID</th><th>Order</th><th>Style</th><th>Dia</th><th>SL</th><th>Status</th></tr></thead><tbody>' +
+      v.records.slice(0, 50).map(function (r) { return "<tr><td>" + r.rowNo + "</td><td>" + esc(r.fields["SOP ID"]) + "</td><td>" + esc(r.fields["Sales Order"]) + "</td><td>" + esc(r.fields["Style Number"]) + "</td><td>" + esc(r.fields["M/C Dia (inch)"]) + "</td><td>" + esc(r.fields["Stitch Length (mm)"]) + "</td><td>" + esc(r.fields["SOP Status"]) + "</td></tr>"; }).join("") +
       "</tbody></table></div>" +
       '<label>Mode <select id="ksopUploadMode"><option value="merge">Replace / Update (merge by SOP ID)</option><option value="replace">Replace master (non-approved records absent from file are removed; Approved kept)</option></select></label>' +
       '<div class="ksop-actions"><button class="primary" id="ksopApplyUpload" ' + (v.errors.length ? "disabled" : "") + '>Save Upload (backup first)</button><button class="secondary" id="ksopCancelUpload">Cancel</button></div></div>';
@@ -377,7 +404,6 @@
   }
   function bind() {
     var root = $("#knittingSop"); if (!root) return;
-    root.querySelectorAll("[data-ksop-buyer]").forEach(function (b) { b.onclick = function () { buyerTab = b.dataset.ksopBuyer; render(); }; });
     root.querySelectorAll("[data-ksop-open]").forEach(function (b) { b.onclick = function () { selectedUid = b.dataset.ksopOpen; editingUid = ""; render(); var d = $("#ksopDetails"); if (d) d.scrollIntoView({ behavior: "smooth" }); }; });
     root.querySelectorAll("[data-ksop-edit]").forEach(function (b) { b.onclick = function () { editingUid = b.dataset.ksopEdit; render(); }; });
     root.querySelectorAll("[data-ksop-flow]").forEach(function (b) { b.onclick = function () { var r = state.rows.filter(function (x) { return x.uid === b.dataset.uid; })[0]; if (r) transition(r, b.dataset.ksopFlow); }; });
@@ -394,8 +420,27 @@
     root.querySelectorAll("[data-ksop-similar]").forEach(function (b) { b.onclick = function () { selectedUid = b.dataset.ksopSimilar; render(); }; });
     root.querySelectorAll("[data-ksop-close]").forEach(function (b) { b.onclick = function () { selectedUid = ""; render(); }; });
     var q = $("#ksopQ"); if (q) q.oninput = function () { filters.q = q.value; var pos = q.selectionStart; render(); var nq = $("#ksopQ"); nq.focus(); nq.setSelectionRange(pos, pos); };
-    root.querySelectorAll("[data-ksop-filter]").forEach(function (inp) { inp.onchange = function () { filters[inp.dataset.ksopFilter] = inp.value; render(); }; });
-    var clear = $("#ksopClearFilters"); if (clear) clear.onclick = function () { filters = {}; buyerTab = "All"; render(); };
+    root.querySelectorAll("[data-ksop-openfilter]").forEach(function (b) { b.onclick = function () { openFilter = openFilter === b.dataset.ksopOpenfilter ? "" : b.dataset.ksopOpenfilter; filterSearch = ""; render(); var fs = $("#ksopFilterSearch"); if (fs) fs.focus(); }; });
+    root.querySelectorAll("[data-ksop-unchip]").forEach(function (b) { b.onclick = function () { delete filters[b.dataset.ksopUnchip]; render(); }; });
+    var fsearch = $("#ksopFilterSearch");
+    if (fsearch) fsearch.oninput = function () { filterSearch = fsearch.value; var pos = fsearch.selectionStart; render(); var n = $("#ksopFilterSearch"); if (n) { n.focus(); n.setSelectionRange(pos, pos); } };
+    root.querySelectorAll("[data-ksop-fval]").forEach(function (cb) { cb.onchange = function () {
+      var k = openFilter, all = filterValues(k), sel = (filters[k] && filters[k].length) ? filters[k].slice() : all.slice();
+      var v = cb.dataset.ksopFval;
+      if (cb.checked) { if (sel.map(norm).indexOf(norm(v)) < 0) sel.push(v); }
+      else sel = sel.filter(function (x) { return norm(x) !== norm(v); });
+      if (sel.length >= all.length) delete filters[k]; else filters[k] = sel;
+      render();
+    }; });
+    var fall = $("#ksopFilterAll"); if (fall) fall.onclick = function () {
+      var k = openFilter, q = norm(filterSearch);
+      if (!q) delete filters[k];
+      else { var sel = (filters[k] || []).slice(); filterValues(k).forEach(function (v) { if (norm(v).indexOf(q) >= 0 && sel.map(norm).indexOf(norm(v)) < 0) sel.push(v); }); filters[k] = sel; }
+      render();
+    };
+    var fclear = $("#ksopFilterClear"); if (fclear) fclear.onclick = function () { delete filters[openFilter]; render(); };
+    var fok = $("#ksopFilterOk"); if (fok) fok.onclick = function () { openFilter = ""; filterSearch = ""; render(); };
+    var clear = $("#ksopClearFilters"); if (clear) clear.onclick = function () { filters = {}; openFilter = ""; filterSearch = ""; render(); };
     var up = $("#ksopUpload"); if (up) up.onchange = async function () {
       if (!up.files[0]) return;
       try { pendingUpload = await parseWorkbook(up.files[0]); showUploadPreview(); }
@@ -410,11 +455,6 @@
     };
     var ex2 = $("#ksopExport"); if (ex2) ex2.onclick = function () { downloadExcel(filtered(), "Knitting_SOP_Export.xlsx"); };
     var nw = $("#ksopNew"); if (nw) nw.onclick = function () { editingUid = "new"; selectedUid = ""; render(); };
-    var ab = $("#ksopAddBuyer"); if (ab) ab.onclick = async function () {
-      var name = window.prompt("New Buyer name"); if (!name || !name.trim()) return;
-      if (state.buyers.indexOf(name.trim()) < 0) state.buyers.push(name.trim());
-      audit("buyer-add", name.trim()); await save("Buyer added.");
-    };
     var hb = $("#ksopHistoryBtn"); if (hb) hb.onclick = function () {
       $("#ksopExtraPanel").innerHTML = '<div class="z-summary-panel"><h3>Upload History</h3><ul>' +
         (state.uploadHistory.map(function (h) { return "<li>" + esc(h.file) + " — " + esc(h.by) + ", " + esc(String(h.at).slice(0, 16).replace("T", " ")) + " · " + esc(h.result) + "</li>"; }).join("") || "<li>No uploads yet.</li>") +
@@ -484,7 +524,7 @@
   function injectCss() {
     if ($("#ksopCss")) return;
     var st = document.createElement("style"); st.id = "ksopCss";
-    st.textContent = ".ksop-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0}.ksop-card{background:var(--panel,#fff);border:1px solid #d9e2ec;border-radius:12px;padding:12px}.ksop-card span{display:block;font-size:12px;color:#5b6b7c}.ksop-card b{font-size:24px}.ksop-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.ksop-filebtn{display:inline-flex;align-items:center;cursor:pointer}.ksop-tabs{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}.ksop-tabs button{padding:7px 12px;border-radius:999px;border:1px solid #cbd5e1;background:#fff;cursor:pointer}.ksop-tabs button.active{background:#0f766e;color:#fff}.ksop-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:10px 0}.ksop-filters input,.ksop-formgrid input,.ksop-formgrid select{width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px}.ksop-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px}.ksop-field{background:#f8fafc;border-radius:8px;padding:8px}.ksop-field span{display:block;font-size:11px;color:#64748b}.ksop-formgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}.ksop-formgrid label{font-size:12px;display:block}.ksop-table{width:100%;border-collapse:collapse}.ksop-table th,.ksop-table td{border-bottom:1px solid #e2e8f0;padding:8px;text-align:left;vertical-align:top}.ksop-key{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:10px 0}.ksop-key div{background:#ecfdf5;border:1px solid #6ee7b7;border-radius:12px;padding:12px}.ksop-key span{display:block;font-size:12px}.ksop-key b{font-size:22px}.ksop-notice{font-weight:600}.ksop-error{color:#b91c1c}.ksop-warn{color:#92400e}";
+    st.textContent = ".ksop-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0}.ksop-card{background:var(--panel,#fff);border:1px solid #d9e2ec;border-radius:12px;padding:12px}.ksop-card span{display:block;font-size:12px;color:#5b6b7c}.ksop-card b{font-size:24px}.ksop-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.ksop-filebtn{display:inline-flex;align-items:center;cursor:pointer}.ksop-tabs{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}.ksop-tabs button{padding:7px 12px;border-radius:999px;border:1px solid #cbd5e1;background:#fff;cursor:pointer}.ksop-tabs button.active{background:#0f766e;color:#fff}.ksop-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:10px 0}.ksop-filters input,.ksop-formgrid input,.ksop-formgrid select{width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px}.ksop-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px}.ksop-field{background:#f8fafc;border-radius:8px;padding:8px}.ksop-field span{display:block;font-size:11px;color:#64748b}.ksop-formgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}.ksop-formgrid label{font-size:12px;display:block}.ksop-table{width:100%;border-collapse:collapse}.ksop-table th,.ksop-table td{border-bottom:1px solid #e2e8f0;padding:8px;text-align:left;vertical-align:top}.ksop-key{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:10px 0}.ksop-key div{background:#ecfdf5;border:1px solid #6ee7b7;border-radius:12px;padding:12px}.ksop-key span{display:block;font-size:12px}.ksop-key b{font-size:22px}.ksop-notice{font-weight:600}.ksop-filterbtn.active{background:#0f766e;color:#fff}.ksop-filtermenu{border:1px solid #cbd5e1;border-radius:12px;padding:12px;margin:8px 0;background:var(--panel,#fff);max-width:420px}.ksop-filtermenu input[type=text],.ksop-filtermenu>input{width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px;margin:8px 0}.ksop-filtervals{max-height:220px;overflow:auto;display:grid;gap:4px}.ksop-filtervals label{display:flex;gap:8px;align-items:center}.ksop-chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.ksop-chip{background:#ecfdf5;border:1px solid #6ee7b7;border-radius:999px;padding:3px 10px;font-size:12px}.ksop-chip button{border:0;background:none;cursor:pointer;font-weight:700}.ksop-bottom-actions{margin-top:16px}.ksop-error{color:#b91c1c}.ksop-warn{color:#92400e}";
     document.head.appendChild(st);
   }
   function init() {
