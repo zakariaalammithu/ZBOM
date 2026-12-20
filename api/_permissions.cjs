@@ -66,6 +66,7 @@ const PERMISSION_MODULES = [
   { id: "sapAssistant", label: "SAP Assistant" },
   { id: "summary", label: "Circular Knitting Summary" },
   { id: "diaWiseSummary", label: "Dia Wise Summary", grantLocked: true },
+  { id: "subcontractStatus", label: "Subcontract Status" },
   { id: "manpower", label: "Knitting Team" },
   { id: "machineProfile", label: "Machine Profile" },
   { id: "knittingSop", label: "Knitting SOP" },

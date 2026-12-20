@@ -142,6 +142,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "sapAssistant", label: "SAP Assistant", section: "Fabric Material Code" },
   { id: "summary", label: "Circular Knitting Summary", section: "Circular Knitting" },
   { id: "diaWiseSummary", label: "Dia Wise Summary", section: "Circular Knitting" },
+  { id: "subcontractStatus", label: "Subcontract Status", section: "Circular Knitting" },
   { id: "manpower", label: "Knitting Team", section: "Circular Knitting" },
   { id: "machineProfile", label: "Machine Profile", section: "Circular Knitting" },
   { id: "knittingSop", label: "Knitting SOP", section: "Circular Knitting" },
@@ -8219,6 +8220,7 @@ const SHARED_MASTER_FILES = {
   finishType: { local: ["master-files", "Finish Type Short Name.xlsx"], file: "Finish Type Short Name.xlsx" },
   diaWiseSummary: { local: ["master-files", "Z Summary.json"], file: "Z Summary.json" },
   knittingSop: { local: ["knitting-sop", "Knitting SOP.json"], file: "Knitting SOP.json" },
+  subcontractStatus: { local: ["subcontract-status", "Subcontract Status.json"], file: "Subcontract Status.json" },
 };
 // Desktop section id -> online master key (api/_masters.cjs).
 const MASTER_ONLINE_KEYS = {
@@ -8236,6 +8238,7 @@ const MASTER_ONLINE_KEYS = {
   finishType: "finishType",
   diaWiseSummary: "diaWiseSummary",
   knittingSop: "knittingSop",
+  subcontractStatus: "subcontractStatus",
 };
 const MASTER_LABELS = {
   manpower: "Knitting Team", machineProfile: "Machine Profile",
@@ -8244,7 +8247,7 @@ const MASTER_LABELS = {
   characteristics: "Characteristics Master", finishType: "Finish Type Short Name",
   summary: "Circular Knitting Summary", codeRequirement: "Code Requirement File",
   yarnBomCheck: "Yarn for BOM Check", fabricMaster: "Fabric Master",
-  departments: "Departments", knittingSop: "Knitting SOP",
+  departments: "Departments", knittingSop: "Knitting SOP", subcontractStatus: "Subcontract Status",
 };
 
 // ---------------------------------------------------------------------------
@@ -8508,6 +8511,11 @@ async function buildOnlineMasterPayload(key) {
     if (!data || !Array.isArray(data.rows)) return null;
     return { payload: data, sourceFilename: "Knitting SOP.json" };
   }
+  if (key === "subcontractStatus") {
+    const data = await readJson(userFile(path.join("subcontract-status", "Subcontract Status.json")), null);
+    if (!data || !Array.isArray(data.rows) || !data.rows.length) return null;
+    return { payload: data, sourceFilename: "Subcontract Status.json" };
+  }
   if (key === "departments") {
     const config = await getConfig();
     const registry = await loadAccessRegistry(config, true);
@@ -8738,6 +8746,10 @@ async function applyOnlineMaster(key, payload, info) {
     const localJson = userFile(path.join("knitting-sop", "Knitting SOP.json"));
     await writeJsonAtomic(localJson, payload);
     await publishSharedMasterFile("knittingSop", localJson, { skipOnline: true, publishedAt: updatedAt }).catch(() => {});
+  } else if (key === "subcontractStatus") {
+    const localJson = userFile(path.join("subcontract-status", "Subcontract Status.json"));
+    await writeJsonAtomic(localJson, payload);
+    await publishSharedMasterFile("subcontractStatus", localJson, { skipOnline: true, publishedAt: updatedAt }).catch(() => {});
   } else if (key === "departments") {
     const names = (payload.rows || []).map((r) => r && r.name).filter(Boolean);
     if (names.length) {
@@ -8773,6 +8785,7 @@ async function applyOnlineMasterClear(key) {
     yarnBomCheck: path.join("yarn-master", "Yarn for BOM Check.xlsx"),
     diaWiseSummary: path.join("master-files", "Z Summary.json"),
     knittingSop: path.join("knitting-sop", "Knitting SOP.json"),
+    subcontractStatus: path.join("subcontract-status", "Subcontract Status.json"),
   };
   if (localFiles[key]) await fsp.unlink(userFile(localFiles[key])).catch(() => {});
   if (key === "manpower") cachedManpower = null;
@@ -12044,7 +12057,7 @@ function summarizeUserActivity(events) {
       counter += 1;
     } while (fs.existsSync(filePath) || fs.existsSync(filePath.replace(/\.(xlsx|csv)$/i, ".xlsx")) || fs.existsSync(filePath.replace(/\.(xlsx|csv)$/i, ".csv")));
     let sheet;
-    if (tableType === "diaWiseSummary" && format !== "csv") {
+    if (tableType === "diaWiseSummary") {
       const columns = rows.length ? Object.keys(rows[0]) : [];
       const totalLines = (Array.isArray(diaTotals) ? diaTotals : []).reduce((lines, item, index) => {
         if (index % 6 === 0) lines.push([]);
@@ -12748,6 +12761,58 @@ function summarizeUserActivity(events) {
     await writeJsonAtomic(localJson, data);
     const published = await publishSharedMasterFile("knittingSop", localJson, { sourceFilename: "Knitting SOP.json" });
     return { ok: true, message: published?.message || "Saved — office users receive it via the shared folder, website users online." };
+  });
+  ipcMain.handle("erp:get-subcontract-status-state", async (event) => {
+    const moduleDenied = await moduleAccessDenied(event, "subcontractStatus");
+    if (moduleDenied) return moduleDenied;
+    const access = await accessForEvent(event);
+    if (!access || access.role === "guest" || access.role === "free_user") return { ok: false, message: "Sign in to access Subcontract Status." };
+    const data = await readJson(userFile(path.join("subcontract-status", "Subcontract Status.json")), { rows: [] });
+    return { ok: true, payload: data };
+  });
+  ipcMain.handle("erp:save-subcontract-status-state", async (event, payload) => {
+    const moduleDenied = await moduleAccessDenied(event, "subcontractStatus");
+    if (moduleDenied) return moduleDenied;
+    const access = await accessForEvent(event);
+    if (!["admin", "main_admin"].includes(access.role)) {
+      return { ok: false, message: "Access Restricted. Admin only can upload Subcontract Status master. Nothing was saved." };
+    }
+    const data = payload?.payload || payload;
+    if (!data || !Array.isArray(data.rows) || !data.rows.length) {
+      return { ok: false, message: "Subcontract Status data shape is invalid. Nothing was saved." };
+    }
+    const localJson = userFile(path.join("subcontract-status", "Subcontract Status.json"));
+    const prev = await readJson(localJson, null);
+    if (prev) {
+      const bdir = userFile(path.join("subcontract-status", "backups"));
+      await fsp.mkdir(bdir, { recursive: true }).catch(() => {});
+      await writeJsonAtomic(path.join(bdir, "subcontract-" + Date.now() + ".json"), prev).catch(() => {});
+      const files = (await fsp.readdir(bdir).catch(() => [])).sort();
+      for (const old of files.slice(0, Math.max(0, files.length - 5))) await fsp.unlink(path.join(bdir, old)).catch(() => {});
+    }
+    await writeJsonAtomic(localJson, data);
+    const published = await publishSharedMasterFile("subcontractStatus", localJson, { sourceFilename: payload?.sourceFilename || "Subcontract Status.json" });
+    return { ok: true, message: published?.message || "Saved — office users receive it via the shared folder, website users online." };
+  });
+  // AE/AF/AG lookup from the Fabric Material Code master by Fabric Code.
+  ipcMain.handle("erp:lookup-subcontract-fabric-codes", async (event, codes) => {
+    const access = await accessForEvent(event);
+    if (!access || access.role === "guest" || access.role === "free_user") return { ok: false, message: "Sign in first." };
+    const wanted = new Set((Array.isArray(codes) ? codes : []).map((c) => String(c).trim()).filter(Boolean).slice(0, 1000));
+    const snapshot = await loadCache();
+    const map = {};
+    for (const row of snapshot.materials || []) {
+      const code = String(sourceMaterialValue(row, ["MATERIAL NUMBER", "Material Number", "GREY MATERIAL", "Grey Material"])).trim();
+      if (wanted.has(code) && !map[code]) {
+        map[code] = {
+          ae: String(sourceMaterialValue(row, ["GROUP", "Material Group", "MATKL"])).trim(),
+          af: String(sourceMaterialValue(row, ["FABRIC TYPE", "Fabric Type"])).trim(),
+          ag: String(sourceMaterialValue(row, ["FABRICATION", "Fabrication"])).trim(),
+        };
+        if (Object.keys(map).length >= wanted.size) break;
+      }
+    }
+    return { ok: true, map };
   });
   ipcMain.handle("erp:get-machine-profile-state", async (event, payload) => {
     const moduleDenied = await moduleAccessDenied(event, "machineProfile");

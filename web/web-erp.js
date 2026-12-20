@@ -771,6 +771,26 @@
     }
     var columns = rows.length ? Object.keys(rows[0]) : [];
     var name = String((payload && payload.defaultName) || "Zbom-Download").replace(/[<>:"/\\|?*\x00-\x1f]/g, "-");
+    if (format === "csv" && payload && payload.tableType === "diaWiseSummary") {
+      var diaTotalLines = (Array.isArray(payload.diaTotals) ? payload.diaTotals : []).reduce(function (acc, item, index) {
+        if (index % 6 === 0) acc.push([]);
+        acc[acc.length - 1].push(item.label + ": " + Math.round((Number(item.value) || 0) / 1000) + " Ton");
+        return acc;
+      }, []);
+      var reportLines = [["DIA WISE SUMMARY"],
+        ["Generated: " + new Date().toLocaleString("en-GB")],
+        ["Knitting Balance Qty: " + Math.round((Number(payload.knittingBalance) || 0) / 1000) + " Ton"],
+        []].concat(diaTotalLines).concat([[], columns],
+        rows.map(function (row) {
+          return columns.map(function (column) { return row[column] == null ? "" : row[column]; });
+        }));
+      var diaCsvName = name + ".csv";
+      var diaBlob = new Blob(["\ufeff" + reportLines.map(function (line) {
+        return line.map(csvCell).join(",");
+      }).join("\r\n")], { type: "text/csv;charset=utf-8" });
+      triggerDownload(diaBlob, diaCsvName);
+      return { ok: true, path: diaCsvName };
+    }
     if (format === "csv") {
       var lines = [columns.map(csvCell).join(",")];
       rows.forEach(function (row) {
@@ -6060,7 +6080,7 @@ function applyBundledMachineStatusRemarks(rows) {
     characteristics: "Characteristics Master", finishType: "Finish Type Short Name",
     summary: "Circular Knitting Summary", codeRequirement: "Code Requirement File",
     yarnBomCheck: "Yarn for BOM Check", fabricMaster: "Fabric Master",
-    departments: "Departments", knittingSop: "Knitting SOP",
+    departments: "Departments", knittingSop: "Knitting SOP", subcontractStatus: "Subcontract Status",
   };
   async function forceReloadMaster(key, versionInfo) {
     if (key === "manpower") {
@@ -6635,6 +6655,43 @@ function applyBundledMachineStatusRemarks(rows) {
       return { ok: true, master: data.master, message: "Saved online — other users receive it within seconds." };
     } catch (error) { return { ok: false, message: error.message }; }
   }
+  // Subcontract Status: whole dataset in Supabase masters
+  // (key subcontractStatus), Admin-only save (server gate).
+  var subcontractCache = null;
+  async function getSubcontractStatusState() {
+    var gate = await requireModuleAccess("subcontractStatus", "Subcontract Status");
+    if (gate) return gate;
+    var data = await fetchServerMaster("subcontractStatus");
+    if (data && data.denied) return { ok: false, message: data.message || "Access Denied." };
+    subcontractCache = (data && data.payload) || { rows: [] };
+    return { ok: true, payload: subcontractCache, master: data && data.master };
+  }
+  async function saveSubcontractStatusState(payload) {
+    var gate = await requireModuleAccess("subcontractStatus", "Subcontract Status");
+    if (gate) return gate;
+    var body = { key: "subcontractStatus", payload: (payload && payload.payload) || payload,
+      sourceFilename: (payload && payload.sourceFilename) || "Subcontract Status" };
+    var plain = JSON.stringify(body.payload);
+    if (plain.length > 900000) body.payload = { gzipPayloadB64: await gzipTextToB64(plain) };
+    try {
+      var res = await fetch("/api/masters/publish", { method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + getToken() },
+        body: JSON.stringify(body) });
+      var data = await res.json().catch(function () { return null; });
+      if (!res.ok || !data || data.ok === false) return { ok: false, message: (data && data.message) || ("save failed (" + res.status + ")") };
+      if (data.master) noteMasterVersion("subcontractStatus", data.master.updatedAt);
+      subcontractCache = (payload && payload.payload) || payload;
+      return { ok: true, master: data.master, message: "Saved online — other users receive it within seconds." };
+    } catch (error) { return { ok: false, message: error.message }; }
+  }
+  // AE/AF/AG lookup: Fabric Code (column T) -> GROUP / FABRIC TYPE /
+  // FABRICATION from the Fabric Material Code master (batch, one call).
+  async function lookupSubcontractFabricCodes(codes) {
+    try {
+      var data = await apiJson("/api/materials?codes=" + encodeURIComponent((codes || []).join(",")));
+      return { ok: true, map: (data && data.map) || {} };
+    } catch (error) { return { ok: false, message: error.message }; }
+  }
   window.erp = {
     // ---- real in Phase 1 (API-backed) ----
     getState: getState,
@@ -6664,6 +6721,9 @@ function applyBundledMachineStatusRemarks(rows) {
     getProfilePhotos,
     getKnittingSopState,
     saveKnittingSopState,
+    getSubcontractStatusState,
+    saveSubcontractStatusState,
+    lookupSubcontractFabricCodes,
     getMachineProfileState,
     getMachineProfileMachines,
     getMachineProfileMachine,

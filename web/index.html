@@ -39,6 +39,7 @@
         <button data-view="summary" id="primarySummaryNav" class="expanded" aria-expanded="true" aria-controls="summarySubmodules"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></svg></i> <span>Circular Knitting</span><em class="nav-expand-arrow">›</em></button>
         <div class="submodule-group" id="summarySubmodules">
           <button class="submodule-nav" data-view="diaWiseSummary"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12c.552 0 1.005-.449.95-.998a10 10 0 0 0-8.953-8.951c-.55-.055-.998.398-.998.95v8a1 1 0 0 0 1 1z" /><path d="M21.21 15.89A10 10 0 1 1 8 2.83" /></svg></i> Dia Wise Summary</button>
+          <button class="submodule-nav" data-view="subcontractStatus"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9h11v10H3z"/><path d="M14 13h4l3 3v3h-7z"/><circle cx="7" cy="19" r="2"/><circle cx="17" cy="19" r="2"/></svg></i> Subcontract Status</button>
 <button class="submodule-nav" data-view="manpower"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M22 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg></i> Knitting Team</button>
 <button class="submodule-nav" data-view="machineProfile"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 20a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8l-7 5V8l-7 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z" /><path d="M17 18h1" /><path d="M12 18h1" /><path d="M7 18h1" /></svg></i> Machine Profile</button>
           <button class="submodule-nav" data-view="knittingSop"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/><path d="M8 7h8"/><path d="M8 11h5"/></svg></i> Knitting SOP</button>
@@ -119,7 +120,7 @@
       </section>
 
       <section class="view" id="materials">
-        <div class="module-update-bar"><span><i></i><b>Fabric Material Code</b></span><span>Last updated: <strong id="materialFileUpdated">Not updated yet</strong></span><small id="materialFileName">No source file</small></div>
+        <div class="module-update-bar"><span><i></i><b>Fabric Material Code</b></span><span>Last updated: <strong id="materialFileUpdated">Not updated yet</strong></span><small id="materialFileName"></small></div>
         <div class="material-filters hidden" id="materialColumnFilters">
           <div class="filter-heading"><div><h3>Search Fabric Material Code</h3><p>Search and select one or more values. Every filter depends on the current selections.</p></div><button class="secondary" id="clearMaterialFilters">Clear All</button></div>
           <div class="filter-grid">
@@ -144,7 +145,7 @@
           <div class="summary-active-filters hidden" id="materialActiveFilters"><b>Active Filters</b><div id="materialActiveFilterChips"></div></div>
         </div>
         <div class="toolbar"><div class="search">⌕ <input id="materialSearch" placeholder="Search across columns, e.g. 150 black 30/1com"></div><button class="secondary filter-toggle" id="toggleMaterialFilters">☷ Filter</button><button class="secondary clear-filters" id="clearAllMaterialFilters">Clear Filters</button><button class="secondary export" data-format="csv">CSV</button><button class="primary export" data-format="xlsx">Excel ↓</button><button class="secondary admin-upload-btn hidden" data-admin-upload="materials">⚙ Admin Upload</button></div>
-        <div class="table-card"><div class="table-meta"><b id="materialMatches">0 records</b><span id="materialPageMeta">Drag a header border to resize · 100 results per page</span></div><div class="table-scroll"><table id="materialTable"></table></div><div class="table-pagination" id="materialPagination"></div></div>
+        <div class="table-card"><div class="table-meta"><b id="materialMatches"></b><span id="materialPageMeta">Drag a header border to resize</span></div><div class="table-scroll"><table id="materialTable"></table></div><div class="table-pagination" id="materialPagination"></div></div>
       </section>
 
       <section class="view" id="codeRequirement">
@@ -184,8 +185,8 @@
           </div>
           <div class="routing-results hidden" id="routingResults">
             <article><small>Source Materials</small><strong id="routingImportedRows">0</strong></article>
-            <article class="matched"><small>Ready Rows</small><strong id="routingMatchedRows">0</strong></article>
-            <article class="unmatched"><small>Skipped Rows</small><strong id="routingUnmatchedRows">0</strong></article>
+            <article class="matched"><small>Ready</small><strong id="routingMatchedRows">0</strong></article>
+            <article class="unmatched"><small>Skipped</small><strong id="routingUnmatchedRows">0</strong></article>
           </div>
           <div class="routing-unmatched hidden" id="routingUnmatched"><b id="routingReviewMessage">Some routing rows need Admin review before download.</b><div id="routingUnmatchedList"></div></div>
           <div class="routing-download-card routing-file-output-card">
@@ -209,7 +210,7 @@
             </div>
           </div>
           <div class="routing-step-card"><div class="routing-step-number">1</div><div class="routing-step-copy"><span>STEP 1 · SOURCE FILE</span><h3>Select Material Code File</h3><p>Select the Excel or CSV file containing Material Number, Description, Fabric Type, Fabrication, Composition, GSM, Finish Type, and Yarn details.</p><small id="characteristicsMaterialInfo">No Material Code file selected.</small></div><div class="routing-input-actions"><button class="secondary" id="clearCharacteristicsMaterial">Reset Input</button><button class="primary routing-import-button" id="importCharacteristicsMaterial">Select &amp; Process File</button></div></div>
-          <div class="routing-results hidden" id="characteristicsResults"><article><small>Source Rows</small><strong id="characteristicsImportedRows">0</strong></article><article class="matched"><small>Ready Rows</small><strong id="characteristicsMatchedRows">0</strong></article></div>
+          <div class="routing-results hidden" id="characteristicsResults"><article><small>Source</small><strong id="characteristicsImportedRows">0</strong></article><article class="matched"><small>Ready</small><strong id="characteristicsMatchedRows">0</strong></article></div>
           <div class="routing-download-card material-ready-card"><div class="excel-file-icon" aria-hidden="true"><b>C</b><span></span></div><div><span>STEP 2 · READY FILE</span><h3>Characteristics Upload File – Ready</h3><p>Download the processed Excel workbook in the standard SAP Characteristics column structure.</p><small id="characteristicsReadyInfo">Process a Material Code file to enable the download.</small></div><div class="dual-download-actions"><button class="routing-download-button" id="downloadCharacteristicsReady" disabled><i>↓</i><span><b>Download Ready File</b><small>Characteristics Upload (.xlsx)</small></span></button></div></div>
         </div>
       </section>
@@ -252,7 +253,7 @@
             </div>
           </div>
           <div class="routing-step-card"><div class="routing-step-number">1</div><div class="routing-step-copy"><span>STEP 1 · SOURCE FILE</span><h3>Select Material Code File</h3><p>Select the Excel file containing Material Number, Description and Group. The app maps all rows into the secured ZKNG template.</p><small id="zkngMaterialInfo">No Material Code file selected.</small></div><div class="routing-input-actions"><button class="secondary" id="clearZkngMaterial">Reset Input</button><button class="primary routing-import-button" id="importZkngMaterial">Select &amp; Process File</button></div></div>
-          <div class="routing-results hidden" id="zkngResults"><article><small>Source Rows</small><strong id="zkngImportedRows">0</strong></article><article class="matched"><small>Ready Rows</small><strong id="zkngMatchedRows">0</strong></article><article class="unmatched"><small>Skipped Rows</small><strong id="zkngUnmatchedRows">0</strong></article></div>
+          <div class="routing-results hidden" id="zkngResults"><article><small>Source</small><strong id="zkngImportedRows">0</strong></article><article class="matched"><small>Ready</small><strong id="zkngMatchedRows">0</strong></article><article class="unmatched"><small>Skipped</small><strong id="zkngUnmatchedRows">0</strong></article></div>
           <div class="routing-download-card material-ready-card"><div class="excel-file-icon" aria-hidden="true"><b>M</b><span></span></div><div><span>STEP 2 · READY FILE</span><h3>ZKNG Material Upload File – Ready</h3><p>Download the completed fixed-value Excel workbook for direct SAP material upload.</p><small id="zkngReadyInfo">Process a Material Code file to enable the download.</small></div><div class="dual-download-actions"><button class="routing-download-button" id="downloadZkngReady" disabled><i>↓</i><span><b>Download Ready File</b><small>ZKNG Material Upload</small></span></button><button class="routing-download-button both-files hidden" id="downloadBothReady" disabled><i>⇩</i><span><b>Download Both Files</b><small>Material + ROUTING</small></span></button></div></div>
         </div>
       </section>
@@ -272,7 +273,7 @@
             </div>
           </div>
           <div class="routing-step-card lsmw-input-card"><div class="routing-step-number">1</div><div class="routing-step-copy"><span>STEP 1 · MATERIAL INPUT</span><h3>Select the Material Code workbook</h3><p>Item_BOM copies every source row in the same order: Column L → BOM component and Column S → Quantity. No rows are summed or removed; every Quantity is formatted to 3 decimal places.</p><small id="lsmwBomMaterialInfo">No Material Code file selected.</small></div><div class="routing-input-actions"><button class="secondary" id="clearLsmwBomMaterial">Reset Input</button><button class="primary routing-import-button" id="importLsmwBomMaterial">Select &amp; Process File</button></div></div>
-          <div class="routing-results hidden lsmw-results" id="lsmwBomResults"><article><small>Source Rows</small><strong id="lsmwBomImportedRows">0</strong></article><article class="matched"><small>Unique Header Rows</small><strong id="lsmwBomHeaderRows">0</strong></article><article class="matched"><small>Item Rows</small><strong id="lsmwBomItemRows">0</strong></article></div>
+          <div class="routing-results hidden lsmw-results" id="lsmwBomResults"><article><small>Source</small><strong id="lsmwBomImportedRows">0</strong></article><article class="matched"><small>Unique Headers</small><strong id="lsmwBomHeaderRows">0</strong></article><article class="matched"><small>Items</small><strong id="lsmwBomItemRows">0</strong></article></div>
           <div class="routing-download-card material-ready-card lsmw-output-card"><div class="excel-file-icon" aria-hidden="true"><b>B</b><span></span></div><div><span>STEP 2 · SAP READY OUTPUT</span><h3>Four LSMW BOM Ready Files</h3><p>Download all files inside one date-named folder, or download a specific Header/Item file separately.</p><small id="lsmwBomReadyInfo">Process a Material Code file to enable downloads.</small></div>
             <div class="dual-download-actions lsmw-download-actions">
               <button class="routing-download-button both-files lsmw-download-all" id="downloadAllLsmwBom" disabled><i>⇩</i><span><b>Download All 4 Files</b><small>Date-named BOM Ready folder</small></span></button>
@@ -327,7 +328,7 @@
       </section>
 
       <section class="view" id="summary">
-        <div class="module-update-bar"><span><i></i><b id="summaryUpdateTitle">Circular Knitting</b></span><span>Last updated: <strong id="summaryFileUpdated">Not updated yet</strong></span><small id="summaryFileName">No source file</small></div>
+        <div class="module-update-bar"><span><i></i><b id="summaryUpdateTitle">Circular Knitting</b></span><span>Last updated: <strong id="summaryFileUpdated">Not updated yet</strong></span><small id="summaryFileName"></small></div>
         <div id="circularDashboard"></div>
         <div id="summarySearchWrap" class="hidden">
         <div class="summary-search-panel">
@@ -355,7 +356,7 @@
           <div class="summary-export-actions"><button class="secondary export" data-format="csv">CSV</button><button class="primary export" data-format="xlsx">Excel ↓</button></div>
         </div>
         <div class="summary-cards summary-quantity-cards"><div class="balance-card"><small>Knitting Balance Quantity</small><b id="balanceTotal">0</b></div></div>
-        <div class="table-card"><div class="table-meta"><b id="summaryMatches">0 records</b><span id="summaryPageMeta">Drag a header border to resize · 100 results per page</span></div><div class="table-scroll"><table id="summaryTable"></table></div><div class="table-pagination" id="summaryPagination"></div></div>
+        <div class="table-card"><div class="table-meta"><b id="summaryMatches"></b><span id="summaryPageMeta">Drag a header border to resize</span></div><div class="table-scroll"><table id="summaryTable"></table></div><div class="table-pagination" id="summaryPagination"></div></div>
         </div>
       </section>
 
@@ -364,11 +365,12 @@
           <div><span>MANAGEMENT SUMMARY</span><h2>Dia Wise Summary</h2><p>Order, knitting and machine-dia balances from the Circular Knitting workbook.</p></div>
           <div class="dia-heading-balance"><small>Knitting Balance Qty</small><strong id="diaKnittingBalance">0 Ton</strong></div>
           <button class="secondary" id="uploadZSummaryBtn" type="button" title="Upload the latest Z Summary file (sheet Mastar File, with Boking MRP / TBC)">Upload Z Summary File</button>
-          <button class="primary export dia-download" data-format="xlsx">Download Print-ready Excel</button>
+          <button class="primary export dia-download" data-format="xlsx" title="Download only the records matching the current search and filters">Download Filtered Excel</button>
+          <button class="secondary export dia-download" data-format="csv" title="Download only the records matching the current search and filters">Download Filtered CSV</button>
           <div class="dia-summary-search">⌕ <input id="diaSummarySearch" placeholder="Search buyer, SFL No., dia or remarks..."></div>
         </div>
         <div class="z-summary-panel" id="zSummarySection">
-          <div class="dia-panel-title"><div><h3>Z Summary — Booking Balance</h3><p>Balance by Booking (MRP / TBC), Buyer and Dia from the uploaded Z Summary file. Click a summary row to see its detail rows.</p></div><span id="zSummaryMeta">No Z Summary file uploaded yet</span></div>
+          <div class="dia-panel-title"><div><h3>Z Summary — Booking Balance</h3><p>Balance by Booking (MRP / TBC), Buyer and Dia from the uploaded Z Summary file. Click a summary row to see its detail rows.</p></div><span id="zSummaryMeta"></span></div>
           <div class="z-summary-cards" id="zSummaryCards"></div>
           <div id="zSummaryGroups">
             <div class="z-summary-block">
@@ -394,7 +396,8 @@
           <div class="dia-balance-grid" id="diaBalanceGrid"></div>
         </div>
         <div class="table-card dia-summary-table-card">
-          <div class="table-meta"><b id="diaSummaryMatches">0 records</b><span>Excel-style sheet · scroll horizontally to see every balance column</span></div>
+          <div class="table-meta"><b id="diaSummaryMatches"></b><span>Click a column header to filter like Excel · scroll horizontally to see every balance column</span></div>
+          <div class="summary-active-filters hidden" id="diaActiveFilters"><b>Active Filters</b><div id="diaActiveFilterChips"></div><button type="button" class="secondary" id="clearAllDiaFilters">Clear All Filters</button></div>
           <div class="table-scroll"><table id="diaSummaryTable"></table></div>
         </div>
       </section>
@@ -482,6 +485,7 @@
           <div id="mcpCalcResult"><p class="z-summary-empty">Enter Required Production and Dia, then Calculate — the matching machines, required machine count and estimated days appear here.</p></div>
         </div>
       </section>
+      <section class="view" id="subcontractStatus"></section>
       <section class="view" id="knittingSop">
         <div class="dia-summary-heading">
           <div><span>CIRCULAR KNITTING</span><h2>Knitting SOP</h2><p>Standard Operating Procedures for Circular Knitting.</p></div>
@@ -663,7 +667,7 @@
           <div class="department-module-grid">
             <article><i>▦</i><div><b>Data Register</b><small>Department Excel records and information</small></div><em>READY FOR SETUP</em></article>
             <article><i>⌕</i><div><b>Search &amp; Filter</b><small>Find information across every column</small></div><em>READY FOR SETUP</em></article>
-            <article><i>⇩</i><div><b>Filtered Download</b><small>Download selected matching records</small></div><em>READY FOR SETUP</em></article>
+            <article><i>⇩</i><div><b>Filtered Download</b><small>Download selected results</small></div><em>READY FOR SETUP</em></article>
           </div>
         </div>
       </section>
@@ -1075,6 +1079,12 @@
       <div class="excel-pending-selection" id="excelPendingSelection"></div>
       <div class="excel-value-list" id="excelValueList"></div>
     </div>
+    <div class="excel-filter-note" id="excelFilterNote"></div>
+    <div class="excel-filter-actions">
+      <button type="button" class="secondary" id="clearExcelFilter">Clear Filter</button>
+      <button type="button" class="secondary" id="cancelExcelFilter">Cancel</button>
+      <button type="button" class="primary" id="applyExcelFilter">OK</button>
+    </div>
   </div>
   <div class="processing-overlay hidden" id="fileProcessingOverlay" aria-live="polite">
     <div class="processing-card">
@@ -1106,6 +1116,8 @@
     });
   </script>
   <script src="/web/renderer.js"></script>
+  <script src="/web/subcontract-seed.js"></script>
+  <script src="/web/subcontract-status.js"></script>
   <script src="/web/knitting-sop.js"></script>
   <!-- ONLINE ONLY: server-side material search (see web-online.js). -->
   <script src="/web/web-online.js"></script>

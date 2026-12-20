@@ -59,6 +59,7 @@ const MASTER_DEFS = {
   // Department list managed in-app (1.0.64): rows of {name}.
   departments: { label: "Departments", publicRead: false },
   knittingSop: { label: "Knitting SOP", publicRead: false },
+  subcontractStatus: { label: "Subcontract Status", publicRead: false },
 };
 
 // Safe diagnostic for 503 bodies (1.0.62) -- duplicated 4-liner from
@@ -239,6 +240,7 @@ const MASTER_MODULE_IDS = {
   fabricMaster: "materials",
   departments: "department",
   knittingSop: "knittingSop",
+  subcontractStatus: "subcontractStatus",
 };
 
 function createMasterHandlers(deps = {}) {

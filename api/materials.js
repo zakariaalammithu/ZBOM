@@ -300,6 +300,27 @@ module.exports = async (req, res) => {
   }
 
   const url = new URL(req.url, "http://localhost");
+  // Batch exact lookup for Subcontract Status AE/AF/AG:
+  // ?codes=1400...,1400... -> { map: { code: {ae,af,ag} } }
+  // (GROUP / FABRIC TYPE / FABRICATION by MATERIAL NUMBER).
+  const codesParam = url.searchParams.get("codes");
+  if (codesParam != null) {
+    const wanted = new Set(codesParam.split(",").map((c) => c.trim()).filter(Boolean).slice(0, 1000));
+    const { columns, rows } = index;
+    const ci = (name) => columns.findIndex((c) => String(c).trim().toUpperCase() === name);
+    const iCode = Math.max(ci("MATERIAL NUMBER"), ci("GREY MATERIAL"));
+    const iGroup = ci("GROUP"), iType = ci("FABRIC TYPE"), iFab = ci("FABRICATION");
+    const map = {};
+    for (const row of rows) {
+      const code = String(row[iCode] ?? "").trim();
+      if (wanted.has(code) && !map[code]) {
+        map[code] = { ae: String(row[iGroup] ?? "").trim(), af: String(row[iType] ?? "").trim(), ag: String(row[iFab] ?? "").trim() };
+        if (Object.keys(map).length >= wanted.size) break;
+      }
+    }
+    sendJson(res, 200, { ok: true, map });
+    return;
+  }
   const q = (url.searchParams.get("q") || "").trim().toLowerCase();
   let limit = parseInt(url.searchParams.get("limit") || String(DEFAULT_LIMIT), 10);
   if (!Number.isFinite(limit) || limit < 1) limit = DEFAULT_LIMIT;

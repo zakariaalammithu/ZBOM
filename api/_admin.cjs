@@ -47,7 +47,7 @@ const TEMP_PASSWORD_LENGTH = 10;
 const MODULE_ACCESS_MODULE_IDS = [
   "materials", "codeRequirement", "zkngMaterialUpload",
   "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload",
-  "sapAssistant", "summary", "diaWiseSummary", "manpower",
+  "sapAssistant", "summary", "diaWiseSummary", "subcontractStatus", "manpower",
   "machineProfile", "knittingSop", "productionCalculation", "ydStripeCalculator",
   "fleeceCalculation",
 ];
@@ -4305,6 +4305,12 @@ function moduleDataGate(session, moduleId, label, action = "view") {
   // Knitting Team admin-only (1.0.115 user spec): upload/edit/download/
   // delete of team data + photos is Admin only at API level too,
   // whatever the permission matrix says. View stays permission-based.
+  if (moduleId === "subcontractStatus" && action !== "view") {
+    const role = session && session.access && session.access.role;
+    if (!["admin", "main_admin", "company_admin"].includes(role)) {
+      return { status: 403, payload: { ok: false, code: "admin-only", message: "Access Restricted. Admin only can upload or download Subcontract Status data." } };
+    }
+  }
   if (moduleId === "manpower" && action !== "view") {
     const role = session && session.access && session.access.role;
     if (!["admin", "main_admin", "company_admin"].includes(role)) {

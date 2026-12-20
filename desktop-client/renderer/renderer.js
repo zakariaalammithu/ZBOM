@@ -64,6 +64,7 @@ const state = {
     materials: new Map(),
     summary: new Map(),
     finishType: new Map(),
+    diaWiseSummary: new Map(),
   },
   summaryValueSelections: new Map(),
   materialValueSelections: new Map(),
@@ -140,6 +141,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "sapAssistant", label: "SAP Assistant", section: "Fabric Material Code" },
   { id: "summary", label: "Circular Knitting Summary", section: "Circular Knitting" },
   { id: "diaWiseSummary", label: "Dia Wise Summary", section: "Circular Knitting" },
+  { id: "subcontractStatus", label: "Subcontract Status", section: "Circular Knitting" },
   { id: "manpower", label: "Knitting Team", section: "Circular Knitting" },
   { id: "machineProfile", label: "Machine Profile", section: "Circular Knitting" },
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
@@ -3054,6 +3056,7 @@ function sourceRowsFor(tableType) {
   if (tableType === "materials") return state.snapshot.materials || [];
   if (tableType === "summary") return state.snapshot.summary || [];
   if (tableType === "finishType") return state.snapshot.finishType || [];
+  if (tableType === "diaWiseSummary") return state.snapshot.diaWiseSummary || [];
   return [];
 }
 
@@ -3200,7 +3203,7 @@ function renderTable(table, rows, tableType) {
   const selectedVisible = visibleRows.filter((row) => selected.has(row)).length;
   selectAll.checked = visibleRows.length > 0 && selectedVisible === visibleRows.length;
   selectAll.indeterminate = selectedVisible > 0 && selectedVisible < visibleRows.length;
-  selectAll.title = "Select all visible rows";
+  selectAll.title = "Select all visible";
   selectAll.addEventListener("change", () => {
     visibleRows.forEach((row) => {
       if (selectAll.checked) selected.add(row);
@@ -3286,7 +3289,7 @@ function renderPagination(tableType, totalRows, pageSize) {
   const meta = $(`#${prefix}PageMeta`);
   const firstRecord = totalRows ? (page - 1) * pageSize + 1 : 0;
   const lastRecord = Math.min(page * pageSize, totalRows);
-  meta.textContent = `${firstRecord.toLocaleString()}–${lastRecord.toLocaleString()} of ${totalRows.toLocaleString()} · 100 per page`;
+  meta.textContent = "Drag a header border to resize";
   container.innerHTML = "";
 
   const addButton = (label, targetPage, options = {}) => {
@@ -3373,7 +3376,7 @@ function renderCodeRequirementPreview() {
   });
   table.appendChild(body);
   $("#codeRequirementPreviewInfo").textContent =
-    `${preview.file} · Sheet: ${preview.sheetName} · Range: ${preview.worksheetRange || "—"} · ${columns.length} columns · ${rows.length} data rows`;
+    `${preview.file} · Sheet: ${preview.sheetName} · Range: ${preview.worksheetRange || "—"} · ${columns.length} columns`;
 }
 
 function renderRoutingState() {
@@ -3400,7 +3403,7 @@ function renderRoutingState() {
   $("#routingUnmatchedRows").textContent = Number(routing.unmatchedRows || 0).toLocaleString();
   const unmatched = routing.unmatchedKeys || [];
   $("#routingUnmatched").classList.toggle("hidden", !unmatched.length);
-  $("#routingReviewMessage").textContent = routing.canManageMaster ? "Admin review required for the following ROUTING references." : "Some ROUTING rows need Admin review before download.";
+  $("#routingReviewMessage").textContent = routing.canManageMaster ? "Admin review required for the following ROUTING references." : "Some ROUTING entries need Admin review before download.";
   $("#routingUnmatchedList").classList.toggle("hidden", !routing.canManageMaster);
   $("#routingUnmatchedList").replaceChildren(...unmatched.map((item) => {
     const chip = document.createElement("span");
@@ -3409,9 +3412,9 @@ function renderRoutingState() {
   }));
   $("#downloadRoutingReady").disabled = !routing.ready;
   $("#routingReadyInfo").textContent = routing.ready
-    ? `${Number(routing.importedRows || 0).toLocaleString()} structured ROUTING rows ready · Excel format`
+    ? `${Number(routing.importedRows || 0).toLocaleString()} structured ROUTING entries ready · Excel format`
     : routing.unmatchedRows
-      ? `${Number(routing.unmatchedRows).toLocaleString()} rows need Admin review before the Ready file can be downloaded.`
+      ? `${Number(routing.unmatchedRows).toLocaleString()} entries need Admin review before the Ready file can be downloaded.`
       : "Process a Material Code file to prepare the ROUTING Upload Ready file.";
 }
 
@@ -3437,7 +3440,7 @@ function renderZkngState() {
   if ($("#zkngUnmatchedRows")) $("#zkngUnmatchedRows").textContent = Number(zkng.unmatchedRows || 0).toLocaleString();
   if ($("#downloadZkngReady")) $("#downloadZkngReady").disabled = !zkng.materialReady;
   if ($("#downloadBothReady")) $("#downloadBothReady").disabled = !(zkng.materialReady && zkng.ready);
-  if ($("#zkngReadyInfo")) $("#zkngReadyInfo").textContent = zkng.materialReady ? `${Number(zkng.importedRows || 0).toLocaleString()} fixed-value rows ready · Direct SAP upload format` : "Process a Material Code file to prepare the ZKNG Ready file.";
+  if ($("#zkngReadyInfo")) $("#zkngReadyInfo").textContent = zkng.materialReady ? `${Number(zkng.importedRows || 0).toLocaleString()} fixed-value entries ready · Direct SAP upload format` : "Process a Material Code file to prepare the ZKNG Ready file.";
 }
 
 async function refreshZkngState() {
@@ -3469,7 +3472,7 @@ function renderLsmwBomState() {
     const btn = $(`#${id}`);
     if (btn) btn.disabled = !ready;
   });
-  if ($("#lsmwBomReadyInfo")) $("#lsmwBomReadyInfo").textContent = ready ? `Ready: ${Number(lsmwBom.headerRowsCount || 0).toLocaleString()} Header rows · ${Number(lsmwBom.itemRowsCount || 0).toLocaleString()} Item rows · 4 files` : "Process a Material Code file to prepare all four LSMW BOM files.";
+  if ($("#lsmwBomReadyInfo")) $("#lsmwBomReadyInfo").textContent = ready ? "Ready: 4 files" : "Process a Material Code file to prepare all four LSMW BOM files.";
 }
 
 async function refreshLsmwBomState() {
@@ -3502,7 +3505,7 @@ function renderBomCheckState() {
   if ($("#bomCheckServiceDate")) $("#bomCheckServiceDate").textContent = lastRun ? `Checked ${formatDate(lastRun.at)} · ${lastRun.bomFile || ""}` : "Upload a BOM file and run a check";
   if ($("#bomCheckYarnMasterInfo")) {
     $("#bomCheckYarnMasterInfo").textContent = yarn
-      ? `${yarn.file} · Uploaded ${formatDate(yarn.uploadedAt)}${yarn.uploadedBy ? ` by ${yarn.uploadedBy}` : ""} · ${Number(yarn.rows || 0).toLocaleString()} rows · ${Number(yarn.components || 0).toLocaleString()} components${yarn.duplicates ? ` · ${Number(yarn.duplicates).toLocaleString()} duplicate rows` : ""}`
+      ? `Uploaded ${formatDate(yarn.uploadedAt)}${yarn.uploadedBy ? ` by ${yarn.uploadedBy}` : ""} · ${Number(yarn.components || 0).toLocaleString()} components`
       : (bomCheck.yarnMasterError ? `Yarn master could not be read: ${bomCheck.yarnMasterError}` : "No Yarn master uploaded yet.");
   }
   if ($("#uploadYarnMaster")) $("#uploadYarnMaster").classList.toggle("hidden", !bomCheck.canUploadYarnMaster);
@@ -3514,7 +3517,7 @@ function renderBomCheckState() {
   }
   if ($("#bomCheckMaterialInfo")) {
     $("#bomCheckMaterialInfo").textContent = bom
-      ? `${bom.file} · Uploaded ${formatDate(bom.uploadedAt)} · ${bom.checkable} materials to check (${bom.rows} rows, ${bom.skipped} skipped)`
+      ? `Uploaded ${formatDate(bom.uploadedAt)} · ${bom.checkable} materials to check (${bom.skipped} skipped)`
       : "No BOM file selected.";
   }
   if ($("#runBomCheckV2")) $("#runBomCheckV2").disabled = !bom;
@@ -3575,7 +3578,7 @@ function renderBomCheckResults() {
   table.innerHTML = `<thead><tr><th>Row</th><th>Material</th><th>Component</th><th>Yarn description</th><th>Status</th><th>Comment</th><th>YARN COUNT &amp; PROCESS-1</th><th>FIBRE TYPE</th><th>SPECIAL TREATMENT</th><th>COLOR CODE / COLOR</th></tr></thead><tbody>${
     shown.length
       ? shown.map((row) => `<tr><td>${escapeHtml(row.sheetRow ?? "")}</td><td>${escapeHtml(row.material || "")}</td><td>${escapeHtml(row.component || "")}</td><td>${escapeHtml(row.componentDesc || "")}</td><td>${escapeHtml(row.status || "")}</td><td>${escapeHtml(row.comment || "")}</td><td>${escapeHtml(row.fabricK || "")}</td><td>${escapeHtml(row.fabricFibre || "")}</td><td>${escapeHtml(row.fabricTreatment || "")}</td><td>${escapeHtml(row.fabricColor || "")}</td></tr>`).join("")
-      : `<tr><td colspan="10">${lastRun ? "No rows in this filter." : "Run BOM Check to see results here."}</td></tr>`
+      : `<tr><td colspan="10">${lastRun ? "Nothing in this filter." : "Run BOM Check to see results here."}</td></tr>`
   }</tbody>`;
 }
 
@@ -3592,7 +3595,7 @@ function renderBomCheckYarnHistory() {
   const meta = $("#bomCheckYarnHistoryMeta");
   if (meta) meta.textContent = `${history.length} upload${history.length === 1 ? "" : "s"}`;
   const rows = [...history].reverse();
-  table.innerHTML = `<thead><tr><th>Uploaded</th><th>Uploaded by</th><th>File</th><th>Rows</th><th>Components</th><th></th></tr></thead><tbody>${
+  table.innerHTML = `<thead><tr><th>Uploaded</th><th>Uploaded by</th><th>File</th><th>Count</th><th>Components</th><th></th></tr></thead><tbody>${
     rows.map((entry) => `<tr><td>${escapeHtml(formatDate(entry.uploadedAt))}</td><td>${escapeHtml(entry.uploadedBy || "")}</td><td>${escapeHtml(entry.sourceFileName || entry.file || "")}</td><td>${escapeHtml(Number(entry.rows || 0).toLocaleString())}</td><td>${escapeHtml(Number(entry.components || 0).toLocaleString())}</td><td><button type="button" class="secondary bom-check-history-btn" data-yarn-history-download="${escapeHtml(entry.file || "")}">Download</button></td></tr>`).join("")
   }</tbody>`;
   table.querySelectorAll("[data-yarn-history-download]").forEach((button) => {
@@ -3716,7 +3719,7 @@ function renderCharacteristicsState() {
   if ($("#characteristicsImportedRows")) $("#characteristicsImportedRows").textContent = Number(characteristics.importedRows || 0).toLocaleString();
   if ($("#characteristicsMatchedRows")) $("#characteristicsMatchedRows").textContent = Number(characteristics.matchedRows || 0).toLocaleString();
   if ($("#downloadCharacteristicsReady")) $("#downloadCharacteristicsReady").disabled = !characteristics.ready;
-  if ($("#characteristicsReadyInfo")) $("#characteristicsReadyInfo").textContent = characteristics.ready ? `${Number(characteristics.importedRows || 0).toLocaleString()} SAP-ready characteristics rows ready · Excel format` : "Process a Material Code file to prepare the Characteristics Upload Ready file.";
+  if ($("#characteristicsReadyInfo")) $("#characteristicsReadyInfo").textContent = characteristics.ready ? `${Number(characteristics.importedRows || 0).toLocaleString()} SAP-ready characteristics ready · Excel format` : "Process a Material Code file to prepare the Characteristics Upload Ready file.";
 }
 
 // SAP Assistant (1.0.26): searchable reference tables + guides. The sheet
@@ -3758,7 +3761,7 @@ function renderSapAssistantState() {
   if (countsEl) {
     const sheets = sap.sheets || [];
     const total = sheets.reduce((n, sheet) => n + (sheet.rows || 0), 0);
-    countsEl.textContent = sheets.length ? `${sheets.length} sheets · ${total.toLocaleString()} rows` : "";
+    countsEl.textContent = sheets.length ? `${sheets.length} sheets` : "";
   }
   const uploadBtn = $("#uploadSapAssistantFile");
   if (uploadBtn) uploadBtn.classList.toggle("hidden", !sap.canUpload);
@@ -3851,7 +3854,7 @@ function renderSapAssistantSheet() {
     return;
   }
   if (titleEl) titleEl.textContent = data.name;
-  if (countEl) countEl.textContent = `${Number(data.total || 0).toLocaleString()} rows${state.sapAssistantSheet.query ? ` matching "${state.sapAssistantSheet.query}"` : ""}`;
+  if (countEl) countEl.textContent = state.sapAssistantSheet.query ? `Matching "${state.sapAssistantSheet.query}"` : "";
   if (data.kind === "guide") {
     if (guideEl) {
       guideEl.classList.remove("hidden");
@@ -3870,7 +3873,7 @@ function renderSapAssistantSheet() {
       const head = `<thead><tr>${(data.columns || []).map((c) => `<th>${escapeHtml(c)}</th>`).join("")}</tr></thead>`;
       const body = data.rows.length
         ? `<tbody>${data.rows.map((row) => `<tr>${(data.columns || []).map((c) => `<td>${escapeHtml(row[c] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody>`
-        : `<tbody><tr><td colspan="${(data.columns || []).length || 1}">No rows match.</td></tr></tbody>`;
+        : `<tbody><tr><td colspan="${(data.columns || []).length || 1}">No match.</td></tr></tbody>`;
       tableEl.innerHTML = head + body;
     }
   }
@@ -5028,7 +5031,7 @@ function renderFinishType() {
     filterRows(state.snapshot.finishType || [], query),
     "finishType",
   );
-  $("#finishTypeMatches").textContent = `${state.filteredFinishType.length.toLocaleString()} matching records`;
+  $("#finishTypeMatches").textContent = "";
   renderTable($("#finishTypeTable"), state.filteredFinishType, "finishType");
   updateExportLabels("finishType");
 }
@@ -5040,7 +5043,7 @@ function renderMaterials() {
       selected.has(excelValue(row, column))),
   );
   state.filteredMaterials = applyExcelFilters(searchedRows, "materials");
-  $("#materialMatches").textContent = `${state.filteredMaterials.length.toLocaleString()} matching records`;
+  $("#materialMatches").textContent = "";
   renderTable($("#materialTable"), state.filteredMaterials, "materials");
   const hasFilter = Boolean(query.trim() || state.materialValueSelections.size || state.excelFilters.materials.size);
   $$("#materials .export").forEach((button) => {
@@ -5144,13 +5147,35 @@ function renderCircularDashboard() {
       if (state.view === "summary") renderCircularDashboard();
     }).catch(() => {});
   }
+  // Subcontract Yarn Balance card: total from the Subcontract Status
+  // summary (same summarize() as the module). Access-gated fetch;
+  // the bundled seed is used only when the fetch is allowed but empty,
+  // exactly like the module itself — never for a denied user.
+  if (!state.circularSubcontract && !state.circularSubcontractRequested
+      && window.erp && typeof window.erp.getSubcontractStatusState === "function") {
+    state.circularSubcontractRequested = true;
+    window.erp.getSubcontractStatusState().then((res) => {
+      if (res && res.ok) {
+        const rows = (res.payload && Array.isArray(res.payload.rows) && res.payload.rows.length)
+          ? res.payload.rows : ((window.__SUBCONTRACT_SEED__ || {}).rows || []);
+        const meta = (res.payload && res.payload.meta && res.payload.meta.sheetName)
+          ? res.payload.meta : ((window.__SUBCONTRACT_SEED__ || {}).meta || {});
+        const sum = window.__scs ? window.__scs.summarize(rows) : null;
+        state.circularSubcontract = sum
+          ? { total: sum.grand, factories: sum.factories.length, date: meta.sheetName || "" }
+          : { total: null };
+      } else state.circularSubcontract = { total: null };
+      if (state.view === "summary") renderCircularDashboard();
+    }).catch(() => { state.circularSubcontract = { total: null }; });
+  }
+  const scs = state.circularSubcontract || null;
   const circularFloors = mAgg && Array.isArray(mAgg.byDepartmentFloor)
     ? ((mAgg.byDepartmentFloor.find((d) => d.department === "Knitting") || {}).floors || [])
     : [];
   const esc = escapeHtmlLocal;
   const diaRows = zRows.length
-    ? agg.byDia.map((g) => `<div class="ckd-dia-row"><span>${esc(g.key)}</span><div class="ckd-bar"><i style="width:${Math.max(2, Math.round((g.kg / diaMax) * 100))}%"></i></div><b>${esc(formatTons2(g.kg))}</b><small>${Number(g.rows).toLocaleString()} rows</small></div>`).join("")
-    : `<p class="ckd-empty">No Z Summary data yet — upload the latest Z Summary file in Dia Wise Summary to see MRP / TBC and DIA balances here.</p>`;
+    ? agg.byDia.map((g) => `<div class="ckd-dia-row"><span>${esc(g.key)}</span><div class="ckd-bar"><i style="width:${Math.max(2, Math.round((g.kg / diaMax) * 100))}%"></i></div><b>${esc(formatTons2(g.kg))}</b></div>`).join("")
+    : `<p class="ckd-empty">Upload the latest Z Summary file in Dia Wise Summary to see MRP / TBC and DIA balances here.</p>`;
   const machineBody = mAgg
     ? `<div class="ckd-machine-grid">
         <article><small>Circular Machines</small><strong>${Number(mAgg.circular || 0).toLocaleString()}</strong></article>
@@ -5162,6 +5187,7 @@ function renderCircularDashboard() {
     : `<p class="ckd-empty">Machine status is loading…</p>`;
   const shortcuts = [
     ["diaWiseSummary", "Dia Wise Summary", "MRP / TBC, buyer and DIA balances"],
+    ["subcontractStatus", "Subcontract Status", "Outside knitting yarn balance"],
     ["manpower", "Knitting Team", "Team directory and floor teams"],
     ["machineProfile", "Machine Profile", "Machines, status and remarks"],
     ["knittingSop", "Knitting SOP", "Standard Operating Procedures"],
@@ -5174,15 +5200,15 @@ function renderCircularDashboard() {
       <div class="ckd-balance">
         <small>Knitting Balance Quantity</small>
         <strong>${hasBalance ? esc(formatTons2(balanceKg)) : "No data yet"}</strong>
-        <span>${zRows.length
-          ? `${agg.totalRows.toLocaleString()} order rows${meta && meta.filename ? ` · ${esc(meta.filename)}` : ""}`
-          : summaryRows.length
-            ? `${summaryRows.length.toLocaleString()} Circular Knitting Summary rows`
-            : "Upload the latest Z Summary / Circular Knitting file to see the balance here."}</span>
       </div>
       <div class="ckd-booking">
-        <article><small>MRP Balance</small><strong>${zRows.length ? esc(formatTons2(mrp ? mrp.kg : 0)) : "—"}</strong><span>${mrp ? `${Number(mrp.rows).toLocaleString()} rows` : "No Z Summary data"}</span></article>
-        <article><small>TBC Balance</small><strong>${zRows.length ? esc(formatTons2(tbc ? tbc.kg : 0)) : "—"}</strong><span>${tbc ? `${Number(tbc.rows).toLocaleString()} rows` : "No Z Summary data"}</span></article>
+        <article><small>MRP Balance</small><strong>${zRows.length ? esc(formatTons2(mrp ? mrp.kg : 0)) : "—"}</strong></article>
+        <article><small>TBC Balance</small><strong>${zRows.length ? esc(formatTons2(tbc ? tbc.kg : 0)) : "—"}</strong></article>
+        <button type="button" class="ckd-subcontract" data-go="subcontractStatus">
+          <small>Subcontract Status · Total Subcontract Yarn Balance</small>
+          <strong>${scs && scs.total != null ? Math.round(scs.total).toLocaleString("en-US") : "…"}</strong>
+          <span>${scs && scs.total != null ? `Outside knitting${scs.factories ? ` · ${scs.factories} factories` : ""}${scs.date ? ` · ${esc(scs.date)}` : ""} — open Subcontract Status` : "Open Subcontract Status"}</span>
+        </button>
       </div>
     </div>
     <div class="ckd-panels">
@@ -5221,7 +5247,7 @@ function renderSummary() {
     searchedRows,
     "summary",
   );
-  $("#summaryMatches").textContent = `${state.filteredSummary.length.toLocaleString()} matching records`;
+  $("#summaryMatches").textContent = "";
   renderTable($("#summaryTable"), state.filteredSummary, "summary");
   // Negative (over-knit) balance counts as 0 (1.0.109/1.0.110), same
   // as Dia Wise Summary, so both modules show the SAME qty from the
@@ -8059,12 +8085,14 @@ function fleeceRenderSummary(rows) {
 function fleeceCopyTable() {
   const data = fleeceCurrentData();
   if (!data) return;
-  const rows = fleeceCompute(data).map((r, i) => ({ label: fleeceYarnLabel(data.yarns[i], data), pct: r.share }));
+  const rows = fleeceCompute(data).map((r, i) => ({ label: fleeceYarnLabel(data.yarns[i], data), pct: r.share, qty: r.qty }));
   const allFinite = rows.length > 0 && rows.every((row) => Number.isFinite(row.pct));
   const total = allFinite ? rows.reduce((s, row) => s + row.pct, 0).toFixed(3) : "—";
-  const lines = ["SL no\tYarn count\tYarn %"];
-  rows.forEach((row, i) => lines.push(`${i + 1}\t${row.label}\t${fleeceFmt(row.pct, 3)}`));
-  lines.push(`\tTotal\t${total}`);
+  const allFiniteQty = rows.length > 0 && rows.every((row) => Number.isFinite(row.qty));
+  const qtyTotal = allFiniteQty ? fleeceFmt(rows.reduce((s, row) => s + row.qty, 0), 2) : "—";
+  const lines = ["SL no\tYarn count\tYarn %\tYarn Qty"];
+  rows.forEach((row, i) => lines.push(`${i + 1}\t${row.label}\t${fleeceFmt(row.pct, 3)}\t${fleeceFmt(row.qty, 2)}`));
+  lines.push(`\tTotal\t${total}\t${qtyTotal}`);
   const text = lines.join("\n");
   const note = $("#fleeceCopyNote");
   const done = () => { if (note) { note.textContent = "Copied — paste into Excel or SAP."; setTimeout(() => { note.textContent = ""; }, 3000); } };
@@ -8626,7 +8654,7 @@ function zSummaryBarChart(series, title) {
     const y = t >= 0 ? yFor(t) : zeroY;
     const h = Math.max(t === 0 ? 0 : 1.5, Math.abs(yFor(t) - zeroY));
     const label = d.label.length > 12 ? `${d.label.slice(0, 11)}…` : d.label;
-    parts.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" class="${t < 0 ? "z-chart-bar-negative" : "z-chart-bar"}" rx="2"><title>${escSvgText(d.label)} — ${formatTons2(d.kg)} (${Number(d.rows).toLocaleString()} rows)</title></rect>`);
+    parts.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" class="${t < 0 ? "z-chart-bar-negative" : "z-chart-bar"}" rx="2"><title>${escSvgText(d.label)} — ${formatTons2(d.kg)}</title></rect>`);
     parts.push(`<text x="${(x + barW / 2).toFixed(1)}" y="${(t >= 0 ? y - 5 : y + h + 12).toFixed(1)}" class="z-chart-value" text-anchor="middle">${escSvgText(fmtTick(t))}t</text>`);
     parts.push(`<text x="${(x + barW / 2).toFixed(1)}" y="${H - 10}" class="z-chart-label" text-anchor="middle"><title>${escSvgText(d.label)}</title>${escSvgText(label)}</text>`);
   });
@@ -8644,8 +8672,7 @@ function zSummaryGroupTable(tableEl, groups, dim, title) {
   table.innerHTML = "";
   const head = document.createElement("thead");
   const headerRow = document.createElement("tr");
-  const showRows = dim !== "buyer";
-  for (const text of (showRows ? [title, "Rows", "Balance (Ton)"] : [title, "Balance (Ton)"])) {
+  for (const text of [title, "Balance (Ton)"]) {
     const cell = document.createElement("th");
     cell.textContent = text;
     headerRow.appendChild(cell);
@@ -8662,14 +8689,11 @@ function zSummaryGroupTable(tableEl, groups, dim, title) {
     row.title = `Click to see ${group.key} detail`;
     const name = document.createElement("td");
     name.textContent = group.key;
-    const count = document.createElement("td");
-    count.textContent = Number(group.rows).toLocaleString();
-    count.className = "numeric-cell";
     const balance = document.createElement("td");
     balance.textContent = formatTons2(group.kg);
     balance.className = "numeric-cell";
     if (group.kg < 0) balance.classList.add("negative-value");
-    if (showRows) row.append(name, count, balance); else row.append(name, balance);
+    row.append(name, balance);
     body.appendChild(row);
   }
   table.appendChild(body);
@@ -8682,9 +8706,7 @@ function renderZSummarySection() {
   const meta = state.snapshot.zSummaryMeta || null;
   const metaEl = $("#zSummaryMeta");
   if (metaEl) {
-    metaEl.textContent = meta?.filename
-      ? `${meta.filename} · ${Number(meta.rowCount || rows.length).toLocaleString()} rows${meta.uploadedAt ? ` · ${new Date(meta.uploadedAt).toLocaleDateString("en-GB")}` : ""}`
-      : "No Z Summary file uploaded yet";
+    metaEl.textContent = meta?.uploadedAt ? `Last updated ${new Date(meta.uploadedAt).toLocaleDateString("en-GB")}` : "";
   }
   const cardsEl = $("#zSummaryCards");
   const groupsEl = $("#zSummaryGroups");
@@ -8710,9 +8732,9 @@ function renderZSummarySection() {
   const mrp = agg.byBooking.find((g) => g.key === "MRP");
   const tbc = agg.byBooking.find((g) => g.key === "TBC");
   const cardDefs = [
-    { label: "Overall Balance", value: agg.totalKg, note: `${agg.totalRows.toLocaleString()} rows` },
-    { label: "MRP Balance", value: mrp?.kg || 0, note: `${Number(mrp?.rows || 0).toLocaleString()} rows` },
-    { label: "TBC Balance", value: tbc?.kg || 0, note: `${Number(tbc?.rows || 0).toLocaleString()} rows` },
+    { label: "Overall Balance", value: agg.totalKg },
+    { label: "MRP Balance", value: mrp?.kg || 0 },
+    { label: "TBC Balance", value: tbc?.kg || 0 },
   ];
   if (cardsEl) {
     cardsEl.replaceChildren(...cardDefs.map((card) => {
@@ -8722,9 +8744,7 @@ function renderZSummarySection() {
       label.textContent = card.label;
       const total = document.createElement("strong");
       total.textContent = formatTons2(card.value);
-      const note = document.createElement("span");
-      note.textContent = card.note;
-      el.append(label, total, note);
+      el.append(label, total);
       return el;
     }));
   }
@@ -8761,7 +8781,7 @@ function renderZSummaryDrilldown(drill, agg) {
   title.textContent = `${dimLabel}: ${drill.key}`;
   const sub = document.createElement("span");
   sub.className = "z-summary-drill-sub";
-  sub.textContent = `${groupRows.length.toLocaleString()} rows · Balance ${formatTons2(subKg)}`;
+  sub.textContent = `Balance ${formatTons2(subKg)}`;
   if (subKg < 0) sub.classList.add("negative-value");
   head.append(back, title, sub);
   drillEl.appendChild(head);
@@ -8801,22 +8821,57 @@ function renderZSummaryDrilldown(drill, agg) {
   if (groupRows.length > shown.length) {
     const note = document.createElement("p");
     note.className = "z-summary-note";
-    note.textContent = `Showing first ${shown.length.toLocaleString()} of ${groupRows.length.toLocaleString()} rows.`;
+    note.textContent = "Showing the first part only — download the Excel file for the complete detail.";
     drillEl.appendChild(note);
   }
+}
+
+// Dia Wise Excel-style filters (user 2026-12-19): each column header
+// opens the shared Excel filter menu (search + multi-select
+// checkboxes + Select All/Clear + OK/Cancel). Options cascade from
+// the other active column filters and the search box, like Excel.
+function diaRowsForFilterOptions(excludedColumn = "") {
+  const term = normalizedSearchText($("#diaSummarySearch")?.value || "");
+  let rows = (state.snapshot.diaWiseSummary || []).filter((row) =>
+    !term || normalizedSearchText(Object.values(row).join(" ")).includes(term));
+  if (state.excelFilters.diaWiseSummary?.size) {
+    rows = rows.filter((row) => [...state.excelFilters.diaWiseSummary.entries()].every(([column, excluded]) =>
+      column === excludedColumn || !excluded.has(excelValue(row, column))));
+  }
+  return rows;
+}
+
+function renderDiaActiveFilters(source) {
+  const panel = $("#diaActiveFilters");
+  const container = $("#diaActiveFilterChips");
+  if (!panel || !container) return;
+  const filters = state.excelFilters.diaWiseSummary || new Map();
+  panel.classList.toggle("hidden", filters.size === 0);
+  container.replaceChildren(...[...filters.entries()].map(([column, excluded]) => {
+    const all = [...new Set((source || []).map((row) => excelValue(row, column)))];
+    const selected = all.filter((value) => !excluded.has(value));
+    const chip = document.createElement("span");
+    const text = selected.length ? `${column}: ${compactFilterValues(selected)}` : `${column}: (none selected)`;
+    chip.append(document.createTextNode(text));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "×";
+    remove.title = `Remove ${column} filter`;
+    remove.dataset.diaFilterRemove = column;
+    chip.append(remove);
+    return chip;
+  }));
 }
 
 function renderDiaWiseSummary() {
   renderZSummarySection();
   const source = state.snapshot.diaWiseSummary || [];
   const term = normalizedSearchText($("#diaSummarySearch")?.value || "");
-  const columnFilters = state.diaColumnFilters || {};
-  state.filteredDiaWiseSummary = source.filter((row) =>
-    (!term || normalizedSearchText(Object.values(row).join(" ")).includes(term))
-    && Object.entries(columnFilters).every(([column, value]) =>
-      !value || normalizedSearchText(String(row[column] ?? "")).includes(normalizedSearchText(value))));
+  state.filteredDiaWiseSummary = applyExcelFilters(source.filter((row) =>
+    !term || normalizedSearchText(Object.values(row).join(" ")).includes(term)), "diaWiseSummary");
   const rows = state.filteredDiaWiseSummary;
-  $("#diaSummaryMatches").textContent = `${rows.length.toLocaleString()} matching records`;
+  $("#diaSummaryMatches").textContent = "";
+  renderDiaActiveFilters(source);
   // Totals are ALWAYS recomputed from the rows actually loaded (the
   // uploaded file), never from a cached/seed Total row (1.0.93: the
   // heading stayed at the seed 2598 Ton after a new upload).
@@ -8868,17 +8923,20 @@ function renderDiaWiseSummary() {
   const headerRow = document.createElement("tr");
   columns.forEach((column) => {
     const cell = document.createElement("th");
-    cell.title = `${column} — type to filter, double-click to clear all filters`;
-    const label = document.createElement("div");
+    cell.title = `${column} — click to filter like Excel, double-click to clear all filters`;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "table-filter-button dia-filter-button";
+    if (state.excelFilters.diaWiseSummary?.has(column)) button.classList.add("filtered");
+    button.dataset.tableType = "diaWiseSummary";
+    button.dataset.column = column;
+    button.setAttribute("aria-label", `Filter ${column}`);
+    const label = document.createElement("span");
     label.textContent = column;
-    const filter = document.createElement("input");
-    filter.type = "search";
-    filter.className = "dia-column-filter";
-    filter.placeholder = "Filter";
-    filter.dataset.diaFilterColumn = column;
-    filter.value = (state.diaColumnFilters || {})[column] || "";
-    filter.setAttribute("aria-label", `Filter ${column}`);
-    cell.append(label, filter);
+    const arrow = document.createElement("i");
+    arrow.textContent = "▼";
+    button.append(label, arrow);
+    cell.appendChild(button);
     headerRow.appendChild(cell);
   });
   head.appendChild(headerRow);
@@ -9115,10 +9173,7 @@ function renderExcelValueList() {
   }
 
   if ($("#excelFilterNote")) {
-    $("#excelFilterNote").textContent =
-      matching.length > visible.length
-        ? `Showing first ${visible.length.toLocaleString()} of ${matching.length.toLocaleString()} values. Type to search more.`
-        : `${matching.length.toLocaleString()} unique values`;
+    $("#excelFilterNote").textContent = matching.length > visible.length ? "Type to search for more values." : "";
   }
   if ($("#excelSelectAll")) $("#excelSelectAll").checked = summaryTopMode ? false : pendingExcluded.size === 0;
   if ($("#excelSelectAll")) $("#excelSelectAll").indeterminate = summaryTopMode ? false : pendingExcluded.size > 0 && pendingExcluded.size < allValues.length;
@@ -9191,7 +9246,9 @@ function openExcelFilter(button) {
         ? materialRowsForFilterOptions(column)
         : tableType === "summary"
           ? summaryRowsForFilterOptions(column)
-          : finishTypeRowsForFilterOptions(column);
+          : tableType === "diaWiseSummary"
+            ? diaRowsForFilterOptions(column)
+            : finishTypeRowsForFilterOptions(column);
   const allValues = [...new Set(sourceRows.map((row) => excelValue(row, column)))]
     .sort((left, right) => left.localeCompare(right, undefined, { numeric: true }));
   const saved = state.excelFilters[tableType].get(column);
@@ -9212,6 +9269,7 @@ function openExcelFilter(button) {
   menu.classList.toggle("summary-top-excel-filter", summaryTopMode);
   if ($("#applyExcelFilter")) $("#applyExcelFilter").classList.toggle("hidden", summaryTopMode);
   if ($("#cancelExcelFilter")) $("#cancelExcelFilter").classList.toggle("hidden", summaryTopMode);
+  if ($("#clearExcelFilter")) $("#clearExcelFilter").classList.toggle("hidden", summaryTopMode);
   menu.classList.remove("hidden");
   const rect = button.getBoundingClientRect();
   const menuWidth = summaryTopMode ? 330 : 242;
@@ -9225,6 +9283,7 @@ function openExcelFilter(button) {
 }
 
 function refreshFilteredTable(tableType) {
+  if (tableType === "diaWiseSummary") { renderDiaWiseSummary(); return; }
   state.currentPage[tableType] = 1;
   if (tableType === "materials") renderMaterials();
   else if (tableType === "summary") renderSummary();
@@ -9251,11 +9310,11 @@ function renderState() {
   $("#materialFileUpdated").textContent = snapshot.sources?.materials
     ? formatDate(snapshot.sources.materials.modifiedAt)
     : "Not updated yet";
-  $("#materialFileName").textContent = snapshot.sources?.materials?.filename || "No source file";
+  $("#materialFileName").textContent = "";
   $("#summaryFileUpdated").textContent = snapshot.sources?.summary
     ? formatDate(snapshot.sources.summary.modifiedAt)
     : "Not updated yet";
-  $("#summaryFileName").textContent = snapshot.sources?.summary?.filename || "No source file";
+  $("#summaryFileName").textContent = "";
   if (state.view === "materials") renderMaterials();
   if (state.view === "summary") {
     populateSummarySearchOptions();
@@ -9303,7 +9362,7 @@ function renderOverviewStatus() {
     name.innerHTML = `<i></i><b></b>`;
     name.querySelector("b").textContent = item.name;
     const file = document.createElement("span");
-    file.textContent = item.file || "No file uploaded";
+    file.textContent = "";
     const updated = document.createElement("span");
     updated.textContent = item.updatedAt ? formatDate(item.updatedAt) : "Not updated yet";
     const status = document.createElement("em");
@@ -9519,7 +9578,7 @@ function changeView(view, opts = {}) {
     state.viewStartedAt = Date.now();
     const materialChildViews = new Set(["codeRequirement", "zkngMaterialUpload", "lsmwBomUpload", "bomCheck", "routingUploadFormat", "characteristicsUpload", "sapAssistant"]);
     if (materialChildViews.has(view) || view === "materials") setMaterialMenuExpanded(true);
-    const summaryChildViews = new Set(["diaWiseSummary", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"]);
+    const summaryChildViews = new Set(["diaWiseSummary", "subcontractStatus", "manpower", "machineProfile", "productionCalculation", "ydStripeCalculator", "fleeceCalculation"]);
     if (summaryChildViews.has(view) || view === "summary") setNavGroupExpanded("primarySummaryNav", "summarySubmodules", true);
     if (view === "administration") setNavGroupExpanded("administrationNav", "administrationSubmodules", true);
     $$(".view").forEach((element) => element.classList.toggle("active", element.id === view));
@@ -9540,7 +9599,7 @@ function changeView(view, opts = {}) {
         characteristicsUpload: "Characteristics Upload File",
         sapAssistant: "SAP Assistant",
         summary: state.departments[0] || "Circular Knitting",
-        diaWiseSummary: "Dia Wise Summary",
+        diaWiseSummary: "Dia Wise Summary", subcontractStatus: "Subcontract Status",
         manpower: "Knitting Team", machineProfile: "Machine Profile",
         productionCalculation: "Production Calculation",
         ydStripeCalculator: "YD Stripe Calculator",
@@ -11439,7 +11498,12 @@ async function exportCurrent(format) {
     : state.view === "finishType"
       ? "finishType"
       : "materials";
-  const selected = [...(state.selectedRows[tableType] || [])];
+  // Dia Wise Summary download = the current filtered view only:
+  // recompute from the live search + Excel filters right now, so a
+  // stale selection or an earlier render can never leak unfiltered
+  // records into the file.
+  if (tableType === "diaWiseSummary") renderDiaWiseSummary();
+  const selected = tableType === "diaWiseSummary" ? [] : [...(state.selectedRows[tableType] || [])];
   const materialSearchActive = tableType === "materials" && Boolean(
     $("#materialSearch").value.trim() ||
     state.materialValueSelections.size ||
@@ -11456,9 +11520,13 @@ async function exportCurrent(format) {
       : tableType === "finishType"
         ? state.filteredFinishType
         : state.filteredMaterials;
+  if (tableType === "diaWiseSummary" && !rows.length) {
+    showNotice("No Dia Wise Summary records match the current filter, so nothing was downloaded. Clear or change the filter and try again.", "warning");
+    return;
+  }
   if (tableType === "materials" && rows.length > 50000) {
     showNotice(
-      `${rows.length.toLocaleString()} matching records found. Please make the search/filter more specific; one download can contain at most 50,000 records.`,
+      "Too much data for one download. Please make the search/filter more specific.",
       "warning",
     );
     return;
@@ -11472,16 +11540,16 @@ async function exportCurrent(format) {
     defaultName: tableType === "summary"
       ? `Zbom-${(state.departments[0] || "Circular Knitting").replace(/\s+/g, "")}`
       : tableType === "diaWiseSummary"
-        ? "Zbom-Dia-Wise-Summary-Print"
+        ? `Zbom-Dia-Wise-Summary-${new Date().toLocaleDateString("en-CA")}`
       : tableType === "finishType"
         ? "Zbom-FinishTypeShortName"
         : "Zbom-Fabriccode",
   });
   if (result.ok) {
     state.lastDownloadedFile = result.path;
-    $("#downloadedFileName").textContent = `${result.path.split(/[\\/]/).pop()} · ${rows.length.toLocaleString()} rows`;
+    $("#downloadedFileName").textContent = result.path.split(/[\\/]/).pop();
     $("#downloadComplete").classList.remove("hidden");
-    showNotice("Search results saved successfully.", "success");
+    showNotice(tableType === "diaWiseSummary" ? "Filtered Dia Wise Summary downloaded successfully." : "Search results saved successfully.", "success");
   } else if (result.message) {
     showNotice(result.message, "warning");
   }
@@ -11971,24 +12039,28 @@ document.addEventListener("click", async (event) => {
 });
 $("#materialSearch")?.addEventListener("input", debounce(() => refreshFilteredTable("materials")));
 $("#diaSummarySearch")?.addEventListener("input", debounce(renderDiaWiseSummary, 120));
-// Dia Wise detail column filters (1.0.93): type in a column's Filter
-// box to filter that column; double-click any filter/header clears
-// ALL filters (column filters + search).
-state.diaColumnFilters = state.diaColumnFilters || {};
-document.addEventListener("input", (event) => {
-  const input = event.target.closest?.(".dia-column-filter");
-  if (!input) return;
-  const column = input.dataset.diaFilterColumn;
-  if (input.value) state.diaColumnFilters[column] = input.value;
-  else delete state.diaColumnFilters[column];
-  const pos = input.selectionStart;
-  renderDiaWiseSummary();
-  const again = document.querySelector(`.dia-column-filter[data-dia-filter-column="${CSS.escape(column)}"]`);
-  if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch {} }
+// Dia Wise Excel-style column filters (user 2026-12-19): header
+// button opens search + multi-select menu; double-click any header
+// clears ALL filters (column filters + search).
+document.addEventListener("click", (event) => {
+  const remove = event.target.closest?.("[data-dia-filter-remove]");
+  if (remove) {
+    state.excelFilters.diaWiseSummary.delete(remove.dataset.diaFilterRemove);
+    renderDiaWiseSummary();
+    return;
+  }
+  if (event.target.closest?.("#clearAllDiaFilters")) {
+    state.excelFilters.diaWiseSummary.clear();
+    const search = $("#diaSummarySearch");
+    if (search) search.value = "";
+    closeExcelFilter();
+    renderDiaWiseSummary();
+    showNotice("All Dia Wise filters cleared.", "success");
+  }
 });
 document.addEventListener("dblclick", (event) => {
   if (!event.target.closest?.("#diaSummaryTable thead")) return;
-  state.diaColumnFilters = {};
+  state.excelFilters.diaWiseSummary.clear();
   const search = $("#diaSummarySearch");
   if (search) search.value = "";
   renderDiaWiseSummary();
@@ -12502,11 +12574,18 @@ $("#excelValueSearch")?.addEventListener("input", renderExcelValueList);
 $("#excelSelectAll")?.addEventListener("change", () => {
   if (!state.openExcelFilter) return;
   const { allValues, pendingExcluded } = state.openExcelFilter;
-  pendingExcluded.clear();
-  if (!$("#excelSelectAll")?.checked) {
-    allValues.forEach((value) => pendingExcluded.add(value));
-  }
+  const term = $("#excelValueSearch").value.trim().toLowerCase();
+  const targets = term ? allValues.filter((value) => value.toLowerCase().includes(term)) : allValues;
+  if ($("#excelSelectAll")?.checked) targets.forEach((value) => pendingExcluded.delete(value));
+  else targets.forEach((value) => pendingExcluded.add(value));
   renderExcelValueList();
+});
+$("#clearExcelFilter")?.addEventListener("click", () => {
+  if (!state.openExcelFilter) return;
+  const { tableType, column } = state.openExcelFilter;
+  state.excelFilters[tableType]?.delete(column);
+  closeExcelFilter();
+  refreshFilteredTable(tableType);
 });
 $("#excelPendingSelection")?.addEventListener("click", (event) => {
   const remove = event.target.closest("[data-pending-filter-value]");
