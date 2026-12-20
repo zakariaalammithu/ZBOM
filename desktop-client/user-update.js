@@ -174,8 +174,8 @@ const sameCanonical = (a, b) => canonicalJson(a) === canonicalJson(b);
 const PERMISSION_MODULE_IDS = [
   "materials", "finishType", "codeRequirement", "zkngMaterialUpload",
   "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload",
-  "sapAssistant", "summary", "diaWiseSummary", "manpower",
-  "machineProfile", "productionCalculation", "ydStripeCalculator",
+  "sapAssistant", "summary", "diaWiseSummary", "subcontractStatus", "manpower",
+  "machineProfile", "knittingSop", "productionCalculation", "ydStripeCalculator",
   "fleeceCalculation", "departmentFiles", "administration",
 ];
 const PERMISSION_ACTIONS = ["view", "upload", "download", "edit", "delete", "manage"];

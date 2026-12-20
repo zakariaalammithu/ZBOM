@@ -13872,7 +13872,7 @@ async function savePermissionsPanel() {
   // the confirmation (the reload must not overwrite it).
   await loadPermissionsPanel();
   const time = new Date().toLocaleTimeString();
-  setPermissionsSaveStatus(`✓ Saved OK — permissions for user ${employeeId} saved at ${time}. The Effective now column above is updated.`, "success");
+  setPermissionsSaveStatus(`✓ Saved OK — permissions for user ${employeeId} saved at ${time}. ${result.message || ""} The Effective now column above is updated. The user should refresh or sign in again to see the change.`, "success");
   showNotice(`✓ Permissions saved for user ${employeeId}.`, "success");
   if (btn) {
     btn.disabled = false;

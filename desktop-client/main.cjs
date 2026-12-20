@@ -11865,6 +11865,37 @@ function summarizeUserActivity(events) {
       note: "Fabric Material Code and Dia Wise Summary open only with an explicit per-user Allow. Salary is Main-Admin-only and is never a permission.",
     };
   });
+  ipcMain.handle("erp:preview-permissions", async (event, payload) => {
+    const access = await accessForEvent(event);
+    if (access.role !== "main_admin") return { ok: false, message: "Only the Main Admin can manage permissions." };
+    const employeeId = String(payload?.employeeId || "").trim().toLowerCase();
+    if (!employeeId || MAIN_ADMIN_USERS.has(employeeId)) return { ok: false, message: "Choose a user first. The Main Admin always has full access." };
+    const rows = [];
+    for (const [moduleId, actions] of Object.entries(payload?.matrix || {})) {
+      if (/salar|sellary/i.test(moduleId)) return { ok: false, message: "Salary is visible to the Main Admin only and can never be granted as a permission." };
+      for (const [action, effect] of Object.entries(actions || {})) {
+        if (effect === "allow" || effect === "deny") rows.push({ module_id: moduleId, action, effect });
+      }
+    }
+    const cleanRows = userUpdate.normalizePermissionRows(rows);
+    if (!cleanRows) return { ok: false, message: "Invalid permission rows." };
+    const config = await getConfig();
+    const registry = await loadAccessRegistry(config);
+    const account = (registry.subAdmins || []).find((a) => String(a.employeeId || a.windowsUsername || "").toLowerCase() === employeeId);
+    if (!account) return { ok: false, message: "No account was found for this Employee ID." };
+    const [rules, grants, store] = await Promise.all([loadModuleAccess(config), loadModuleGrants(config), loadPermissions(config, true)]);
+    const targetAccess = { role: account.role, employeeId, departments: account.department ? [account.department] : [] };
+    const before = effectivePermissionsFor(targetAccess, rules, grants, store);
+    const proposed = structuredClone(store);
+    if (cleanRows.length) proposed.users[employeeId] = cleanRows; else delete proposed.users[employeeId];
+    const after = effectivePermissionsFor(targetAccess, rules, grants, proposed);
+    const gained = []; const lost = [];
+    for (const mod of PERMISSION_MODULES) for (const action of PERMISSION_ACTIONS) {
+      if (after[mod.id][action] && !before[mod.id][action]) gained.push({ moduleId: mod.id, moduleLabel: mod.label, action });
+      if (!after[mod.id][action] && before[mod.id][action]) lost.push({ moduleId: mod.id, moduleLabel: mod.label, action });
+    }
+    return { ok: true, employeeId, effective: after, diff: { gained, lost } };
+  });
   ipcMain.handle("erp:set-permissions", async (event, payload) => {
     const access = await accessForEvent(event);
     if (access.role !== "main_admin") {
@@ -11930,7 +11961,18 @@ function summarizeUserActivity(events) {
       moduleLabel: "Permissions", action: "permissions-changed",
       note: `Permissions updated for user ${employeeId} (${cleanRows.length} explicit rules).`,
     }).catch(() => {});
-    return { ok: true, message: `Permissions saved for user ${employeeId}.`, rows: cleanRows };
+    // Publish online too (website user must see the same Allow).
+    // Needs the Main Admin online/master-sync token; without it the
+    // LAN save still stands and the message says so honestly.
+    let onlineNote = " Saved on the office network; website sync needs Settings → Online Master Sync Connect.";
+    const token = masterSessionToken();
+    if (token) {
+      const online = await onlineApiPost(config, "/api/admin/permissions", { employeeId, matrix }, token, 15000).catch(() => null);
+      onlineNote = online?.reachable && online.data?.ok
+        ? " Saved on the office network and website."
+        : ` Saved on the office network; website sync failed${online?.data?.message ? ": " + online.data.message : ""}.`;
+    }
+    return { ok: true, message: `Permissions saved for user ${employeeId}.${onlineNote}`, rows: cleanRows };
   });
   ipcMain.handle("erp:get-user-update-status", async () => userUpdateWatcherStatus());
   ipcMain.handle("erp:set-user-update-watcher", async (event, payload) => {

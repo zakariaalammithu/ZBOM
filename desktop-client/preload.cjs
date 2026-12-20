@@ -56,6 +56,7 @@ contextBridge.exposeInMainWorld("erp", {
   getModuleAccess: () => ipcRenderer.invoke("erp:get-module-access"),
   getModuleGrants: () => ipcRenderer.invoke("erp:get-module-grants"),
   getPermissions: (payload) => ipcRenderer.invoke("erp:get-permissions", payload),
+  previewPermissions: (payload) => ipcRenderer.invoke("erp:preview-permissions", payload),
   setPermissions: (payload) => ipcRenderer.invoke("erp:set-permissions", payload),
   getUserUpdateStatus: () => ipcRenderer.invoke("erp:get-user-update-status"),
   setUserUpdateWatcher: (payload) => ipcRenderer.invoke("erp:set-user-update-watcher", payload),
