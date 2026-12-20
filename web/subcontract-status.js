@@ -20,6 +20,20 @@
   function norm(v) { return String(v == null ? "" : v).trim().toLowerCase().replace(/\s+/g, " "); }
   function num(v) { var n = parseFloat(String(v == null ? "" : v).replace(/,/g, "")); return isFinite(n) ? n : 0; }
   function fmt2(v) { return num(v).toFixed(2); }
+  // Detail-table screen formatting (user rule 2026-12-20): Balance
+  // columns (Q and X) show integer only, nothing after the point
+  // (48.13 -> 48, 2.0 -> 2); other qty columns drop float artifacts
+  // (1516.3000000000002 -> 1516.3). Display only — stored/downloaded
+  // values stay exactly as uploaded; summary is already 0-decimal.
+  var QTY_COLS = { 10: 1, 11: 1, 12: 1, 13: 1, 14: 1, 15: 1, 26: 1, 27: 1 };
+  function fmtDetailCell(v, ci) {
+    if (v === "" || v == null) return "";
+    var isNum = typeof v === "number" || /^-?[\d,]+(\.\d+)?$/.test(String(v).trim());
+    if (!isNum) return v;
+    if (ci === 16 || ci === 23) return String(Math.round(num(v)) + 0); // +0 kills -0
+    if (QTY_COLS[ci]) return String(Math.round(num(v) * 100) / 100 + 0);
+    return v;
+  }
   function me() { var a = (access && access.access) || access || {}; return { id: String(a.employeeId || a.username || ""), name: String(a.fullName || a.username || a.employeeId || "User"), role: String(a.role || "") }; }
   function isAdmin() { return ["admin","main_admin","company_admin"].indexOf(me().role) >= 0; }
   function emptyState() { return { rows: [], meta: {}, uploadHistory: [] }; }
@@ -37,7 +51,9 @@
     return num(cells[12]) - num(cells[15]) - num(cells[13]); // M - P - N
   }
   // Factory-wise summary: every factory in the data (new names add
-  // automatically), alphabetical like the Sum sheet, Balance by GROUP.
+  // automatically), sorted by Total Balance descending (highest
+  // first, user rule 2026-12-20; ties alphabetical), Balance by GROUP.
+  // Screen, print and download all use this order; SL renumbers 1..N.
   function summarize(rows) {
     var byFactory = {}, order = [], outside = 0;
     var catIndex = {};
@@ -52,7 +68,12 @@
       byFactory[key].values[idx] += balanceOf(r);
     });
     var factories = order.map(function (k) { return byFactory[k]; })
-      .sort(function (a, b) { return a.name.localeCompare(b.name, undefined, { sensitivity: "base" }); });
+      .sort(function (a, b) {
+        var ta = a.values.reduce(function (s, v) { return s + v; }, 0);
+        var tb = b.values.reduce(function (s, v) { return s + v; }, 0);
+        if (tb !== ta) return tb - ta;
+        return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      });
     var totals = CATEGORIES.map(function (_, i) { return factories.reduce(function (s, f) { return s + f.values[i]; }, 0); });
     return { factories: factories, totals: totals, grand: totals.reduce(function (s, v) { return s + v; }, 0), outside: outside };
   }
@@ -115,10 +136,16 @@
     var head = HEADERS.concat(["AE · GROUP", "AF · FABRIC TYPE", "AG · FABRICATION"])
       .map(function (h) { return "<th>" + esc(h) + "</th>"; }).join("");
     var body = rows.map(function (r) {
-      return "<tr>" + (r.cells || []).map(function (v) { return "<td>" + esc(v) + "</td>"; }).join("") +
+      return "<tr>" + (r.cells || []).map(function (v, ci) { return "<td>" + esc(fmtDetailCell(v, ci)) + "</td>"; }).join("") +
         "<td>" + esc(r.ae) + "</td><td>" + esc(r.af) + "</td><td>" + esc(r.ag) + "</td></tr>";
     }).join("");
-    return '<div class="scs-detail scs-card"><div class="scs-cardhead"><h3>Subcontract Details</h3>' +
+    // Filtered Balance total beside the heading (user rule 2026-12-20):
+    // searching shows that search's total Balance qty, integer; with no
+    // search it is the grand total. Recomputed on every render, and the
+    // search input re-renders on each keystroke, so it updates live.
+    var filteredBalance = rows.reduce(function (s, r) { return s + balanceOf(r); }, 0);
+    return '<div class="scs-detail scs-card"><div class="scs-cardhead scs-detailhead"><h3>Subcontract Details</h3>' +
+      '<span class="scs-detail-total" id="scsDetailTotal">Balance Qty: ' + fmt0(filteredBalance) + "</span>" +
       '<input id="scsSearch" class="scs-search" placeholder="Search factory, buyer, order, fabric code…" value="' + esc(query) + '"></div>' +
       '<div class="table-scroll scs-scroll"><table class="scs-detailtable"><thead><tr>' + head + "</tr></thead><tbody>" + body + "</tbody></table></div></div>";
   }
@@ -126,20 +153,26 @@
     var root = $("#subcontractStatus"); if (!root || !state) return;
     var admin = isAdmin();
     var sum = summarize(state.rows);
+    // Admin actions live at the very bottom of the page (user rule
+    // 2026-12-20), Admin only; notice + upload preview sit with them
+    // so feedback is visible where the Admin clicked.
+    var adminBlock =
+      '<p id="scsNotice" class="scs-notice">' + esc(notice) + "</p>" +
+      '<div id="scsPreview"></div>' +
+      (admin
+        ? '<div class="scs-actions scs-actions-bottom">' +
+          '<label class="secondary scs-filebtn">Upload Subcontract Master<input type="file" id="scsUpload" accept=".xlsx,.xls" class="hidden"></label>' +
+          '<button class="secondary" id="scsDownload">Download Summary Excel</button><button class="secondary" id="scsPrint">Print Summary</button>' +
+          "</div>"
+        : '<p class="z-summary-note">Master upload, download and print are Admin only. You can view the summary and details.</p>');
     root.innerHTML =
       '<div class="dia-summary-heading"><div><span>CIRCULAR KNITTING</span><h2>Subcontract Status</h2>' +
       "<p>Outside knitting yarn status — factory-wise Balance summary. AE / AF / AG come from the Fabric Material Code master by Fabric Code (column T).</p></div></div>" +
-      '<p id="scsNotice" class="scs-notice">' + esc(notice) + "</p>" +
-      '<div class="scs-actions">' +
-      (admin ? '<label class="secondary scs-filebtn">Upload Subcontract Master<input type="file" id="scsUpload" accept=".xlsx,.xls" class="hidden"></label>' : "") +
-      (admin ? '<button class="secondary" id="scsDownload">Download Summary Excel</button><button class="secondary" id="scsPrint">Print Summary</button>' : "") +
-      "</div>" +
-      (admin ? "" : '<p class="z-summary-note">Master upload, download and print are Admin only. You can view the summary and details.</p>') +
-      '<div id="scsPreview"></div>' +
       (state.rows.length ? kpiHtml(sum) + '<div class="scs-card"><div class="scs-cardhead"><h3>Factory-wise Summary</h3><span>' + esc(sheetDateLabel()) + '</span></div><div id="scsPrintArea">' + summaryHtml() + "</div></div>" +
         (Math.abs(sum.outside) > 0.005 ? '<p class="scs-warn">Balance outside the summary GROUP codes: ' + fmt2(sum.outside) + " — check AE / Fabric Code for those records.</p>" : "") +
         detailHtml()
-        : '<p class="z-summary-empty">No Subcontract Status data yet. Admin: upload the dated master sheet (A:AC) to build the summary.</p>');
+        : '<p class="z-summary-empty">No Subcontract Status data yet. Admin: upload the dated master sheet (A:AC) to build the summary.</p>') +
+      adminBlock;
     bind();
   }
   async function load(force) {
@@ -346,7 +379,7 @@
     if ($("#scsCss")) return;
     var st = document.createElement("style"); st.id = "scsCss";
     st.textContent =
-      ".scs-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.scs-filebtn{display:inline-flex;align-items:center;cursor:pointer}" +
+      ".scs-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.scs-actions-bottom{border-top:1px solid #d9e2ec;padding-top:14px;margin-top:16px}.scs-filebtn{display:inline-flex;align-items:center;cursor:pointer}" +
       ".scs-notice{font-weight:600}.scs-warn{color:#92400e;font-weight:600}" +
       ".scs-kpis{display:grid;grid-template-columns:1.5fr 1fr 1fr;gap:10px;margin:4px 0 12px}" +
       ".scs-kpi{background:#fff;border:1px solid #d9e2ec;border-top:3px solid #0a6ed1;border-radius:8px;padding:14px 16px;display:grid;gap:3px;align-content:center;box-shadow:0 1px 3px rgba(23,55,94,.06)}" +
@@ -357,6 +390,8 @@
       ".scs-card{overflow:hidden;background:#fff;border:1px solid #d9e2ec;border-radius:10px;padding:14px 16px;margin-bottom:12px;box-shadow:0 1px 3px rgba(23,55,94,.06)}" +
       ".scs-cardhead{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px}" +
       ".scs-cardhead h3{margin:0;font-size:14px;color:#17375e}.scs-cardhead span{flex:none;font-size:11px;font-weight:700;color:#52616e;background:#eef3f8;border-radius:99px;padding:3px 10px}" +
+      ".scs-detailhead{justify-content:flex-start}.scs-detailhead .scs-search{margin-left:auto}" +
+      ".scs-cardhead span.scs-detail-total{font-size:13px;font-weight:800;color:#17375e;background:#e3edf7;border:1px solid #b9cfe3;border-radius:99px;padding:4px 12px;font-variant-numeric:tabular-nums}" +
       ".scs-search{flex:1;min-width:220px;max-width:420px;height:34px;border:1px solid #c9d4de;border-radius:6px;padding:0 12px}" +
       ".scs-search:focus{outline:2px solid #0a6ed1;outline-offset:1px;border-color:#0a6ed1}" +
       "@media(max-width:760px){.scs-kpis{grid-template-columns:1fr}}" +
