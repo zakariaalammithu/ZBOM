@@ -4957,7 +4957,7 @@ async function ensureSapAssistantSeed() {
           // (updatedAt after the stamp) always wins.
           var seedData = seed ? mpSeedToData(seed) : null;
           if (seedData && seedData.rows.length
-            && String(serverMaster.master.updatedAt || "") <= String(seed.generatedAt || "")) {
+            && !(Date.parse(serverMaster.master.updatedAt || "") > Date.parse(seed.generatedAt || ""))) {
             manpowerSession.data = replaceManpowerData({ rows: serverMaster.payload.rows }, seedData).data;
             manpowerSession.meta = { filename: seed.file || "01-Knitting_Team.xlsx", uploadedAt: seed.generatedAt || null, size: 0 };
           } else {

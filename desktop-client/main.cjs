@@ -7811,6 +7811,7 @@ function readManpowerWorkbook(workbook) {
 }
 
 let cachedManpower = null; // { key, data }
+let mpSeedOverlayPersisted = false;
 async function loadManpowerData() {
   const masterPath = userFile(path.join(MANPOWER_DIR, MANPOWER_MASTER_FILE));
   let key = null;
@@ -7847,14 +7848,18 @@ async function loadManpowerData() {
     if (sourcePath === masterPath && rows.length) {
       const session = await readJson(userFile(path.join(MANPOWER_DIR, "session.json")), {});
       const config = await getConfig().catch(() => ({}));
-      const masterStamp = [session.masterUpdatedAt, config?.sharedMasterVersions?.manpower]
-        .filter(Boolean).sort().pop() || "";
-      if (!masterStamp || masterStamp <= MP_BUNDLED_SEED_STAMP) {
+      const masterStampMs = Math.max(0, ...[session.masterUpdatedAt, config?.sharedMasterVersions?.manpower]
+        .map((v) => Date.parse(v || "") || 0));
+      if (!masterStampMs || masterStampMs <= Date.parse(MP_BUNDLED_SEED_STAMP)) {
         try {
           const seedWb = XLSX.readFile(path.join(__dirname, "seed-data", MANPOWER_MASTER_FILE), { cellDates: true, dense: true });
           const seedParsed = readManpowerWorkbook(seedWb);
           if (seedParsed.ok && seedParsed.rows.length) {
             rows = replaceManpowerData({ rows }, seedParsed).data.rows;
+            if (!mpSeedOverlayPersisted) {
+              mpSeedOverlayPersisted = true;
+              saveManpowerData({ rows }, MANPOWER_MASTER_FILE, { skipOnline: true }).catch(() => {});
+            }
           }
         } catch { /* seed unreadable: keep master */ }
       }
@@ -8655,7 +8660,10 @@ async function applyOnlineMaster(key, payload, info) {
   const updatedAt = info?.updatedAt || new Date().toISOString();
   if (key === "manpower") {
     const existing = await loadManpowerData();
-    const merged = mergeManpowerData(existing, { rows: userUpdate.stripSalaryKeys(payload.rows || []) });
+    const incoming = { rows: userUpdate.stripSalaryKeys(payload.rows || []) };
+    const merged = (Date.parse(updatedAt || "") || 0) <= Date.parse(MP_BUNDLED_SEED_STAMP)
+      ? replaceManpowerData(incoming, existing)
+      : mergeManpowerData(existing, incoming);
     await saveManpowerData(merged.data, sourceName, { skipOnline: true });
   } else if (key === "machineProfile") {
     const existing = await loadMachineProfileData();

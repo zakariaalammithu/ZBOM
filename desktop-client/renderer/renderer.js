@@ -4896,20 +4896,20 @@ function renderManpowerPerson() {
         <div class="mp-detail-grid">
           ${field("Department", p.department)}
           ${field("Work Location", p.workLocation)}
-          ${field("Floor", p.floor)}
-          ${field("Work Place / Job", mpWorkPlace(p))}
+          ${field("Work Place", mpWorkPlace(p))}
           ${field("Shift", p.shift)}
+          ${field("Floor", p.floor)}
         </div>
       </section>
       <section class="mp-profile-section"><h4>Contact &amp; Dates</h4>
         <div class="mp-detail-grid">
-          <div class="mp-detail-field"><small>Service Length</small><strong>${escapeHtml(mpServiceLength(p.joiningDate))}</strong></div>
           ${field("Joining Date", p.joiningDate)}
-          ${field("Qualification", p.qualification)}
           ${field("Date of Birth", p.dateOfBirth)}
-          ${field("Phone", p.phone)}
-          ${field("IP Number", mpIpNumber(p))}
+          ${field("Qualification", p.qualification)}
           ${field("Email", mpEmail(p))}
+          ${field("IP Number", mpIpNumber(p))}
+          <div class="mp-detail-field"><small>Service Length</small><strong>${escapeHtml(mpServiceLength(p.joiningDate))}</strong></div>
+          ${field("Phone", p.phone)}
         </div>
       </section>
       ${salarySection}
