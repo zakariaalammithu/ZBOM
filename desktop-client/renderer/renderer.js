@@ -4005,7 +4005,7 @@ function mpDirectoryAvatar(person, cls) {
   const inner = photo
     ? `<img src="${photo}" alt="">`
     : escapeHtml(initials(person?.name || "User"));
-  return `<button type="button" class="mp-dir-avatar ${cls || ""}" data-mp-person="${escapeHtml(String(person?.id ?? ""))}" title="${escapeHtml(person?.name || "")}" aria-label="${escapeHtml(person?.name || "")}">${inner}</button>`;
+  return `<button type="button" class="mp-dir-avatar ${cls || ""}" data-mp-person="${escapeHtml(mpPersonAttr(person))}" title="${escapeHtml(person?.name || "")}" aria-label="${escapeHtml(person?.name || "")}">${inner}</button>`;
 }
 function renderManpowerDirectory(agg) {
   const dir = agg?.directory;
@@ -4014,7 +4014,7 @@ function renderManpowerDirectory(agg) {
   const headCard = (p, role) => p ? `
     <article class="mp-dir-head">
       ${mpDirectoryAvatar(p, "mp-dir-avatar-lg")}
-      <button type="button" class="mp-dir-head-name" data-mp-person="${escapeHtml(String(p.id))}">${escapeHtml(p.name)}</button>
+      <button type="button" class="mp-dir-head-name" data-mp-person="${escapeHtml(mpPersonAttr(p))}">${escapeHtml(p.name)}</button>
       <span class="mp-dir-head-role">${escapeHtml(role || p.designation || "")}</span>
       ${role && p.designation ? `<span class="mp-dir-head-desig">${escapeHtml(p.designation)}</span>` : ""}
     </article>` : "";
@@ -4022,7 +4022,7 @@ function renderManpowerDirectory(agg) {
     <article class="mp-dir-team">
       ${t.head ? mpDirectoryAvatar(t.head) : `<span class="mp-dir-avatar mp-dir-avatar-empty" aria-hidden="true">👥</span>`}
       <h5>${escapeHtml(t.name)}</h5>
-      ${t.head ? `<button type="button" class="mp-dir-team-head" data-mp-person="${escapeHtml(String(t.head.id))}">${escapeHtml(t.head.name)}</button><span class="mp-dir-head-desig">${escapeHtml(t.head.designation || "")}</span>` : `<span class="mp-dir-team-head-blank" aria-hidden="true"></span><span class="mp-dir-head-desig" aria-hidden="true"></span>`}
+      ${t.head ? `<button type="button" class="mp-dir-team-head" data-mp-person="${escapeHtml(mpPersonAttr(t.head))}">${escapeHtml(t.head.name)}</button><span class="mp-dir-head-desig">${escapeHtml(t.head.designation || "")}</span>` : `<span class="mp-dir-team-head-blank" aria-hidden="true"></span><span class="mp-dir-head-desig" aria-hidden="true"></span>`}
       <span class="mp-dir-team-count">${Number(t.rows).toLocaleString()} ${t.rows === 1 ? "Member" : "Members"}</span>
       <button type="button" class="btn mp-dir-view" data-mp-exclusive="1" data-mp-scope='${escapeHtml(JSON.stringify({ group: t.name }))}'>View Team</button>
     </article>`).join("");
@@ -4031,7 +4031,7 @@ function renderManpowerDirectory(agg) {
       <header>${escapeHtml(f.displayName || f.floor)}</header>
       <div class="mp-dir-floor-body">
         ${f.incharge ? `${mpDirectoryAvatar(f.incharge)}
-        <button type="button" class="mp-dir-head-name" data-mp-person="${escapeHtml(String(f.incharge.id))}">${escapeHtml(f.incharge.name)}</button>
+        <button type="button" class="mp-dir-head-name" data-mp-person="${escapeHtml(mpPersonAttr(f.incharge))}">${escapeHtml(f.incharge.name)}</button>
         <span class="mp-dir-head-role">Floor Incharge</span>` : `<span class="mp-dir-avatar mp-dir-avatar-empty" aria-hidden="true">👤</span><span class="mp-dir-head-role">Floor Incharge —</span>`}
         <p class="mp-dir-floor-line"><b>Total:</b> ${Number(f.rows || 0).toLocaleString()} People</p>
         <button type="button" class="btn mp-dir-view" data-mp-exclusive="1" data-mp-scope='${escapeHtml(JSON.stringify({ floorTeam: f.floor }))}'>View Floor</button>
@@ -4271,8 +4271,8 @@ function renderManpowerPeople() {
     const avatar = photo ? `<img src="${photo}" alt="">` : escapeHtmlLocal(initials(row.name || "User"));
     const line = (label, value) => value ? `<p><span>${label}</span><b>${escapeHtmlLocal(String(value))}</b></p>` : "";
     return `<article class="mp-person-card">
-      <button type="button" class="mp-dir-avatar mp-person-avatar" data-mp-person="${escapeHtmlLocal(String(row.id))}" aria-label="${escapeHtmlLocal(row.name || "")}">${avatar}</button>
-      <button type="button" class="mp-dir-head-name" data-mp-person="${escapeHtmlLocal(String(row.id))}">${escapeHtmlLocal(row.name || "")}</button>
+      <button type="button" class="mp-dir-avatar mp-person-avatar" data-mp-person="${escapeHtmlLocal(mpPersonAttr(row))}" aria-label="${escapeHtmlLocal(row.name || "")}">${avatar}</button>
+      <button type="button" class="mp-dir-head-name" data-mp-person="${escapeHtmlLocal(mpPersonAttr(row))}">${escapeHtmlLocal(row.name || "")}</button>
       <span class="mp-person-id">ID ${escapeHtmlLocal(String(row.id))}</span>
       <span class="mp-person-desig">${escapeHtmlLocal(row.designation || "")}</span>
       <div class="mp-person-meta">
@@ -4280,7 +4280,7 @@ function renderManpowerPeople() {
         ${line("Work Location", row.workLocation)}${line("Shift", row.shift)}${line("Supervisor", row.supervisor)}
         ${salaryAllowed && row.salary != null ? line(`Salary ${salaryYear}`, Number(row.salary).toLocaleString()) : ""}
       </div>
-      <button type="button" class="btn mp-dir-view mp-person-view" data-mp-person="${escapeHtmlLocal(String(row.id))}">View Profile</button>
+      <button type="button" class="btn mp-dir-view mp-person-view" data-mp-person="${escapeHtmlLocal(mpPersonAttr(row))}">View Profile</button>
     </article>`;
   };
   if (tableEl) {
@@ -4311,12 +4311,12 @@ function renderManpowerPeople() {
       const headCard = headRow ? `
         <div class="mp-mgmt-head-wrap">
           <article class="mp-mgmt-head">
-            <button type="button" class="mp-dir-avatar mp-dir-avatar-lg" data-mp-person="${escapeHtmlLocal(String(headRow.id))}" aria-label="${escapeHtmlLocal(headRow.name || "")}">${headAvatar}</button>
-            <button type="button" class="mp-dir-head-name mp-mgmt-head-name" data-mp-person="${escapeHtmlLocal(String(headRow.id))}">${escapeHtmlLocal(headRow.name || "")}</button>
+            <button type="button" class="mp-dir-avatar mp-dir-avatar-lg" data-mp-person="${escapeHtmlLocal(mpPersonAttr(headRow))}" aria-label="${escapeHtmlLocal(headRow.name || "")}">${headAvatar}</button>
+            <button type="button" class="mp-dir-head-name mp-mgmt-head-name" data-mp-person="${escapeHtmlLocal(mpPersonAttr(headRow))}">${escapeHtmlLocal(headRow.name || "")}</button>
             <span class="mp-dir-head-role">${escapeHtmlLocal(mgmtRole)}</span>
             <span class="mp-dir-head-desig">${escapeHtmlLocal(headRow.designation || "")}</span>
             <span class="mp-person-id">ID ${escapeHtmlLocal(String(headRow.id))}</span>
-            <button type="button" class="btn mp-dir-view mp-person-view" data-mp-person="${escapeHtmlLocal(String(headRow.id))}">View Profile</button>
+            <button type="button" class="btn mp-dir-view mp-person-view" data-mp-person="${escapeHtmlLocal(mpPersonAttr(headRow))}">View Profile</button>
           </article>
         </div>` : "";
       const panelEl = $("#manpowerMgmtPanel");
@@ -4328,8 +4328,8 @@ function renderManpowerPeople() {
             <article class="mp-dir-floor mp-tech-floor">
               <div class="mp-mgmt-floor-head">${escapeHtmlLocal(mgmtTitle)} — ${escapeHtmlLocal(f.displayName)}</div>
               <div class="mp-dir-floor-body">
-                ${f.head ? `<button type="button" class="mp-dir-avatar" data-mp-person="${escapeHtmlLocal(String(f.head.id))}" aria-label="${escapeHtmlLocal(f.head.name || "")}">${mpPersonPhoto(f.head) ? `<img src="${mpPersonPhoto(f.head)}" alt="">` : escapeHtmlLocal(initials(f.head.name || "User"))}</button>
-                <button type="button" class="mp-dir-head-name" data-mp-person="${escapeHtmlLocal(String(f.head.id))}">${escapeHtmlLocal(f.head.name || "")}</button>
+                ${f.head ? `<button type="button" class="mp-dir-avatar" data-mp-person="${escapeHtmlLocal(mpPersonAttr(f.head))}" aria-label="${escapeHtmlLocal(f.head.name || "")}">${mpPersonPhoto(f.head) ? `<img src="${mpPersonPhoto(f.head)}" alt="">` : escapeHtmlLocal(initials(f.head.name || "User"))}</button>
+                <button type="button" class="mp-dir-head-name" data-mp-person="${escapeHtmlLocal(mpPersonAttr(f.head))}">${escapeHtmlLocal(f.head.name || "")}</button>
                 <span class="mp-dir-head-role">${escapeHtmlLocal(f.head.designation || "")}</span>` : `<span class="mp-dir-avatar mp-dir-avatar-empty" aria-hidden="true">👥</span>`}
                 <span class="mp-dir-team-count">${Number(f.rows).toLocaleString()} ${f.rows === 1 ? "Member" : "Members"}</span>
                 <button type="button" class="btn mp-dir-view" data-mp-exclusive="1" data-mp-scope='${escapeHtmlLocal(JSON.stringify({ group: mgmtTitle, floor: f.floor }))}'>View Floor</button>
@@ -4537,8 +4537,19 @@ function mpResolvePhoto(id, photo, photoUpdatedAt) {
   if (bundled && MP_BUNDLED_PHOTO_STAMPS[key] && ts <= MP_BUNDLED_PHOTO_STAMPS[key]) return bundled;
   return mpValidPhoto(photo) || bundled;
 }
+// Mohammad Iqbal Hossan (Department Head from 2026-12-21) has no
+// Employee ID yet (user will give it later), so his bundled photo is
+// keyed by name until then.
+const MP_BUNDLED_PHOTOS_BY_NAME = { "mohammad iqbal hossan": "data:image/jpeg;base64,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" };
 function mpPersonPhoto(person) {
-  return mpResolvePhoto(person && person.id, person && person.photo, person && person.photoUpdatedAt);
+  const byId = mpResolvePhoto(person && person.id, person && person.photo, person && person.photoUpdatedAt);
+  if (byId) return byId;
+  return MP_BUNDLED_PHOTOS_BY_NAME[String((person && person.name) || "").trim().toLowerCase()] || "";
+}
+
+function mpPersonAttr(person) {
+  const id = String((person && person.id) || "").trim();
+  return id || ("name:" + String((person && person.name) || "").trim().replace(/\s+/g, " ").toUpperCase());
 }
 
 // Resize a chosen photo to a small square JPEG data URL (<=256px,
@@ -4851,7 +4862,7 @@ function renderManpowerPerson() {
     : "";
   const field = (label, value) => `<div class="mp-detail-field"><small>${escapeHtml(label)}</small><strong>${escapeHtml(value == null || value === "" ? "—" : String(value))}</strong></div>`;
   const supervisorHtml = detail.supervisor
-    ? `<button type="button" class="mp-link" data-mp-person="${escapeHtml(String(detail.supervisor.id))}">${escapeHtml(detail.supervisor.name)}</button>`
+    ? `<button type="button" class="mp-link" data-mp-person="${escapeHtml(mpPersonAttr(detail.supervisor))}">${escapeHtml(detail.supervisor.name)}</button>`
     : escapeHtml(p.supervisor || "—");
   // Salary, per year, labelled "Salary 2026" / "Salary 2027" — only the
   // years the main process left visible for this user (and this person).
@@ -4894,6 +4905,8 @@ function renderManpowerPerson() {
         <div class="mp-detail-grid">
           <div class="mp-detail-field"><small>Service Length</small><strong>${escapeHtml(mpServiceLength(p.joiningDate))}</strong></div>
           ${field("Joining Date", p.joiningDate)}
+          ${field("Qualification", p.qualification)}
+          ${field("Date of Birth", p.dateOfBirth)}
           ${field("Phone", p.phone)}
           ${field("IP Number", mpIpNumber(p))}
           ${field("Email", mpEmail(p))}

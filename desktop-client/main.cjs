@@ -5761,6 +5761,8 @@ const MP_HEADER_ALIASES = {
   "EMPLOYEE NAME": ["NAME"],
   "WORK LOCATION": ["LOCATION"],
   "JOINING DATE": ["JOINING", "DATE OF JOINING"],
+  Qualification: ["QUALIFICATION", "EDUCATION"],
+  "DATE OF BIRTH": ["DATE OF BIRTH", "DOB", "BIRTH DATE"],
   Sellary: ["SALARY"],
   "Phone number": ["PHONE", "MOBILE NUMBER"],
   "IP Number": ["IP NUMBER", "IP", "TELEPHONE NUMBER", "TELEPHONE", "EXTENSION"],
@@ -6001,6 +6003,8 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     workPlace: at("Work Place"),
     shift: cleanMpShift(at("shift")),
     joiningDate: mpJoiningDate(cells[headerMap.get("JOINING DATE")]),
+    qualification: at("Qualification"),
+    dateOfBirth: mpJoiningDate(cells[headerMap.get("DATE OF BIRTH")]),
     salary: latestYear ? salaryByYear[latestYear] : null,
     salaryYears: latestYear,
     salaryByYear,
@@ -6051,7 +6055,7 @@ function parseManpowerGrids(grids) {
     const cells = matrix[i] || [];
     if (!cells.some((v) => mpCellText(v) !== "")) continue;
     const person = mpRowFromCells(cells, header.headerMap, header.salaryYearColumns, defaultYear);
-    if (!person.id || !person.name) { skipped += 1; continue; }
+    if (!person.name) { skipped += 1; continue; } // ID may be pending (e.g. new Department Head 2026-12-21)
     person.sl = rows.length + 1;
     rows.push(person);
   }
@@ -6067,7 +6071,10 @@ function emptyManpowerData() {
 }
 
 function mpPersonKey(person) {
-  return normMpText(person?.id);
+  const id = normMpText(person?.id);
+  if (id) return id;
+  const name = normMpText(person?.name);
+  return name ? "name:" + name : "";
 }
 
 function mpFieldChanged(oldValue, newValue) {
@@ -6097,7 +6104,7 @@ function mergeManpowerData(existing, uploaded) {
   });
   const byKey = new Map(rows.map((r) => [mpPersonKey(r), r]));
   const totals = { added: 0, updated: 0, unchanged: 0, skipped: 0 };
-  const fields = ["name", "designation", "department", "workLocation", "floor", "group", "workPlace", "shift", "joiningDate", "phone", "ipNumber", "email", "jobDescription", "sop"];
+  const fields = ["name", "designation", "department", "workLocation", "floor", "group", "workPlace", "shift", "joiningDate", "qualification", "dateOfBirth", "phone", "ipNumber", "email", "jobDescription", "sop"];
   for (const incoming of (uploaded?.rows || [])) {
     const key = mpPersonKey(incoming);
     if (!key) { totals.skipped += 1; continue; }
@@ -6207,7 +6214,7 @@ function manpowerReplacePreview(existing, uploaded) {
   var seen = {};
   var totals = { added: 0, updated: 0, unchanged: 0, removed: 0, skipped: 0, duplicates: 0 };
   var removedNames = [];
-  var fields = ["name", "designation", "department", "workLocation", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "phone"];
+  var fields = ["name", "designation", "department", "workLocation", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "qualification", "dateOfBirth", "phone"];
   incoming.forEach(function (row) {
     var key = mpPersonKey(row);
     if (!key || !row.name) { totals.skipped += 1; return; }
@@ -6242,7 +6249,7 @@ function replaceManpowerData(existing, uploaded) {
       if (!validMpPhoto(person.photo) && validMpPhoto(cur.photo)) {
         person.photo = cur.photo; person.photoUpdatedAt = cur.photoUpdatedAt || "";
       }
-      ["sop", "jobDescription", "ipNumber", "email", "phone"].forEach(function (f) {
+      ["sop", "jobDescription", "ipNumber", "email", "phone", "qualification", "dateOfBirth"].forEach(function (f) {
         if (!String(person[f] || "").trim() && String(cur[f] || "").trim()) person[f] = cur[f];
       });
       if (!Object.keys(person.salaryByYear || {}).length && Object.keys(cur.salaryByYear || {}).length
@@ -6753,7 +6760,7 @@ function manpowerMasterHeader(rows) {
   return [
     "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
     "Serial", "Team Head", "Floor", "Group", "Supervisor", "Work Place", "shift",
-    "JOINING DATE", ...years.map((y) => `Salary ${y}`), "Phone number", "IP Number", "Email", "Job Description", "SOP", "Photo", "Photo Updated At",
+    "JOINING DATE", "Qualification", "DATE OF BIRTH", ...years.map((y) => `Salary ${y}`), "Phone number", "IP Number", "Email", "Job Description", "SOP", "Photo", "Photo Updated At",
   ];
 }
 
@@ -6777,6 +6784,8 @@ function manpowerToAoA(rows) {
       r.workPlace ?? "",
       r.shift ?? "",
       r.joiningDate ?? "",
+      r.qualification ?? "",
+      r.dateOfBirth ?? "",
       ...years.map((y) => r.salaryByYear?.[y] ?? ""),
       r.phone ?? "",
       r.ipNumber ?? "",
@@ -7791,7 +7800,7 @@ let cachedSnapshot = null; // { key, value }
 const MANPOWER_DIR = "manpower";
 const MANPOWER_MASTER_FILE = "Manpower.xlsx";
 const MANPOWER_BACKUPS_KEEP = 5;
-const MP_BUNDLED_SEED_STAMP = "2026-12-19T13:23:00+06:00"; // bundled Excel 01-Knitting_Team-0b844e42.xlsx (2026-12-19)
+const MP_BUNDLED_SEED_STAMP = "2026-12-21T10:29:00+06:00"; // bundled Excel 01-Knitting_Team-5cf6f23e.xlsx (2026-12-21, Mohammad Iqbal Hossan replaces Md. Abdul Mabud)
 
 function readManpowerWorkbook(workbook) {
   const grids = workbook.SheetNames.map((name) => ({
@@ -12529,7 +12538,7 @@ function summarizeUserActivity(events) {
     const scope = await manpowerSalaryScope(event);
     const salaryAllowed = scope.level !== "none";
     const data = await loadManpowerData();
-    const person = data.rows.find((r) => String(r.id) === String(payload?.id));
+    const person = data.rows.find((r) => String(r.id) === String(payload?.id) || mpPersonKey(r) === String(payload?.id));
     if (!person) return { ok: false, message: "Person not found." };
     // 1.0.44: supervisor + team below come ONLY from exact J links.
     // Blank or unresolvable J => supervisor null (the renderer shows
