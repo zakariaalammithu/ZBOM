@@ -3088,6 +3088,7 @@ var MP_HEADER_ALIASES = {
   Photo: ["PHOTO", "PHOTO DATA"],
   "Team Head": ["TEAM HEAD", "TEAMHEAD"],
   Email: ["EMAIL", "E-MAIL", "EMAIL ADDRESS", "MAIL"],
+  FloorAll: ["FLOOR / ALL", "FLOOR ALL", "TEAM FLOOR", "FLOORALL"],
   "Photo Updated At": ["PHOTO UPDATED AT"]
 };
 
@@ -3100,12 +3101,9 @@ function validMpPhoto(value) {
 }
 
 var MP_SHIFT_MAP = {
-  shift: "Shift",
-  "#n/a": "",
-  "n/a": "",
-  "b shift": "B Shift",
-  relaver: "Relaver",
-  general: "General"
+  shift: "Shift", "#n/a": "", "n/a": "", relaver: "Relaver", general: "General",
+  shifting: "Shifting", "a shift": "A shift", "c shift": "C shift",
+  "b shift fixt": "B Shift Fixed", "b shift fixed": "B Shift Fixed"
 };
 
 function mpPad2(n) {
@@ -3138,8 +3136,49 @@ function normMpHeader(value) {
 function cleanMpShift(value) {
   var raw = mpCellText(value);
   if (!raw) return "";
+  if (raw === "B Shift") return "B Shift";
+  if (raw.toLowerCase() === "b shift") return "B shift";
   var mapped = MP_SHIFT_MAP[raw.toLowerCase()];
   return mapped !== undefined ? mapped : raw;
+}
+// Shift rotation (user 2026-12-24): Excel SHIFT = shift from 1 Jan 2027;
+// A/B/C rotate A->B->C on 1, 8, 16, 24 each month. General, fixed B,
+// Relaver and Shifting never change. Earlier dates count backwards.
+function mpShiftPeriod(date) {
+  var d = date instanceof Date ? date : new Date(date || Date.now());
+  var bucket = d.getDate() < 8 ? 0 : d.getDate() < 16 ? 1 : d.getDate() < 24 ? 2 : 3;
+  return (d.getFullYear() * 12 + d.getMonth()) * 4 + bucket;
+}
+function mpCurrentShift(baseShift, date) {
+  var base = cleanMpShift(baseShift);
+  var m = base.match(/^([ABC]) shift$/);
+  if (!m) return base;
+  var letters = ["A", "B", "C"];
+  var diff = mpShiftPeriod(date) - mpShiftPeriod(new Date(2027, 0, 1));
+  return letters[(((letters.indexOf(m[1]) + diff) % 3) + 3) % 3] + " shift";
+}
+function mpNextShiftChange(date) {
+  var d = date instanceof Date ? new Date(date) : new Date(date || Date.now());
+  var day = d.getDate();
+  var next = day < 8 ? new Date(d.getFullYear(), d.getMonth(), 8)
+    : day < 16 ? new Date(d.getFullYear(), d.getMonth(), 16)
+    : day < 24 ? new Date(d.getFullYear(), d.getMonth(), 24)
+    : new Date(d.getFullYear(), d.getMonth() + 1, 1);
+  return next.getFullYear() + "-" + mpPad2(next.getMonth() + 1) + "-" + mpPad2(next.getDate());
+}
+function mpWithCurrentShift(row, date) {
+  if (!row) return row;
+  var copy = Object.assign({}, row);
+  copy.baseShift = cleanMpShift(row.baseShift || row.shift);
+  copy.shift = mpCurrentShift(copy.baseShift, date);
+  copy.nextShiftChange = /^[ABC] shift$/.test(copy.baseShift) ? mpNextShiftChange(date) : "";
+  return copy;
+}
+function mpFloorAllOf(row) {
+  var v = String((row && row.floorAll) || "").trim();
+  if (v) return v;
+  var f = String((row && row.floor) || "").trim();
+  return f === "Unit-1" ? "Floor 1" : f === "Unit-2" ? "Floor 2" : f === "Unit-3" ? "Floor 3" : /^flat/i.test(f) ? "COLLAR" : "";
 }
 
 function mpJoiningDate(value) {
@@ -3254,7 +3293,7 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
       ? mpCellText(cells[workLocationIdx + 1]) : "";
   var section = serial || "";
   var teamHead = hasTeamHeadCol
-    ? /team\s*head|^head$|^yes$|^true$|^1$/i.test(at("Team Head")) : undefined;
+    ? /team\s*head|head of department|^head$|^yes$|^true$|^1$/i.test(at("Team Head")) : undefined;
   var group = headerMap.has("Group") ? at("Group")
     : floorIdx !== undefined && cells[floorIdx + 1] !== undefined
       ? mpCellText(cells[floorIdx + 1]) : "";
@@ -3285,7 +3324,7 @@ function mpRowFromCells(cells, headerMap, salaryYearColumns, defaultYear) {
     department: /circu+l+ar knitting/i.test(at("DEPARTMENT")) ? "Knitting" : at("DEPARTMENT"),
     workLocation: at("WORK LOCATION"),
     section: section,
-    floor: at("Floor"),
+    floor: at("Floor"), floorAll: at("FloorAll"),
     group: group,
     supervisor: supervisor,
     workPlace: at("Work Place"),
@@ -3341,6 +3380,8 @@ function parseManpowerGrids(grids) {
     if (!anyText) continue;
     var person = mpRowFromCells(cells, found.header.headerMap, found.header.salaryYearColumns, defaultYear);
     if (!person.name) { skipped += 1; continue; } // ID may be pending (e.g. new Department Head 2026-12-21)
+    if (!person.floorAll && /^(ALL|Floor [123]|COLLAR)$/i.test(mpCellText(cells[22]))) person.floorAll = mpCellText(cells[22]);
+    if (!person.department) person.department = /^flat/i.test(person.floor) ? "Flat Knitting" : "Knitting";
     person.sl = rows.length + 1;
     rows.push(person);
   }
@@ -3485,7 +3526,7 @@ function manpowerReplacePreview(existing, uploaded) {
   var seen = {};
   var totals = { added: 0, updated: 0, unchanged: 0, removed: 0, skipped: 0, duplicates: 0 };
   var removedNames = [];
-  var fields = ["name", "designation", "department", "workLocation", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "qualification", "dateOfBirth", "phone"];
+  var fields = ["name", "designation", "department", "workLocation", "floor", "group", "supervisor", "workPlace", "shift", "joiningDate", "qualification", "dateOfBirth", "phone", "floorAll", "email", "ipNumber"];
   incoming.forEach(function (row) {
     var key = mpPersonKey(row);
     if (!key || !row.name) { totals.skipped += 1; return; }
@@ -3626,7 +3667,7 @@ function mpPersonSummary(row) {
   if (!row) return null;
   return {
     id: row.id, name: row.name || "", designation: row.designation || "",
-    group: mpGroupDisplay(mpEffectiveGroup(row)), floor: row.floor || "", department: row.department || "", workLocation: row.workLocation || "", shift: row.shift || "", supervisor: row.supervisor || "",
+    group: mpGroupDisplay(mpEffectiveGroup(row)), floor: row.floor || "", department: row.department || "", workLocation: row.workLocation || "", shift: mpCurrentShift(row.shift), baseShift: cleanMpShift(row.shift), floorAll: mpFloorAllOf(row), supervisor: row.supervisor || "",
     photo: validMpPhoto(row.photo), teamHead: mpIsTeamHead(row)
   };
 }
@@ -3637,8 +3678,8 @@ function mpSenioritySort(rows) {
       (a.sl || 0) - (b.sl || 0);
   });
 }
-var MP_TEAM_ORDER = ["SAP Fabric Code Team", "Fabric Code Team", "Sample & Development", "Technical", "Yarn Dyed", "Subcontract", "SubContact", "Excel Order Sheet", "Order Sheet", "Knitting Online", "Online", "Fabric Delivery", "Delivery", "Yarn Received & Delivery", "Yarn", "Knitting SOP & Job Card", "Knitting SOP", "Finishing Job Card", "Barcode Operator"];
-var MP_TEAM_EXCLUDE = { "head of department": 1, "head of east jamirdia": 1, "knitting production planning": 1, "floor inchange": 1, "floor incharge": 1, "shift incharge": 1, "m c operator": 1, "mc operator": 1, "machine operator": 1, "no group": 1, "": 1 };
+var MP_TEAM_ORDER = ["SAP Fabric Code Team", "Sample & Development", "Subcontract", "Excel Order Sheet", "Yarn Dyed", "Knitting SOP & Job Card", "Technical", "Yarn Packaging & delivery", "SAP Delivery", "Delivery", "Yarn Allocation", "Reconing & Barcode Machine", "Office"];
+var MP_TEAM_EXCLUDE = { "head of department": 1, "head of east jamirdia": 1, "knitting production planning": 1, "floor inchange": 1, "floor incharge": 1, "shift incharge": 1, "m c operator": 1, "mc operator": 1, "machine operator": 1, "knitting online": 1, "germents online": 1, "garments online": 1, "no group": 1, "": 1 };
 
 // View Floor team (user 2026-12-17): only the Floor Incharge and the
 // people under them in the Excel Supervisor column (direct reports
@@ -3751,7 +3792,7 @@ function manpowerDirectory(rows) {
     var incharge = mpSenioritySort(grp(["floor inchange", "floor incharge"]))[0] || null;
     var shift = mpSenioritySort(grp(["shift incharge"]));
     return {
-      floor: floor, displayName: floor === "Unit-1" ? "Floor 1" : floor === "Unit-2" ? "Floor 2" : floor === "Unit-3" ? "Floor 3" : floor, rows: Object.keys(mpFloorTeamIds(list, floor)).length, floorTotal: inFloor.length,
+      floor: floor, displayName: floor, floorAll: floor === "Unit-1" ? "Floor 1" : floor === "Unit-2" ? "Floor 2" : floor === "Unit-3" ? "Floor 3" : "COLLAR", rows: list.filter(function (r) { return mpFloorAllOf(r) === (floor === "Unit-1" ? "Floor 1" : floor === "Unit-2" ? "Floor 2" : floor === "Unit-3" ? "Floor 3" : "COLLAR"); }).length, floorTotal: inFloor.length,
       incharge: mpPersonSummary(incharge),
       shiftIncharges: shift.map(mpPersonSummary),
       mcOperators: grp(["m c operator", "mc operator", "machine operator"]).length
@@ -3768,9 +3809,9 @@ function manpowerDirectory(rows) {
 function aggregateManpower(rows, scope) {
   var list = Array.isArray(rows) ? rows : [];
   var s = scope || {};
-  var hasScope = !!(s.department || s.floor || s.floorTeam || s.designation || s.supervisor || s.shift || s.group || s.workLocation);
+  var hasScope = !!(s.department || s.floor || s.floorTeam || s.floorAll || s.designation || s.supervisor || s.shift || s.group || s.workLocation);
   var scoped = hasScope
-    ? filterManpowerPeople(list, { query: "", department: s.department || "", floor: s.floor || "", floorTeam: s.floorTeam || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" })
+    ? filterManpowerPeople(list, { query: "", department: s.department || "", floor: s.floor || "", floorTeam: s.floorTeam || "", floorAll: s.floorAll || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" })
     : list;
   var group = function (keyOf) {
     var map = new Map();
@@ -3795,9 +3836,9 @@ function aggregateManpower(rows, scope) {
     circular: circular,
     flat: flat,
     scopeTotal: scoped.length,
-    scope: hasScope ? { department: s.department || "", floor: s.floor || "", floorTeam: s.floorTeam || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" } : null,
+    scope: hasScope ? { department: s.department || "", floor: s.floor || "", floorTeam: s.floorTeam || "", floorAll: s.floorAll || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" } : null,
     byFloor: group(function (r) { return mpFloorKeyNorm(r); }),
-    byShift: group(function (r) { return r.shift; }),
+    byShift: group(function (r) { return mpCurrentShift(r.shift); }),
     byDesignation: sortManpowerDesignations(group(function (r) { return r.designation; })),
     byGroup: sortManpowerGroups(group(function (r) { return mpGroupDisplay(mpEffectiveGroup(r)) || MP_NO_GROUP; })),
     bySupervisor: group(function (r) { return r.supervisor || MP_NO_SUPERVISOR; }),
@@ -3966,13 +4007,15 @@ function filterManpowerPeople(rows, opts) {
   var wl = ((opts && opts.workLocation) || "").trim();
   var ft = ((opts && opts.floorTeam) || "").trim();
   var ftIds = ft ? mpFloorTeamIds(rows, ft) : null;
+  var fa = ((opts && opts.floorAll) || "").trim();
   return sortManpowerBySerial((Array.isArray(rows) ? rows : []).filter(function (r) {
     if (ftIds && !ftIds[String(r.id)]) return false;
+    if (fa && mpFloorAllOf(r) !== fa) return false;
     if (f && mpFloorKeyNorm(r) !== (/^flat/i.test(f) ? "Flat Knitting" : f)) return false;
     if (d && mpDeptKeyNorm(r) !== (/^flat/i.test(d) ? "Flat Knitting" : d)) return false;
     if (dg && (r.designation || "").trim() !== dg) return false;
     if (sv && (sv === MP_NO_SUPERVISOR ? (r.supervisor || "").trim() !== "" : (r.supervisor || "").trim() !== sv)) return false;
-    if (sh && (r.shift || "").trim() !== sh) return false;
+    if (sh && mpCurrentShift(r.shift) !== sh) return false;
     if (gr && (gr === MP_NO_GROUP ? mpEffectiveGroup(r) !== "" : mpGroupDisplay(mpEffectiveGroup(r)) !== mpGroupDisplay(gr))) return false;
     if (wl && (r.workLocation || "").trim() !== wl) return false;
     return manpowerRowMatches(r, opts && opts.query);
@@ -3997,7 +4040,7 @@ function manpowerMasterHeader(rows) {
   var years = manpowerSalaryYears(rows);
   var header = [
     "Sl", "ID", "EMPLOYEE NAME", "DESIGNATION", "DEPARTMENT", "WORK LOCATION",
-    "Serial", "Team Head", "Floor", "Group", "Supervisor", "Work Place", "shift",
+    "Serial", "Team Head", "Floor", "Floor / ALL", "Group", "Supervisor", "Work Place", "shift",
     "JOINING DATE", "Qualification", "DATE OF BIRTH"
   ];
   years.forEach(function (y) { header.push("Salary " + y); });
@@ -4019,7 +4062,7 @@ function manpowerToAoA(rows) {
       r.workLocation == null ? "" : r.workLocation,
       r.serial != null ? r.serial : r.section == null ? "" : r.section,
       r.teamHead ? "Team Head" : "",
-      r.floor == null ? "" : r.floor,
+      r.floor == null ? "" : r.floor, mpFloorAllOf(r),
       r.group == null ? "" : r.group,
       r.supervisor == null ? "" : r.supervisor,
       r.workPlace == null ? "" : r.workPlace,
@@ -5023,7 +5066,7 @@ async function ensureSapAssistantSeed() {
       pageSize: pageSize,
       pages: pages,
       salaryAllowed: false,
-      rows: rows.slice((page - 1) * pageSize, page * pageSize)
+      rows: rows.slice((page - 1) * pageSize, page * pageSize).map(function (r) { return mpWithCurrentShift(r); })
     };
   }
 
@@ -5044,9 +5087,9 @@ async function ensureSapAssistantSeed() {
     return {
       ok: true,
       salaryAllowed: false,
-      person: person,
-      team: team,
-      supervisor: supervisor,
+      person: mpWithCurrentShift(person),
+      team: team.map(function (r) { return mpWithCurrentShift(r); }),
+      supervisor: supervisor ? mpWithCurrentShift(supervisor) : null,
       teamCount: team.length
     };
   }
