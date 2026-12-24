@@ -5832,8 +5832,9 @@ function cleanMpShift(value) {
   const mapped = MP_SHIFT_MAP[raw.toLowerCase()];
   return mapped !== undefined ? mapped : raw;
 }
-// Shift rotation (user 2026-12-24): the Excel SHIFT column is the shift
-// from 1 January 2027. A/B/C rotate A->B->C on the 1st, 8th, 16th and
+// Shift rotation (user 2026-12-24, direction corrected same night): the
+// Excel SHIFT column is the shift from 1 January 2027. A/B/C rotate
+// A->C->B->A on the 1st, 8th, 16th and
 // 24th of every month (next change 1st of next month). General, fixed
 // B ("B Shift" / "B Shift Fixed"), Relaver and Shifting never change.
 // Dates before 2027-01-01 count backwards the same way, so today shows
@@ -5847,7 +5848,7 @@ function mpCurrentShift(baseShift, date) {
   const base = cleanMpShift(baseShift);
   const m = base.match(/^([ABC]) shift$/);
   if (!m) return base;
-  const letters = ["A", "B", "C"];
+  const letters = ["A", "C", "B"];
   const diff = mpShiftPeriod(date) - mpShiftPeriod(new Date(2027, 0, 1));
   return letters[(((letters.indexOf(m[1]) + diff) % 3) + 3) % 3] + " shift";
 }
@@ -5873,6 +5874,22 @@ function mpFloorAllOf(row) {
   if (v) return v;
   const f = String((row && row.floor) || "").trim();
   return f === "Unit-1" ? "Floor 1" : f === "Unit-2" ? "Floor 2" : f === "Unit-3" ? "Floor 3" : /^flat/i.test(f) ? "COLLAR" : "";
+}
+
+
+function mpTodayShiftCategory(baseShift, date) {
+  const cur = mpCurrentShift(baseShift, date);
+  if (cur === "B Shift" || cur === "B Shift Fixed") return "Fixed B";
+  return cur || "No shift";
+}
+function mpFloorAllLabel(row) {
+  const fa = mpFloorAllOf(row);
+  if (fa === "Floor 1") return "Unit-1";
+  if (fa === "Floor 2") return "Unit-2";
+  if (fa === "Floor 3") return "Unit-3";
+  if (fa === "COLLAR") return "Flat Knitting";
+  if (fa === "ALL") return "ALL";
+  return fa || String((row && row.floor) || "").trim() || "Unclassified";
 }
 
 function mpJoiningDate(value) {
@@ -6492,7 +6509,7 @@ function mpPersonSummary(row) {
   if (!row) return null;
   return {
     id: row.id, name: row.name || "", designation: row.designation || "",
-    group: mpGroupDisplay(mpEffectiveGroup(row)), floor: row.floor || "", department: row.department || "", workLocation: row.workLocation || "", shift: mpCurrentShift(row.shift), baseShift: cleanMpShift(row.shift), floorAll: mpFloorAllOf(row), supervisor: row.supervisor || "",
+    group: mpGroupDisplay(mpEffectiveGroup(row)), groupRaw: mpEffectiveGroup(row), floor: row.floor || "", department: row.department || "", workLocation: row.workLocation || "", shift: mpCurrentShift(row.shift), baseShift: cleanMpShift(row.shift), floorAll: mpFloorAllOf(row), supervisor: row.supervisor || "",
     photo: validMpPhoto(row.photo), teamHead: mpIsTeamHead(row)
   };
 }
@@ -6631,6 +6648,98 @@ function manpowerDirectory(rows) {
   };
 }
 
+// Team sheet download (user 2026-12-24): Admin-only Excel arranged
+// exactly like the 'Team' sheet of the user's Knitting Team file —
+// Department Head box (G2:G4, yellow label), senior boxes (E6/I6),
+// team boxes in two rows (13/14/15 and 19/20, 'View Team' text),
+// Unit floor boxes (23-26, 'Floor Inchange' as in the sheet).
+// Generated from current directory data, never a stored copy.
+var MP_TEAM_SHEET_WIDTHS = [18.28515625, 3.85546875, 16, 3.85546875, 16, 3.85546875, 19, 3.85546875, 16, 3.85546875, 16, 3.85546875, 16, 3.85546875, 16];
+var MP_TEAM_SHEET_STYLES_XML =
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+  '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+  '<numFmts count="0"/>' +
+  '<fonts count="2">' +
+  '<font><sz val="11"/><color theme="1"/><name val="Calibri"/><family val="2"/><scheme val="minor"/></font>' +
+  '<font><sz val="9"/><color theme="1"/><name val="Calibri"/><family val="2"/><scheme val="minor"/></font>' +
+  '</fonts>' +
+  '<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>' +
+  '<fill><patternFill patternType="solid"><fgColor rgb="FFFFFF00"/><bgColor indexed="64"/></patternFill></fill></fills>' +
+  '<borders count="3">' +
+  '<border><left/><right/><top/><bottom/><diagonal/></border>' +
+  '<border><left style="hair"/><right style="hair"/><top style="hair"/><bottom style="hair"/><diagonal/></border>' +
+  '<border><left style="thin"/><right style="thin"/><top style="thin"/><bottom style="thin"/><diagonal/></border>' +
+  '</borders>' +
+  '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+  '<cellXfs count="6">' +
+  '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>' + // 0 default
+  '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment vertical="center" shrinkToFit="1"/></xf>' + // 1 Head of Department (yellow)
+  '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" applyAlignment="1"><alignment shrinkToFit="1"/></xf>' + // 2 head/senior text
+  '<xf numFmtId="0" fontId="1" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" shrinkToFit="1"/></xf>' + // 3 team name
+  '<xf numFmtId="0" fontId="1" fillId="0" borderId="2" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment shrinkToFit="1"/></xf>' + // 4 team head
+  '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment shrinkToFit="1"/></xf>' + // 5 View Team / floor text
+  '</cellXfs>' +
+  '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+  '<dxfs count="0"/><tableStyles count="0" defaultTableStyle="TableStyleMedium9" defaultPivotStyle="PivotStyleMedium4"/>' +
+  '</styleSheet>';
+function mpTeamSheetData(rows) {
+  var dir = manpowerDirectory(rows);
+  var aoa = [];
+  for (var r = 0; r < 26; r += 1) aoa.push(new Array(15).fill(""));
+  var styles = {};
+  var colName = function (c) { return String.fromCharCode(65 + c); };
+  var put = function (row, col, value, xf) {
+    aoa[row - 1][col] = value == null ? "" : String(value);
+    if (xf) styles[colName(col) + row] = xf;
+  };
+  var head = dir.departmentHead;
+  put(2, 6, "Head of Department", 1);
+  if (head) { put(3, 6, head.name, 2); put(4, 6, head.designation, 2); }
+  (dir.seniorHeads || []).slice(0, 2).forEach(function (p, i) {
+    var col = i === 0 ? 4 : 8;
+    put(6, col, p.name, 2); put(7, col, p.groupRaw || p.group, 2); put(8, col, p.designation, 2);
+  });
+  var shortName = function (name) {
+    var parts = String(name || "").trim().split(/\s+/).filter(function (w) { return !/^(md\.?|mohammad|muhammad)$/i.test(w); });
+    return parts[0] || "";
+  };
+  var teamHeadText = function (t) {
+    if (t.floorSplit && t.floorSplit.length) {
+      return t.floorSplit.slice(0, 3).map(function (f) { return shortName(f.head && f.head.name); }).filter(Boolean).join(" / ");
+    }
+    return t.head ? t.head.name : "";
+  };
+  var cols = [0, 2, 4, 6, 8, 10, 12];
+  (dir.teams || []).forEach(function (t, i) {
+    var col, nameRow;
+    if (i < 7) { col = cols[i]; nameRow = 13; }
+    else if (i < 13) { col = cols[i - 7]; nameRow = 19; }
+    else { col = cols[(i - 13) % 7]; nameRow = 29 + Math.floor((i - 13) / 7) * 4; }
+    while (aoa.length < nameRow + 2) aoa.push(new Array(15).fill(""));
+    put(nameRow, col, t.name, 3);
+    if (nameRow === 13 || nameRow >= 29) put(nameRow + 1, col, teamHeadText(t), 4);
+    put(nameRow === 19 ? 20 : nameRow + 2, col, "View Team", 5);
+  });
+  // The user's sheet carries a 'View Team' at M20 with no team above
+  // it; kept so the download matches the sheet exactly.
+  if ((dir.teams || []).length >= 13) put(20, 12, "View Team", 5);
+  (dir.floors || []).slice(0, 4).forEach(function (f, i) {
+    var col = [2, 4, 6, 8][i];
+    put(23, col, f.displayName || f.floor, 5);
+    put(24, col, f.incharge ? f.incharge.name : "", 5);
+    put(25, col, "Floor Inchange", 5);
+    put(26, col, "View Team", 5);
+  });
+  return { aoa: aoa, styles: styles };
+}
+function mpTeamSheetStyleXml(xml, styles) {
+  return String(xml).replace(/<c\b([^>]*)>/g, function (tag, attrs) {
+    var m = /r="([A-Z]+\d+)"/.exec(attrs);
+    if (!m || !styles[m[1]]) return tag;
+    return "<c" + attrs.replace(/\ss="[^"]*"/, "") + ' s="' + styles[m[1]] + '">';
+  });
+}
+
 function aggregateManpower(rows, scope) {
   const list = Array.isArray(rows) ? rows : [];
   const s = scope || {};
@@ -6651,6 +6760,12 @@ function aggregateManpower(rows, scope) {
   const byJoiningYear = group((r) => (r.joiningDate || "").slice(0, 4) || "Unknown");
   // Department counts for the summary cards (1.0.50, like Machine
   // Profile's agg.circular / agg.flat): Knitting = Circular Knitting.
+  const shiftOrder = ["General", "A shift", "B shift", "C shift", "Fixed B", "Shifting", "Relaver"];
+  const byTodayShift = group((r) => mpTodayShiftCategory(r.shift))
+    .sort((a, b) => { const ia = shiftOrder.indexOf(a.key), ib = shiftOrder.indexOf(b.key); return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || b.rows - a.rows || (a.key < b.key ? -1 : 1); });
+  const floorAllOrder = ["Unit-1", "Unit-2", "Unit-3", "Flat Knitting", "ALL"];
+  const byFloorAll = group((r) => mpFloorAllLabel(r))
+    .sort((a, b) => { const ia = floorAllOrder.indexOf(a.key), ib = floorAllOrder.indexOf(b.key); return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || b.rows - a.rows || (a.key < b.key ? -1 : 1); });
   let circular = 0, flat = 0;
   for (const r of list) {
     const d = mpDeptKeyNorm(r);
@@ -6664,7 +6779,9 @@ function aggregateManpower(rows, scope) {
     scopeTotal: scoped.length,
     scope: hasScope ? { department: s.department || "", floor: s.floor || "", floorTeam: s.floorTeam || "", floorAll: s.floorAll || "", designation: s.designation || "", supervisor: s.supervisor || "", shift: s.shift || "", group: s.group || "", workLocation: s.workLocation || "" } : null,
     byFloor: group((r) => mpFloorKeyNorm(r)),
-    byShift: group((r) => mpCurrentShift(r.shift)),
+    byFloorAll,
+    byShift: byTodayShift,
+    byTodayShift,
     byDesignation: sortManpowerDesignations(group((r) => r.designation)),
     byGroup: sortManpowerGroups(group((r) => mpGroupDisplay(mpEffectiveGroup(r)) || MP_NO_GROUP)),
     bySupervisor: group((r) => r.supervisor || MP_NO_SUPERVISOR),
@@ -6777,7 +6894,9 @@ function filterManpowerPeople(rows, { query, floor, floorTeam, floorAll, departm
   const wl = (workLocation || "").trim();
   const ft = (floorTeam || "").trim();
   const ftIds = ft ? mpFloorTeamIds(rows, ft) : null;
-  const fa = (floorAll || "").trim();
+  const faRaw = (floorAll || "").trim();
+  const fa = faRaw === "Unit-1" ? "Floor 1" : faRaw === "Unit-2" ? "Floor 2" : faRaw === "Unit-3" ? "Floor 3" : /^flat/i.test(faRaw) ? "COLLAR" : faRaw;
+  const shNorm = (sh === "B Shift" || sh === "B Shift Fixed") ? "Fixed B" : sh;
   return sortManpowerBySerial((Array.isArray(rows) ? rows : []).filter((r) => {
     if (ftIds && !ftIds[String(r.id)]) return false;
     if (fa && mpFloorAllOf(r) !== fa) return false;
@@ -6785,7 +6904,7 @@ function filterManpowerPeople(rows, { query, floor, floorTeam, floorAll, departm
     if (d && mpDeptKeyNorm(r) !== (/^flat/i.test(d) ? "Flat Knitting" : d)) return false;
     if (dg && (r.designation || "").trim() !== dg) return false;
     if (sv && (sv === MP_NO_SUPERVISOR ? (r.supervisor || "").trim() !== "" : (r.supervisor || "").trim() !== sv)) return false;
-    if (sh && mpCurrentShift(r.shift) !== sh) return false;
+    if (shNorm && mpTodayShiftCategory(r.shift) !== shNorm) return false;
     if (gr && (gr === MP_NO_GROUP ? mpEffectiveGroup(r) !== "" : mpGroupDisplay(mpEffectiveGroup(r)) !== mpGroupDisplay(gr))) return false;
     if (wl && (r.workLocation || "").trim() !== wl) return false;
     return manpowerRowMatches(r, query);
@@ -12714,6 +12833,41 @@ function summarizeUserActivity(events) {
       return { ok: false, message: `Could not write the download: ${error.message}` };
     }
     return { ok: true, path: destination, message: `Knitting Team master downloaded: ${path.basename(destination)}` };
+  });
+  ipcMain.handle("erp:download-manpower-team", async (event) => {
+    const trialBlocked = trialGate();
+    if (trialBlocked) return trialBlocked;
+    const validityBlocked = await validityGate(event);
+    if (validityBlocked) return validityBlocked;
+    const moduleDenied = await moduleAccessDenied(event, "manpower", "download");
+    if (moduleDenied) return moduleDenied;
+    const authorization = await requireTeamAdmin(event);
+    if (!authorization.ok) return authorization;
+    const data = await loadManpowerData();
+    if (!data.rows.length) return { ok: false, message: "No Knitting Team data is available yet." };
+    const sheet = mpTeamSheetData(data.rows);
+    const downloadsFolder = app.getPath("downloads");
+    let destination = path.join(downloadsFolder, "Knitting Team.xlsx");
+    let copyNumber = 1;
+    while (fs.existsSync(destination)) {
+      destination = path.join(downloadsFolder, `Knitting Team-${copyNumber}.xlsx`);
+      copyNumber += 1;
+    }
+    try {
+      const workbook = XLSX.utils.book_new();
+      const ws = XLSX.utils.aoa_to_sheet(sheet.aoa);
+      ws["!cols"] = MP_TEAM_SHEET_WIDTHS.map((w) => ({ wch: Math.max(1, w - 0.83203125) }));
+      XLSX.utils.book_append_sheet(workbook, ws, "Team");
+      const buffer = XLSX.write(workbook, { bookType: "xlsx", type: "buffer" });
+      const zip = await JSZip.loadAsync(buffer);
+      zip.file("xl/styles.xml", MP_TEAM_SHEET_STYLES_XML);
+      const xml = await zip.file("xl/worksheets/sheet1.xml").async("string");
+      zip.file("xl/worksheets/sheet1.xml", mpTeamSheetStyleXml(xml, sheet.styles));
+      await fsp.writeFile(destination, await zip.generateAsync({ type: "nodebuffer" }));
+    } catch (error) {
+      return { ok: false, message: `Could not write the download: ${error.message}` };
+    }
+    return { ok: true, path: destination, message: `Team Excel downloaded: ${path.basename(destination)}` };
   });
   ipcMain.handle("erp:save-manpower-sop", async (event, payload) => {
     const trialBlocked = trialGate();

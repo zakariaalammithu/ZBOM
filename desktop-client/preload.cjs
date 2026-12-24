@@ -141,6 +141,7 @@ contextBridge.exposeInMainWorld("erp", {
   getManpowerPerson: (payload) => ipcRenderer.invoke("erp:get-manpower-person", payload),
   uploadManpowerFile: (payload) => ipcRenderer.invoke("erp:upload-manpower-file", payload),
   downloadManpowerMaster: () => ipcRenderer.invoke("erp:download-manpower-master"),
+  downloadManpowerTeam: () => ipcRenderer.invoke("erp:download-manpower-team"),
   saveManpowerSop: (payload) => ipcRenderer.invoke("erp:save-manpower-sop", payload),
   saveManpowerPhoto: (payload) => ipcRenderer.invoke("erp:save-manpower-photo", payload),
   saveManpowerPhotos: (payload) => ipcRenderer.invoke("erp:save-manpower-photos", payload),

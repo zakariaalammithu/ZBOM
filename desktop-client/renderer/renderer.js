@@ -3932,6 +3932,11 @@ function renderManpowerState() {
     downloadBtn.classList.toggle("hidden", !mp.canDownload);
     downloadBtn.disabled = !mp.masterReady || !mp.canDownload;
   }
+  const teamBtn = $("#downloadManpowerTeam");
+  if (teamBtn) {
+    teamBtn.classList.toggle("hidden", !mp.canDownload);
+    teamBtn.disabled = !mp.masterReady || !mp.canDownload;
+  }
   const last = mp.lastUpload;
   const resultEl = $("#manpowerUploadResult");
   if (resultEl) {
@@ -3946,6 +3951,7 @@ function renderManpowerState() {
   renderManpowerCards(mp.agg);
   renderManpowerDashboard(mp.agg, mp.supervisorIds);
   renderManpowerFloorFilter(mp);
+  renderManpowerShiftFloorFilter(mp);
 }
 
 // Dashboard scope (1.0.47): the summary cards + the three breakdown
@@ -4143,6 +4149,58 @@ function renderManpowerCards(agg) {
     card("Flat Knitting", agg.flat || 0, "Department = Flat Knitting", { department: "Flat Knitting" }, !!scope && scope.department === "Flat Knitting" && !scope.floor);
 }
 
+
+// Today's Shift + Floor filter (user 2026-12-24): clear chips with
+// counts at the top of Knitting Team. Shift is TODAY's rotated shift
+// (General / A / B / C / Fixed B / Shifting); Floor is column W
+// (Unit-1 / Unit-2 / Unit-3 / Flat Knitting / ALL). The two combine
+// (AND) with each other, search and the other dropdown filters.
+function mpShiftFilterLabel(key) {
+  return key === "General" ? "General shift" : key === "Fixed B" ? "Fixed B shift" : key;
+}
+function mpFloorDisplayOf(row) {
+  const fa = String(row?.floorAll || "").trim();
+  if (fa === "Floor 1") return "Unit-1";
+  if (fa === "Floor 2") return "Unit-2";
+  if (fa === "Floor 3") return "Unit-3";
+  if (fa === "COLLAR") return "Flat Knitting";
+  if (fa === "ALL") return "ALL";
+  return fa || row?.floor || "";
+}
+function renderManpowerShiftFloorFilter(mp) {
+  const el = $("#manpowerShiftFloorFilter");
+  if (!el) return;
+  const agg = mp?.agg;
+  if (!agg) { el.innerHTML = ""; return; }
+  const flt = state.manpowerFilters || {};
+  const scopeFloorMap = { "Floor 1": "Unit-1", "Floor 2": "Unit-2", "Floor 3": "Unit-3", "COLLAR": "Flat Knitting", "ALL": "ALL" };
+  const selShift = flt.shift || (state.manpowerScope?.shift === "B Shift" || state.manpowerScope?.shift === "B Shift Fixed" ? "Fixed B" : state.manpowerScope?.shift || "");
+  const selFloor = flt.floorAll || scopeFloorMap[state.manpowerScope?.floorAll] || "";
+  const chip = (attr, key, label, rows, selected) => `<button type="button" class="mp-sf-chip${selected ? " selected" : ""}" ${attr}="${escapeHtmlLocal(key)}" aria-pressed="${selected ? "true" : "false"}">${escapeHtmlLocal(label)} <b>${Number(rows || 0).toLocaleString()}</b></button>`;
+  const shiftChips = chip("data-mp-shift-filter", "", "All shifts", agg.total, !selShift) +
+    (agg.byTodayShift || agg.byShift || []).map((e) => chip("data-mp-shift-filter", e.key, mpShiftFilterLabel(e.key), e.rows, selShift === e.key)).join("");
+  const floorChips = chip("data-mp-floor-filter", "", "All floors", agg.total, !selFloor) +
+    (agg.byFloorAll || []).map((e) => chip("data-mp-floor-filter", e.key, e.key, e.rows, selFloor === e.key)).join("");
+  const active = [selShift ? mpShiftFilterLabel(selShift) : "", selFloor].filter(Boolean);
+  el.innerHTML = `<section class="mp-sf-panel" aria-label="Filter by today's shift and floor">
+    <div class="mp-sf-head"><h3>Filter by Today\u2019s Shift &amp; Floor</h3><span id="mpShiftFloorResult">${active.length ? escapeHtmlLocal(active.join(" · ")) : "Select a shift, a floor, or both"}</span></div>
+    <div class="mp-sf-row"><span class="mp-sf-label">Today\u2019s Shift</span><div class="mp-sf-chips">${shiftChips}</div></div>
+    <div class="mp-sf-row"><span class="mp-sf-label">Floor</span><div class="mp-sf-chips">${floorChips}</div></div>
+    ${active.length ? `<div class="mp-sf-actions"><button type="button" class="btn" data-mp-sf-results="1">View results \u2193</button><button type="button" class="btn" data-mp-sf-clear="1">Clear shift &amp; floor</button></div>` : ""}
+  </section>`;
+}
+function applyManpowerShiftFloorFilter(kind, value) {
+  const flt = { ...(state.manpowerFilters || {}) };
+  if (kind === "shift") flt.shift = flt.shift === value ? "" : value;
+  else flt.floorAll = flt.floorAll === value ? "" : value;
+  state.manpowerFilters = flt;
+  // Chips are the combined filter; a View Team/Floor scope would
+  // double-filter (its floor field counts ALL people under Unit-1).
+  state.manpowerScope = null;
+  state.manpowerPeople.page = 1;
+  refreshManpowerState();
+}
+
 // Floor filter: options built from the data itself (agg.byFloor), so a
 // new floor value added later appears automatically. The selection is
 // the dashboard scope's floor part — it stays in sync with the
@@ -4151,9 +4209,10 @@ function renderManpowerCards(agg) {
 function renderManpowerFloorFilter(mp) {
   const sel = $("#manpowerFloor");
   if (!sel) return;
-  const floors = (mp.agg?.byFloor || []).map((e) => e.key).filter(Boolean).sort();
-  const current = state.manpowerScope?.floor || "";
-  sel.innerHTML = `<option value="">All floors</option>` + floors.map((f) => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join("");
+  const floorEntries = mp.agg?.byFloorAll || [];
+  const floors = floorEntries.map((e) => e.key).filter(Boolean);
+  const current = state.manpowerFilters?.floorAll || "";
+  sel.innerHTML = `<option value="">All floors (${Number(mp.agg?.total || 0).toLocaleString()})</option>` + floorEntries.map((e) => `<option value="${escapeHtmlLocal(e.key)}">${escapeHtmlLocal(e.key)} (${Number(e.rows || 0).toLocaleString()})</option>`).join("");
   sel.value = floors.includes(current) ? current : "";
   // 1.0.115 combined filters: department / team / designation / work location.
   const fillMpFilter = (id, entries, allLabel) => {
@@ -4167,10 +4226,14 @@ function renderManpowerFloorFilter(mp) {
   fillMpFilter("#manpowerFilterTeam", mp.agg?.byGroup, "All teams");
   fillMpFilter("#manpowerFilterDesignation", mp.agg?.byDesignation, "All designations");
   fillMpFilter("#manpowerFilterWorkLocation", mp.agg?.byWorkLocation, "All work locations");
-  fillMpFilter("#manpowerFilterShift", mp.agg?.byShift, "All shifts");
-  if (sel.value !== current && state.manpowerScope) {
-    const next = { ...state.manpowerScope, floor: "" };
-    state.manpowerScope = (!next.department && !next.designation && !next.supervisor && !next.shift && !next.group) ? null : next;
+  const shiftSel = $("#manpowerFilterShift");
+  if (shiftSel) {
+    const curShift = state.manpowerFilters?.shift || "";
+    shiftSel.innerHTML = `<option value="">All shifts (${Number(mp.agg?.total || 0).toLocaleString()})</option>` + (mp.agg?.byTodayShift || mp.agg?.byShift || []).map((e) => `<option value="${escapeHtmlLocal(e.key)}">${escapeHtmlLocal(mpShiftFilterLabel(e.key))} (${Number(e.rows || 0).toLocaleString()})</option>`).join("");
+    shiftSel.value = curShift;
+  }
+  if (sel.value !== current && state.manpowerFilters?.floorAll) {
+    state.manpowerFilters = { ...state.manpowerFilters, floorAll: "" };
   }
 }
 
@@ -4223,7 +4286,8 @@ function mpNoMatchText(current) {
   if (flt.group) scopeParts.push(`Team ${flt.group}`);
   if (flt.designation) scopeParts.push(flt.designation);
   if (flt.workLocation) scopeParts.push(flt.workLocation);
-  if (flt.shift) scopeParts.push(`${flt.shift} shift`);
+  if (flt.shift) scopeParts.push(mpShiftFilterLabel(flt.shift));
+  if (flt.floorAll) scopeParts.push(flt.floorAll);
   const scopeLabel = scopeParts.length ? ` (${scopeParts.join(" · ")})` : "";
   if (current.query) return `No one matches "${escapeHtml(current.query)}"${scopeLabel}. Check the ID or the spelling of the name.`;
   return `No one${scopeLabel}.`;
@@ -4258,7 +4322,7 @@ function renderManpowerPeople() {
   if (scope?.supervisor) scopeParts.push(`Supervisor ${scope.supervisor}`);
   if (scope?.shift) scopeParts.push(scope.shift);
   if (scope?.group) scopeParts.push(`Team ${scope.group}`);
-  const flt2 = state.manpowerFilters || {}; if (flt2.group) scopeParts.push(`Team ${flt2.group}`); if (flt2.designation) scopeParts.push(flt2.designation); if (flt2.workLocation) scopeParts.push(flt2.workLocation); if (flt2.department) scopeParts.push(flt2.department); if (flt2.shift) scopeParts.push(`${flt2.shift} shift`);
+  const flt2 = state.manpowerFilters || {}; if (flt2.group) scopeParts.push(`Team ${flt2.group}`); if (flt2.designation) scopeParts.push(flt2.designation); if (flt2.workLocation) scopeParts.push(flt2.workLocation); if (flt2.department) scopeParts.push(flt2.department); if (flt2.shift) scopeParts.push(mpShiftFilterLabel(flt2.shift)); if (flt2.floorAll) scopeParts.push(flt2.floorAll);
   const scopeSuffix = scopeParts.length ? ` · ${scopeParts.join(" · ")}` : "";
   if (countEl) {
     countEl.textContent = current.query
@@ -4267,6 +4331,10 @@ function renderManpowerPeople() {
   }
   const salaryAllowed = !!data.salaryAllowed;
   const salaryYear = mpLatestSalaryYear(data);
+  const sfResult = $("#mpShiftFloorResult");
+  if (sfResult && (state.manpowerFilters?.shift || state.manpowerFilters?.floorAll)) {
+    sfResult.textContent = `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"}${scopeSuffix}`;
+  }
   // Employee profile cards (1.0.115): View Team / View Floor / search /
   // filters all land here. Photo or name click opens the full profile.
   const mpCard = (row) => {
@@ -4279,7 +4347,7 @@ function renderManpowerPeople() {
       <span class="mp-person-id">ID ${escapeHtmlLocal(String(row.id))}</span>
       <span class="mp-person-desig">${escapeHtmlLocal(row.designation || "")}</span>
       <div class="mp-person-meta">
-        ${line("Department", row.department)}${line("Team", row.group)}${line("Floor", row.floor)}
+        ${line("Department", row.department)}${line("Team", row.group)}${line("Floor", mpFloorDisplayOf(row))}
         ${line("Work Location", row.workLocation)}${line("Shift (Today)", row.shift)}${line("Supervisor", row.supervisor)}
         ${salaryAllowed && row.salary != null ? line(`Salary ${salaryYear}`, Number(row.salary).toLocaleString()) : ""}
       </div>
@@ -4389,7 +4457,7 @@ async function mpGoBack() {
   state.manpowerScope = prev.scope;
   state.manpowerFilters = prev.filters || {};
   if (state.manpowerPeople) { state.manpowerPeople.query = prev.query || ""; state.manpowerPeople.page = prev.page || 1; }
-  const sq = $("#manpowerSearch"); if (sq) sq.value = prev.query || "";
+  const sq = $("#manpowerSearch"); if (sq) sq.value = prev.query || ""; const ssq = $("#mpStickySearch"); if (ssq) ssq.value = prev.query || "";
   await refreshManpowerState();
   if (prev.personId) {
     const result = await window.erp.getManpowerPerson({ id: prev.personId }).catch(() => null);
@@ -4936,7 +5004,7 @@ function renderManpowerPerson() {
           ${field("Work Location", p.workLocation)}
           ${field("Work Place", mpWorkPlace(p))}
           ${field("Shift (Today)", p.shift + (p.nextShiftChange ? " \u00b7 next change " + p.nextShiftChange : ""))}
-          ${field("Floor", p.floor)}
+          ${field("Floor", mpFloorDisplayOf(p))}
         </div>
       </section>
       <section class="mp-profile-section"><h4>Contact &amp; Dates</h4>
@@ -9577,6 +9645,59 @@ function setMaterialMenuExpanded(expanded) {
   setNavGroupExpanded("materialModuleToggle", "materialSubmodules", expanded);
 }
 
+// Global Back (user 2026-12-24): any section -> previous section,
+// restoring its scroll position. Knitting Team internal Back
+// (team/person) keeps its own stack; the sticky bar uses it first.
+function zbomViewLabel(view) {
+  const btn = document.querySelector('nav button[data-view="' + view + '"], .submodule-nav[data-view="' + view + '"]');
+  const text = btn ? btn.textContent.replace(/[\u{1F512}\u203a]/gu, "").trim() : "";
+  return text || view || "";
+}
+function zbomUpdateGlobalBack() {
+  const btn = $("#globalBackBtn");
+  if (!btn) return;
+  const stack = state.zbomBackStack || [];
+  const prev = stack[stack.length - 1];
+  btn.classList.toggle("hidden", !prev);
+  if (prev) btn.textContent = "\u2190 Back";
+  if (prev) btn.title = "Back to " + zbomViewLabel(prev.view);
+}
+function zbomGoBack() {
+  const prev = (state.zbomBackStack || []).pop();
+  if (!prev) { zbomUpdateGlobalBack(); return; }
+  state.zbomBackNav = true;
+  try { changeView(prev.view); } finally { state.zbomBackNav = false; }
+  zbomUpdateGlobalBack();
+  requestAnimationFrame(() => window.scrollTo({ top: prev.scrollY || 0, behavior: "auto" }));
+}
+document.addEventListener("click", (event) => {
+  if (event.target.closest("#globalBackBtn")) { zbomGoBack(); return; }
+  if (event.target.closest("#mpStickyBack")) {
+    if ((state.mpBackStack || []).length || state.manpowerPerson || state.manpowerScope) mpGoBack();
+    else zbomGoBack();
+  }
+});
+document.addEventListener("input", (event) => {
+  if (event.target.id === "manpowerSearch") {
+    const sticky = $("#mpStickySearch");
+    if (sticky && sticky.value !== event.target.value) sticky.value = event.target.value;
+    return;
+  }
+  if (event.target.id !== "mpStickySearch") return;
+  const main = $("#manpowerSearch");
+  if (main) { main.value = event.target.value; main.dispatchEvent(new Event("input", { bubbles: true })); }
+  if (event.target.value.trim()) {
+    // Searching from anywhere in Knitting Team: clear team/person
+    // scope so results are found, and bring results into view once.
+    if (state.manpowerPerson) { state.manpowerPerson = null; renderManpowerPerson(); }
+    if (state.manpowerScope) { state.manpowerScope = null; state.manpowerPeople.data = null; renderManpowerPeople(); }
+    if (!state.mpStickyScrolled) {
+      state.mpStickyScrolled = true;
+      document.querySelector("#manpowerTable")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      setTimeout(() => { state.mpStickyScrolled = false; }, 4000);
+    }
+  }
+});
 function changeView(view, opts = {}) {
   if (!view) return;
   if (view === "settings" && typeof refreshOnlineMasterSyncPanel === "function") {
@@ -9612,6 +9733,11 @@ function changeView(view, opts = {}) {
       return;
     }
     const previousView = state.view;
+    if (previousView && previousView !== view && !state.zbomBackNav) {
+      state.zbomBackStack = state.zbomBackStack || [];
+      state.zbomBackStack.push({ view: previousView, scrollY: window.scrollY || 0 });
+      if (state.zbomBackStack.length > 30) state.zbomBackStack.shift();
+    }
     const seconds = Math.max(1, Math.round((Date.now() - (state.viewStartedAt || Date.now())) / 1000));
     const previousLabel = {
       dashboard: "Overview", materials: "Fabric Material Code", codeRequirement: "Code Requirement File",
@@ -9691,6 +9817,7 @@ function changeView(view, opts = {}) {
     if (view === "characteristicsUpload") refreshCharacteristicsState();
     if (view === "sapAssistant") refreshSapAssistantState();
     updateHeaderLastUpdated(view);
+    zbomUpdateGlobalBack();
   } catch (error) {
     console.error("changeView error:", error);
   }
@@ -10672,6 +10799,7 @@ function renderModuleAccessAudit() {
 
 const PERMISSION_BUTTON_MAP = [
   ["#downloadManpowerMaster", "manpower", "download"],
+  ["#downloadManpowerTeam", "manpower", "download"],
   ["#uploadManpowerFile", "manpower", "upload"],
   ["#downloadMachineProfileMaster", "machineProfile", "download"],
   ["#uploadMachineProfileFile", "machineProfile", "upload"],
@@ -14285,6 +14413,17 @@ $("#uploadManpowerFile")?.addEventListener("click", async () => {
     button.disabled = false;
   }
 });
+$("#downloadManpowerTeam")?.addEventListener("click", async () => {
+  if (typeof window.erp.downloadManpowerTeam === "function") {
+    const result = await window.erp.downloadManpowerTeam();
+    showNotice(result.message, result.ok ? "success" : "warning");
+    if (result.ok) {
+      state.lastDownloadedFile = result.path;
+      $("#downloadedFileName").textContent = result.path.split(/[\\/]/).pop();
+      $("#downloadComplete").classList.remove("hidden");
+    }
+  }
+});
 $("#downloadManpowerMaster")?.addEventListener("click", async () => {
   if (typeof window.erp.downloadManpowerMaster === "function") {
     const result = await window.erp.downloadManpowerMaster();
@@ -14306,28 +14445,21 @@ $("#manpowerSearch")?.addEventListener("input", () => {
   }, 250);
 });
 $("#manpowerFloor")?.addEventListener("change", () => {
-  const value = $("#manpowerFloor").value || "";
-  const scope = state.manpowerScope || null;
-  // The Floor dropdown is the dashboard scope too: picking a floor
-  // scopes to it (same as clicking the Floor-wise row); clearing it
-  // steps back to the department scope, or to all people.
-  if (value) {
-    const tree = state.manpower?.agg?.byDepartmentFloor || [];
-    const dept = tree.find((d) => (d.floors || []).some((fl) => fl.key === value))?.department || "";
-    state.manpowerScope = { ...(scope || {}), department: dept, floor: value };
-  } else if (scope) {
-    const next = { ...scope, floor: "" };
-    state.manpowerScope = (!next.department && !next.designation && !next.supervisor && !next.shift) ? null : next;
-  }
-  state.manpowerPeople.page = 1;
-  refreshManpowerState();
+  applyManpowerShiftFloorFilter("floor", $("#manpowerFloor").value || "");
 });
-[["#manpowerFilterDepartment", "department"], ["#manpowerFilterTeam", "group"], ["#manpowerFilterDesignation", "designation"], ["#manpowerFilterWorkLocation", "workLocation"], ["#manpowerFilterShift", "shift"]].forEach(([sel, key]) => {
+[["#manpowerFilterDepartment", "department"], ["#manpowerFilterTeam", "group"], ["#manpowerFilterDesignation", "designation"], ["#manpowerFilterWorkLocation", "workLocation"]].forEach(([sel, key]) => {
   $(sel)?.addEventListener("change", () => {
     state.manpowerFilters = { ...(state.manpowerFilters || {}), [key]: $(sel).value || "" };
     state.manpowerPeople.page = 1;
     loadManpowerPeople();
   });
+});
+$("#manpowerFilterShift")?.addEventListener("change", () => {
+  const v = $("#manpowerFilterShift").value || "";
+  state.manpowerFilters = { ...(state.manpowerFilters || {}), shift: v };
+  state.manpowerScope = null;
+  state.manpowerPeople.page = 1;
+  refreshManpowerState();
 });
 $("#manpowerClearFilter")?.addEventListener("click", () => {
   const s = $("#manpowerSearch");
@@ -14356,6 +14488,20 @@ $("#manpowerNextPage")?.addEventListener("click", () => {
   }
 });
 $("#manpower")?.addEventListener("click", (event) => {
+  const sfShift = event.target.closest("[data-mp-shift-filter]");
+  if (sfShift) { applyManpowerShiftFloorFilter("shift", sfShift.dataset.mpShiftFilter || ""); return; }
+  const sfFloor = event.target.closest("[data-mp-floor-filter]");
+  if (sfFloor) { applyManpowerShiftFloorFilter("floor", sfFloor.dataset.mpFloorFilter || ""); return; }
+  if (event.target.closest("[data-mp-sf-clear]")) {
+    state.manpowerFilters = { ...(state.manpowerFilters || {}), shift: "", floorAll: "" };
+    state.manpowerPeople.page = 1;
+    refreshManpowerState();
+    return;
+  }
+  if (event.target.closest("[data-mp-sf-results]")) {
+    $("#manpowerTable")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
   const dirTab = event.target.closest("[data-mp-dir-tab]");
   if (dirTab) {
     state.manpowerDirectoryTab = dirTab.dataset.mpDirTab === "floor" ? "floor" : "department";

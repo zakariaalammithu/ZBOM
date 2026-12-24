@@ -72,7 +72,7 @@
 
     <main>
       <header>
-        <div><small>ZBOM</small><div class="page-title-row"><h1 id="pageTitle">Overview</h1><span class="header-last-updated hidden" id="headerLastUpdated">Last updated: <strong>Not updated yet</strong></span></div></div>
+        <div class="header-title-wrap"><button type="button" id="globalBackBtn" class="global-back hidden" title="Back to previous section">← Back</button><div><small>ZBOM</small><div class="page-title-row"><h1 id="pageTitle">Overview</h1><span class="header-last-updated hidden" id="headerLastUpdated">Last updated: <strong>Not updated yet</strong></span></div></div></div>
         <div class="actions"><span class="preview-badge hidden" id="previewBadge">PREVIEW MODE · AUTO REFRESH</span><span class="connection" id="connection">● Checking</span><button class="secondary" id="calculatorBtn" title="Calculator">🧮 Calculator</button><button class="secondary" id="reloadApp" title="Reload ZBOM Desktop Software (F5 / Ctrl+R)">↻ Reload App</button>
           <div class="header-profile" id="headerProfile">
             <button type="button" class="header-profile-name-btn" id="headerProfileNameBtn" aria-haspopup="true" aria-expanded="false" title="Account settings"><span class="header-profile-name" id="profileName">Guest User</span></button>
@@ -433,6 +433,11 @@
 
 
       <section class="view" id="manpower">
+        <div class="mp-sticky-bar" id="mpStickyBar">
+          <button type="button" class="mp-sticky-back" id="mpStickyBack">← Back</button>
+          <div class="sap-search mp-sticky-search">⌕ <input id="mpStickySearch" placeholder="Search Knitting Team by name or ID…" aria-label="Search Knitting Team"></div>
+        </div>
+        <div id="manpowerShiftFloorFilter"></div>
         <!-- Landing (user 2026-12-17): Team Directory first; counts/search/filters below it. Mgmt panel stays above but is empty until View Team/View Floor is clicked. -->
         <div id="manpowerMgmtPanel"></div>
         <div id="manpowerDirectory"></div>
@@ -441,7 +446,7 @@
         <div class="z-summary-panel">
           <div class="dia-panel-title"><div><h3>Find a person</h3><p>Search by ID or name, or browse the dashboard above by floor, designation or supervisor. Click a person for detail, team and SOP.</p></div><span id="manpowerCount"></span></div>
           <div class="sap-search mp-search">⌕ <input id="manpowerSearch" placeholder="Search by name, ID, department, team, designation, floor or work location…"></div>
-          <div class="mp-filters"><label>Department <select id="manpowerFilterDepartment"><option value="">All departments</option></select></label><label>Team <select id="manpowerFilterTeam"><option value="">All teams</option></select></label><label>Designation <select id="manpowerFilterDesignation"><option value="">All designations</option></select></label><label>Floor <select id="manpowerFloor"><option value="">All floors</option></select></label><label>Work Location <select id="manpowerFilterWorkLocation"><option value="">All work locations</option></select></label><label>Shift <select id="manpowerFilterShift"><option value="">All shifts</option></select></label><button type="button" class="btn" id="manpowerClearFilter">Clear</button></div>
+          <div class="mp-filters"><label>Department <select id="manpowerFilterDepartment"><option value="">All departments</option></select></label><label>Team <select id="manpowerFilterTeam"><option value="">All teams</option></select></label><label>Designation <select id="manpowerFilterDesignation"><option value="">All designations</option></select></label><label>Floor <select id="manpowerFloor"><option value="">All floors</option></select></label><label>Work Location <select id="manpowerFilterWorkLocation"><option value="">All work locations</option></select></label><label>Shift (Today) <select id="manpowerFilterShift"><option value="">All shifts</option></select></label><button type="button" class="btn" id="manpowerClearFilter">Clear</button></div>
           <div id="manpowerTable"></div>
           <div class="sap-pager hidden" id="manpowerPager"><button type="button" id="manpowerPrevPage">‹ Prev</button><span id="manpowerPageInfo"></span><button type="button" id="manpowerNextPage">Next ›</button></div>
         </div>
@@ -457,6 +462,7 @@
             <input type="file" id="manpowerPhotosInput" accept=".png,.jpg,.jpeg,.webp,.zip,image/png,image/jpeg,image/webp,application/zip" multiple hidden>
             <input type="file" id="manpowerPhotoFolderInput" accept="image/png,image/jpeg,image/webp" webkitdirectory hidden>
             <button class="btn hidden" id="downloadManpowerMaster" type="button">Download Master</button>
+            <button class="btn hidden" id="downloadManpowerTeam" type="button" title="Download Team Excel arranged like the Team sheet (Admin only)">Download Team Excel</button>
           </div>
       </section>
       <section class="view" id="machineProfile">

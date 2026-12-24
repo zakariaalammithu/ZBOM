@@ -1511,3 +1511,30 @@ nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11p
 #diaActiveFilters.hidden{display:none}
 #diaActiveFilterChips{display:flex;flex-wrap:wrap;gap:6px}
 .excel-filter-actions{margin-top:6px}
+
+/* Global Back + Knitting Team sticky Back/search (preview 2026-12-24) */
+.header-title-wrap{display:flex;align-items:center;gap:12px;min-width:0}
+.global-back{flex:0 0 auto;height:34px;padding:0 14px;border:1px solid var(--blue);border-radius:999px;background:#e5f0fa;color:#0a4a8a;font-size:12px;font-weight:700;cursor:pointer}
+.global-back:hover{background:var(--blue);color:#fff}
+.mp-sticky-bar{position:sticky;top:66px;z-index:55;display:flex;align-items:center;gap:10px;padding:8px 10px;margin:0 0 12px;background:#fff;border:1px solid var(--line);border-radius:10px;box-shadow:0 4px 14px rgba(16,42,67,.10)}
+.mp-sticky-back{flex:0 0 auto;height:38px;padding:0 16px;border:1px solid var(--blue);border-radius:999px;background:#e5f0fa;color:#0a4a8a;font-size:13px;font-weight:700;cursor:pointer}
+.mp-sticky-back:hover{background:var(--blue);color:#fff}
+.mp-sticky-search{flex:1;margin:0!important;padding:9px 14px!important;border-width:2px!important;border-radius:999px!important}
+.mp-sticky-search input{height:24px;font-size:14px}
+@media(max-width:700px){.mp-sticky-bar{top:62px}.global-back{padding:0 10px}.mp-sticky-back{padding:0 12px}}
+
+/* Today's Shift + Floor filter chips (preview 2026-12-24) */
+.mp-sf-panel{margin:0 0 12px;padding:12px 14px;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 2px 10px rgba(16,42,67,.06)}
+.mp-sf-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px}
+.mp-sf-head h3{margin:0;font-size:16px;color:#123a5f}
+#mpShiftFloorResult{font-size:13px;font-weight:700;color:#0a6b3a}
+.mp-sf-row{display:flex;align-items:center;gap:10px;margin-top:8px}
+.mp-sf-label{flex:0 0 104px;font-size:12px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;color:#47617c}
+.mp-sf-chips{display:flex;flex-wrap:wrap;gap:7px}
+.mp-sf-chip{padding:7px 12px;border:1.5px solid #b9d2e8;border-radius:999px;background:#eef5fc;color:#0a4a8a;font-size:13px;font-weight:600;cursor:pointer}
+.mp-sf-chip b{margin-left:4px;padding:1px 7px;border-radius:999px;background:#fff;color:#123a5f}
+.mp-sf-chip:hover{border-color:var(--blue)}
+.mp-sf-chip.selected{background:var(--blue);border-color:var(--blue);color:#fff}
+.mp-sf-chip.selected b{background:rgba(255,255,255,.22);color:#fff}
+.mp-sf-actions{display:flex;gap:8px;margin-top:10px}
+@media(max-width:700px){.mp-sf-row{align-items:flex-start;flex-direction:column;gap:5px}.mp-sf-label{flex:none}}
