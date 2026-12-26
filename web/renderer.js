@@ -1757,22 +1757,38 @@ function renderManpowerShiftFloorFilter(mp) {
   const scopeFloorMap = { "Floor 1": "Unit-1", "Floor 2": "Unit-2", "Floor 3": "Unit-3", "COLLAR": "Flat Knitting", "ALL": "ALL" };
   const selShift = flt.shift || (state.manpowerScope?.shift === "B Shift" || state.manpowerScope?.shift === "B Shift Fixed" ? "Fixed B" : state.manpowerScope?.shift || "");
   const selFloor = flt.floorAll || scopeFloorMap[state.manpowerScope?.floorAll] || "";
+  const selToday = flt.todayDuty || "";
+  const todayLabels = { duty: "Today Duty", off: "Today Off Day", "not-set": "Off Day not set" };
   const chip = (attr, key, label, rows, selected) => `<button type="button" class="mp-sf-chip${selected ? " selected" : ""}" ${attr}="${escapeHtmlLocal(key)}" aria-pressed="${selected ? "true" : "false"}">${escapeHtmlLocal(label)} <b>${Number(rows || 0).toLocaleString()}</b></button>`;
   const shiftChips = chip("data-mp-shift-filter", "", "All shifts", agg.total, !selShift) +
     (agg.byTodayShift || agg.byShift || []).map((e) => chip("data-mp-shift-filter", e.key, mpShiftFilterLabel(e.key), e.rows, selShift === e.key)).join("");
   const floorChips = chip("data-mp-floor-filter", "", "All floors", agg.total, !selFloor) +
     (agg.byFloorAll || []).map((e) => chip("data-mp-floor-filter", e.key, e.key, e.rows, selFloor === e.key)).join("");
-  const active = [selShift ? mpShiftFilterLabel(selShift) : "", selFloor].filter(Boolean);
-  el.innerHTML = `<section class="mp-sf-panel" aria-label="Filter by today's shift and floor">
-    <div class="mp-sf-head"><h3>Filter by Today\u2019s Shift &amp; Floor</h3><span id="mpShiftFloorResult">${active.length ? escapeHtmlLocal(active.join(" · ")) : "Select a shift, a floor, or both"}</span></div>
-    <div class="mp-sf-row"><span class="mp-sf-label">Today\u2019s Shift</span><div class="mp-sf-chips">${shiftChips}</div></div>
-    <div class="mp-sf-row"><span class="mp-sf-label">Floor</span><div class="mp-sf-chips">${floorChips}</div></div>
-    ${active.length ? `<div class="mp-sf-actions"><button type="button" class="btn" data-mp-sf-results="1">View results \u2193</button><button type="button" class="btn" data-mp-sf-clear="1">Clear shift &amp; floor</button></div>` : ""}
+  const todayChips = chip("data-mp-today-filter", "", "All", agg.total, !selToday) +
+    (agg.byTodayDuty || []).map((e) => chip("data-mp-today-filter", e.key, todayLabels[e.key] || e.key, e.rows, selToday === e.key)).join("");
+  const active = [selShift ? mpShiftFilterLabel(selShift) : "", selFloor, selToday ? todayLabels[selToday] : ""].filter(Boolean);
+  // Collapsible (user 2026-12-26): chips stay inside the Filter panel
+  // so the page top stays clean; the active summary + Clear stay
+  // visible on the closed bar. Open state survives chip re-renders.
+  const sfOpen = !!state.manpowerSfOpen;
+  el.innerHTML = `<section class="mp-sf-panel${sfOpen ? " open" : ""}" aria-label="Filter by today's shift, duty and floor">
+    <div class="mp-sf-head">
+      <button type="button" class="mp-sf-toggle" data-mp-sf-toggle="1" aria-expanded="${sfOpen ? "true" : "false"}" aria-controls="mpSfBody">Filter${active.length ? ` <b class="mp-sf-count">${active.length}</b>` : ""} <span class="mp-sf-chevron" aria-hidden="true">${sfOpen ? "\u25b4" : "\u25be"}</span></button>
+      <span id="mpShiftFloorResult">${active.length ? escapeHtmlLocal(active.join(" · ")) : "Today\u2019s Shift \u00b7 Duty \u00b7 Floor"}</span>
+      ${active.length ? `<button type="button" class="mp-sf-clear" data-mp-sf-clear="1">Clear</button>` : ""}
+    </div>
+    <div class="mp-sf-body" id="mpSfBody"${sfOpen ? "" : " hidden"}>
+      <div class="mp-sf-row"><span class="mp-sf-label">Today\u2019s Shift</span><div class="mp-sf-chips">${shiftChips}</div></div>
+      <div class="mp-sf-row"><span class="mp-sf-label">Today</span><div class="mp-sf-chips">${todayChips}</div></div>
+      <div class="mp-sf-row"><span class="mp-sf-label">Floor</span><div class="mp-sf-chips">${floorChips}</div></div>
+      ${active.length ? `<div class="mp-sf-actions"><button type="button" class="btn" data-mp-sf-results="1">View results \u2193</button><button type="button" class="btn" data-mp-sf-clear="1">Clear shift, duty &amp; floor</button></div>` : ""}
+    </div>
   </section>`;
 }
 function applyManpowerShiftFloorFilter(kind, value) {
   const flt = { ...(state.manpowerFilters || {}) };
   if (kind === "shift") flt.shift = flt.shift === value ? "" : value;
+  else if (kind === "today") flt.todayDuty = flt.todayDuty === value ? "" : value;
   else flt.floorAll = flt.floorAll === value ? "" : value;
   state.manpowerFilters = flt;
   // Chips are the combined filter; a View Team/Floor scope would
@@ -1863,7 +1879,7 @@ function mpNoMatchText(current) {
   if (flt.designation) scopeParts.push(flt.designation);
   if (flt.workLocation) scopeParts.push(flt.workLocation);
   if (flt.shift) scopeParts.push(mpShiftFilterLabel(flt.shift));
-  if (flt.floorAll) scopeParts.push(flt.floorAll);
+  if (flt.floorAll) scopeParts.push(flt.floorAll); if (flt.todayDuty) scopeParts.push({ duty: "Today Duty", off: "Today Off Day", "not-set": "Off Day not set" }[flt.todayDuty] || flt.todayDuty);
   const scopeLabel = scopeParts.length ? ` (${scopeParts.join(" · ")})` : "";
   if (current.query) return `No one matches "${escapeHtmlLocal(current.query)}"${scopeLabel}. Check the ID or the spelling of the name.`;
   return `No one${scopeLabel}.`;
@@ -1898,7 +1914,7 @@ function renderManpowerPeople() {
   if (scope?.supervisor) scopeParts.push(`Supervisor ${scope.supervisor}`);
   if (scope?.shift) scopeParts.push(scope.shift);
   if (scope?.group) scopeParts.push(`Team ${scope.group}`);
-  const flt2 = state.manpowerFilters || {}; if (flt2.group) scopeParts.push(`Team ${flt2.group}`); if (flt2.designation) scopeParts.push(flt2.designation); if (flt2.workLocation) scopeParts.push(flt2.workLocation); if (flt2.department) scopeParts.push(flt2.department); if (flt2.shift) scopeParts.push(mpShiftFilterLabel(flt2.shift)); if (flt2.floorAll) scopeParts.push(flt2.floorAll);
+  const flt2 = state.manpowerFilters || {}; if (flt2.group) scopeParts.push(`Team ${flt2.group}`); if (flt2.designation) scopeParts.push(flt2.designation); if (flt2.workLocation) scopeParts.push(flt2.workLocation); if (flt2.department) scopeParts.push(flt2.department); if (flt2.shift) scopeParts.push(mpShiftFilterLabel(flt2.shift)); if (flt2.floorAll) scopeParts.push(flt2.floorAll); if (flt2.todayDuty) scopeParts.push({ duty: "Today Duty", off: "Today Off Day", "not-set": "Off Day not set" }[flt2.todayDuty] || flt2.todayDuty);
   const scopeSuffix = scopeParts.length ? ` · ${scopeParts.join(" · ")}` : "";
   if (countEl) {
     countEl.textContent = current.query
@@ -1906,7 +1922,7 @@ function renderManpowerPeople() {
       : `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"}${scopeSuffix}`;
   }
   const sfResult = $("#mpShiftFloorResult");
-  if (sfResult && (state.manpowerFilters?.shift || state.manpowerFilters?.floorAll)) {
+  if (sfResult && (state.manpowerFilters?.shift || state.manpowerFilters?.floorAll || state.manpowerFilters?.todayDuty)) {
     sfResult.textContent = `${Number(data.total || 0).toLocaleString()} ${data.total === 1 ? "person" : "people"}${scopeSuffix}`;
   }
   // Employee profile cards (1.0.115): View Team / View Floor / search /
@@ -1922,7 +1938,7 @@ function renderManpowerPeople() {
       <span class="mp-person-desig">${escapeHtmlLocal(row.designation || "")}</span>
       <div class="mp-person-meta">
         ${line("Department", row.department)}${line("Team", row.group)}${line("Floor", mpFloorDisplayOf(row))}
-        ${line("Work Location", row.workLocation)}${line("Shift (Today)", row.shift)}${line("Supervisor", row.supervisor)}
+        ${line("Work Location", row.workLocation)}${line("Shift (Today)", row.shift)}${line("Today", row.todayDutyLabel)}${line("Off Day", row.offDay)}${line("Supervisor", row.supervisor)}
       </div>
       <button type="button" class="btn mp-dir-view mp-person-view" data-mp-person="${escapeHtmlLocal(mpPersonAttr(row))}">View Profile</button>
     </article>`;
@@ -2561,6 +2577,8 @@ function renderManpowerPerson() {
           ${field("Work Location", p.workLocation)}
           ${field("Work Place", mpWorkPlace(p))}
           ${field("Shift (Today)", p.shift + (p.nextShiftChange ? " \u00b7 next change " + p.nextShiftChange : ""))}
+          ${field("Today", p.todayDutyLabel)}
+          ${field("Off Day", p.offDay)}
           ${field("Floor", mpFloorDisplayOf(p))}
         </div>
       </section>
@@ -13577,12 +13595,19 @@ $("#manpowerNextPage")?.addEventListener("click", () => {
   }
 });
 $("#manpower")?.addEventListener("click", (event) => {
+  if (event.target.closest("[data-mp-sf-toggle]")) {
+    state.manpowerSfOpen = !state.manpowerSfOpen;
+    renderManpowerShiftFloorFilter(state.manpower);
+    return;
+  }
   const sfShift = event.target.closest("[data-mp-shift-filter]");
   if (sfShift) { applyManpowerShiftFloorFilter("shift", sfShift.dataset.mpShiftFilter || ""); return; }
   const sfFloor = event.target.closest("[data-mp-floor-filter]");
   if (sfFloor) { applyManpowerShiftFloorFilter("floor", sfFloor.dataset.mpFloorFilter || ""); return; }
+  const sfToday = event.target.closest("[data-mp-today-filter]");
+  if (sfToday) { applyManpowerShiftFloorFilter("today", sfToday.dataset.mpTodayFilter || ""); return; }
   if (event.target.closest("[data-mp-sf-clear]")) {
-    state.manpowerFilters = { ...(state.manpowerFilters || {}), shift: "", floorAll: "" };
+    state.manpowerFilters = { ...(state.manpowerFilters || {}), shift: "", floorAll: "", todayDuty: "" };
     state.manpowerPeople.page = 1;
     refreshManpowerState();
     return;
