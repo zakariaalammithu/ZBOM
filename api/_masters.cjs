@@ -454,7 +454,12 @@ function createMasterHandlers(deps = {}) {
       return;
     }
     const key = body.key;
-    const gate = masterGate(session, key, "upload");
+    let gate = masterGate(session, key, "upload");
+    if (gate && body.viaMasterFileUpload && moduleDataGate) {
+      // One-workbook Master File Upload: explicit per-user Allow on
+      // masterFileUpload replaces the per-module upload gate.
+      gate = moduleDataGate(session, "masterFileUpload", "Master File Upload", "upload");
+    }
     if (gate) { sendJson(res, gate.status, gate.payload); return; }
     if (!db) {
       sendJson(res, 503, { ok: false, message: "Master storage is not available right now.", ...supabaseDiag(null) });

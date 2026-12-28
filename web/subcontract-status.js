@@ -100,7 +100,19 @@
   }
   function summaryHtml() {
     var aoa = summaryAoa();
-    var cols = SUM_WIDTHS.map(function (w) { return '<col style="width:' + (w * 8.1) + 'px">'; }).join("");
+    var sum = summarize(state.rows);
+    // Screen (user 2026-12-28): GROUP codes 160001..160012 do NOT show
+    // in the software — they only work as the lookup link (AE). In
+    // their place the group-wise total Balance shows in Ton. Print
+    // keeps the exact Sum sheet (title + code row), download unchanged.
+    // Columns are narrower (% widths) so every column is visible
+    // without sideways scrolling at normal window width.
+    var widths = [4, 16].concat(CATEGORIES.map(function () { return 6.7; }), [5.8]);
+    var cols = widths.map(function (w) { return '<col style="width:' + w + '%">'; }).join("");
+    var ton = function (v) { return (num(v) / 1000).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); };
+    var groupTotalRow = '<tr class="scs-grouptotal"><td colspan="2">Group Total (Ton)</td>' +
+      sum.totals.map(function (v) { return "<td>" + ton(v) + "</td>"; }).join("") +
+      "<td>" + ton(sum.grand) + "</td></tr>";
     var body = aoa.map(function (row, ri) {
       if (ri < 3) return '<tr class="scs-title"><td colspan="14">' + esc(row[0]) + "</td></tr>";
       var cells = row.map(function (v, ci) {
@@ -109,9 +121,11 @@
         var text = ri >= 5 && ci >= 2 ? num(v).toFixed(0) : v; // Sum sheet number format is 0 (no decimals)
         if (ri >= 5 && ri < aoa.length - 1 && ci >= 2) cls += num(v) === 0 ? " scs-zero" : num(v) < 0 ? " scs-neg" : "";
         var span = ri === aoa.length - 1 && ci === 0 ? ' colspan="2"' : "";
-        return '<td class="' + cls + '"' + span + ">" + esc(text) + "</td>";
+        var title = ci === 1 && ri >= 5 && ri < aoa.length - 1 ? ' title="' + esc(text) + '"' : "";
+        return '<td class="' + cls + '"' + span + title + ">" + esc(text) + "</td>";
       }).join("");
-      return "<tr>" + cells + "</tr>";
+      var trCls = ri === 3 ? ' class="scs-coderow"' : "";
+      return "<tr" + trCls + ">" + cells + (ri === 3 ? "" : "") + "</tr>" + (ri === 3 ? groupTotalRow : "");
     }).join("");
     return '<div class="scs-sheetwrap"><table class="scs-sheet"><colgroup>' + cols + "</colgroup><tbody>" + body + "</tbody></table></div>";
   }
@@ -396,11 +410,14 @@
       ".scs-search:focus{outline:2px solid #0a6ed1;outline-offset:1px;border-color:#0a6ed1}" +
       "@media(max-width:760px){.scs-kpis{grid-template-columns:1fr}}" +
       ".scs-sheetwrap{overflow-x:auto;background:#fff;padding:8px;border:1px solid #d9e2ec;border-radius:8px}" +
-      ".scs-sheet{table-layout:fixed;width:1175px;min-width:1175px;border-collapse:collapse;font-family:Calibri,Arial,sans-serif;font-size:10.5pt;color:#000;background:#fff}" +
-      ".scs-sheet td{max-width:none;text-overflow:clip;padding:1px 4px;height:15pt;white-space:nowrap;overflow:hidden}" +
+      ".scs-sheet{table-layout:fixed;width:100%;min-width:840px;border-collapse:collapse;font-family:Calibri,Arial,sans-serif;font-size:13px;color:#000;background:#fff}" +
+      ".scs-sheet td{max-width:none;text-overflow:clip;padding:3px 4px;white-space:nowrap;overflow:hidden}" +
       ".scs-title{display:none}.scs-title td{font-size:11pt}" +
+      ".scs-coderow{display:none}" +
+      ".scs-grouptotal td{background:#e3edf7;color:#17375e;font-weight:800;text-align:center;border:.5pt solid #9db8d2;font-variant-numeric:tabular-nums}" +
+      ".scs-grouptotal td:first-child{text-align:right;padding-right:8px}" +
       ".scs-code{text-align:center}" +
-      ".scs-head{background:#17375e;color:#fff;font-weight:700;text-align:center;border:.5pt solid #000}" +
+      ".scs-head{background:#17375e;color:#fff;font-weight:700;text-align:center;border:.5pt solid #000;font-size:11.5px;white-space:normal;line-height:1.15}" +
       ".scs-sl,.scs-num{font-size:10pt;padding:1px;text-align:center;border:.5pt solid #808080}" +
       ".scs-factory{border:.5pt solid #808080;text-overflow:ellipsis}" +
       ".scs-rowtotal{font-size:10pt;padding:1px;text-align:center;font-weight:700;border:.5pt solid #808080}" +
@@ -412,7 +429,7 @@
       ".scs-detailtable th{position:sticky;top:0;background:#17375e;color:#fff;font-size:11px;letter-spacing:.2px;z-index:1}" +
       ".scs-detailtable th,.scs-detailtable td{border-bottom:1px solid #e2e8f0;padding:7px 9px;text-align:left;white-space:nowrap}" +
       ".scs-detailtable tbody tr:nth-child(even){background:#f8fafc}.scs-detailtable tbody tr:hover{background:#eef6ee}" +
-      "@media print{.scs-title{display:table-row}.scs-sheet td.scs-zero,.scs-sheet td.scs-neg{color:#000;font-weight:400}.scs-sheet td.scs-factory{font-weight:400;color:#000}" +
+      "@media print{.scs-title{display:table-row}.scs-coderow{display:table-row}.scs-grouptotal{display:none}.scs-sheet{width:1175px;min-width:1175px;font-size:10.5pt}.scs-sheet td{padding:1px 4px;height:15pt}.scs-sheet td.scs-zero,.scs-sheet td.scs-neg{color:#000;font-weight:400}.scs-sheet td.scs-factory{font-weight:400;color:#000}" +
       ".scs-sheet tbody tr:nth-child(even) td{background:#fff!important}.scs-card{border:0;box-shadow:none;padding:0}" +
       "body.scs-printing *{visibility:hidden}body.scs-printing #scsPrintArea,body.scs-printing #scsPrintArea *{visibility:visible}" +
       "body.scs-printing #scsPrintArea{position:absolute;left:0;top:0;width:100%}@page{size:landscape;margin:.2in .75in}}";

@@ -25,6 +25,7 @@
       <nav>
         <button data-view="dashboard" class="active"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="7" height="9" x="3" y="3" rx="1" /><rect width="7" height="5" x="14" y="3" rx="1" /><rect width="7" height="9" x="14" y="12" rx="1" /><rect width="7" height="5" x="3" y="16" rx="1" /></svg></i> Overview</button>
         <button data-view="userMessages" id="userMessagesNav" class="hidden"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z" /></svg></i> Messages <span class="message-unread-count hidden" id="userMessagesNavBadge"></span></button>
+        <button data-view="masterFileUpload" id="masterFileUploadNav" class="hidden"><i>⬆</i> Master File Upload</button>
         <small class="nav-group">DATA MODULES</small>
         <button type="button" data-view="materials" id="materialModuleToggle" class="expanded" aria-expanded="true" aria-controls="materialSubmodules"><i><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" /><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" /><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /></svg></i> <span>Fabric Material Code</span><em class="nav-expand-arrow">›</em></button>
         <div class="submodule-group" id="materialSubmodules">
@@ -907,6 +908,25 @@
         </div>
       </section>
 
+            <section class="view" id="masterFileUpload">
+        <div class="mfu-hero">
+          <div>
+            <span class="mfu-eyebrow">ONE FILE · EVERY MASTER</span>
+            <h2>Master File Upload</h2>
+            <p>Download the full master workbook, edit any sheet, then upload the same one file. Only the sheets inside your file update — every other master stays untouched. You can upload 1 sheet, 2 sheets, 5 sheets, or all of them.</p>
+          </div>
+          <div class="mfu-hero-actions">
+            <button type="button" class="secondary" id="masterFileDownload">⬇ Download Full Master Excel</button>
+            <label class="primary mfu-upload-btn">⬆ Upload Master Excel<input type="file" id="masterFileInput" accept=".xlsx,.xls" class="hidden"></label>
+          </div>
+        </div>
+        <div class="mfu-cards">
+          <article><b>1</b><h3>Download</h3><p>One workbook with every master as its own sheet.</p></article>
+          <article><b>2</b><h3>Edit sheets</h3><p>Keep sheet names and header rows. Delete a sheet you do not want to change.</p></article>
+          <article><b>3</b><h3>Preview, then Save</h3><p>ZBOM checks every sheet first. Nothing changes until you press Save.</p></article>
+        </div>
+        <div id="masterFilePreview" class="mfu-preview"></div>
+      </section>
       <section class="view" id="settings">
         <div class="panel settings my-password-panel">
           <div class="panel-title"><div><h3>My Password</h3><p>Every signed-in user can securely change their own password.</p></div></div>

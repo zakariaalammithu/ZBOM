@@ -75,6 +75,9 @@ const PERMISSION_MODULES = [
   { id: "fleeceCalculation", label: "Fabric Yarn Calculation", calculator: true },
   { id: "departmentFiles", label: "Department Files" },
   { id: "administration", label: "Administration" },
+  // Master File Upload (one-workbook upload): explicit per-user
+  // Allow only. No role/department default except Admin/Main Admin.
+  { id: "masterFileUpload", label: "Master File Upload", explicitOnly: true },
 ];
 const PERMISSION_MODULE_IDS = PERMISSION_MODULES.map((m) => m.id);
 const MODULE_BY_ID = Object.fromEntries(PERMISSION_MODULES.map((m) => [m.id, m]));
@@ -114,6 +117,7 @@ function roleDefaultActions(role) {
   for (const mod of PERMISSION_MODULES) {
     if (mod.calculator) { out[mod.id] = ["view", "download"]; continue; }
     if (mod.grantLocked) { out[mod.id] = []; continue; }
+    if (mod.explicitOnly) { out[mod.id] = (r === "admin" || r === "company_admin") ? PERMISSION_ACTIONS.slice() : []; continue; }
     if (mod.id === "administration") {
       out[mod.id] = (r === "admin" || r === "company_admin")
         ? PERMISSION_ACTIONS.slice()
@@ -209,7 +213,7 @@ function effectivePermissions(input = {}) {
         allowed = false;
       } else if (!mod.grantLocked && deptMaps.some((m) => m.get(cell) === "deny")) {
         allowed = false;
-      } else if (!mod.grantLocked && deptMaps.some((m) => m.get(cell) === "allow")) {
+      } else if (!mod.grantLocked && !mod.explicitOnly && deptMaps.some((m) => m.get(cell) === "allow")) {
         allowed = true;
       } else if (legacyDeptDenies.has(mod.id) && !mod.grantLocked) {
         allowed = false;

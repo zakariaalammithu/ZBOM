@@ -338,6 +338,7 @@
       return { ok: false, message: "Sign in to access " + label + "." };
     }
     if (accessState.access && accessState.access.role === "main_admin") return null;
+    if (viaMasterFileUploadFlag && await hasMasterFileUploadWeb("upload")) return null;
     if (accessState.validity && accessState.validity.expired) {
       return { ok: false, message: "Your Account Validity Has Expired! Please request the Admin to renew your account access." };
     }
@@ -345,6 +346,17 @@
       return { ok: false, message: "Access Denied! You are not authorized to access this module. Please contact the Admin to request access." };
     }
     return null;
+  }
+  var viaMasterFileUploadFlag = false;
+  async function hasMasterFileUploadWeb(action) {
+    try {
+      var accessState = await getAccessState();
+      var role = accessState && accessState.access && accessState.access.role;
+      if (role === "admin" || role === "main_admin") return true;
+      var matrix = (accessState && (accessState.modulePermissions
+        || (accessState.access && accessState.access.modulePermissions))) || null;
+      return Boolean(matrix && matrix.masterFileUpload && matrix.masterFileUpload[action || "upload"]);
+    } catch (error) { return false; }
   }
   async function persistMaster(key, payload, sourceFilename) {
     try {
@@ -355,11 +367,17 @@
       if (plain.length > 900000 && !(payload && payload.gzipB64)) {
         wirePayload = { gzipPayloadB64: await gzipTextToB64(plain) };
       }
-      var res = await fetch("/api/admin/masters/" + key, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
-        body: JSON.stringify({ payload: wirePayload, sourceFilename: sourceFilename || "" })
-      });
+      var res = viaMasterFileUploadFlag
+        ? await fetch("/api/masters/publish", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
+            body: JSON.stringify({ key: key, payload: wirePayload, sourceFilename: sourceFilename || "", viaMasterFileUpload: true })
+          })
+        : await fetch("/api/admin/masters/" + key, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
+            body: JSON.stringify({ payload: wirePayload, sourceFilename: sourceFilename || "" })
+          });
       var data = await res.json().catch(function () { return null; });
       if (!res.ok || !data || data.ok === false) {
         return { ok: false, message: (data && data.message) || ("save failed (" + res.status + ")") };
@@ -457,7 +475,8 @@
   async function replaceServerMaster(key, payload, sourceFilename, label) {
     var accessState = await getAccessState();
     var role = accessState && accessState.access && accessState.access.role;
-    if (role !== "main_admin") {
+    if (role !== "main_admin"
+        && !(viaMasterFileUploadFlag && await hasMasterFileUploadWeb("upload"))) {
       return {
         ok: false,
         message: "Access Restricted. On the website, " + label + " can be replaced by the Main Admin only. Please sign in as Main Admin.",
@@ -857,6 +876,13 @@
   // applied until Save (applyStaged). Cancel drops the staged file.
   var stagedMasterUploads = {};
   async function masterFileForUpload(key, accept, options, pickedFile) {
+    // One-workbook upload calls every uploader with a single options
+    // object ({file, stageOnly, viaMasterFileUpload}); normalize it.
+    if (pickedFile && typeof pickedFile === "object" && !pickedFile.arrayBuffer
+        && (pickedFile.file || pickedFile.stageOnly || pickedFile.applyStaged || pickedFile.cancelStaged)) {
+      options = pickedFile;
+      pickedFile = pickedFile.file || null;
+    }
     if (options && options.cancelStaged) {
       delete stagedMasterUploads[key];
       return { result: { ok: true, canceled: true, stagedCanceled: true } };
@@ -867,7 +893,9 @@
       if (!staged) return { result: { ok: false, message: "No selected file to save. Please choose the file again." } };
       return { file: staged, stageOnly: false };
     }
-    var file = pickedFile || await pickFile(accept);
+    if (options && options.viaMasterFileUpload) viaMasterFileUploadFlag = true;
+    else if (options && options.viaMasterFileUpload === false) viaMasterFileUploadFlag = false;
+    var file = pickedFile || (options && options.file) || await pickFile(accept);
     if (!file) return { result: { ok: false, canceled: true } };
     return { file: file, stageOnly: !!(options && options.stageOnly) };
   }
@@ -1959,7 +1987,8 @@
     try {
       var accessState = await getAccessState();
       var role = accessState && accessState.access && accessState.access.role;
-      return role === "admin" || role === "main_admin";
+      if (role === "admin" || role === "main_admin") return true;
+      return viaMasterFileUploadFlag && await hasMasterFileUploadWeb("upload");
     } catch (error) {
       return false;
     }
@@ -5879,6 +5908,11 @@ function applyBundledMachineStatusRemarks(rows) {
     }, pickedFile, options);
   }
   async function uploadMasterSection(section, pickedFile, options) {
+    if (pickedFile && typeof pickedFile === "object" && !pickedFile.arrayBuffer
+        && (pickedFile.file || pickedFile.stageOnly || pickedFile.applyStaged || pickedFile.cancelStaged)) {
+      options = pickedFile;
+      pickedFile = pickedFile.file || null;
+    }
     try {
       requireSheetJS();
       if (section === "zkngMaterialUpload") return uploadZkngMaster(pickedFile, options);
@@ -5925,7 +5959,7 @@ function applyBundledMachineStatusRemarks(rows) {
             + " (" + fabricRows.length.toLocaleString() + " rows). Search now uses the new master.",
         };
       }
-      if (section === "summary" || section === "codeRequirement") {
+      if (section === "summary" || section === "codeRequirement" || section === "finishType") {
         var sheetName = section === "summary"
           ? (wb.SheetNames.filter(function (n) { return /mastar\s*file/i.test(n); })[0] || wb.SheetNames[0])
           : wb.SheetNames[0];
@@ -5953,7 +5987,7 @@ function applyBundledMachineStatusRemarks(rows) {
         }
         if (!rows.length) return { ok: false, message: "No data rows were found in this file." };
         if (chosen.stageOnly) return stagedMasterResult("master-section:" + section, file, masterFilePreview(file, rows.length.toLocaleString() + " rows"));
-        var label = section === "summary" ? "Circular Knitting Summary" : "Code Requirement File";
+        var label = section === "summary" ? "Circular Knitting Summary" : section === "finishType" ? "Finish Type Short Name" : "Code Requirement File";
         var payload = section === "codeRequirement"
           ? { rows: grid.slice(0, 200), sheetName: sheetName, worksheetRange: "", columnWidths: [] }
           : { rows: rows, columns: headers, sheetName: sheetName };
@@ -6900,7 +6934,7 @@ function applyBundledMachineStatusRemarks(rows) {
   async function saveKnittingSopState(payload) {
     var gate = await requireModuleAccess("knittingSop", "Knitting SOP");
     if (gate) return gate;
-    var body = { key: "knittingSop", payload: (payload && payload.payload) || payload, sourceFilename: "Knitting SOP" };
+    var body = { key: "knittingSop", payload: (payload && payload.payload) || payload, sourceFilename: "Knitting SOP", viaMasterFileUpload: Boolean(payload && payload.viaMasterFileUpload) };
     var plain = JSON.stringify(body.payload);
     if (plain.length > 900000) body.payload = { gzipPayloadB64: await gzipTextToB64(plain) };
     try {
@@ -6929,7 +6963,8 @@ function applyBundledMachineStatusRemarks(rows) {
     var gate = await requireModuleAccess("subcontractStatus", "Subcontract Status");
     if (gate) return gate;
     var body = { key: "subcontractStatus", payload: (payload && payload.payload) || payload,
-      sourceFilename: (payload && payload.sourceFilename) || "Subcontract Status" };
+      sourceFilename: (payload && payload.sourceFilename) || "Subcontract Status",
+      viaMasterFileUpload: Boolean(payload && payload.viaMasterFileUpload) };
     var plain = JSON.stringify(body.payload);
     if (plain.length > 900000) body.payload = { gzipPayloadB64: await gzipTextToB64(plain) };
     try {
@@ -7304,6 +7339,23 @@ function applyBundledMachineStatusRemarks(rows) {
     downloadCharacteristicsReady,
     clearCharacteristicsSession,
     uploadMasterSection: uploadMasterSection,
+    __setViaMasterFileUpload: function (v) { viaMasterFileUploadFlag = Boolean(v); },
+    downloadMasterWorkbook: async function () {
+      if (!(await hasMasterFileUploadWeb("download"))) {
+        return { ok: false, message: "Access Restricted. Master File Upload permission is required. Please contact the Admin." };
+      }
+      try {
+        var res = await fetch("/api/seed/zbom-all-master-files.xlsx", { headers: authHeaders() });
+        if (!res.ok) return { ok: false, message: "Download failed (" + res.status + ")." };
+        var blob = await res.blob();
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement("a");
+        a.href = url; a.download = "ZBOM-All-Master-Files.xlsx";
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+        return { ok: true, message: "Downloaded: ZBOM-All-Master-Files.xlsx" };
+      } catch (error) { return { ok: false, message: error.message }; }
+    },
     clearMasterSection: clearMasterSection,
     uploadDepartmentFile: uploadDepartmentFile,
     saveDepartmentFile: saveDepartmentFile,

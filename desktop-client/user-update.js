@@ -176,7 +176,7 @@ const PERMISSION_MODULE_IDS = [
   "lsmwBomUpload", "routingUploadFormat", "characteristicsUpload",
   "sapAssistant", "summary", "diaWiseSummary", "subcontractStatus", "manpower",
   "machineProfile", "knittingSop", "productionCalculation", "ydStripeCalculator",
-  "fleeceCalculation", "departmentFiles", "administration",
+  "fleeceCalculation", "departmentFiles", "administration", "masterFileUpload",
 ];
 const PERMISSION_ACTIONS = ["view", "upload", "download", "edit", "delete", "manage"];
 function normalizePermissionRows(rows) {

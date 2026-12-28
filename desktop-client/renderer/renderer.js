@@ -59,6 +59,7 @@ const state = {
   filteredMaterials: [],
   filteredSummary: [],
   filteredDiaWiseSummary: [],
+  dyeTypeFilter: null,
   filteredFinishType: [],
   excelFilters: {
     materials: new Map(),
@@ -147,6 +148,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
   { id: "ydStripeCalculator", label: "YD Stripe Calculator", section: "Circular Knitting" },
   { id: "fleeceCalculation", label: "Fabric Yarn Calculation", section: "Circular Knitting" },
+  { id: "masterFileUpload", label: "Master File Upload", section: "Administration" },
 ];
 
 const SUMMARY_CATEGORIES = [
@@ -5310,8 +5312,10 @@ function renderCircularDashboard() {
     ? ((mAgg.byDepartmentFloor.find((d) => d.department === "Knitting") || {}).floors || [])
     : [];
   const esc = escapeHtmlLocal;
+  const diaAgg = state.dyeTypeFilter ? aggregateZSummary(zSummaryDyeFiltered(zRows)) : agg;
+  const diaMaxF = Math.max(1, ...diaAgg.byDia.map((g) => g.kg));
   const diaRows = zRows.length
-    ? agg.byDia.map((g) => `<div class="ckd-dia-row"><span>${esc(g.key)}</span><div class="ckd-bar"><i style="width:${Math.max(2, Math.round((g.kg / diaMax) * 100))}%"></i></div><b>${esc(formatTons2(g.kg))}</b></div>`).join("")
+    ? diaAgg.byDia.map((g) => `<div class="ckd-dia-row"><span>${esc(g.key)}</span><div class="ckd-bar"><i style="width:${Math.max(2, Math.round((g.kg / diaMaxF) * 100))}%"></i></div><b>${esc(formatTons2(g.kg))}</b></div>`).join("")
     : `<p class="ckd-empty">Upload the latest Z Summary file in Dia Wise Summary to see MRP / TBC and DIA balances here.</p>`;
   const machineBody = mAgg
     ? `<div class="ckd-machine-grid">
@@ -5335,8 +5339,11 @@ function renderCircularDashboard() {
   el.innerHTML = `
     <div class="ckd-hero">
       <div class="ckd-balance">
-        <small>Knitting Balance Quantity</small>
-        <strong>${hasBalance ? esc(formatTons2(balanceKg)) : "No data yet"}</strong>
+        <div class="ckd-balance-main">
+          <small>Knitting Balance Quantity</small>
+          <strong>${hasBalance ? esc(formatTons2(balanceKg)) : "No data yet"}</strong>
+        </div>
+        ${zRows.length ? dyeFilterButtonsHtml(zRows) : ""}
       </div>
       <div class="ckd-booking">
         <article><small>MRP Balance</small><strong>${zRows.length ? esc(formatTons2(mrp ? mrp.kg : 0)) : "—"}</strong></article>
@@ -5349,13 +5356,15 @@ function renderCircularDashboard() {
       </div>
     </div>
     <div class="ckd-panels">
-      <section class="ckd-panel"><h3>DIA-wise Balance</h3>${diaRows}</section>
+      <section class="ckd-panel"><h3>DIA-wise Balance${state.dyeTypeFilter ? ` — ${state.dyeTypeFilter === "yarn" ? "Yarn Dyed" : "Solid Dyed"} only` : ""}</h3>${dyeFilterNoteHtml()}${diaRows}</section>
       <section class="ckd-panel"><h3>Machine Status</h3>${machineBody}</section>
     </div>
     <div class="ckd-shortcuts">
       ${shortcuts.map(([view, label, note]) => `<button type="button" data-go="${view}"><b>${esc(label)}</b><small>${esc(note)}</small></button>`).join("")}
       <button type="button" id="circularSearchToggle"><b>${state.circularSearchOpen ? "Hide Order Search" : "Search Orders"}</b><small>Buyer, order, style and material search</small></button>
     </div>`;
+  bindDyeFilterButtons(el);
+  bindDyeClear(el);
   const toggle = $("#circularSearchToggle");
   if (toggle) toggle.onclick = () => {
     state.circularSearchOpen = !state.circularSearchOpen;
@@ -8699,6 +8708,51 @@ function zSummaryDiaBucket(row) {
 }
 const Z_SUMMARY_DIA_ORDER = ["Dia up to 30", "Dia > 30", "Dia > 36", "Dia not set"];
 
+// Solid Dyed / Yarn Dyed split (user 2026-12-28): column R "Link" —
+// "Yarn Dyed" (any case) is Yarn Dyed, every other Link value is
+// Solid Dyed. Negative balance counts as 0, same as every total.
+function zSummaryDyeType(row) {
+  return String(row?.Link ?? "").trim().toLowerCase() === "yarn dyed" ? "yarn" : "solid";
+}
+function zSummaryDyeTotals(rows) {
+  const out = { solid: { rows: 0, kg: 0 }, yarn: { rows: 0, kg: 0 } };
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const e = out[zSummaryDyeType(row)];
+    e.rows += 1;
+    e.kg += Math.max(0, Number(row["Balance Qty."]) || 0);
+  }
+  return out;
+}
+function zSummaryDyeFiltered(rows) {
+  const f = state.dyeTypeFilter;
+  return f ? rows.filter((r) => zSummaryDyeType(r) === f) : rows;
+}
+function dyeFilterButtonsHtml(rows) {
+  const t = zSummaryDyeTotals(rows);
+  const btn = (key, label) => `<button type="button" class="dye-filter-btn${state.dyeTypeFilter === key ? " active" : ""}" data-dye-filter="${key}" aria-pressed="${state.dyeTypeFilter === key}"><span>${label}</span><strong>${formatTons2(t[key].kg)}</strong></button>`;
+  return `<div class="dye-filter-btns">${btn("solid", "Solid Dyed")}${btn("yarn", "Yarn Dyed")}</div>`;
+}
+function bindDyeFilterButtons(root) {
+  root?.querySelectorAll("[data-dye-filter]").forEach((b) => {
+    b.onclick = () => {
+      state.dyeTypeFilter = state.dyeTypeFilter === b.dataset.dyeFilter ? null : b.dataset.dyeFilter;
+      state.zSummaryDrilldown = null;
+      renderCircularDashboard();
+      renderZSummarySection();
+    };
+  });
+}
+function dyeFilterNoteHtml() {
+  if (!state.dyeTypeFilter) return "";
+  const label = state.dyeTypeFilter === "yarn" ? "Yarn Dyed" : "Solid Dyed";
+  return `<p class="dye-filter-note">Showing <b>${label}</b> only below. <button type="button" data-dye-clear>Show all</button></p>`;
+}
+function bindDyeClear(root) {
+  root?.querySelectorAll("[data-dye-clear]").forEach((b) => {
+    b.onclick = () => { state.dyeTypeFilter = null; renderCircularDashboard(); renderZSummarySection(); };
+  });
+}
+
 function aggregateZSummary(rows) {
   const list = Array.isArray(rows) ? rows : [];
   const group = (keyOf) => {
@@ -8856,20 +8910,21 @@ function renderZSummarySection() {
     ["#zSummaryBuyerTable", "#zSummaryBookingTable", "#zSummaryDiaTable"].forEach((sel) => { const el = $(sel); if (el) el.innerHTML = ""; });
     return;
   }
-  const agg = aggregateZSummary(rows);
+  const aggAll = aggregateZSummary(rows);
+  const agg = state.dyeTypeFilter ? aggregateZSummary(zSummaryDyeFiltered(rows)) : aggAll;
   const drill = state.zSummaryDrilldown || null;
   if (drill) {
     if (cardsEl) cardsEl.innerHTML = "";
     if (groupsEl) groupsEl.classList.add("hidden");
-    renderZSummaryDrilldown(drill, agg);
+    renderZSummaryDrilldown(drill, aggAll);
     return;
   }
   if (groupsEl) groupsEl.classList.remove("hidden");
   if (drillEl) drillEl.classList.add("hidden");
-  const mrp = agg.byBooking.find((g) => g.key === "MRP");
-  const tbc = agg.byBooking.find((g) => g.key === "TBC");
+  const mrp = aggAll.byBooking.find((g) => g.key === "MRP");
+  const tbc = aggAll.byBooking.find((g) => g.key === "TBC");
   const cardDefs = [
-    { label: "Overall Balance", value: agg.totalKg },
+    { label: "Overall Balance", value: aggAll.totalKg },
     { label: "MRP Balance", value: mrp?.kg || 0 },
     { label: "TBC Balance", value: tbc?.kg || 0 },
   ];
@@ -8882,8 +8937,19 @@ function renderZSummarySection() {
       const total = document.createElement("strong");
       total.textContent = formatTons2(card.value);
       el.append(label, total);
+      if (card.label === "TBC Balance") {
+        const dye = document.createElement("div");
+        dye.innerHTML = dyeFilterButtonsHtml(rows);
+        el.classList.add("z-card-with-dye");
+        el.append(dye.firstElementChild);
+      }
       return el;
     }));
+    const note = document.createElement("div");
+    note.innerHTML = dyeFilterNoteHtml();
+    if (note.firstElementChild) cardsEl.append(note.firstElementChild);
+    bindDyeFilterButtons(cardsEl);
+    bindDyeClear(cardsEl);
   }
   const buyerChart = $("#zSummaryBuyerChart");
   if (buyerChart) buyerChart.innerHTML = zSummaryBarChart(zSummaryChartSeries(agg.byBuyer), "BUYER-wise balance");
@@ -8901,7 +8967,7 @@ function renderZSummaryDrilldown(drill, agg) {
   if (!drillEl) return;
   const rows = state.snapshot.zSummary || [];
   const keyOf = drill.dim === "buyer" ? ((r) => r.Buyer) : drill.dim === "booking" ? ((r) => r.Boking) : zSummaryDiaBucket;
-  const groupRows = rows.filter((r) => (String(keyOf(r) ?? "").trim() || "Unclassified") === drill.key);
+  const groupRows = zSummaryDyeFiltered(rows).filter((r) => (String(keyOf(r) ?? "").trim() || "Unclassified") === drill.key);
   const subKg = groupRows.reduce((s, r) => s + Math.max(0, Number(r["Balance Qty."]) || 0), 0);
   const shown = groupRows.slice(0, 500);
   const dimLabel = drill.dim === "buyer" ? "Buyer" : drill.dim === "booking" ? "Booking" : "Dia (M/C Dia)";
@@ -9743,7 +9809,11 @@ function changeView(view, opts = {}) {
     }
     // BOM Check is part of LSMW: it follows the LSMW module-access flag.
     const accessView = view === "bomCheck" ? "lsmwBomUpload" : view;
-    if (state.moduleAccess && state.moduleAccess[accessView] === false) {
+    if (view === "masterFileUpload" && typeof canMasterFileUpload === "function" && !canMasterFileUpload("upload") && !canMasterFileUpload("view")) {
+      if (!opts.silent) showAccessDenied(view, "Master File Upload");
+      return;
+    }
+    if (view !== "masterFileUpload" && state.moduleAccess && state.moduleAccess[accessView] === false) {
       const label = (MODULE_ACCESS_MODULES.find((m) => m.id === accessView) || {}).label || accessView;
       if (!opts.silent) {
         showAccessDenied(accessView, label);
@@ -9802,7 +9872,7 @@ function changeView(view, opts = {}) {
         department: state.department || "Department Workspace",
         administration: "Administration",
         settings: "Settings",
-        userMessages: "Messages",
+        userMessages: "Messages", masterFileUpload: "Master File Upload",
       }[view] || "Overview";
     }
     if (view === "userMessages") loadUserMessagesView();
@@ -10663,6 +10733,7 @@ function renderAccess() {
     $("#headerProfileSupportBtn")?.classList.remove("hidden");
     $$(".nav-group").forEach((el) => el.classList.remove("hidden"));
     $("#departmentNav")?.classList.remove("hidden");
+    if (typeof renderMasterFileUploadNav === "function") renderMasterFileUploadNav();
   } else {
     applyGuestNavLockdown();
     applyTrialLock();
@@ -14872,3 +14943,265 @@ window.setInterval(async () => {
     init();
   }
 })();
+
+// ===== Master File Upload (one workbook, partial sheets) =====
+// One Excel file, one sheet per master. Only sheets present in the
+// uploaded file are updated; missing sheets leave that master
+// untouched. Visible only with explicit Master File Upload Allow
+// (Admin/Main Admin always); backend re-checks on every save.
+const MASTER_FILE_GROUPS = [
+  { id: "manpower", label: "Knitting Team", sheets: [["01 Knitting Team", "2027"], ["01 Team Layout", "Team"]], call: (o) => window.erp.uploadManpowerFile(o) },
+  { id: "machineProfile", label: "Machine Profile", sheets: [["02 Machine Profile", "Machine Profile"]], call: (o) => window.erp.uploadMachineProfileFile(o) },
+  { id: "yarnBomCheck", label: "Yarn for BOM Check", sheets: [["03 Yarn BOM Check", "Yarn Code"]], call: (o) => window.erp.uploadYarnMaster(o) },
+  { id: "materials", label: "Fabric Material Code", sheets: [["05 Fabric Code", "Mastar file"]], call: (o) => window.erp.uploadMasterSection("materials", o) },
+  { id: "sapAssistant", label: "SAP Assistant", sheets: [["06 SAP Finish Type", "Finish Type Short Name"], ["06 SAP Fabric", "Fabric short name"], ["06 SAP Yarn Type", "Yarn Type"], ["06 SAP Buyer", "Buyer Short names"], ["06 SAP Yarn Color", "Yarn Color"], ["06 SAP Routing", "Routing"], ["06 SAP BOM", "BOM"]], call: (o) => window.erp.uploadSapAssistantFile(o) },
+  { id: "characteristics", label: "Characteristics", sheets: [["07 Characteristics", "Characteristics Upload Format"]], call: (o) => window.erp.uploadCharacteristicsMaster(o) },
+  { id: "routing", label: "Routing", sheets: [["08 Routing", "Routing Master Format"]], call: (o) => window.erp.uploadRoutingMaster(o) },
+  { id: "zkng", label: "ZKNG", sheets: [["09 ZKNG", "Formet"]], call: (o) => window.erp.uploadZkngMaster(o) },
+  { id: "lsmwBom", label: "LSMW BOM", sheets: [["10 LSMW BOM", "Sheet2"]], call: (o) => window.erp.uploadLsmwBomMaster(o) },
+  { id: "codeRequirement", label: "Code Requirement", sheets: [["11 Code Requirement", "knitting"]], call: (o) => window.erp.uploadMasterSection("codeRequirement", o) },
+  { id: "summary", label: "Circular Knitting / Dia Wise Summary", sheets: [["12 Circular Summary", "Mastar File"]], call: (o) => window.erp.uploadZSummaryFile(o) },
+  { id: "finishType", label: "Finish Type Short Name", sheets: [["13 Finish Type", "Sheet1"]], call: (o) => window.erp.uploadMasterSection("finishType", o) },
+  { id: "knittingSop", label: "Knitting SOP", sheets: [["14 Knitting SOP", "Knitting SOP Master"]], special: "sop" },
+  { id: "subcontractStatus", label: "Subcontract Status", sheets: [["15 Subcontract", "SubContact data"]], special: "subcontract" },
+];
+let masterFilePending = null;
+function canMasterFileUpload(action) {
+  const role = state.access && state.access.role;
+  if (role === "admin" || role === "main_admin") return true;
+  const m = state.modulePermissions;
+  return Boolean(m && m.masterFileUpload && m.masterFileUpload[action || "upload"]);
+}
+function renderMasterFileUploadNav() {
+  const nav = $("#masterFileUploadNav");
+  if (nav) nav.classList.toggle("hidden", !canMasterFileUpload("view") && !canMasterFileUpload("upload"));
+}
+function mfuSheetRows(sheet) {
+  const aoa = window.XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
+  return aoa.filter((r) => r.some((v) => String(v == null ? "" : v).trim() !== "")).length;
+}
+function mfuSubWorkbook(wb, group) {
+  const out = window.XLSX.utils.book_new();
+  for (const [sheetName, originalName] of group.sheets) {
+    if (!wb.Sheets[sheetName]) continue;
+    // Values only: copying the styled sheet makes a 70 MB file for
+    // Fabric Master and breaks in the browser. Parsers read values.
+    const aoa = window.XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: "", raw: true });
+    window.XLSX.utils.book_append_sheet(out, window.XLSX.utils.aoa_to_sheet(aoa), originalName);
+  }
+  const buf = window.XLSX.write(out, { bookType: "xlsx", type: "array", compression: true });
+  return new File([buf], group.label + ".xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+}
+function mfuFileOptions(file, extra) {
+  // Desktop IPC cannot take a File: send base64. Web takes the File.
+  const isDesktop = window.location.protocol === "file:";
+  if (!isDesktop) return Promise.resolve(Object.assign({ file, fileName: file.name, viaMasterFileUpload: true }, extra || {}));
+  return file.arrayBuffer().then((buf) => {
+    let binary = "";
+    const bytes = new Uint8Array(buf);
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return Object.assign({ file, fileName: file.name, fileDataBase64: btoa(binary), viaMasterFileUpload: true }, extra || {});
+  });
+}
+async function mfuStageSop(wb) {
+  const sheet = wb.Sheets["14 Knitting SOP"];
+  const grid = window.XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "", raw: false, dateNF: "yyyy-mm-dd" });
+  const hi = grid.findIndex((row) => row.some((c) => String(c || "").trim().toLowerCase() === "sop id" || String(c || "").trim().toLowerCase() === "customer name"));
+  if (hi < 0) return { ok: false, message: "Header row with SOP ID / Customer Name not found." };
+  const headers = grid[hi].map((h) => String(h || "").trim());
+  const records = [];
+  for (const row of grid.slice(hi + 1)) {
+    if (!row.some((c) => String(c || "").trim() !== "")) continue;
+    const fields = {};
+    headers.forEach((h, i) => { if (h) fields[h] = row[i] == null ? "" : String(row[i]).trim(); });
+    if (/example/i.test(fields["SOP ID"] || "")) continue;
+    records.push(fields);
+  }
+  if (!records.length) return { ok: true, staged: true, empty: true, preview: "example/template only — nothing to import", records };
+  return { ok: true, staged: true, preview: records.length + " SOP record(s)", records };
+}
+async function mfuApplySop(staged) {
+  const current = await window.erp.getKnittingSopState();
+  const data = (current && current.payload) || { rows: [] };
+  data.rows = Array.isArray(data.rows) ? data.rows : [];
+  const norm = (v) => String(v || "").trim().toLowerCase();
+  for (const fields of staged.records) {
+    if (!fields["SOP ID"]) fields["SOP ID"] = "CK-SOP-" + Date.now().toString(36).toUpperCase();
+    if (!fields["SOP Status"]) fields["SOP Status"] = "Draft";
+    const ex = data.rows.find((r) => norm(r.fields && r.fields["SOP ID"]) === norm(fields["SOP ID"]));
+    if (ex && String(ex.fields["SOP Status"] || "").toLowerCase() === "approved") {
+      // Approved version is never overwritten: add a revision draft.
+      const rev = Object.assign({}, fields, { "SOP Status": "Draft", "Previous SOP Reference": fields["SOP ID"] });
+      data.rows.unshift({ uid: "sop-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7), fields: rev, extra: {}, history: [], versions: [], attachments: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    } else if (ex) {
+      ex.fields = Object.assign({}, ex.fields, fields);
+      ex.updatedAt = new Date().toISOString();
+    } else {
+      data.rows.unshift({ uid: "sop-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7), fields, extra: {}, history: [], versions: [], attachments: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+    }
+  }
+  data.uploadHistory = [{ file: "Master File Upload", at: new Date().toISOString(), result: staged.records.length + " records" }].concat(data.uploadHistory || []).slice(0, 100);
+  return window.erp.saveKnittingSopState({ payload: data, sourceFilename: "Master File Upload", viaMasterFileUpload: true });
+}
+async function mfuStageSubcontract(wb) {
+  const sheet = wb.Sheets["15 Subcontract"];
+  const grid = window.XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "", raw: true });
+  let headerRow = -1;
+  for (let i = 0; i < Math.min(grid.length, 10); i++) {
+    if (String((grid[i] || [])[0] || "").trim().toLowerCase() === "factory name") { headerRow = i; break; }
+  }
+  if (headerRow < 0) return { ok: false, message: 'Header row not found — column A must start with "Factory Name".' };
+  let date = "";
+  const b1 = (grid[0] || [])[1];
+  if (b1 instanceof Date && !isNaN(b1)) date = b1.toISOString().slice(0, 10);
+  const rows = [];
+  for (let r = headerRow + 1; r < grid.length; r++) {
+    const raw = grid[r] || [];
+    const cells = [];
+    for (let c = 0; c < 29; c++) {
+      let v = raw[c];
+      if (v instanceof Date && !isNaN(v)) v = v.toISOString().slice(0, 10);
+      cells.push(v == null ? "" : v);
+    }
+    if (!cells.some((v) => String(v).trim() !== "")) continue;
+    if (!String(cells[0]).trim()) continue;
+    rows.push({ cells, ae: String(raw[30] == null ? "" : raw[30]).trim(), af: String(raw[31] == null ? "" : raw[31]).trim(), ag: String(raw[32] == null ? "" : raw[32]).trim() });
+  }
+  if (!rows.length) return { ok: false, message: "No Subcontract records found." };
+  const total = rows.reduce((n, r) => n + (parseFloat(String(r.cells[16]).replace(/,/g, "")) || 0), 0);
+  return { ok: true, staged: true, preview: rows.length + " record(s), Balance total " + Math.round(total).toLocaleString(), rows, date };
+}
+async function mfuApplySubcontract(staged) {
+  const rows = staged.rows;
+  if (window.erp.lookupSubcontractFabricCodes) {
+    const codes = [...new Set(rows.map((r) => String(r.cells[19] || "").trim()).filter(Boolean))];
+    try {
+      const res = await window.erp.lookupSubcontractFabricCodes(codes);
+      const found = (res && res.map) || {};
+      for (const r of rows) {
+        const hit = found[String(r.cells[19] || "").trim()];
+        if (hit && !r.ae) { r.ae = hit.ae; r.af = hit.af; r.ag = hit.ag; }
+      }
+    } catch (e) { /* keep file AE/AF/AG */ }
+  }
+  const current = await window.erp.getSubcontractStatusState().catch(() => null);
+  const prev = (current && current.payload) || {};
+  const next = { rows, meta: { sheetName: "15 Subcontract", date: staged.date, sourceFilename: "Master File Upload", uploadedAt: new Date().toISOString() },
+    uploadHistory: [{ file: "Master File Upload", at: new Date().toISOString(), records: rows.length }].concat(prev.uploadHistory || []).slice(0, 20) };
+  return window.erp.saveSubcontractStatusState({ payload: next, sourceFilename: "Master File Upload", viaMasterFileUpload: true });
+}
+function mfuRenderPreview() {
+  const box = $("#masterFilePreview");
+  if (!box) return;
+  if (!masterFilePending) { box.innerHTML = ""; return; }
+  const rows = masterFilePending.items.map((item) =>
+    `<tr><td>${escapeHtml(item.group.label)}</td><td>${escapeHtml(item.sheets.join(", "))}</td><td>${item.rowCount.toLocaleString()}</td><td>${item.error ? "✗ " + escapeHtml(item.error) : "✓ Ready" + (item.preview ? " — " + escapeHtml(item.preview) : "")}</td></tr>`).join("");
+  const unknown = masterFilePending.unknown.length
+    ? `<p class="mfu-warn">Ignored sheet(s): ${escapeHtml(masterFilePending.unknown.join(", "))}</p>` : "";
+  const missing = MASTER_FILE_GROUPS.filter((g) => !masterFilePending.items.some((i) => i.group.id === g.id)).map((g) => g.label);
+  box.innerHTML = `<h3>Preview — ${escapeHtml(masterFilePending.fileName)}</h3>
+    <p>Only the sheet(s) below will update. Every other master stays untouched.</p>
+    <div class="table-scroll"><table class="mfu-table"><thead><tr><th>Master</th><th>Sheet(s) found</th><th>Rows</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table></div>
+    ${unknown}
+    <p class="mfu-note">Not in this file (unchanged): ${escapeHtml(missing.join(", ") || "none")}</p>
+    <div class="mfu-actions"><button type="button" class="primary" id="masterFileSave" ${masterFilePending.items.some((i) => i.error) ? "disabled" : ""}>Save — update ${masterFilePending.items.length} master(s)</button>
+    <button type="button" class="secondary" id="masterFileCancel">Cancel</button></div>
+    <p class="mfu-result" id="masterFileResult"></p>`;
+  $("#masterFileCancel").addEventListener("click", async () => {
+    for (const item of masterFilePending.items) {
+      if (!item.group.special) { try { await item.group.call({ cancelStaged: true, viaMasterFileUpload: true }); } catch (e) {} }
+    }
+    masterFilePending = null;
+    mfuRenderPreview();
+    showNotice("Master File Upload cancelled. Nothing was changed.", "info");
+  });
+  $("#masterFileSave").addEventListener("click", mfuSave);
+}
+async function mfuSave() {
+  const saveBtn = $("#masterFileSave");
+  const resultEl = $("#masterFileResult");
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = "Saving..."; }
+  const lines = [];
+  for (const item of masterFilePending.items) {
+    try {
+      let result;
+      if (item.staged && item.staged.empty) result = { ok: true, message: "example/template only — left unchanged." };
+      else if (item.group.special === "sop") result = await mfuApplySop(item.staged);
+      else if (item.group.special === "subcontract") result = await mfuApplySubcontract(item.staged);
+      else result = await item.group.call({ applyStaged: true, viaMasterFileUpload: true });
+      lines.push((result && result.ok ? "✓ " : "✗ ") + item.group.label + (result && result.message ? " — " + result.message : ""));
+      if (result && result.snapshot) { state.snapshot = result.snapshot; }
+    } catch (error) {
+      lines.push("✗ " + item.group.label + " — " + error.message);
+    }
+    if (resultEl) resultEl.innerHTML = lines.map(escapeHtml).join("<br>");
+  }
+  const allOk = lines.every((l) => l.startsWith("✓"));
+  showNotice(allOk ? "✓ Saved OK — master file(s) updated for all users." : "Some masters could not be saved. See the list below.", allOk ? "success" : "warning");
+  masterFilePending = null;
+  if (saveBtn) saveBtn.remove();
+  const cancel = $("#masterFileCancel"); if (cancel) cancel.remove();
+  try { renderState(); } catch (e) {}
+}
+async function mfuHandleFile(file) {
+  if (!file) return;
+  if (!window.XLSX) { showNotice("Excel library not loaded. Please reload.", "warning"); return; }
+  const box = $("#masterFilePreview");
+  if (box) box.innerHTML = "<p>Reading file and checking every sheet...</p>";
+  let wb;
+  try {
+    const buf = await file.arrayBuffer();
+    wb = window.XLSX.read(buf, { type: "array", cellDates: true });
+  } catch (error) {
+    if (box) box.innerHTML = `<p class="mfu-warn">✗ Could not read the file: ${escapeHtml(error.message)}. Nothing was changed.</p>`;
+    return;
+  }
+  if (window.erp.__setViaMasterFileUpload) window.erp.__setViaMasterFileUpload(true);
+  const known = new Set(["README"]);
+  MASTER_FILE_GROUPS.forEach((g) => g.sheets.forEach(([name]) => known.add(name)));
+  const unknown = wb.SheetNames.filter((name) => !known.has(name));
+  const items = [];
+  for (const group of MASTER_FILE_GROUPS) {
+    const present = group.sheets.filter(([name]) => wb.Sheets[name]);
+    if (!present.length) continue;
+    const rowCount = present.reduce((n, [name]) => n + mfuSheetRows(wb.Sheets[name]), 0);
+    const item = { group, sheets: present.map(([name]) => name), rowCount };
+    try {
+      if (group.special === "sop") item.staged = await mfuStageSop(wb);
+      else if (group.special === "subcontract") item.staged = await mfuStageSubcontract(wb);
+      else {
+        const subFile = mfuSubWorkbook(wb, group);
+        item.staged = await group.call(await mfuFileOptions(subFile, { stageOnly: true }));
+      }
+      if (!item.staged || item.staged.ok === false) item.error = (item.staged && item.staged.message) || "Could not be read.";
+      else item.preview = item.staged.preview || "";
+    } catch (error) {
+      item.error = error.message;
+    }
+    items.push(item);
+  }
+  if (!items.length) {
+    if (box) box.innerHTML = `<p class="mfu-warn">✗ No master sheet found in this file. Sheet names must match the full master workbook (for example "01 Knitting Team"). Nothing was changed.</p>`;
+    return;
+  }
+  masterFilePending = { fileName: file.name, items, unknown };
+  mfuRenderPreview();
+}
+document.addEventListener("click", async (event) => {
+  if (event.target.closest && event.target.closest("#masterFileDownload")) {
+    const btn = event.target.closest("#masterFileDownload");
+    btn.disabled = true;
+    try {
+      const result = await window.erp.downloadMasterWorkbook();
+      showNotice((result && result.message) || "Download finished.", result && result.ok ? "success" : "warning");
+    } catch (error) { showNotice("Download failed: " + error.message, "warning"); }
+    btn.disabled = false;
+  }
+});
+document.addEventListener("change", (event) => {
+  if (event.target && event.target.id === "masterFileInput") {
+    const file = event.target.files && event.target.files[0];
+    event.target.value = "";
+    mfuHandleFile(file);
+  }
+});

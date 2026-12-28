@@ -149,6 +149,7 @@ const MODULE_ACCESS_MODULES = [
   { id: "productionCalculation", label: "Production Calculation", section: "Circular Knitting" },
   { id: "ydStripeCalculator", label: "YD Stripe Calculator", section: "Circular Knitting" },
   { id: "fleeceCalculation", label: "Fabric Yarn Calculation", section: "Circular Knitting" },
+  { id: "masterFileUpload", label: "Master File Upload", section: "Administration" },
 ];
 
 // Access Management Batch A2 (1.0.66): a desktop guest gets ONLY the
@@ -2096,8 +2097,8 @@ async function effectiveModuleAccessForAccess(access) {
   }
   return map;
 }
-async function moduleAccessDenied(event, moduleId, action = "view") {
-  return permissionDenied(event, moduleId, action);
+async function moduleAccessDenied(event, moduleId, action = "view", payload = null) {
+  return permissionDenied(event, moduleId, action, payload);
 }
 
 // ---------------------------------------------------------------------------
@@ -2236,6 +2237,7 @@ const PERMISSION_MODULES = [
     ...m,
     grantLocked: GRANT_MODULE_IDS.has(m.id),
     calculator: PUBLIC_GUEST_MODULE_IDS.has(m.id),
+    explicitOnly: m.id === "masterFileUpload",
   })),
   { id: "departmentFiles", label: "Department Files" },
   { id: "administration", label: "Administration" },
@@ -2322,6 +2324,7 @@ function permissionRoleDefaults(role) {
   for (const mod of PERMISSION_MODULES) {
     if (mod.calculator) out[mod.id] = ["view", "download"];
     else if (mod.grantLocked) out[mod.id] = [];
+    else if (mod.explicitOnly) out[mod.id] = (role === "admin" || role === "company_admin") ? PERMISSION_ACTIONS.slice() : [];
     else if (mod.id === "administration") {
       out[mod.id] = (role === "admin" || role === "company_admin")
         ? PERMISSION_ACTIONS.slice()
@@ -2371,7 +2374,7 @@ function effectivePermissionsFor(access, rules, grants, store) {
       else if (hasGrant && grantActions.includes(action)) allowed = true;
       else if (rules && isModuleDeniedFor(rules, key, [], mod.id)) allowed = false;
       else if (!mod.grantLocked && deptMaps.some((m) => m.get(cell) === "deny")) allowed = false;
-      else if (!mod.grantLocked && deptMaps.some((m) => m.get(cell) === "allow")) allowed = true;
+      else if (!mod.grantLocked && !mod.explicitOnly && deptMaps.some((m) => m.get(cell) === "allow")) allowed = true;
       else if (!mod.grantLocked && rules && isModuleDeniedFor(rules, "", departments, mod.id)) allowed = false;
       else allowed = (defaults[mod.id] || []).includes(action);
       matrix[mod.id][action] = allowed;
@@ -2386,7 +2389,17 @@ async function effectivePermissionsForAccess(access) {
   ]);
   return effectivePermissionsFor(access, rules, grants, store);
 }
-async function permissionDenied(event, moduleId, action = "view") {
+// Master File Upload: a user with explicit Allow on masterFileUpload
+// may update every master THROUGH the one-workbook page only. The
+// flag alone grants nothing; the permission matrix is re-checked.
+async function hasMasterFileUpload(event, action = "upload") {
+  const access = await accessForEvent(event);
+  if (!access || access.role === "guest" || access.mustChangePassword) return false;
+  if (access.role === "main_admin" || access.role === "admin") return true;
+  const matrix = await effectivePermissionsForAccess(access);
+  return Boolean(matrix.masterFileUpload && matrix.masterFileUpload[action]);
+}
+async function permissionDenied(event, moduleId, action = "view", payload = null) {
   const access = await accessForEvent(event);
   if (access.mustChangePassword) {
     return { ok: false, code: "must-change-password", message: "Please set a new password first — a temporary-password sign-in can only change the password." };
@@ -2396,6 +2409,8 @@ async function permissionDenied(event, moduleId, action = "view") {
     return { ok: false, code: "sign-in-required", message: `Sign in to access ${label}.` };
   }
   if (access.role === "main_admin") return null;
+  if (payload && payload.viaMasterFileUpload && action === "upload"
+      && await hasMasterFileUpload(event, "upload")) return null;
   const matrix = await effectivePermissionsForAccess(access);
   if (matrix[moduleId] && matrix[moduleId][action]) return null;
   return {
@@ -9288,7 +9303,7 @@ async function syncSharedMasterFiles(config, force = false) {
   return { changes, masterKeys, versions };
 }
 
-async function requireSecuredProcessor(event) {
+async function requireSecuredProcessor(event, payload = null) {
   const session = sessionForEvent(event);
   if (!session) {
     return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
@@ -9298,7 +9313,8 @@ async function requireSecuredProcessor(event) {
   }
   const access = await getCurrentAccess(session.username);
   const allowedRoles = new Set(["master_user", "admin", "main_admin"]);
-  if (!allowedRoles.has(access.role)) {
+  if (!allowedRoles.has(access.role)
+      && !(payload && payload.viaMasterFileUpload && await hasMasterFileUpload(event))) {
     return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
   }
   return { ok: true, access };
@@ -9323,12 +9339,13 @@ async function requirePhotoEditor(event) {
 // Knitting Team admin-only (1.0.115 user spec): only Admin/Main Admin
 // see and use Upload Knitting Team File / Upload Photos / Photo Folder /
 // Download Master, enforced in IPC too. Own profile photo stays allowed.
-async function requireTeamAdmin(event) {
+async function requireTeamAdmin(event, payload = null) {
   const session = sessionForEvent(event);
   if (!session) return { ok: false, message: "Access Restricted. Admin only." };
   if (session.mustChangePassword) return { ok: false, code: "must-change-password", message: "Please set a new password first." };
   const access = await getCurrentAccess(session.username);
-  if (!["admin", "main_admin"].includes(access.role)) {
+  if (!["admin", "main_admin"].includes(access.role)
+      && !(payload && payload.viaMasterFileUpload && await hasMasterFileUpload(event))) {
     return { ok: false, message: "Access Restricted. Admin only can upload or download Knitting Team data and photos." };
   }
   return { ok: true, access };
@@ -9360,6 +9377,30 @@ async function chooseMasterUploadFile(key, payload, dialogOptions, previewFile) 
     stagedMasterUploads.delete(key);
     if (!staged) return { result: { ok: false, message: "No selected file to save. Please choose the file again." } };
     return { source: staged.source };
+  }
+  if (payload && typeof payload.fileDataBase64 === "string" && payload.fileDataBase64) {
+    // One-workbook Master File Upload: renderer split one sheet into
+    // its own workbook and sends the bytes; same staging/preview path.
+    const safeName = path.basename(String(payload.fileName || "master.xlsx")).replace(/[^A-Za-z0-9._ -]/g, "_");
+    const dir = userFile("master-upload-temp");
+    await fsp.mkdir(dir, { recursive: true });
+    const source = path.join(dir, safeName);
+    await fsp.writeFile(source, Buffer.from(payload.fileDataBase64, "base64"));
+    let preview = "";
+    try {
+      preview = previewFile ? await previewFile(source) : await defaultMasterUploadPreview(source);
+    } catch (error) {
+      return { result: { ok: false, message: `Could not read the file: ${error.message}` } };
+    }
+    if (preview && typeof preview === "object") {
+      if (preview.ok === false) return { result: preview };
+      preview = preview.preview || "";
+    }
+    if (payload.stageOnly) {
+      stagedMasterUploads.set(key, { source });
+      return { result: { ok: true, staged: true, fileName: safeName, preview: String(preview || ""), message: `File selected: ${safeName}` } };
+    }
+    return { source };
   }
   const result = await dialog.showOpenDialog(mainWindow, dialogOptions);
   if (result.canceled || !result.filePaths.length) return { result: { ok: false, canceled: true } };
@@ -12462,10 +12503,11 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "characteristicsUpload", "upload");
+    const moduleDenied = await moduleAccessDenied(event, "characteristicsUpload", "upload", payload);
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
-    if (!["master_user", "admin", "main_admin"].includes(access.role)) {
+    if (!["master_user", "admin", "main_admin"].includes(access.role)
+        && !(payload && payload.viaMasterFileUpload && await hasMasterFileUpload(event))) {
       return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
     }
     const chosen = await chooseMasterUploadFile("characteristics", payload, {
@@ -12630,9 +12672,9 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "sapAssistant", "upload");
+    const moduleDenied = await moduleAccessDenied(event, "sapAssistant", "upload", payload);
     if (moduleDenied) return moduleDenied;
-    const authorization = await requireSecuredProcessor(event);
+    const authorization = await requireSecuredProcessor(event, payload);
     if (!authorization.ok) return authorization;
     const chosen = await chooseMasterUploadFile("sapAssistant", payload, {
       title: "Select SAP Assistant File (merge — existing data is kept)",
@@ -12810,9 +12852,9 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "manpower", "upload");
+    const moduleDenied = await moduleAccessDenied(event, "manpower", "upload", payload);
     if (moduleDenied) return moduleDenied;
-    const authorization = await requireTeamAdmin(event);
+    const authorization = await requireTeamAdmin(event, payload);
     if (!authorization.ok) return authorization;
     const chosen = await chooseMasterUploadFile("manpower", payload, {
       title: "Select Knitting Team File (replace — Excel is the master)",
@@ -13066,11 +13108,12 @@ function summarizeUserActivity(events) {
     return { ok: true, payload: data };
   });
   ipcMain.handle("erp:save-knitting-sop-state", async (event, payload) => {
-    const moduleDenied = await moduleAccessDenied(event, "knittingSop");
+    const moduleDenied = await moduleAccessDenied(event, "knittingSop", "upload", payload);
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
     const canSave = ["power_user","master_user","department_head","admin","main_admin"].includes(access.role)
-      || (access.permissions || []).includes("upload") || (access.permissions || []).includes("edit");
+      || (access.permissions || []).includes("upload") || (access.permissions || []).includes("edit")
+      || (payload && payload.viaMasterFileUpload && await hasMasterFileUpload(event));
     if (!canSave) return { ok: false, message: "Access Restricted. Authorized users only can save Knitting SOP records; master upload is Admin only." };
     const data = payload?.payload || payload;
     if (!data || !Array.isArray(data.rows) || data.rows.some((r) => !r || typeof r !== "object" || !r.fields)) {
@@ -13099,10 +13142,11 @@ function summarizeUserActivity(events) {
     return { ok: true, payload: data };
   });
   ipcMain.handle("erp:save-subcontract-status-state", async (event, payload) => {
-    const moduleDenied = await moduleAccessDenied(event, "subcontractStatus");
+    const moduleDenied = await moduleAccessDenied(event, "subcontractStatus", "upload", payload);
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
-    if (!["admin", "main_admin"].includes(access.role)) {
+    if (!["admin", "main_admin"].includes(access.role)
+        && !(payload && payload.viaMasterFileUpload && await hasMasterFileUpload(event))) {
       return { ok: false, message: "Access Restricted. Admin only can upload Subcontract Status master. Nothing was saved." };
     }
     const data = payload?.payload || payload;
@@ -13302,9 +13346,9 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "machineProfile", "upload");
+    const moduleDenied = await moduleAccessDenied(event, "machineProfile", "upload", payload);
     if (moduleDenied) return moduleDenied;
-    const authorization = await requireSecuredProcessor(event);
+    const authorization = await requireSecuredProcessor(event, payload);
     if (!authorization.ok) return authorization;
     const chosen = await chooseMasterUploadFile("machineProfile", payload, {
       title: "Select Machine Profile File (merge — existing data is kept)",
@@ -13470,10 +13514,11 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "routingUploadFormat", "upload");
+    const moduleDenied = await moduleAccessDenied(event, "routingUploadFormat", "upload", payload);
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
-    if (!["master_user", "admin", "main_admin"].includes(access.role)) {
+    if (!["master_user", "admin", "main_admin"].includes(access.role)
+        && !(payload && payload.viaMasterFileUpload && await hasMasterFileUpload(event))) {
       return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
     }
     const chosen = await chooseMasterUploadFile("routing", payload, {
@@ -14134,7 +14179,10 @@ function summarizeUserActivity(events) {
   // or clear them grant-free. The processor masters (ZKNG / LSMW /
   // ROUTING) need the secured-processor role, like their own upload
   // paths. Dia delete is this clear path: Main Admin or Dia grant.
-  async function masterSectionGate(event, section) {
+  async function masterSectionGate(event, section, payload = null) {
+    if (payload && payload.viaMasterFileUpload && await hasMasterFileUpload(event)) {
+      return { ok: true, access: await accessForEvent(event) };
+    }
     const permission = await requireMasterControl(event);
     if (!permission.ok) return permission;
     const moduleId = String(section || "").trim();
@@ -14150,6 +14198,19 @@ function summarizeUserActivity(events) {
     }
     return { ok: true, access: permission.access };
   }
+  ipcMain.handle("erp:download-master-workbook", async (event) => {
+    if (!(await hasMasterFileUpload(event, "download"))) {
+      return { ok: false, message: "Access Restricted. Master File Upload permission is required. Please contact the Admin." };
+    }
+    const source = path.join(__dirname, "seed-data", "ZBOM-All-Master-Files.xlsx");
+    if (!fs.existsSync(source)) return { ok: false, message: "The full master workbook is not included in this version." };
+    const dir = app.getPath("downloads");
+    let dest = path.join(dir, "ZBOM-All-Master-Files.xlsx");
+    let n = 1;
+    while (fs.existsSync(dest)) { n += 1; dest = path.join(dir, `ZBOM-All-Master-Files (${n}).xlsx`); }
+    await fsp.copyFile(source, dest);
+    return { ok: true, message: `Downloaded: ${path.basename(dest)}`, path: dest };
+  });
   ipcMain.handle("erp:clear-master-section", async (event, section) => {
     const gate = await masterSectionGate(event, section);
     if (!gate.ok) return gate;
@@ -14165,7 +14226,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const gate = await masterSectionGate(event, section);
+    const gate = await masterSectionGate(event, section, payload);
     if (!gate.ok) return gate;
     const result = await uploadMasterSection(section, payload);
     if (result && result.snapshot) {
@@ -14186,14 +14247,17 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "diaWiseSummary", "upload");
+    const moduleDenied = await moduleAccessDenied(event, "diaWiseSummary", "upload", payload);
     if (moduleDenied) return moduleDenied;
     // Dia Wise Summary is grant-only (1.0.66): upload needs the Dia
     // grant (or Main Admin) on top of the master-control role.
-    const grantDenied = await moduleGrantDenied(event, "diaWiseSummary");
-    if (grantDenied) return grantDenied;
-    const permission = await requireMasterControl(event);
-    if (!permission.ok) return permission;
+    const viaMaster = payload && payload.viaMasterFileUpload && await hasMasterFileUpload(event);
+    if (!viaMaster) {
+      const grantDenied = await moduleGrantDenied(event, "diaWiseSummary");
+      if (grantDenied) return grantDenied;
+      const permission = await requireMasterControl(event);
+      if (!permission.ok) return permission;
+    }
     const chosen = await chooseMasterUploadFile("zSummary", payload, {
       title: "Select Z Summary File",
       properties: ["openFile"],
@@ -14307,10 +14371,11 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "zkngMaterialUpload", "upload");
+    const moduleDenied = await moduleAccessDenied(event, "zkngMaterialUpload", "upload", payload);
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
-    if (!["master_user", "admin", "main_admin"].includes(access.role)) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
+    if (!["master_user", "admin", "main_admin"].includes(access.role)
+        && !(payload && payload.viaMasterFileUpload && await hasMasterFileUpload(event))) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
     const chosen = await chooseMasterUploadFile("zkng", payload, {
       title: "Select ZKNG Master File",
       properties: ["openFile"],
@@ -14449,10 +14514,11 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload", "upload");
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload", "upload", payload);
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
-    if (!["master_user", "admin", "main_admin"].includes(access.role)) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
+    if (!["master_user", "admin", "main_admin"].includes(access.role)
+        && !(payload && payload.viaMasterFileUpload && await hasMasterFileUpload(event))) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
     const chosen = await chooseMasterUploadFile("lsmwBom", payload, {
       title: "Select LSMW BOM Master File",
       properties: ["openFile"],
@@ -15471,10 +15537,11 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload", "upload");
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload", "upload", payload);
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
-    if (!["master_user", "admin", "main_admin"].includes(access.role)) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
+    if (!["master_user", "admin", "main_admin"].includes(access.role)
+        && !(payload && payload.viaMasterFileUpload && await hasMasterFileUpload(event))) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
     const chosen = await chooseMasterUploadFile("yarnMaster", payload, {
       title: "Select Yarn for BOM Check Master File",
       properties: ["openFile"],
@@ -15560,7 +15627,8 @@ function summarizeUserActivity(events) {
     const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload");
     if (moduleDenied) return moduleDenied;
     const access = await accessForEvent(event);
-    if (!["master_user", "admin", "main_admin"].includes(access.role)) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
+    if (!["master_user", "admin", "main_admin"].includes(access.role)
+        && !(payload && payload.viaMasterFileUpload && await hasMasterFileUpload(event))) return { ok: false, message: "Access Restricted. Please log in as Master User or Admin to access this module." };
     const file = String(payload?.file || "");
     if (!file || file.includes("/") || file.includes("\\") || file.includes("..")) return { ok: false, message: "Unknown history file." };
     const config = await getConfig();
@@ -15585,7 +15653,7 @@ function summarizeUserActivity(events) {
     if (trialBlocked) return trialBlocked;
     const validityBlocked = await validityGate(event);
     if (validityBlocked) return validityBlocked;
-    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload", "upload");
+    const moduleDenied = await moduleAccessDenied(event, "lsmwBomUpload", "upload", payload);
     if (moduleDenied) return moduleDenied;
     const authorization = await requireSecuredProcessor(event);
     if (!authorization.ok) return authorization;
