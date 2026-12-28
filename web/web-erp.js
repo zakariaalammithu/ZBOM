@@ -367,16 +367,10 @@
       if (plain.length > 900000 && !(payload && payload.gzipB64)) {
         wirePayload = { gzipPayloadB64: await gzipTextToB64(plain) };
       }
-      var res = viaMasterFileUploadFlag
-        ? await fetch("/api/masters/publish", {
+      var res = await fetch("/api/masters/publish", {
             method: "POST",
             headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
-            body: JSON.stringify({ key: key, payload: wirePayload, sourceFilename: sourceFilename || "", viaMasterFileUpload: true })
-          })
-        : await fetch("/api/admin/masters/" + key, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + token },
-            body: JSON.stringify({ payload: wirePayload, sourceFilename: sourceFilename || "" })
+            body: JSON.stringify({ key: key, payload: wirePayload, sourceFilename: sourceFilename || "", viaMasterFileUpload: Boolean(viaMasterFileUploadFlag) })
           });
       var data = await res.json().catch(function () { return null; });
       if (!res.ok || !data || data.ok === false) {
@@ -2786,6 +2780,7 @@ function parseSapAssistantGrids(sheets) {
     parsedGuides: Object.keys(guides).length,
     skippedSheets: skipped
   };
+  if (!Object.values(tables).some(function (t) { return t.rows && t.rows.length; })) return { ok: false, message: "No SAP Assistant rows found — check the sheet names and headers. Nothing was changed." };
   return { ok: true, tables: tables, guides: guides, sheetOrder: sheetOrder, meta: meta, message: "" };
 }
 
@@ -5822,7 +5817,7 @@ function applyBundledMachineStatusRemarks(rows) {
           if (out.v !== undefined || out.f !== undefined) cells[ref] = out;
         }
       }
-      if (!Object.keys(cells).length) return { ok: false, message: "ZKNG Master template rows were not found in this file." };
+      if (Object.keys(cells).filter(function (r) { return /^[A-Z]+4$/.test(r); }).length < 50) return { ok: false, message: "ZKNG template row 4 is missing or incomplete. Nothing was changed." };
       if (chosen.stageOnly) return stagedMasterResult("zkng", file, masterFilePreview(file, wb.SheetNames.length + " sheets"));
       var saved = await replaceServerMaster("zkng",
         { source: file.name, sheetName: sheetName, columns: 162, templateRow: 4, cells: cells },
@@ -5886,9 +5881,11 @@ function applyBundledMachineStatusRemarks(rows) {
       var wb = await readWorkbookAllSheets(file);
       var sheetName = wb.SheetNames[0];
       var matrix = sheetGrid(wb, sheetName);
-      if (chosen.stageOnly) return stagedMasterResult(key, file, masterFilePreview(file, Math.max(0, matrix.length - 1).toLocaleString() + " rows"));
+      var dataRows = matrix.filter(function (r) { return r.some(function (v) { return String(v == null ? "" : v).trim() !== ""; }); });
+      if (dataRows.length < 2) return { ok: false, message: label + " file has no data rows. Nothing was changed." };
+      if (chosen.stageOnly) return stagedMasterResult(key, file, masterFilePreview(file, Math.max(0, dataRows.length - 1).toLocaleString() + " rows"));
       var saved = await replaceServerMaster(key,
-        { rows: [{ fileName: file.name, sheetName: sheetName, rowCount: Math.max(0, matrix.length - 1) }] },
+        { rows: matrix, sheetName: sheetName, fileName: file.name, rowCount: Math.max(0, dataRows.length - 1) },
         file.name, label);
       if (!saved.ok) return saved;
       session.state = Object.assign({}, session.state, statePatch(file.name));
@@ -5989,7 +5986,7 @@ function applyBundledMachineStatusRemarks(rows) {
         if (chosen.stageOnly) return stagedMasterResult("master-section:" + section, file, masterFilePreview(file, rows.length.toLocaleString() + " rows"));
         var label = section === "summary" ? "Circular Knitting Summary" : section === "finishType" ? "Finish Type Short Name" : "Code Requirement File";
         var payload = section === "codeRequirement"
-          ? { rows: grid.slice(0, 200), sheetName: sheetName, worksheetRange: "", columnWidths: [] }
+          ? { rows: grid, sheetName: sheetName, worksheetRange: "", columnWidths: [] }
           : { rows: rows, columns: headers, sheetName: sheetName };
         var saved = await replaceServerMaster(section, payload, file.name, label);
         if (!saved.ok) return saved;

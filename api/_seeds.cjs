@@ -38,7 +38,7 @@ const SEED_DEFS = {
   "code-requirement.xlsx": { file: "code-requirement.xlsx", moduleId: "codeRequirement", label: "Code Requirement File", contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" },
   "routing-lookup.json": { file: "routing-lookup.json", moduleId: "routingUploadFormat", label: "ROUTING Upload File", contentType: "application/json; charset=utf-8" },
   "zkng-template.json": { file: "zkng-template.json", moduleId: "zkngMaterialUpload", label: "ZKNG Material Upload File", contentType: "application/json; charset=utf-8" },
-  "zbom-all-master-files.xlsx": { file: "zbom-all-master-files.xlsx", moduleId: "masterFileUpload", label: "Master File Upload", contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", action: "download" },
+  "zbom-all-master-files.xlsx": { file: "zbom-all-master-files.xlsx", moduleId: "masterFileUpload", label: "Master File Upload", contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", action: "download", adminOnly: true },
 };
 
 function sendJson(res, status, payload) {
@@ -105,6 +105,10 @@ async function serveSeed(req, res, name, deps = {}) {
     && !(session.scope && session.scope.isSquare)) {
     sendJson(res, 404, { ok: false, code: "not-uploaded", message: "No uploaded master yet." });
     return;
+  }
+  if (def.adminOnly && session.kind !== "main_admin"
+      && !["admin","main_admin","company_admin"].includes(session.access && session.access.role)) {
+    sendJson(res, 403, { ok: false, code: "admin-only", message: "Download is Admin only." }); return;
   }
   if (deps.moduleDataGate) {
     const gate = deps.moduleDataGate(session, def.moduleId, def.label, def.action || "view");

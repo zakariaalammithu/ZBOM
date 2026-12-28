@@ -1611,3 +1611,10 @@ nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11p
 .mfu-warn{color:#b42318;font-weight:600}.mfu-note{color:#52657a}
 .mfu-actions{display:flex;gap:12px;margin-top:16px}.mfu-result{line-height:1.7;margin-top:14px}
 @media(max-width:900px){.mfu-hero{flex-direction:column;align-items:stretch}.mfu-cards{grid-template-columns:1fr}}
+
+.perm-user-results{display:grid;gap:6px;margin:8px 0}
+.perm-user-result{display:flex;justify-content:space-between;gap:12px;text-align:left;padding:10px 12px;border:1px solid #c9d6e2;border-radius:10px;background:#fff;cursor:pointer}
+.perm-user-result:hover{border-color:#0e6e5c;background:#eef7f4}
+.perm-user-result span{color:#5b6b7a;font-size:12px}
+.perm-selected-user{margin:8px 0;padding:10px 12px;border-radius:10px;background:#e2f3e8;color:#0d5a2a}
+.perm-admin-only{font-size:12px;font-weight:700;color:#8d5a00;background:#fff3d6;padding:4px 8px;border-radius:999px;white-space:nowrap}

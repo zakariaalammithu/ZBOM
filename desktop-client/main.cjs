@@ -2396,6 +2396,7 @@ async function hasMasterFileUpload(event, action = "upload") {
   const access = await accessForEvent(event);
   if (!access || access.role === "guest" || access.mustChangePassword) return false;
   if (access.role === "main_admin" || access.role === "admin") return true;
+  if (action === "download") return false; // full workbook: Admin only
   const matrix = await effectivePermissionsForAccess(access);
   return Boolean(matrix.masterFileUpload && matrix.masterFileUpload[action]);
 }
@@ -5480,6 +5481,7 @@ function parseSapAssistantGrids(sheets) {
     parsedGuides: Object.keys(guides).length,
     skippedSheets: skipped,
   };
+  if (!Object.values(tables).some((t) => t.rows && t.rows.length)) return { ok: false, message: "No SAP Assistant rows found — check the sheet names and headers. Nothing was changed." };
   return { ok: true, tables, guides, sheetOrder, meta, message: "" };
 }
 
@@ -8531,6 +8533,7 @@ async function masterSyncConfigPatch(patchFn) {
     masterAppliedAt: { ...(config.masterAppliedAt || {}) },
     pendingMasterPublish: { ...(config.pendingMasterPublish || {}) },
     pendingMasterClear: { ...(config.pendingMasterClear || {}) },
+    pendingSharedMasterPublish: { ...(config.pendingSharedMasterPublish || {}) },
     sharedMasterVersions: { ...(config.sharedMasterVersions || {}) },
   };
   patchFn(next);
@@ -8654,7 +8657,7 @@ async function buildOnlineMasterPayload(key) {
     const { sheetName, grid } = workbookGrid(localFile);
     if (!grid.length) return null;
     return {
-      payload: { rows: grid.slice(0, 200), sheetName, worksheetRange: "", columnWidths: [] },
+      payload: { rows: grid, sheetName, worksheetRange: "", columnWidths: [] },
       sourceFilename: path.basename(localFile),
     };
   }
@@ -8714,7 +8717,7 @@ async function buildOnlineMasterPayload(key) {
     if (!fs.existsSync(localFile)) return null;
     const { sheetName, grid } = workbookGrid(localFile);
     return {
-      payload: { rows: [{ fileName: path.basename(localFile), sheetName, rowCount: Math.max(0, grid.length - 1) }] },
+      payload: { rows: grid, sheetName, fileName: path.basename(localFile), rowCount: Math.max(0, grid.length - 1) },
       sourceFilename: path.basename(localFile),
     };
   }
@@ -8807,7 +8810,9 @@ async function publishMasterOnline(key, opts = {}) {
   if (!token) {
     return {
       ok: false, queued: true,
-      message: `${label} is published to office users. Online publish is queued — connect Online Master Sync in Settings (Main Admin) so website users receive it too.`,
+      message: opts.lanOk === false
+        ? `${label} online publish is queued — connect Online Master Sync in Settings (Main Admin) so website users receive it too.`
+        : `${label} is published to office users. Online publish is queued — connect Online Master Sync in Settings (Main Admin) so website users receive it too.`,
     };
   }
   let built = null;
@@ -8843,7 +8848,9 @@ async function publishMasterOnline(key, opts = {}) {
     : (result.data?.message || `online publish failed (${result.status})`);
   return {
     ok: false, queued: true,
-    message: `${label} is published to office users. Online publish is queued (${reason}) and will retry automatically.`,
+    message: opts.lanOk === false
+      ? `${label} online publish is queued (${reason}) and will retry automatically.`
+      : `${label} is published to office users. Online publish is queued (${reason}) and will retry automatically.`,
   };
 }
 async function clearMasterOnline(key, opts = {}) {
@@ -8988,10 +8995,14 @@ async function applyOnlineMaster(key, payload, info) {
     }
     await writeLocalWorkbook(userFile(path.join("routing", "Routing Master.xlsx")), payload.sheetName || "Sheet1", aoa);
     await updateMasterSessionMeta("routing", { masterFile: sourceName, masterUpdatedAt: updatedAt });
-  } else if (key === "lsmwBom") {
-    await updateMasterSessionMeta("lsmw-bom", { masterFile: sourceName, masterUpdatedAt: updatedAt });
-  } else if (key === "characteristics") {
-    await updateMasterSessionMeta("characteristics", { masterFile: sourceName, masterUpdatedAt: updatedAt });
+  } else if (key === "lsmwBom" || key === "characteristics") {
+    const isLsmw = key === "lsmwBom";
+    const target = userFile(path.join(isLsmw ? "lsmw-bom" : "characteristics", isLsmw ? "LSMW BOM Upload Master File.xlsx" : "Characteristics Master.xlsx"));
+    if (Array.isArray(payload.rows) && payload.rows.length && Array.isArray(payload.rows[0])) {
+      await writeLocalWorkbook(target, payload.sheetName || "Sheet1", payload.rows);
+      await publishSharedMasterFile(isLsmw ? "lsmwBomUpload" : "characteristicsUpload", target, { skipOnline: true, publishedAt: updatedAt }).catch(() => {});
+    }
+    await updateMasterSessionMeta(isLsmw ? "lsmw-bom" : "characteristics", { masterFile: sourceName, masterUpdatedAt: updatedAt });
   } else if (key === "yarnBomCheck") {
     const aoa = [["Fabric Type", "BOM COMPONENT", "YARN COUNT", "FIBRE TYPE", "SPECIAL TREATMENT", "BOM COLOR", "SAP Material Description"]];
     for (const entry of payload.rows || []) {
@@ -9090,6 +9101,8 @@ async function checkMasterUpdatesMain(event) {
         }
       }
     } catch { /* share unreachable: online path below still runs */ }
+    // 1b) Queued LAN publishes (share was unwritable at upload).
+    await retryPendingSharedMasterPublish().catch(() => {});
     // 2) Queued online publishes/clears from this PC.
     await retryPendingMasterPublish(access).catch(() => {});
     // 3) Online versions.
@@ -9160,6 +9173,17 @@ async function checkMasterUpdatesMain(event) {
   }
 }
 
+async function retryPendingSharedMasterPublish() {
+  const config = await getConfig();
+  const pending = Object.keys(config.pendingSharedMasterPublish || {});
+  for (const section of pending) {
+    const definition = SHARED_MASTER_FILES[section];
+    if (!definition) continue;
+    const localPath = userFile(path.join(...definition.local));
+    if (!fs.existsSync(localPath)) continue;
+    await publishSharedMasterFile(section, localPath, { skipOnline: true }).catch(() => null);
+  }
+}
 async function publishSharedMasterFile(section, localPath, opts = {}) {
   const definition = SHARED_MASTER_FILES[section];
   const onlineKey = MASTER_ONLINE_KEYS[section];
@@ -9191,18 +9215,30 @@ async function publishSharedMasterFile(section, localPath, opts = {}) {
     await masterSyncConfigPatch((next) => {
       next.sharedMasterVersions[section] = publishedAt;
       if (onlineKey) next.masterAppliedAt[onlineKey] = publishedAt;
+      delete next.pendingSharedMasterPublish[section];
     }).catch(() => {});
     lanResult = { ok: true, publishedAt };
   } catch (error) {
-    lanResult = { ok: false, message: `Master file is active locally, but could not be published to users: ${error.message}` };
+    // Share unreachable / no write permission (raw mkdir UNKNOWN on
+    // Windows): keep the local master, queue the LAN publish for
+    // automatic retry, and never surface the network path.
+    await masterSyncConfigPatch((next) => {
+      next.pendingSharedMasterPublish[section] = {
+        queuedAt: new Date().toISOString(),
+        sourceFilename: opts.sourceFilename || "",
+      };
+    }).catch(() => {});
+    lanResult = { ok: false, queuedLan: true, message: "office share could not be written (share unavailable or no write permission) — saved on this computer and queued; it will publish automatically when the share is available" };
   }
   // Online publish (1.0.100) so website users receive it too. Even
   // when the LAN share is unreachable the online path still runs.
   if (onlineKey && !opts.skipOnline) {
-    const online = await publishMasterOnline(onlineKey, opts).catch(() => null);
+    const online = await publishMasterOnline(onlineKey, { ...opts, lanOk: lanResult.ok }).catch(() => null);
     lanResult.online = online;
     if (online && !online.ok && online.message) {
       lanResult.message = lanResult.ok ? online.message : `${lanResult.message} ${online.message}`;
+    } else if (online && online.ok && !lanResult.ok) {
+      lanResult.message = `${lanResult.message} Online publish succeeded, so signed-in users receive it online.`;
     }
   }
   return lanResult;
@@ -9421,6 +9457,30 @@ async function chooseMasterUploadFile(key, payload, dialogOptions, previewFile) 
   }
   return { source };
 }
+function validateMasterWorkbook(source, kind) {
+  try {
+    const wb = XLSX.readFile(source, { cellDates: true, dense: true });
+    const sheet = wb.Sheets[wb.SheetNames[0]];
+    if (!sheet) return { ok: false, message: "No sheet found in this master file. Nothing was changed." };
+    const grid = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "", raw: true });
+    const rows = grid.filter((r) => r.some((v) => String(v ?? "").trim() !== ""));
+    if (rows.length < 2) return { ok: false, message: "This master file has no data rows. Nothing was changed." };
+    const text = rows.slice(0, 5).flat().map((v) => String(v || "").toLowerCase()).join(" ");
+    if (kind === "materials" && !(/description/.test(text) && /fabric type/.test(text))) return { ok: false, message: "Fabric Master header (DESCRIPTION / FABRIC TYPE) not found. Nothing was changed." };
+    if (kind === "summary" && !(/buyer/.test(text) && /knitted|balance/.test(text))) return { ok: false, message: "Circular Knitting Summary header (Buyer / Knitted Qty) not found. Nothing was changed." };
+    if (kind === "routing") {
+      const entries = grid.slice(2).filter((r) => String(r[1]||"").trim() || String(r[2]||"").trim() || String(r[3]||"").trim());
+      if (!entries.length) return { ok: false, message: "No ROUTING lookup rows found. Nothing was changed." };
+      return { ok: true, preview: entries.length.toLocaleString() + " ROUTING rows" };
+    }
+    if (kind === "zkng") {
+      const row4 = (grid[3] || []).filter((v) => String(v ?? "").trim() !== "").length;
+      if (row4 < 50) return { ok: false, message: "ZKNG template row 4 is missing or incomplete. Nothing was changed." };
+      return { ok: true, preview: "ZKNG template, " + row4 + " template cells" };
+    }
+    return { ok: true, preview: rows.length.toLocaleString() + " rows" };
+  } catch (error) { return { ok: false, message: "Could not read this master file: " + error.message + ". Nothing was changed." }; }
+}
 function parsedRowsPreview(readWorkbookFn, label) {
   return (source) => {
     const parsed = readWorkbookFn(XLSX.readFile(source, { cellDates: true, dense: true }));
@@ -9489,9 +9549,11 @@ async function uploadMasterSection(section, payload) {
     title: "Select the new master file",
     properties: ["openFile"],
     filters: [{ name: "Excel or CSV files", extensions: ["xlsx", "xls", "csv"] }],
-  });
+  }, (src) => validateMasterWorkbook(src, resolved.section));
   if (chosen.result) return chosen.result;
   const source = chosen.source;
+  const valid = validateMasterWorkbook(source, resolved.section);
+  if (!valid.ok) return valid;
   await fsp.mkdir(path.dirname(resolved.target), { recursive: true });
   if (path.resolve(source).toLowerCase() !== path.resolve(resolved.target).toLowerCase()) {
     await fsp.copyFile(source, resolved.target);
@@ -12514,8 +12576,10 @@ function summarizeUserActivity(events) {
       title: "Select Characteristics Master File",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
-    });
+    }, (src) => validateMasterWorkbook(src, "characteristics"))
     if (chosen.result) return chosen.result;
+    const validMaster = validateMasterWorkbook(chosen.source, "characteristics");
+    if (!validMaster.ok) return validMaster;
     const source = chosen.source;
     const targetDir = userFile("characteristics");
     await fsp.mkdir(targetDir, { recursive: true });
@@ -13525,8 +13589,10 @@ function summarizeUserActivity(events) {
       title: "Select ROUTING Master File",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
-    });
+    }, (src) => validateMasterWorkbook(src, "routing"))
     if (chosen.result) return chosen.result;
+    const validMaster = validateMasterWorkbook(chosen.source, "routing");
+    if (!validMaster.ok) return validMaster;
     const source = chosen.source;
     const targetDir = userFile("routing");
     await fsp.mkdir(targetDir, { recursive: true });
@@ -14380,8 +14446,10 @@ function summarizeUserActivity(events) {
       title: "Select ZKNG Master File",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
-    });
+    }, (src) => validateMasterWorkbook(src, "zkng"))
     if (chosen.result) return chosen.result;
+    const validMaster = validateMasterWorkbook(chosen.source, "zkng");
+    if (!validMaster.ok) return validMaster;
     const source = chosen.source;
     const destination = userFile(path.join("zkng", "ZKNG Master.xlsx"));
     await fsp.mkdir(path.dirname(destination), { recursive: true });
@@ -14523,8 +14591,10 @@ function summarizeUserActivity(events) {
       title: "Select LSMW BOM Master File",
       properties: ["openFile"],
       filters: [{ name: "Excel files", extensions: ["xlsx", "xls"] }],
-    });
+    }, (src) => validateMasterWorkbook(src, "lsmwBom"))
     if (chosen.result) return chosen.result;
+    const validMaster = validateMasterWorkbook(chosen.source, "lsmwBom");
+    if (!validMaster.ok) return validMaster;
     const source = chosen.source;
     const destination = userFile(path.join("lsmw-bom", "LSMW BOM Upload Master File.xlsx"));
     await fsp.mkdir(path.dirname(destination), { recursive: true });
@@ -15574,10 +15644,10 @@ function summarizeUserActivity(events) {
     // unreachable). No cap: every upload is kept, never deleted.
     const config = await getConfig();
     const historyDir = bomCheckHistoryDir(config, "yarn");
-    await fsp.mkdir(historyDir, { recursive: true });
     const historyFileName = `Yarn for BOM Check-${bomCheckV2Timestamp()}.xlsx`;
     let historyLocation = sharePathUsable(config?.sharePath) ? "share" : "local";
     try {
+      await fsp.mkdir(historyDir, { recursive: true });
       await fsp.copyFile(BOM_CHECK_V2_YARN_PATH, path.join(historyDir, historyFileName));
     } catch {
       const localDir = userFile(path.join("bom-check-v2", "history-files", "yarn"));

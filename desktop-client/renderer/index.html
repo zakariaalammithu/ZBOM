@@ -837,10 +837,13 @@
             </div>
           </div>
           <div class="panel main-admin-only" id="permissionsPanel">
-            <div class="panel-title"><div><h3>Permissions (Allow-Based)</h3><p>Per module and action: Allow, Deny, or Inherit (department, then role default decides). Fabric Material Code and Dia Wise Summary open only with an explicit per-user Allow. Salary is visible to the Main Admin only and is never a permission. Changes are audit-logged.</p></div><span class="role-chip">MAIN ADMIN ONLY</span></div>
+            <div class="panel-title"><div><h3>Permissions (Allow-Based)</h3><p>Search a user by Employee ID or name, click the full name, then choose only View, Upload or Download for each section / file. Master File Upload download is Admin only — a granted user can view and upload, never download. Salary is visible to the Main Admin only and is never a permission. Changes are audit-logged.</p></div><span class="role-chip">MAIN ADMIN ONLY</span></div>
             <div class="admin-form">
-              <label>Employee ID<input id="permissionsEmployeeId" placeholder="e.g. 31001625"></label>
-              <button type="button" id="permissionsLoadBtn">Load Permissions</button>
+              <label>Search user by Employee ID or name<input id="permissionsUserSearch" placeholder="e.g. 32002278 or Israil" autocomplete="off"></label>
+              <div id="permissionsUserResults" class="perm-user-results"></div>
+              <div id="permissionsSelectedUser" class="perm-selected-user hidden"></div>
+              <input type="hidden" id="permissionsEmployeeId">
+              <button type="button" id="permissionsLoadBtn" class="hidden">Load Permissions</button>
               <div id="permissionsMatrix" style="overflow-x:auto;margin-top:12px"></div>
               <p class="module-access-note" id="permissionsNote">Load a user to see explicit rules and effective access.</p>
               <div id="permissionsPreview"></div>

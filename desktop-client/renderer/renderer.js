@@ -10927,14 +10927,65 @@ function resetPermissionsSaveButton() {
   btn.textContent = "Save Permissions";
   btn.classList.remove("permissions-saved");
 }
+
+const PERM_UI_ACTIONS = ["view", "upload", "download"];
+let permissionsSearchTimer = null;
+async function searchPermissionsUsers() {
+  const q = ($("#permissionsUserSearch")?.value || "").trim().toLowerCase();
+  const box = $("#permissionsUserResults");
+  if (!box) return;
+  if (q.length < 2) { box.innerHTML = q ? '<p class="module-access-note">Type at least 2 characters.</p>' : ""; return; }
+  const found = new Map();
+  for (const u of (state.access.subAdmins || [])) {
+    const id = String(u.employeeId || u.username || "").trim();
+    const name = String(u.fullName || u.name || id).trim();
+    if (id && (id.toLowerCase().includes(q) || name.toLowerCase().includes(q)))
+      found.set(id.toLowerCase(), { id, name, sub: u.department || "Account" });
+  }
+  try {
+    if (typeof window.erp?.getManpowerPeople === "function") {
+      const r = await window.erp.getManpowerPeople({ query: q, page: 1, pageSize: 20 });
+      for (const p of (r?.rows || [])) {
+        const id = String(p.id || p.employeeId || "").trim();
+        const name = String(p.name || p.fullName || id).trim();
+        if (id && !found.has(id.toLowerCase()))
+          found.set(id.toLowerCase(), { id, name, sub: [p.designation, p.department].filter(Boolean).join(" · ") });
+      }
+    }
+  } catch (e) {}
+  const list = [...found.values()].slice(0, 20);
+  box.innerHTML = list.length ? list.map((u) =>
+    '<button type="button" class="perm-user-result" data-perm-user-id="' + escapeHtml(u.id)
+    + '" data-perm-user-name="' + escapeHtml(u.name) + '"><strong>' + escapeHtml(u.name)
+    + '</strong><span>' + escapeHtml(u.id) + (u.sub ? " · " + escapeHtml(u.sub) : "") + "</span></button>").join("")
+    : '<p class="module-access-note">No user found. Check the Employee ID or name.</p>';
+}
+function selectPermissionsUser(id, name) {
+  const hidden = $("#permissionsEmployeeId"); if (hidden) hidden.value = id;
+  const search = $("#permissionsUserSearch"); if (search) search.value = name + " (" + id + ")";
+  const box = $("#permissionsUserResults"); if (box) box.innerHTML = "";
+  const sel = $("#permissionsSelectedUser");
+  if (sel) { sel.classList.remove("hidden"); sel.innerHTML = "<strong>" + escapeHtml(name) + "</strong> · " + escapeHtml(id) + " — choose View / Upload / Download below, then Save."; }
+  loadPermissionsPanel();
+}
+document.addEventListener("input", (event) => {
+  if (event.target?.id !== "permissionsUserSearch") return;
+  window.clearTimeout(permissionsSearchTimer);
+  permissionsSearchTimer = window.setTimeout(searchPermissionsUsers, 250);
+});
+document.addEventListener("click", (event) => {
+  const b = event.target.closest && event.target.closest("[data-perm-user-id]");
+  if (b) selectPermissionsUser(b.dataset.permUserId, b.dataset.permUserName);
+});
 function renderPermissionsMatrix() {
   const box = $("#permissionsMatrix");
   if (!box || !permissionsPanelState.modules.length) return;
-  const head = "<tr><th>Module</th>" + permissionsPanelState.actions.map((a) =>
+  const head = "<tr><th>Section / File</th>" + PERM_UI_ACTIONS.map((a) =>
     "<th>" + escapeHtml(a.charAt(0).toUpperCase() + a.slice(1)) + "</th>").join("")
     + "<th>Effective now</th></tr>";
   const rows = permissionsPanelState.modules.map((mod) => {
-    const cells = permissionsPanelState.actions.map((action) => {
+    const cells = PERM_UI_ACTIONS.map((action) => {
+      if (mod.id === "masterFileUpload" && action === "download") return "<td><span class=\"perm-admin-only\">Admin only</span></td>";
       const val = permissionsPanelState.explicit?.[mod.id]?.[action] || "inherit";
       return '<td><select data-perm-module="' + escapeHtml(mod.id)
         + '" data-perm-action="' + escapeHtml(action) + '">'
@@ -10944,7 +10995,7 @@ function renderPermissionsMatrix() {
           + "</option>").join("") + "</select></td>";
     }).join("");
     const eff = permissionsPanelState.effective?.[mod.id]
-      ? permissionsPanelState.actions.filter((a) =>
+      ? PERM_UI_ACTIONS.filter((a) => !(mod.id === "masterFileUpload" && a === "download") &&
           permissionsPanelState.effective[mod.id][a]).join(", ") || "none"
       : "—";
     return "<tr><td>" + escapeHtml(mod.label) + "</td>" + cells
@@ -10955,6 +11006,14 @@ function renderPermissionsMatrix() {
 }
 function readPermissionsMatrix() {
   const matrix = {};
+  // Edit/Delete/Manage are no longer shown; preserve any stored
+  // explicit values so saving View/Upload/Download never wipes them.
+  for (const mod of permissionsPanelState.modules) {
+    for (const a of ["edit", "delete", "manage"]) {
+      const v = permissionsPanelState.explicit?.[mod.id]?.[a];
+      if (v && v !== "inherit") { if (!matrix[mod.id]) matrix[mod.id] = {}; matrix[mod.id][a] = v; }
+    }
+  }
   document.querySelectorAll("[data-perm-module]").forEach((sel) => {
     if (sel.value === "inherit") return;
     if (!matrix[sel.dataset.permModule]) matrix[sel.dataset.permModule] = {};
@@ -10965,7 +11024,7 @@ function readPermissionsMatrix() {
 async function loadPermissionsPanel() {
   const employeeId = ($("#permissionsEmployeeId")?.value || "").trim().toLowerCase();
   const note = $("#permissionsNote");
-  if (!employeeId) { if (note) note.textContent = "Write the Employee ID first."; return; }
+  if (!employeeId) { if (note) note.textContent = "Search and click a user first."; return; }
   if (typeof window.erp?.getPermissions !== "function") {
     if (note) note.textContent = "Permissions are managed in the Admin Panel.";
     return;
@@ -11022,14 +11081,14 @@ async function savePermissionsPanel() {
   // the small note above the matrix and loadPermissionsPanel()
   // overwrote it instantly, so Save looked like it did nothing.
   if (!employeeId) {
-    setPermissionsSaveStatus("✗ Write the Employee ID and press Load Permissions first — nothing was saved.", "error");
-    showNotice("Write the Employee ID and press Load Permissions first — nothing was saved.", "warning");
-    $("#permissionsEmployeeId")?.focus();
+    setPermissionsSaveStatus("✗ Search and click a user first — nothing was saved.", "error");
+    showNotice("Search and click a user first — nothing was saved.", "warning");
+    $("#permissionsUserSearch")?.focus();
     return;
   }
   if (permissionsPanelState.loadedEmployeeId !== employeeId) {
-    setPermissionsSaveStatus(`✗ Press Load Permissions for user ${employeeId} first, then change Allow/Deny and Save — nothing was saved.`, "error");
-    showNotice(`Press Load Permissions for user ${employeeId} first — nothing was saved.`, "warning");
+    setPermissionsSaveStatus(`✗ Click the user name first, then change View/Upload/Download and Save — nothing was saved.`, "error");
+    showNotice(`Click the user name first — nothing was saved.`, "warning");
     return;
   }
   if (typeof window.erp?.setPermissions !== "function") {
@@ -11683,6 +11742,8 @@ async function pollMasterUpdates() {
     if (state.view === "lsmwBomUpload" && keys.has("lsmwBom")) await refreshLsmwBomState();
     if (state.view === "characteristicsUpload" && keys.has("characteristics")) await refreshCharacteristicsState();
     if (state.view === "bomCheck" && (keys.has("yarnBomCheck") || keys.has("fabricMaster"))) await refreshBomCheckState();
+    if (keys.has("knittingSop") && window.__ksop) await window.__ksop.load(true);
+    if (keys.has("subcontractStatus") && window.__scs) await window.__scs.load(true);
     showNotice(`Master updated: ${changed.map((c) => c.label).join(", ")}`, "success");
   } catch (error) { /* next poll retries */ } finally {
     masterPollRunning = false;
@@ -14950,44 +15011,87 @@ window.setInterval(async () => {
 // untouched. Visible only with explicit Master File Upload Allow
 // (Admin/Main Admin always); backend re-checks on every save.
 const MASTER_FILE_GROUPS = [
-  { id: "manpower", label: "Knitting Team", sheets: [["01 Knitting Team", "2027"], ["01 Team Layout", "Team"]], call: (o) => window.erp.uploadManpowerFile(o) },
-  { id: "machineProfile", label: "Machine Profile", sheets: [["02 Machine Profile", "Machine Profile"]], call: (o) => window.erp.uploadMachineProfileFile(o) },
-  { id: "yarnBomCheck", label: "Yarn for BOM Check", sheets: [["03 Yarn BOM Check", "Yarn Code"]], call: (o) => window.erp.uploadYarnMaster(o) },
-  { id: "materials", label: "Fabric Material Code", sheets: [["05 Fabric Code", "Mastar file"]], call: (o) => window.erp.uploadMasterSection("materials", o) },
-  { id: "sapAssistant", label: "SAP Assistant", sheets: [["06 SAP Finish Type", "Finish Type Short Name"], ["06 SAP Fabric", "Fabric short name"], ["06 SAP Yarn Type", "Yarn Type"], ["06 SAP Buyer", "Buyer Short names"], ["06 SAP Yarn Color", "Yarn Color"], ["06 SAP Routing", "Routing"], ["06 SAP BOM", "BOM"]], call: (o) => window.erp.uploadSapAssistantFile(o) },
-  { id: "characteristics", label: "Characteristics", sheets: [["07 Characteristics", "Characteristics Upload Format"]], call: (o) => window.erp.uploadCharacteristicsMaster(o) },
-  { id: "routing", label: "Routing", sheets: [["08 Routing", "Routing Master Format"]], call: (o) => window.erp.uploadRoutingMaster(o) },
-  { id: "zkng", label: "ZKNG", sheets: [["09 ZKNG", "Formet"]], call: (o) => window.erp.uploadZkngMaster(o) },
-  { id: "lsmwBom", label: "LSMW BOM", sheets: [["10 LSMW BOM", "Sheet2"]], call: (o) => window.erp.uploadLsmwBomMaster(o) },
-  { id: "codeRequirement", label: "Code Requirement", sheets: [["11 Code Requirement", "knitting"]], call: (o) => window.erp.uploadMasterSection("codeRequirement", o) },
-  { id: "summary", label: "Circular Knitting / Dia Wise Summary", sheets: [["12 Circular Summary", "Mastar File"]], call: (o) => window.erp.uploadZSummaryFile(o) },
-  { id: "finishType", label: "Finish Type Short Name", sheets: [["13 Finish Type", "Sheet1"]], call: (o) => window.erp.uploadMasterSection("finishType", o) },
-  { id: "knittingSop", label: "Knitting SOP", sheets: [["14 Knitting SOP", "Knitting SOP Master"]], special: "sop" },
-  { id: "subcontractStatus", label: "Subcontract Status", sheets: [["15 Subcontract", "SubContact data"]], special: "subcontract" },
+  { id: "manpower", label: "Knitting Team", sheets: [["01 Knitting Team", "2027", ["Knitting Team", "01-Knitting Team"]], ["01 Team Layout", "Team", ["Team Layout"]]], call: (o) => window.erp.uploadManpowerFile(o) },
+  { id: "machineProfile", label: "Machine Profile", sheets: [["02 Machine Profile", "Machine Profile", ["Machine Profile", "02. Machine Profile", "02._Machine_Profile"]]], call: (o) => window.erp.uploadMachineProfileFile(o) },
+  { id: "yarnBomCheck", label: "Yarn for BOM Check", sheets: [["03 Yarn BOM Check", "Yarn Code", ["Yarn for BOM Check", "Yarn BOM Check", "03-Yarn-for-BOM-Check"]]], call: (o) => window.erp.uploadYarnMaster(o) },
+  { id: "materials", label: "Fabric Material Code", sheets: [["05 Fabric Code", "Mastar file", ["Fabric Material Code", "05 Fabric Material Code", "Fabric Code", "Fabric Master", "05-Fabric code-Master", "Fabric code Master"]]], call: (o) => window.erp.uploadMasterSection("materials", o) },
+  { id: "sapAssistant", label: "SAP Assistant", sheets: [["06 SAP Finish Type", "Finish Type Short Name", ["SAP Finish Type"]], ["06 SAP Fabric", "Fabric short name", ["SAP Fabric"]], ["06 SAP Yarn Type", "Yarn Type", ["SAP Yarn Type"]], ["06 SAP Buyer", "Buyer Short names", ["SAP Buyer"]], ["06 SAP Yarn Color", "Yarn Color", ["SAP Yarn Color"]], ["06 SAP Routing", "Routing", ["SAP Routing"]], ["06 SAP BOM", "BOM", ["SAP BOM"]]], call: (o) => window.erp.uploadSapAssistantFile(o) },
+  { id: "characteristics", label: "Characteristics", sheets: [["07 Characteristics", "Characteristics Upload Format", ["Characteristics"]]], call: (o) => window.erp.uploadCharacteristicsMaster(o) },
+  { id: "routing", label: "Routing", sheets: [["08 Routing", "Routing Master Format", ["Routing"]]], call: (o) => window.erp.uploadRoutingMaster(o) },
+  { id: "zkng", label: "ZKNG", sheets: [["09 ZKNG", "Formet", ["ZKNG"]]], call: (o) => window.erp.uploadZkngMaster(o) },
+  { id: "lsmwBom", label: "LSMW BOM", sheets: [["10 LSMW BOM", "Sheet2", ["LSMW BOM"]]], call: (o) => window.erp.uploadLsmwBomMaster(o) },
+  { id: "codeRequirement", label: "Code Requirement", sheets: [["11 Code Requirement", "knitting", ["Code Requirement"]]], call: (o) => window.erp.uploadMasterSection("codeRequirement", o) },
+  { id: "summary", label: "Circular Knitting / Dia Wise Summary", sheets: [["12 Circular Summary", "Mastar File", ["Circular Knitting Summary", "Circular Knitting", "Dia Wise Summary", "12-Circular-Knitting-Summary", "Circular Summary"]]], call: async (o) => { const a = await window.erp.uploadZSummaryFile(o); if (!a || a.ok === false || o.stageOnly || o.cancelStaged) { if (o.stageOnly && a && a.ok) { const b = await window.erp.uploadMasterSection("summary", o); if (!b || b.ok === false) return b; } if (o.cancelStaged) { try { await window.erp.uploadMasterSection("summary", o); } catch (e) {} } return a; } const b = await window.erp.uploadMasterSection("summary", o); return b && b.ok === false ? b : a; } },
+  { id: "finishType", label: "Finish Type Short Name", sheets: [["13 Finish Type", "Sheet1", ["Finish Type Short Name", "Finish Type"]]], call: (o) => window.erp.uploadMasterSection("finishType", o) },
+  { id: "knittingSop", label: "Knitting SOP", sheets: [["14 Knitting SOP", "Knitting SOP Master", ["Knitting SOP", "Knitting SOP Master file"]]], special: "sop" },
+  { id: "subcontractStatus", label: "Subcontract Status", sheets: [["15 Subcontract", "SubContact data", ["Subcontract Status", "SubContact Status", "Subcontract", "Knitting Subcontract"]]], special: "subcontract" },
 ];
 let masterFilePending = null;
 function canMasterFileUpload(action) {
   const role = state.access && state.access.role;
   if (role === "admin" || role === "main_admin") return true;
+  if (action === "download") return false; // download: Admin only
   const m = state.modulePermissions;
   return Boolean(m && m.masterFileUpload && m.masterFileUpload[action || "upload"]);
 }
 function renderMasterFileUploadNav() {
   const nav = $("#masterFileUploadNav");
   if (nav) nav.classList.toggle("hidden", !canMasterFileUpload("view") && !canMasterFileUpload("upload"));
+  const dl = $("#masterFileDownload");
+  if (dl) dl.classList.toggle("hidden", !canMasterFileUpload("download"));
+}
+function mfuNormSheetName(name) {
+  return String(name || "").trim().toLowerCase().replace(/[_\-]+/g, " ").replace(/\s+/g, " ");
+}
+// Resolve actual sheet names to masters. Canonical names from the
+// downloaded workbook plus plain label aliases (e.g. a sheet renamed
+// "Fabric Material Code" instead of "05 Fabric Code") both work.
+function mfuResolveSheets(wb) {
+  const byNorm = new Map();
+  for (const group of MASTER_FILE_GROUPS) {
+    for (const [canonical, original, aliasList] of group.sheets) {
+      for (const name of [canonical].concat(aliasList || [])) {
+        const key = mfuNormSheetName(name);
+        if (!byNorm.has(key)) byNorm.set(key, { group, canonical, original });
+      }
+    }
+  }
+  const resolved = new Map();
+  const unknown = [];
+  for (const actual of wb.SheetNames) {
+    if (mfuNormSheetName(actual) === "readme") continue;
+    const hit = byNorm.get(mfuNormSheetName(actual));
+    if (!hit) { unknown.push(actual); continue; }
+    if (!resolved.has(hit.group.id)) resolved.set(hit.group.id, []);
+    resolved.get(hit.group.id).push({ actual, canonical: hit.canonical, original: hit.original });
+  }
+  return { resolved, unknown };
+}
+// Never show raw system errors or network paths in the UI.
+function mfuFriendlyMessage(message) {
+  let text = String(message || "");
+  text = text.replace(/Error invoking remote method '[^']*':\s*/g, "");
+  text = text.replace(/^Error:\s*/g, "");
+  if (/mkdir|UNKNOWN: unknown error|\\\\/i.test(text)) {
+    return "Saved on this computer, but the office share could not be written (share unavailable or no write permission). It is queued and will publish automatically when the share is available; online publish is queued too.";
+  }
+  text = text.replace(/\\\\[^\s'"]+/g, "the office share");
+  return text;
 }
 function mfuSheetRows(sheet) {
   const aoa = window.XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
   return aoa.filter((r) => r.some((v) => String(v == null ? "" : v).trim() !== "")).length;
 }
-function mfuSubWorkbook(wb, group) {
+function mfuSubWorkbook(wb, group, resolvedSheets) {
   const out = window.XLSX.utils.book_new();
-  for (const [sheetName, originalName] of group.sheets) {
+  const entries = resolvedSheets || group.sheets.map(([sheetName, originalName]) => ({ actual: sheetName, original: originalName }));
+  for (const { actual: sheetName, original: originalName } of entries) {
     if (!wb.Sheets[sheetName]) continue;
     // Values only: copying the styled sheet makes a 70 MB file for
     // Fabric Master and breaks in the browser. Parsers read values.
     const aoa = window.XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: "", raw: true });
-    window.XLSX.utils.book_append_sheet(out, window.XLSX.utils.aoa_to_sheet(aoa), originalName);
+    const isoAoa = aoa.map((row) => row.map((v) => (v instanceof Date && !isNaN(v)) ? v.toISOString().slice(0, 10) : v));
+    window.XLSX.utils.book_append_sheet(out, window.XLSX.utils.aoa_to_sheet(isoAoa), originalName);
   }
   const buf = window.XLSX.write(out, { bookType: "xlsx", type: "array", compression: true });
   return new File([buf], group.label + ".xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
@@ -15003,8 +15107,8 @@ function mfuFileOptions(file, extra) {
     return Object.assign({ file, fileName: file.name, fileDataBase64: btoa(binary), viaMasterFileUpload: true }, extra || {});
   });
 }
-async function mfuStageSop(wb) {
-  const sheet = wb.Sheets["14 Knitting SOP"];
+async function mfuStageSop(wb, sheetName) {
+  const sheet = wb.Sheets[sheetName || "14 Knitting SOP"];
   const grid = window.XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "", raw: false, dateNF: "yyyy-mm-dd" });
   const hi = grid.findIndex((row) => row.some((c) => String(c || "").trim().toLowerCase() === "sop id" || String(c || "").trim().toLowerCase() === "customer name"));
   if (hi < 0) return { ok: false, message: "Header row with SOP ID / Customer Name not found." };
@@ -15018,15 +15122,18 @@ async function mfuStageSop(wb) {
     records.push(fields);
   }
   if (!records.length) return { ok: true, staged: true, empty: true, preview: "example/template only — nothing to import", records };
+  const seenIds = new Set();
+  for (const rec of records) { const id = String(rec["SOP ID"] || "").trim().toLowerCase(); if (id && seenIds.has(id)) return { ok: false, message: "Duplicate SOP ID in file: " + rec["SOP ID"] }; if (id) seenIds.add(id); if (!String(rec["Customer Name"] || rec["SOP ID"] || "").trim()) return { ok: false, message: "SOP row is missing Customer Name / SOP ID." }; }
   return { ok: true, staged: true, preview: records.length + " SOP record(s)", records };
 }
 async function mfuApplySop(staged) {
   const current = await window.erp.getKnittingSopState();
-  const data = (current && current.payload) || { rows: [] };
+  if (!current || current.ok === false || !current.payload || !Array.isArray(current.payload.rows)) throw new Error("Current Knitting SOP could not be loaded — nothing was saved, so existing SOP records are safe.");
+  const data = current.payload;
   data.rows = Array.isArray(data.rows) ? data.rows : [];
   const norm = (v) => String(v || "").trim().toLowerCase();
   for (const fields of staged.records) {
-    if (!fields["SOP ID"]) fields["SOP ID"] = "CK-SOP-" + Date.now().toString(36).toUpperCase();
+    if (!fields["SOP ID"]) fields["SOP ID"] = "CK-SOP-" + Date.now().toString(36).toUpperCase() + "-" + Math.random().toString(36).slice(2, 7).toUpperCase();
     if (!fields["SOP Status"]) fields["SOP Status"] = "Draft";
     const ex = data.rows.find((r) => norm(r.fields && r.fields["SOP ID"]) === norm(fields["SOP ID"]));
     if (ex && String(ex.fields["SOP Status"] || "").toLowerCase() === "approved") {
@@ -15034,7 +15141,7 @@ async function mfuApplySop(staged) {
       const rev = Object.assign({}, fields, { "SOP Status": "Draft", "Previous SOP Reference": fields["SOP ID"] });
       data.rows.unshift({ uid: "sop-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7), fields: rev, extra: {}, history: [], versions: [], attachments: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
     } else if (ex) {
-      ex.fields = Object.assign({}, ex.fields, fields);
+      for (const [k, v] of Object.entries(fields)) { if (String(v || "").trim() !== "") ex.fields[k] = v; }
       ex.updatedAt = new Date().toISOString();
     } else {
       data.rows.unshift({ uid: "sop-" + Date.now() + "-" + Math.random().toString(36).slice(2, 7), fields, extra: {}, history: [], versions: [], attachments: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
@@ -15043,8 +15150,8 @@ async function mfuApplySop(staged) {
   data.uploadHistory = [{ file: "Master File Upload", at: new Date().toISOString(), result: staged.records.length + " records" }].concat(data.uploadHistory || []).slice(0, 100);
   return window.erp.saveKnittingSopState({ payload: data, sourceFilename: "Master File Upload", viaMasterFileUpload: true });
 }
-async function mfuStageSubcontract(wb) {
-  const sheet = wb.Sheets["15 Subcontract"];
+async function mfuStageSubcontract(wb, sheetName) {
+  const sheet = wb.Sheets[sheetName || "15 Subcontract"];
   const grid = window.XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "", raw: true });
   let headerRow = -1;
   for (let i = 0; i < Math.min(grid.length, 10); i++) {
@@ -15080,7 +15187,7 @@ async function mfuApplySubcontract(staged) {
       const found = (res && res.map) || {};
       for (const r of rows) {
         const hit = found[String(r.cells[19] || "").trim()];
-        if (hit && !r.ae) { r.ae = hit.ae; r.af = hit.af; r.ag = hit.ag; }
+        if (hit) { r.ae = hit.ae; r.af = hit.af; r.ag = hit.ag; }
       }
     } catch (e) { /* keep file AE/AF/AG */ }
   }
@@ -15095,9 +15202,9 @@ function mfuRenderPreview() {
   if (!box) return;
   if (!masterFilePending) { box.innerHTML = ""; return; }
   const rows = masterFilePending.items.map((item) =>
-    `<tr><td>${escapeHtml(item.group.label)}</td><td>${escapeHtml(item.sheets.join(", "))}</td><td>${item.rowCount.toLocaleString()}</td><td>${item.error ? "✗ " + escapeHtml(item.error) : "✓ Ready" + (item.preview ? " — " + escapeHtml(item.preview) : "")}</td></tr>`).join("");
+    `<tr><td>${escapeHtml(item.group.label)}</td><td>${escapeHtml(item.sheets.join(", "))}</td><td>${item.rowCount.toLocaleString()}</td><td>${item.error ? "✗ " + escapeHtml(mfuFriendlyMessage(item.error)) : "✓ Ready" + (item.preview ? " — " + escapeHtml(item.preview) : "")}</td></tr>`).join("");
   const unknown = masterFilePending.unknown.length
-    ? `<p class="mfu-warn">Ignored sheet(s): ${escapeHtml(masterFilePending.unknown.join(", "))}</p>` : "";
+    ? `<p class="mfu-warn">Sheet(s) not recognized — Save is blocked: ${escapeHtml(masterFilePending.unknown.join(", "))}</p>` : "";
   const missing = MASTER_FILE_GROUPS.filter((g) => !masterFilePending.items.some((i) => i.group.id === g.id)).map((g) => g.label);
   box.innerHTML = `<h3>Preview — ${escapeHtml(masterFilePending.fileName)}</h3>
     <p>Only the sheet(s) below will update. Every other master stays untouched.</p>
@@ -15112,6 +15219,7 @@ function mfuRenderPreview() {
       if (!item.group.special) { try { await item.group.call({ cancelStaged: true, viaMasterFileUpload: true }); } catch (e) {} }
     }
     masterFilePending = null;
+    if (window.erp.__setViaMasterFileUpload) window.erp.__setViaMasterFileUpload(false);
     mfuRenderPreview();
     showNotice("Master File Upload cancelled. Nothing was changed.", "info");
   });
@@ -15129,18 +15237,28 @@ async function mfuSave() {
       else if (item.group.special === "sop") result = await mfuApplySop(item.staged);
       else if (item.group.special === "subcontract") result = await mfuApplySubcontract(item.staged);
       else result = await item.group.call({ applyStaged: true, viaMasterFileUpload: true });
-      lines.push((result && result.ok ? "✓ " : "✗ ") + item.group.label + (result && result.message ? " — " + result.message : ""));
+      const warn = result && result.ok && /WARNING|could not save online|kept in this browser|published to office users\. Online publish is queued|could not be published|office share could not be written|queued and will publish/i.test(result.message || "");
+      item.failed = !result || !result.ok || Boolean(warn);
+      lines.push((item.failed ? "✗ " : "✓ ") + item.group.label + (result && result.message ? " — " + mfuFriendlyMessage(result.message) : ""));
       if (result && result.snapshot) { state.snapshot = result.snapshot; }
     } catch (error) {
-      lines.push("✗ " + item.group.label + " — " + error.message);
+      item.failed = true;
+      lines.push("✗ " + item.group.label + " — " + mfuFriendlyMessage(error.message));
     }
     if (resultEl) resultEl.innerHTML = lines.map(escapeHtml).join("<br>");
   }
-  const allOk = lines.every((l) => l.startsWith("✓"));
-  showNotice(allOk ? "✓ Saved OK — master file(s) updated for all users." : "Some masters could not be saved. See the list below.", allOk ? "success" : "warning");
-  masterFilePending = null;
-  if (saveBtn) saveBtn.remove();
-  const cancel = $("#masterFileCancel"); if (cancel) cancel.remove();
+  const failedItems = masterFilePending.items.filter((i) => i.failed);
+  const allOk = !failedItems.length;
+  showNotice(allOk ? "✓ Saved OK — master file(s) updated for all users." : "Some masters could not be saved/shared. Only those are kept below — press Retry to try them again.", allOk ? "success" : "warning");
+  if (allOk) {
+    masterFilePending = null;
+    if (window.erp.__setViaMasterFileUpload) window.erp.__setViaMasterFileUpload(false);
+    if (saveBtn) saveBtn.remove();
+    const cancel = $("#masterFileCancel"); if (cancel) cancel.remove();
+  } else {
+    masterFilePending.items = failedItems;
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = "Retry failed master(s)"; saveBtn.onclick = async () => { for (const item of masterFilePending.items) { if (!item.group.special && item.subFile) { try { await item.group.call(await mfuFileOptions(item.subFile, { stageOnly: true })); } catch (e) {} } } mfuSave(); }; }
+  }
   try { renderState(); } catch (e) {}
 }
 async function mfuHandleFile(file) {
@@ -15157,20 +15275,21 @@ async function mfuHandleFile(file) {
     return;
   }
   if (window.erp.__setViaMasterFileUpload) window.erp.__setViaMasterFileUpload(true);
-  const known = new Set(["README"]);
-  MASTER_FILE_GROUPS.forEach((g) => g.sheets.forEach(([name]) => known.add(name)));
-  const unknown = wb.SheetNames.filter((name) => !known.has(name));
+  const { resolved, unknown } = mfuResolveSheets(wb);
   const items = [];
   for (const group of MASTER_FILE_GROUPS) {
-    const present = group.sheets.filter(([name]) => wb.Sheets[name]);
+    const present = resolved.get(group.id) || [];
     if (!present.length) continue;
-    const rowCount = present.reduce((n, [name]) => n + mfuSheetRows(wb.Sheets[name]), 0);
-    const item = { group, sheets: present.map(([name]) => name), rowCount };
+    const rowCount = present.reduce((n, e) => n + mfuSheetRows(wb.Sheets[e.actual]), 0);
+    const item = { group, sheets: present.map((e) => e.actual), rowCount };
+    const dupCanonical = present.map((e) => e.canonical).filter((c, i, arr) => arr.indexOf(c) !== i);
     try {
-      if (group.special === "sop") item.staged = await mfuStageSop(wb);
-      else if (group.special === "subcontract") item.staged = await mfuStageSubcontract(wb);
+      if (dupCanonical.length) throw new Error("Two sheets match the same master (" + present.map((e) => e.actual).join(", ") + "). Keep only one of them.");
+      if (group.special === "sop") item.staged = await mfuStageSop(wb, present[0].actual);
+      else if (group.special === "subcontract") item.staged = await mfuStageSubcontract(wb, present[0].actual);
       else {
-        const subFile = mfuSubWorkbook(wb, group);
+        const subFile = mfuSubWorkbook(wb, group, present);
+        item.subFile = subFile;
         item.staged = await group.call(await mfuFileOptions(subFile, { stageOnly: true }));
       }
       if (!item.staged || item.staged.ok === false) item.error = (item.staged && item.staged.message) || "Could not be read.";
@@ -15181,9 +15300,10 @@ async function mfuHandleFile(file) {
     items.push(item);
   }
   if (!items.length) {
-    if (box) box.innerHTML = `<p class="mfu-warn">✗ No master sheet found in this file. Sheet names must match the full master workbook (for example "01 Knitting Team"). Nothing was changed.</p>`;
+    if (box) box.innerHTML = `<p class="mfu-warn">✗ No master sheet found in this file. Sheet names must match the full master workbook (for example "01 Knitting Team" or "Fabric Material Code"). Nothing was changed.</p>`;
     return;
   }
+  if (unknown.length) items.push({ group: { id: "__unknown", label: "Unknown sheet(s)" }, sheets: unknown, rowCount: 0, error: "Sheet name does not match the master workbook: " + unknown.join(", ") + ". Rename or delete it — Save is blocked so nothing is silently skipped." });
   masterFilePending = { fileName: file.name, items, unknown };
   mfuRenderPreview();
 }
