@@ -19,7 +19,7 @@
   function esc(v) { return String(v == null ? "" : v).replace(/[&<>\"']/g, function (c) { return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
   function norm(v) { return String(v == null ? "" : v).trim().toLowerCase().replace(/\s+/g, " "); }
   function num(v) { var n = parseFloat(String(v == null ? "" : v).replace(/,/g, "")); return isFinite(n) ? n : 0; }
-  function fmt2(v) { return num(v).toFixed(2); }
+  function fmt2(v) { return Math.round(num(v)).toLocaleString("en-US"); }
   // Detail-table screen formatting (user rule 2026-12-20): Balance
   // columns (Q and X) show integer only, nothing after the point
   // (48.13 -> 48, 2.0 -> 2); other qty columns drop float artifacts
@@ -31,7 +31,7 @@
     var isNum = typeof v === "number" || /^-?[\d,]+(\.\d+)?$/.test(String(v).trim());
     if (!isNum) return v;
     if (ci === 16 || ci === 23) return String(Math.round(num(v)) + 0); // +0 kills -0
-    if (QTY_COLS[ci]) return String(Math.round(num(v) * 100) / 100 + 0);
+    if (QTY_COLS[ci]) return String(Math.round(num(v)) + 0);
     return v;
   }
   function me() { var a = (access && access.access) || access || {}; return { id: String(a.employeeId || a.username || ""), name: String(a.fullName || a.username || a.employeeId || "User"), role: String(a.role || "") }; }
@@ -109,7 +109,7 @@
     // without sideways scrolling at normal window width.
     var widths = [4, 16].concat(CATEGORIES.map(function () { return 6.7; }), [5.8]);
     var cols = widths.map(function (w) { return '<col style="width:' + w + '%">'; }).join("");
-    var ton = function (v) { return (num(v) / 1000).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); };
+    var ton = function (v) { return Math.round(num(v) / 1000).toLocaleString("en-US"); };
     var groupTotalRow = '<tr class="scs-grouptotal"><td colspan="2">Group Total (Ton)</td>' +
       sum.totals.map(function (v) { return "<td>" + ton(v) + "</td>"; }).join("") +
       "<td>" + ton(sum.grand) + "</td></tr>";

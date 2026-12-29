@@ -6243,7 +6243,7 @@ function fleeceAddFilamentRow() {
 // the word BCT does not appear in the file.
 function formatTons2(kg) {
   const tons = (Number(kg) || 0) / 1000;
-  const text = tons.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const text = Math.round(tons).toLocaleString("en-US"); // user 2026-12-29: no decimal point in displayed quantities
   return `${text} Ton`;
 }
 
@@ -6421,7 +6421,7 @@ function zSummaryBarChart(series, title) {
   const yFor = (t) => zeroY - (plotH * t) / total;
   const slot = plotW / data.length;
   const barW = Math.min(44, slot * 0.62);
-  const fmtTick = (t) => (Math.abs(t) >= 100 ? String(Math.round(t)) : t.toFixed(1));
+  const fmtTick = (t) => String(Math.round(t));
   const parts = [];
   parts.push(`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${escSvgText(title)}" class="z-summary-svg">`);
   const ticks = [
@@ -6602,7 +6602,7 @@ function renderZSummaryDrilldown(drill, agg) {
       const cell = document.createElement("td");
       const value = row[col] ?? "";
       if (col === "Knitted Qty." || col === "Balance Qty.") {
-        cell.textContent = Number(value || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        cell.textContent = Math.round(Number(value || 0)).toLocaleString("en-US");
         cell.className = "numeric-cell";
         if (col === "Balance Qty." && Number(value) < 0) cell.classList.add("negative-value");
       } else {
