@@ -1497,6 +1497,15 @@ nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11p
 .ckd-floors{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
 .ckd-floors span{background:#eef6ee;border:1px solid #cfe3cf;border-radius:99px;padding:4px 10px;font-size:10px}
 .ckd-empty{color:#52616e;font-size:11px;line-height:1.5;margin:4px 0}
+/* Fabric Type-wise Balance (2026-12-29): two columns, qty descending
+   down the left column then the right; Need Dia is the last row. */
+.ckd-fabric-panel{margin-bottom:10px}
+.ckd-fabric-grid{display:grid;grid-template-columns:1fr 1fr;grid-auto-flow:column;grid-template-rows:repeat(11,auto);column-gap:28px}
+.ckd-fabric-grid .ckd-dia-row{grid-template-columns:82px 1fr auto}
+.ckd-need-dia span,.ckd-need-dia b{color:#bb0000;font-weight:700}
+.ckd-need-dia .ckd-bar i{background:linear-gradient(90deg,#e9730c,#bb0000)}
+@media(max-width:760px){.ckd-fabric-grid{grid-template-columns:1fr;grid-auto-flow:row;grid-template-rows:none}}
+
 .ckd-shortcuts{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
 .ckd-shortcuts button{text-align:left;background:#fff;border:1px solid var(--line,#d9e0e5);border-radius:6px;padding:13px 14px;cursor:pointer;display:grid;gap:3px}
 .ckd-shortcuts button:hover{border-color:#107e3e;box-shadow:0 2px 8px rgba(16,126,62,.14)}
@@ -1592,3 +1601,59 @@ nav button .lock-badge,.submodule-nav .lock-badge{margin-left:auto;font-size:11p
 .perm-user-result span{color:#5b6b7a;font-size:12px}
 .perm-selected-user{margin:8px 0;padding:10px 12px;border-radius:10px;background:#e2f3e8;color:#0d5a2a}
 .perm-admin-only{font-size:12px;font-weight:700;color:#8d5a00;background:#fff3d6;padding:4px 8px;border-radius:999px;white-space:nowrap}
+
+/* Dia Wise professional colours (user 2026-12-29): distinct colour per
+   card/section, matching the Circular Knitting dashboard palette
+   (orange hero, blue, green, navy). Scoped to #diaWiseSummary so the
+   Knitting Team cards that reuse .z-summary-cards stay unchanged. */
+#diaWiseSummary .dia-summary-heading{border-radius:8px;box-shadow:0 2px 10px rgba(16,42,67,.06)}
+#diaWiseSummary .dia-heading-balance{background:linear-gradient(135deg,#e9730c,#c54f00);border-left:0;border-radius:8px;color:#fff;box-shadow:0 4px 14px rgba(197,79,0,.28)}
+#diaWiseSummary .dia-heading-balance small{color:rgba(255,255,255,.85)!important}
+#diaWiseSummary .dia-heading-balance strong{color:#fff}
+#diaWiseSummary .z-summary-panel,#diaWiseSummary .dia-balance-panel{border-radius:8px;box-shadow:0 2px 10px rgba(16,42,67,.06)}
+#diaWiseSummary .z-summary-cards article{border:0;border-radius:8px;padding:16px;color:#fff;box-shadow:0 4px 14px rgba(16,42,67,.18)}
+#diaWiseSummary .z-summary-cards article.z-tone-overall{background:linear-gradient(135deg,#e9730c,#c54f00)}
+#diaWiseSummary .z-summary-cards article.z-tone-mrp{background:linear-gradient(135deg,#0a6ed1,#0a4a8a)}
+#diaWiseSummary .z-summary-cards article.z-tone-tbc{background:linear-gradient(135deg,#107e3e,#0b5a2c)}
+#diaWiseSummary .z-summary-cards article small{color:rgba(255,255,255,.85);font-size:11px;letter-spacing:.4px;text-transform:uppercase}
+#diaWiseSummary .z-summary-cards article strong{color:#fff;font-size:26px}
+#diaWiseSummary .z-summary-cards article.negative{background:linear-gradient(135deg,#d13438,#a4262c)}
+#diaWiseSummary .z-summary-cards article.negative strong{color:#fff}
+#diaWiseSummary .z-summary-cards article.zero{opacity:1}
+#diaWiseSummary .z-summary-cards .dye-filter-btn{border-color:rgba(255,255,255,.55);background:rgba(255,255,255,.16);color:#fff}
+#diaWiseSummary .z-summary-cards .dye-filter-btn:hover{background:rgba(255,255,255,.28)}
+#diaWiseSummary .z-summary-cards .dye-filter-btn.active{background:#fff;border-color:#fff;color:#0b5a2c}
+#diaWiseSummary .z-summary-block{border:1px solid #e3eaef;border-radius:8px;padding:14px 16px;background:#fff}
+#diaWiseSummary .z-summary-block h4{display:flex;align-items:center;gap:8px;font-size:13px}
+#diaWiseSummary .z-summary-block h4::before{content:"";width:10px;height:10px;border-radius:3px;background:#0a6ed1;flex:none}
+#diaWiseSummary .z-summary-block:nth-child(2) h4::before{background:#e9730c}
+#diaWiseSummary .z-summary-block:nth-child(3) h4::before{background:#107e3e}
+#diaWiseSummary .z-summary-chart{border:0;border-radius:6px;background:#f7fafc}
+#diaWiseSummary .z-summary-table-scroll th{background:#e5f0fa;color:#0a3d66}
+#diaWiseSummary .z-summary-block:nth-child(2) .z-summary-table-scroll th{background:#fdeee0;color:#8a3d00}
+#diaWiseSummary .z-summary-block:nth-child(3) .z-summary-table-scroll th{background:#e2f3e8;color:#0d5a2a}
+#diaWiseSummary .z-summary-row:nth-child(even) td{background:#f8fafb}
+#diaWiseSummary .z-summary-row:hover td{background:#eef5fc}
+#diaWiseSummary .dia-balance-grid article{border-radius:6px;border-top:3px solid #0a6ed1}
+#diaWiseSummary .dia-balance-grid article:nth-child(4n+2){border-top-color:#e9730c}
+#diaWiseSummary .dia-balance-grid article:nth-child(4n+3){border-top-color:#107e3e}
+#diaWiseSummary .dia-balance-grid article:nth-child(4n+4){border-top-color:#5b5bd6}
+#diaWiseSummary .dia-balance-grid article.negative{border-top-color:#bb0000}
+#diaWiseSummary .dia-summary-table-card th{background:#17375e;color:#fff}
+#diaWiseSummary .z-summary-cards .dye-filter-btn span{color:#fff;white-space:nowrap}
+#diaWiseSummary .z-summary-cards .dye-filter-btn strong{font-size:15px;color:#fff}
+#diaWiseSummary .z-summary-cards .dye-filter-btn.active span,#diaWiseSummary .z-summary-cards .dye-filter-btn.active strong{color:#0b5a2c}
+#diaWiseSummary .dia-summary-heading h2{white-space:nowrap}
+
+/* Account Validity remaining-days list + per-user renew */
+.validity-summary{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.validity-summary span{padding:6px 10px;border-radius:999px;background:#eef4fb;color:#174a7c;font-size:10px;font-weight:700}
+.validity-summary .is-expired{background:#fdecec;color:#a12b1f}.validity-summary .is-soon{background:#fff4d6;color:#8a5a00}.validity-summary .is-active{background:#e8f5e9;color:#256f3a}
+.validity-search{display:grid;gap:5px;max-width:420px;color:#52616e;font-size:10px;font-weight:700}
+.validity-search input{height:36px;border:1px solid #a8b3bd;border-radius:6px;padding:0 10px;font-size:12px}
+.validity-renew-result{margin-top:10px;padding:10px 12px;border-radius:8px;background:#e8f5e9;border:1px solid #a9d3b8;color:#256f3a;font-size:12px;font-weight:700}
+.validity-renew-result.is-error{background:#fdecec;border-color:#e0aaa5;color:#a12b1f}
+.validity-table-wrap{max-height:460px}
+.validity-table{min-width:900px!important;width:100%!important}
+.validity-days{font-size:13px;font-weight:800;color:#174a7c}.validity-days.is-expired{color:#a12b1f}.validity-days.is-soon{color:#b26a00}
+.validity-add{display:flex;gap:6px;align-items:center}.validity-add select{height:32px;border:1px solid #a8b3bd;border-radius:6px;padding:0 6px}.validity-add button{height:32px;padding:0 12px}

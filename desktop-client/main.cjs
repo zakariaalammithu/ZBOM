@@ -988,61 +988,139 @@ async function generateZkngReadyWorkbook(templatePath, materialRows, outputPath)
   return { rowCount: sourceRows.length, sheetName: sheetName || "Formet", range: `A1:FF${maxRow}`, date: today };
 }
 
-async function generateCharacteristicsReadyWorkbook(materialRows, outputPath) {
+
+// ---- Characteristics / LSMW master-driven generation (preview) ----
+// Characteristics: the master workbook is the output template — its
+// header row, Plant value and sheet name drive generation. LSMW: the
+// master carries the fixed Header/Item values (Plant, BOM Usage,
+// BOM status, Valid-From Date, Unit, Item category, Scrap Percent,
+// BOM Item Text). Base quantity is NOT read from the LSMW master:
+// user-confirmed rule 2026-12-29 — SOLID DYED 99.15 (groups
+// 160005/160011 = 99), YARN DYED 94, flat groups 160013-160019 = 1000.
+const CHARACTERISTICS_DEFAULT_HEADERS = [
+  "Material Number", "Plant", "Material Description", "Fabric Type",
+  "Fabrication", "Design / Jacquard Design", "Fabric Composition",
+  "GSM", "Finish Type", "Yarn Count & Process-1", "Fibre Type",
+  "Special Treatment", "Color Code / Color", "Color Combo", "Repeat Size",
+];
+function masterGridValue(value) {
+  if (value instanceof Date) {
+    const d = String(value.getDate()).padStart(2, "0");
+    const m = String(value.getMonth() + 1).padStart(2, "0");
+    return `${d}.${m}.${value.getFullYear()}`;
+  }
+  return value;
+}
+function masterNumericOrText(value, fallback) {
+  const text = String(masterGridValue(value) ?? "").trim();
+  if (!text) return fallback;
+  return /^-?\d+(?:\.\d+)?$/.test(text) ? Number(text) : text;
+}
+function characteristicsConfigFromGrid(grid, sheetName) {
+  const config = {
+    headers: [...CHARACTERISTICS_DEFAULT_HEADERS],
+    plant: 8110,
+    sheetName: "Characteristics Upload Format",
+  };
+  if (!Array.isArray(grid)) return config;
+  const headerIdx = grid.findIndex((row) => {
+    const cells = (row || []).map((v) => String(v ?? "").trim().toLowerCase());
+    return cells.includes("material number") && cells.includes("plant");
+  });
+  if (headerIdx < 0) return config;
+  const headers = (grid[headerIdx] || []).map((v) => String(v ?? "").trim());
+  while (headers.length && !headers[headers.length - 1]) headers.pop();
+  if (headers.length >= 2 && headers.every(Boolean)) config.headers = headers;
+  const plantIdx = config.headers.findIndex((h) => h.toLowerCase() === "plant");
+  for (const row of grid.slice(headerIdx + 1)) {
+    const value = plantIdx >= 0 ? String(masterGridValue(row?.[plantIdx]) ?? "").trim() : "";
+    if (value) { config.plant = masterNumericOrText(value, 8110); break; }
+  }
+  const name = String(sheetName || "").trim();
+  if (name && name.length <= 31) config.sheetName = name;
+  return config;
+}
+function lsmwConfigFromGrid(grid) {
+  const config = {
+    headerPlant: 8110, itemPlant: 8110, bomUsage: 1, bomStatus: 1,
+    validFromDate: "01.01.2017", unit: "KG", itemCategory: "L",
+    scrapPercent: "", itemText: "",
+  };
+  if (!Array.isArray(grid)) return config;
+  const plants = [];
+  for (const row of grid) {
+    const label = String(row?.[0] ?? "").trim().toLowerCase();
+    const value = masterGridValue(row?.[1]);
+    if (label === "plant") plants.push(value);
+    else if (label === "bom usage") config.bomUsage = masterNumericOrText(value, config.bomUsage);
+    else if (label === "bom status") config.bomStatus = masterNumericOrText(value, config.bomStatus);
+    else if (label === "valid-from date") config.validFromDate = String(value ?? "").trim() || config.validFromDate;
+    else if (label === "unit") config.unit = String(value ?? "").trim() || config.unit;
+    else if (label === "item category") config.itemCategory = String(value ?? "").trim() || config.itemCategory;
+    else if (label === "scrap percent") config.scrapPercent = masterNumericOrText(value, "");
+    else if (label === "bom item text (line 1)") config.itemText = String(value ?? "").trim();
+    // "Base quantity" rows in the master are deliberately ignored:
+    // the confirmed rule in lsmwBaseQuantity() always applies.
+  }
+  if (plants.length) config.headerPlant = masterNumericOrText(plants[0], 8110);
+  config.itemPlant = plants.length > 1 ? masterNumericOrText(plants[1], config.headerPlant) : config.headerPlant;
+  return config;
+}
+function lsmwBaseQuantity(fabricType, materialGroup) {
+  const fabType = String(fabricType || "").trim().toUpperCase();
+  const group = Number(materialGroup);
+  if (group >= 160013 && group <= 160019) return 1000;
+  if (fabType === "YARN DYED") return 94;
+  if (group === 160005 || group === 160011) return 99;
+  return 99.15;
+}
+function characteristicsCellValue(header, row, config) {
+  const key = String(header || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const text = (aliases) => String(sourceMaterialValue(row, aliases)).trim();
+  switch (key) {
+    case "MATERIALNUMBER": {
+      const t = text(["Material Number", "MATERIAL NUMBER", "Material Code", "MATERIAL CODE", "MATNR", "GREY MATERIAL", "Grey Material", "Fabric Code", "FABRIC CODE"]);
+      return /^\d+$/.test(t) && Number.isSafeInteger(Number(t)) ? Number(t) : t;
+    }
+    case "PLANT": return config.plant;
+    case "MATERIALDESCRIPTION": return text(["DESCRIPTION", "Material Description", "MAKTX"]);
+    case "FABRICTYPE": return text(["FABRIC TYPE", "Fabric Type"]);
+    case "FABRICATION": return text(["FABRICATION", "Fabrication"]);
+    case "DESIGNJACQUARDDESIGN": return text(["DESIGN/JACQUARD DESIGN", "DESIGN", "JACQUARD DESIGN"]);
+    case "FABRICCOMPOSITION": return text(["FABRIC COMPOSITION", "Fabric Composition", "COMPOSITION"]);
+    case "GSM": {
+      const raw = sourceMaterialValue(row, ["GSM", "Gsm"]);
+      return /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : raw;
+    }
+    case "FINISHTYPE": return text(["FINISH TYPE", "Finish Type"]);
+    case "YARNCOUNTPROCESS1": return text(["YARN COUNT & PROCESS-1", "YARN COUNT&PROCESS", "Yarn Count & Process-1"]);
+    case "FIBRETYPE": return text(["FIBRE TYPE", "Fibre Type"]);
+    case "SPECIALTREATMENT": return text(["SPECIAL TREATMENT", "Special Treatment"]);
+    case "COLORCODECOLOR": return text(["COLOR/COLOR CODE", "COLOR CODE / COLOR", "COLOR CODE", "COLOR"]);
+    case "COLORCOMBO": return text(["COLOR COMBO", "Color Combo"]);
+    case "REPEATSIZE": return text(["REPEAT SIZE", "REPET SIZE", "Repeat Size"]);
+    default: return text([header]);
+  }
+}
+
+async function generateCharacteristicsReadyWorkbook(materialRows, outputPath, masterConfig) {
   let sourceRows = materialRows.filter((row) => String(sourceMaterialValue(row, ["Material Number", "MATERIAL NUMBER", "Material Code", "MATERIAL CODE", "MATNR", "GREY MATERIAL", "Grey Material", "Fabric Code", "FABRIC CODE", "CODE", "Code", "ITEM CODE", "Item Code", "MATERIAL"])).trim());
   if (!sourceRows.length) {
     sourceRows = materialRows.filter((row) => Object.values(row || {}).some((v) => v !== "" && v !== null && v !== undefined));
   }
   if (!sourceRows.length) throw new Error("No data rows found in the selected Material Code file.");
 
-  const headers = [
-    "Material Number",
-    "Plant",
-    "Material Description",
-    "Fabric Type",
-    "Fabrication",
-    "Design / Jacquard Design",
-    "Fabric Composition",
-    "GSM",
-    "Finish Type",
-    "Yarn Count & Process-1",
-    "Fibre Type",
-    "Special Treatment",
-    "Color Code / Color",
-    "Color Combo",
-    "Repeat Size"
-  ];
-
-  const charRows = sourceRows.map((r) => {
-    const matNumText = String(sourceMaterialValue(r, ["Material Number", "MATERIAL NUMBER", "Material Code", "MATERIAL CODE", "MATNR", "GREY MATERIAL", "Grey Material", "Fabric Code", "FABRIC CODE"])).trim();
-    const matNum = /^\d+$/.test(matNumText) && Number.isSafeInteger(Number(matNumText)) ? Number(matNumText) : matNumText;
-    const gsmRaw = sourceMaterialValue(r, ["GSM", "Gsm"]);
-    const gsmVal = /^\d+(?:\.\d+)?$/.test(gsmRaw) ? Number(gsmRaw) : gsmRaw;
-    return [
-      matNum,
-      8110,
-      String(sourceMaterialValue(r, ["DESCRIPTION", "Material Description", "MAKTX"])).trim(),
-      String(sourceMaterialValue(r, ["FABRIC TYPE", "Fabric Type"])).trim(),
-      String(sourceMaterialValue(r, ["FABRICATION", "Fabrication"])).trim(),
-      String(sourceMaterialValue(r, ["DESIGN/JACQUARD DESIGN", "DESIGN", "JACQUARD DESIGN"])).trim(),
-      String(sourceMaterialValue(r, ["FABRIC COMPOSITION", "Fabric Composition", "COMPOSITION"])).trim(),
-      gsmVal,
-      String(sourceMaterialValue(r, ["FINISH TYPE", "Finish Type"])).trim(),
-      String(sourceMaterialValue(r, ["YARN COUNT & PROCESS-1", "YARN COUNT&PROCESS", "Yarn Count & Process-1"])).trim(),
-      String(sourceMaterialValue(r, ["FIBRE TYPE", "Fibre Type"])).trim(),
-      String(sourceMaterialValue(r, ["SPECIAL TREATMENT", "Special Treatment"])).trim(),
-      String(sourceMaterialValue(r, ["COLOR/COLOR CODE", "COLOR CODE / COLOR", "COLOR CODE", "COLOR"])).trim(),
-      String(sourceMaterialValue(r, ["COLOR COMBO", "Color Combo"])).trim(),
-      String(sourceMaterialValue(r, ["REPEAT SIZE", "REPET SIZE", "Repeat Size"])).trim()
-    ];
-  });
+  const config = masterConfig || characteristicsConfigFromGrid(null);
+  const headers = config.headers;
+  const charRows = sourceRows.map((r) => headers.map((h) => characteristicsCellValue(h, r, config)));
 
   const outSheet = XLSX.utils.aoa_to_sheet([headers, ...charRows]);
-  outSheet["!autofilter"] = { ref: `A1:O${charRows.length + 1}` };
-  outSheet["!cols"] = [14, 8, 30, 16, 16, 22, 20, 8, 14, 22, 14, 18, 18, 16, 14].map((w) => ({ wch: w }));
+  outSheet["!autofilter"] = { ref: `A1:${XLSX.utils.encode_col(headers.length - 1)}${charRows.length + 1}` };
+  const widthByHeader = { "Material Number": 14, Plant: 8, "Material Description": 30, "Fabric Type": 16, Fabrication: 16, "Design / Jacquard Design": 22, "Fabric Composition": 20, GSM: 8, "Finish Type": 14, "Yarn Count & Process-1": 22, "Fibre Type": 14, "Special Treatment": 18, "Color Code / Color": 18, "Color Combo": 16, "Repeat Size": 14 };
+  outSheet["!cols"] = headers.map((h) => ({ wch: widthByHeader[h] || 16 }));
 
   const outWb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(outWb, outSheet, "Characteristics Upload Format");
+  XLSX.utils.book_append_sheet(outWb, outSheet, config.sheetName);
 
   await fsp.mkdir(path.dirname(outputPath), { recursive: true });
   XLSX.writeFile(outWb, outputPath);
@@ -9473,6 +9551,21 @@ function validateMasterWorkbook(source, kind) {
       if (!entries.length) return { ok: false, message: "No ROUTING lookup rows found. Nothing was changed." };
       return { ok: true, preview: entries.length.toLocaleString() + " ROUTING rows" };
     }
+    if (kind === "characteristics") {
+      const found = grid.some((row) => {
+        const cells = (row || []).map((v) => String(v ?? "").trim().toLowerCase());
+        return cells.includes("material number") && cells.includes("plant");
+      });
+      if (!found) return { ok: false, message: "Characteristics Master header row (Material Number / Plant) not found. Nothing was changed." };
+      return { ok: true, preview: rows.length.toLocaleString() + " rows" };
+    }
+    if (kind === "lsmwBom") {
+      const labels = grid.map((row) => String(row?.[0] ?? "").trim().toLowerCase());
+      if (!labels.includes("plant") || !labels.includes("bom usage")) {
+        return { ok: false, message: "LSMW BOM Master fixed values (Plant / BOM Usage) not found. Nothing was changed." };
+      }
+      return { ok: true, preview: rows.length.toLocaleString() + " rows" };
+    }
     if (kind === "zkng") {
       const row4 = (grid[3] || []).filter((v) => String(v ?? "").trim() !== "").length;
       if (row4 < 50) return { ok: false, message: "ZKNG template row 4 is missing or incomplete. Nothing was changed." };
@@ -12623,7 +12716,11 @@ function summarizeUserActivity(events) {
     await fsp.mkdir(targetDir, { recursive: true });
     const readyFileName = `Characteristics Upload File - Ready-${dateStr}.xlsx`;
     const fullPath = path.join(targetDir, readyFileName);
-    const generated = await generateCharacteristicsReadyWorkbook(matRows, fullPath);
+    const charMasterPath = path.join(targetDir, "Characteristics Master.xlsx");
+    const charConfig = fs.existsSync(charMasterPath)
+      ? (() => { const g = workbookGrid(charMasterPath); return characteristicsConfigFromGrid(g.grid, g.sheetName); })()
+      : characteristicsConfigFromGrid(null);
+    const generated = await generateCharacteristicsReadyWorkbook(matRows, fullPath, charConfig);
 
     const sessionFile = path.join(targetDir, "session.json");
     const nextState = {
@@ -14649,34 +14746,27 @@ function summarizeUserActivity(events) {
       return "";
     }
 
+    const lsmwMasterPath = userFile(path.join("lsmw-bom", "LSMW BOM Upload Master File.xlsx"));
+    const lsmwSeedPath = path.join(__dirname, "seed-data", "LSMW BOM Upload Master File.xlsx");
+    const lsmwConfig = fs.existsSync(lsmwMasterPath)
+      ? lsmwConfigFromGrid(workbookGrid(lsmwMasterPath).grid)
+      : fs.existsSync(lsmwSeedPath)
+        ? lsmwConfigFromGrid(workbookGrid(lsmwSeedPath).grid)
+        : lsmwConfigFromGrid(null);
     const uniqueHeaderMap = new Map();
     matRows.forEach((r) => {
       const code = getRowMaterialCode(r);
       if (!code) return;
       if (!uniqueHeaderMap.has(code)) {
-        const matType = String(sourceMaterialValue(r, ["MATERIAL TYPE", "Material Type", "MTART"])).trim();
         const fabType = String(sourceMaterialValue(r, ["FABRIC TYPE", "Fabric Type"])).trim().toUpperCase();
         const materialGroup = Number(String(sourceMaterialValue(r, ["MATERIAL GROUP", "GROUP", "Material Group", "MATKL"])).trim());
-        // The BOM master rules distinguish flat-knitting groups from circular
-        // knitting groups.  Material Type is populated for some flat items,
-        // but it must not override the circular group quantity rules.
-        let baseQty = 99;
-        if (materialGroup >= 160013 && materialGroup <= 160019) {
-          baseQty = 1000;
-        } else if (fabType === "YARN DYED") {
-          baseQty = 94;
-        } else if (materialGroup === 160005 || materialGroup === 160011) {
-          baseQty = 99;
-        } else {
-          baseQty = 99.15;
-        }
         uniqueHeaderMap.set(code, {
           "Material Number": isNaN(Number(code)) ? code : Number(code),
-          Plant: 8110,
-          "BOM Usage": 1,
-          "BOM status": 1,
-          "Base quantity": baseQty,
-          "Valid-From Date": "01.01.2017",
+          Plant: lsmwConfig.headerPlant,
+          "BOM Usage": lsmwConfig.bomUsage,
+          "BOM status": lsmwConfig.bomStatus,
+          "Base quantity": lsmwBaseQuantity(fabType, materialGroup),
+          "Valid-From Date": lsmwConfig.validFromDate,
         });
       }
     });
@@ -14691,13 +14781,13 @@ function summarizeUserActivity(events) {
       if (!code) return null;
       return {
         "Material Number": code,
-        Plant: 8110,
+        Plant: lsmwConfig.itemPlant,
         " BOM component": yarnCode,
-        "BOM Item Text (Line 1)": "",
+        "BOM Item Text (Line 1)": lsmwConfig.itemText,
         " Quantity": quantity,
-        " Unit": "KG",
-        " Item category": "L",
-        " Scrap Percent": "",
+        " Unit": lsmwConfig.unit,
+        " Item category": lsmwConfig.itemCategory,
+        " Scrap Percent": lsmwConfig.scrapPercent,
       };
     }).filter(Boolean);
 
@@ -14733,7 +14823,7 @@ function summarizeUserActivity(events) {
     // 3. Item_BOM.xlsx
     const itemHeaders = ["Material Number", "Plant", " BOM component", "BOM Item Text (Line 1)", " Quantity", " Unit", " Item category", " Scrap Percent"];
     const itemMatrix = [itemHeaders, ...itemRows.map((r) => [
-      r["Material Number"], r.Plant, r[" BOM component"], "", r[" Quantity"], r[" Unit"], r[" Item category"], "",
+      r["Material Number"], r.Plant, r[" BOM component"], r["BOM Item Text (Line 1)"], r[" Quantity"], r[" Unit"], r[" Item category"], r[" Scrap Percent"],
     ])];
     const itemSheet = XLSX.utils.aoa_to_sheet(itemMatrix);
     itemSheet["!cols"] = [{ wch: 14 }, { wch: 13 }, { wch: 16 }, { wch: 19 }, { wch: 15 }, { wch: 11 }, { wch: 16 }, { wch: 14 }];
@@ -14749,7 +14839,7 @@ function summarizeUserActivity(events) {
     const itemTxtLines = [itemHeaders.join("\t")];
     itemRows.forEach((r) => {
       const quantity = typeof r[" Quantity"] === "number" ? r[" Quantity"].toFixed(3) : r[" Quantity"];
-      itemTxtLines.push([r["Material Number"], r.Plant, r[" BOM component"], "", quantity, r[" Unit"], r[" Item category"], ""].join("\t"));
+      itemTxtLines.push([r["Material Number"], r.Plant, r[" BOM component"], r["BOM Item Text (Line 1)"], quantity, r[" Unit"], r[" Item category"], r[" Scrap Percent"]].join("\t"));
     });
     await fsp.writeFile(path.join(targetDir, itemTxtName), `${itemTxtLines.join("\r\n")}\r\n`, "utf8");
 

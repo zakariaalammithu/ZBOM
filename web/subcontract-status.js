@@ -181,7 +181,7 @@
         : '<p class="z-summary-note">Master upload, download and print are Admin only. You can view the summary and details.</p>');
     root.innerHTML =
       '<div class="dia-summary-heading"><div><span>CIRCULAR KNITTING</span><h2>Subcontract Status</h2>' +
-      "<p>Outside knitting yarn status — factory-wise Balance summary. AE / AF / AG come from the Fabric Material Code master by Fabric Code (column T).</p></div></div>" +
+      "</div></div>" +
       (state.rows.length ? kpiHtml(sum) + '<div class="scs-card"><div class="scs-cardhead"><h3>Factory-wise Summary</h3><span>' + esc(sheetDateLabel()) + '</span></div><div id="scsPrintArea">' + summaryHtml() + "</div></div>" +
         (Math.abs(sum.outside) > 0.005 ? '<p class="scs-warn">Balance outside the summary GROUP codes: ' + fmt2(sum.outside) + " — check AE / Fabric Code for those records.</p>" : "") +
         detailHtml()
@@ -283,7 +283,7 @@
       notice = "Saving…"; render();
       try {
         var res = await window.erp.saveSubcontractStatusState({ payload: next, sourceFilename: pending.fileName });
-        if (res && res.ok) { state = next; pending = null; notice = "✓ Saved OK — Subcontract Status master updated." + (res.message ? " " + res.message : ""); }
+        if (res && res.ok) { state = next; pending = null; notice = "✓ Saved OK — Subcontract Status master updated." + (res.message ? " " + res.message : ""); if (window.__refreshCircularSubcontract) window.__refreshCircularSubcontract(); }
         else notice = "✗ Nothing was saved — " + ((res && res.message) || "save failed");
       } catch (e) { notice = "✗ Nothing was saved — " + e.message; }
       render();

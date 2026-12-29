@@ -542,16 +542,35 @@ function renderValidityPanel() {
   const panel = $("#validityManagementPanel");
   if (!panel || state.access.role !== "main_admin") return;
   const data = state.validityAdmin || { users: [], requests: [], audit: [] };
+  const allUsers = [...(data.users || [])].sort((a, b) =>
+    (Number(b.expired) - Number(a.expired)) || ((a.daysLeft ?? 99999) - (b.daysLeft ?? 99999)));
+  const summary = $("#validitySummary");
+  if (summary) {
+    const active = allUsers.filter((u) => u.active && !u.expired);
+    summary.innerHTML = `<span>${allUsers.length} users</span>`
+      + `<span class="is-expired">Expired ${allUsers.filter((u) => u.active && u.expired).length}</span>`
+      + `<span class="is-soon">7 days or less ${active.filter((u) => u.daysLeft <= 7).length}</span>`
+      + `<span class="is-soon">30 days or less ${active.filter((u) => u.daysLeft <= 30).length}</span>`
+      + `<span class="is-active">Active ${active.length}</span>`;
+  }
+  const query = String($("#validitySearch")?.value || "").trim().toLowerCase();
+  const shownUsers = query ? allUsers.filter((u) =>
+    [u.fullName, u.employeeId, u.department, u.role].some((v) => String(v || "").toLowerCase().includes(query))) : allUsers;
   const tbody = $("#validityUserTable");
   if (tbody) {
-    tbody.innerHTML = (data.users || []).map((u) => {
-      const status = !u.active ? "Inactive" : u.expired ? "Expired" : u.daysLeft <= 7 ? `Expiring (${u.daysLeft}d left)` : "Active";
+    tbody.innerHTML = shownUsers.map((u) => {
+      const status = !u.active ? "Inactive" : u.expired ? "Expired" : u.daysLeft <= 7 ? "Expiring soon" : "Active";
+      const daysClass = u.expired ? "is-expired" : u.daysLeft <= 30 ? "is-soon" : "";
+      const days = !u.active ? "—" : u.expired ? "0 days" : `${u.daysLeft} day${u.daysLeft === 1 ? "" : "s"}`;
+      const add = u.active
+        ? `<div class="validity-add"><select data-validity-months="${escapeHtml(u.employeeId)}" aria-label="Add validity for ${escapeHtml(u.fullName || u.employeeId)}"><option value="1">1 month</option><option value="2">2 months</option><option value="3" selected>3 months</option><option value="6">6 months</option><option value="12">1 year</option></select><button type="button" class="primary" data-validity-add="${escapeHtml(u.employeeId)}">Add</button></div>`
+        : "—";
       return `<tr><td>${escapeHtml(u.fullName || "")}<br><small>${escapeHtml(u.employeeId || "")}</small></td>`
         + `<td>${escapeHtml(u.role || "")}</td><td>${escapeHtml(u.department || "")}</td>`
-        + `<td>${u.createdAt ? formatDate(u.createdAt) : "Not recorded"}</td>`
         + `<td>${u.validUntil ? formatDate(u.validUntil) : "—"}</td>`
-        + `<td>${status}${u.clockRollback ? " · date changed" : ""}</td></tr>`;
-    }).join("") || `<tr><td colspan="6">No user accounts yet.</td></tr>`;
+        + `<td><span class="validity-days ${daysClass}">${days}</span></td>`
+        + `<td>${status}${u.clockRollback ? " · date changed" : ""}</td><td>${add}</td></tr>`;
+    }).join("") || `<tr><td colspan="7">${query ? "No user matches this search." : "No user accounts yet."}</td></tr>`;
   }
   const select = $("#validityUserSelect");
   if (select) {
@@ -581,6 +600,33 @@ function renderValidityPanel() {
   if (count) count.textContent = `${(data.audit || []).length} CHANGES`;
 }
 
+function showValidityRenewResult(message, ok = true) {
+  const el = $("#validityRenewResult");
+  if (!el) return;
+  el.textContent = message;
+  el.classList.remove("hidden");
+  el.classList.toggle("is-error", !ok);
+}
+async function renewAccountById(employeeId, months, button) {
+  if (button) { button.disabled = true; button.textContent = "Adding…"; }
+  try {
+    const result = await window.erp.renewAccount({ employeeId, months: Number(months) });
+    if (!result || !result.ok) {
+      showValidityRenewResult(result?.message || "The account could not be renewed.", false);
+      showNotice(result?.message || "The account could not be renewed.", "warning");
+      return;
+    }
+    const label = Number(months) === 12 ? "1 year" : `${months} month${Number(months) === 1 ? "" : "s"}`;
+    showValidityRenewResult(`✓ Added ${label}. ${result.message || "Account renewed."}`);
+    showNotice(result.message || "Account renewed.", "success");
+    validityPanelLoaded = false;
+    await loadValidityPanel(true);
+  } catch (error) {
+    showValidityRenewResult(`The account could not be renewed: ${error.message}`, false);
+  } finally {
+    if (button && button.isConnected) { button.disabled = false; button.textContent = "Add"; }
+  }
+}
 function validityRenewalPayload() {
   const employeeId = $("#validityUserSelect")?.value || "";
   const duration = $("#validityDuration")?.value || "3";
@@ -601,10 +647,12 @@ async function renewSelectedAccount() {
   try {
     const result = await window.erp.renewAccount(payload);
     if (!result || !result.ok) { showNotice(result?.message || "The account could not be renewed.", "warning"); return; }
+    showValidityRenewResult(`✓ ${result.message || "Account renewed."}`);
     showNotice(result.message || "Account renewed.", "success");
     validityPanelLoaded = false;
     await loadValidityPanel(true);
   } catch (error) {
+    showValidityRenewResult(`The account could not be renewed: ${error.message}`, false);
     showNotice(`The account could not be renewed: ${error.message}`, "warning");
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = "Approve / Extend"; }
@@ -5262,6 +5310,16 @@ function renderActiveMaterialFilters() {
 // "Search Orders" shortcut below). Balance figures reuse
 // aggregateZSummary() so they match Dia Wise Summary exactly
 // (negative over-knit rows count as 0 in totals, 1.0.109 rule).
+// Subcontract dashboard card cache: invalidate + refetch whenever
+// the Subcontract master changes (own upload, Master File Upload,
+// or another user's upload seen by the 5-second master poll) so
+// the Circular Knitting total updates immediately, no restart.
+function refreshCircularSubcontract() {
+  state.circularSubcontract = null;
+  state.circularSubcontractRequested = false;
+  if (state.view === "summary") renderCircularDashboard();
+}
+window.__refreshCircularSubcontract = refreshCircularSubcontract;
 function renderCircularDashboard() {
   const el = $("#circularDashboard");
   if (!el) return;
@@ -5317,6 +5375,9 @@ function renderCircularDashboard() {
   const diaRows = zRows.length
     ? diaAgg.byDia.map((g) => `<div class="ckd-dia-row"><span>${esc(g.key)}</span><div class="ckd-bar"><i style="width:${Math.max(2, Math.round((g.kg / diaMaxF) * 100))}%"></i></div><b>${esc(formatTons2(g.kg))}</b></div>`).join("")
     : `<p class="ckd-empty">Upload the latest Z Summary file in Dia Wise Summary to see MRP / TBC and DIA balances here.</p>`;
+  const fabricGroups = zSummaryFabricTypeTotals(state.dyeTypeFilter ? zSummaryDyeFiltered(zRows) : zRows);
+  const fabricMax = Math.max(1, ...fabricGroups.map((g) => g.kg));
+  const fabricRows = fabricGroups.map((g) => `<div class="ckd-dia-row${g.key === "Need Dia" ? " ckd-need-dia" : ""}"><span>${esc(g.key)}</span><div class="ckd-bar"><i style="width:${g.kg > 0 ? Math.max(2, Math.round((g.kg / fabricMax) * 100)) : 0}%"></i></div><b>${esc(formatTons2(g.kg))}</b></div>`).join("");
   const machineBody = mAgg
     ? `<div class="ckd-machine-grid">
         <article><small>Circular Machines</small><strong>${Number(mAgg.circular || 0).toLocaleString()}</strong></article>
@@ -5351,7 +5412,7 @@ function renderCircularDashboard() {
         <button type="button" class="ckd-subcontract" data-go="subcontractStatus">
           <small>Subcontract Status · Total Subcontract Yarn Balance</small>
           <strong>${scs && scs.total != null ? Math.round(scs.total).toLocaleString("en-US") : "…"}</strong>
-          <span>${scs && scs.total != null ? `Outside knitting${scs.factories ? ` · ${scs.factories} factories` : ""}${scs.date ? ` · ${esc(scs.date)}` : ""} — open Subcontract Status` : "Open Subcontract Status"}</span>
+          <span>${scs && scs.total != null ? `${scs.factories ? `${scs.factories} factories` : ""}${scs.date ? `${scs.factories ? " · " : ""}${esc(scs.date)}` : ""}` : ""}</span>
         </button>
       </div>
     </div>
@@ -5359,9 +5420,10 @@ function renderCircularDashboard() {
       <section class="ckd-panel"><h3>DIA-wise Balance${state.dyeTypeFilter ? ` — ${state.dyeTypeFilter === "yarn" ? "Yarn Dyed" : "Solid Dyed"} only` : ""}</h3>${dyeFilterNoteHtml()}${diaRows}</section>
       <section class="ckd-panel"><h3>Machine Status</h3>${machineBody}</section>
     </div>
+    ${zRows.length ? `<section class="ckd-panel ckd-fabric-panel"><h3>Fabric Type-wise Balance${state.dyeTypeFilter ? ` — ${state.dyeTypeFilter === "yarn" ? "Yarn Dyed" : "Solid Dyed"} only` : ""}</h3><div class="ckd-fabric-grid" style="grid-template-rows:repeat(${Math.ceil(fabricGroups.length / 2)},auto)">${fabricRows}</div></section>` : ""}
     <div class="ckd-shortcuts">
-      ${shortcuts.map(([view, label, note]) => `<button type="button" data-go="${view}"><b>${esc(label)}</b><small>${esc(note)}</small></button>`).join("")}
-      <button type="button" id="circularSearchToggle"><b>${state.circularSearchOpen ? "Hide Order Search" : "Search Orders"}</b><small>Buyer, order, style and material search</small></button>
+      ${shortcuts.map(([view, label]) => `<button type="button" data-go="${view}"><b>${esc(label)}</b></button>`).join("")}
+      <button type="button" id="circularSearchToggle"><b>${state.circularSearchOpen ? "Hide Order Search" : "Search Orders"}</b></button>
     </div>`;
   bindDyeFilterButtons(el);
   bindDyeClear(el);
@@ -8723,6 +8785,47 @@ function zSummaryDyeTotals(rows) {
   }
   return out;
 }
+// Fabric Type-wise Balance (user 2026-12-29): column R "Link" carries
+// the fabric type / machine category (Interlock, Rib, L/Rib, Fleece,
+// L/S/J, 22x24..40x24, 14gg..28gg, YARN DYED, NEED DIA). Case variants
+// in the file (30X24 / 30x24, 20GG / 20gg) merge into one category.
+// Sorted by qty descending, except Need Dia always stays at the bottom
+// (user rule) even though it is usually the largest. Unknown Link
+// values keep their own row so the chart total always matches the
+// Knitting Balance total; blank Link counts as Need Dia.
+const Z_FABRIC_TYPES = ["Interlock", "Rib", "L/Rib", "Fleece", "L/S/J",
+  "22x24", "23x24", "24x24", "26x24", "28x24", "30x24", "32x24", "34x24",
+  "36x24", "38x24", "40x24", "14gg", "20gg", "22gg", "28gg", "YARN DYED",
+  "Need Dia"];
+function zSummaryFabricType(row) {
+  const raw = String(row?.Link ?? "").trim().replace(/\s+/g, " ");
+  const up = raw.toUpperCase();
+  const named = { "INTERLOCK": "Interlock", "RIB": "Rib", "L/RIB": "L/Rib",
+    "FLEECE": "Fleece", "L/S/J": "L/S/J", "YARN DYED": "YARN DYED",
+    "NEED DIA": "Need Dia", "": "Need Dia" };
+  if (up in named) return named[up];
+  const size = up.match(/^(\d+)\s*X\s*24$/);
+  if (size) return `${size[1]}x24`;
+  const gauge = up.match(/^(\d+)\s*GG$/);
+  if (gauge) return `${gauge[1]}gg`;
+  return raw;
+}
+function zSummaryFabricTypeTotals(rows) {
+  const map = new Map(Z_FABRIC_TYPES.map((key) => [key, { key, rows: 0, kg: 0 }]));
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const key = zSummaryFabricType(row);
+    const entry = map.get(key) || { key, rows: 0, kg: 0 };
+    entry.rows += 1;
+    entry.kg += Math.max(0, Number(row["Balance Qty."]) || 0);
+    map.set(key, entry);
+  }
+  const needDia = map.get("Need Dia");
+  map.delete("Need Dia");
+  const sorted = [...map.values()].sort((a, b) => b.kg - a.kg || b.rows - a.rows
+    || Z_FABRIC_TYPES.indexOf(a.key) - Z_FABRIC_TYPES.indexOf(b.key)
+    || (a.key < b.key ? -1 : 1));
+  return [...sorted, needDia];
+}
 function zSummaryDyeFiltered(rows) {
   const f = state.dyeTypeFilter;
   return f ? rows.filter((r) => zSummaryDyeType(r) === f) : rows;
@@ -8799,6 +8902,9 @@ function escSvgText(value) {
 
 // Inline SVG bar chart (offline, no CDN). Top 10 groups + "Others".
 // Negative bars go BELOW the zero line in red; positive bars are blue.
+// Professional chart palette (user 2026-12-29): one distinct colour
+// per bar, matching the Circular Knitting dashboard colours.
+const Z_CHART_PALETTE = ["#0a6ed1", "#e9730c", "#107e3e", "#5b5bd6", "#c2185b", "#00838f", "#7b1fa2", "#ef6c00", "#2e7d32", "#1565c0", "#6a4c93"];
 function zSummaryBarChart(series, title) {
   const data = Array.isArray(series) ? series : [];
   if (!data.length) return `<p class="z-summary-empty">No data to chart.</p>`;
@@ -8845,7 +8951,7 @@ function zSummaryBarChart(series, title) {
     const y = t >= 0 ? yFor(t) : zeroY;
     const h = Math.max(t === 0 ? 0 : 1.5, Math.abs(yFor(t) - zeroY));
     const label = d.label.length > 12 ? `${d.label.slice(0, 11)}…` : d.label;
-    parts.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" class="${t < 0 ? "z-chart-bar-negative" : "z-chart-bar"}" rx="2"><title>${escSvgText(d.label)} — ${formatTons2(d.kg)}</title></rect>`);
+    parts.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" class="${t < 0 ? "z-chart-bar-negative" : "z-chart-bar"}"${t < 0 ? "" : ` style="fill:${Z_CHART_PALETTE[i % Z_CHART_PALETTE.length]}"`} rx="3"><title>${escSvgText(d.label)} — ${formatTons2(d.kg)}</title></rect>`);
     parts.push(`<text x="${(x + barW / 2).toFixed(1)}" y="${(t >= 0 ? y - 5 : y + h + 12).toFixed(1)}" class="z-chart-value" text-anchor="middle">${escSvgText(fmtTick(t))}t</text>`);
     parts.push(`<text x="${(x + barW / 2).toFixed(1)}" y="${H - 10}" class="z-chart-label" text-anchor="middle"><title>${escSvgText(d.label)}</title>${escSvgText(label)}</text>`);
   });
@@ -8924,14 +9030,14 @@ function renderZSummarySection() {
   const mrp = aggAll.byBooking.find((g) => g.key === "MRP");
   const tbc = aggAll.byBooking.find((g) => g.key === "TBC");
   const cardDefs = [
-    { label: "Overall Balance", value: aggAll.totalKg },
-    { label: "MRP Balance", value: mrp?.kg || 0 },
-    { label: "TBC Balance", value: tbc?.kg || 0 },
+    { label: "Overall Balance", value: aggAll.totalKg, tone: "z-tone-overall" },
+    { label: "MRP Balance", value: mrp?.kg || 0, tone: "z-tone-mrp" },
+    { label: "TBC Balance", value: tbc?.kg || 0, tone: "z-tone-tbc" },
   ];
   if (cardsEl) {
     cardsEl.replaceChildren(...cardDefs.map((card) => {
       const el = document.createElement("article");
-      el.className = card.value < 0 ? "negative" : card.value > 0 ? "positive" : "zero";
+      el.className = `${card.tone} ${card.value < 0 ? "negative" : card.value > 0 ? "positive" : "zero"}`;
       const label = document.createElement("small");
       label.textContent = card.label;
       const total = document.createElement("strong");
@@ -11743,7 +11849,10 @@ async function pollMasterUpdates() {
     if (state.view === "characteristicsUpload" && keys.has("characteristics")) await refreshCharacteristicsState();
     if (state.view === "bomCheck" && (keys.has("yarnBomCheck") || keys.has("fabricMaster"))) await refreshBomCheckState();
     if (keys.has("knittingSop") && window.__ksop) await window.__ksop.load(true);
-    if (keys.has("subcontractStatus") && window.__scs) await window.__scs.load(true);
+    if (keys.has("subcontractStatus")) {
+      if (window.__scs) await window.__scs.load(true);
+      refreshCircularSubcontract();
+    }
     showNotice(`Master updated: ${changed.map((c) => c.label).join(", ")}`, "success");
   } catch (error) { /* next poll retries */ } finally {
     masterPollRunning = false;
@@ -13366,6 +13475,14 @@ $("#validityDuration")?.addEventListener("change", () => {
   $("#validityCustomDateField")?.classList.toggle("hidden", $("#validityDuration")?.value !== "custom");
 });
 $("#validityRenewBtn")?.addEventListener("click", renewSelectedAccount);
+$("#validitySearch")?.addEventListener("input", renderValidityPanel);
+$("#validityUserTable")?.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-validity-add]");
+  if (!button) return;
+  const employeeId = button.dataset.validityAdd;
+  const select = document.querySelector(`[data-validity-months="${CSS.escape(employeeId)}"]`);
+  renewAccountById(employeeId, select?.value || "3", button);
+});
 $("#validityRequests")?.addEventListener("click", (event) => {
   const approveBtn = event.target.closest("[data-recovery-approve]");
   const rejectBtn = event.target.closest("[data-recovery-reject]");
@@ -15195,7 +15312,9 @@ async function mfuApplySubcontract(staged) {
   const prev = (current && current.payload) || {};
   const next = { rows, meta: { sheetName: "15 Subcontract", date: staged.date, sourceFilename: "Master File Upload", uploadedAt: new Date().toISOString() },
     uploadHistory: [{ file: "Master File Upload", at: new Date().toISOString(), records: rows.length }].concat(prev.uploadHistory || []).slice(0, 20) };
-  return window.erp.saveSubcontractStatusState({ payload: next, sourceFilename: "Master File Upload", viaMasterFileUpload: true });
+  const saved = await window.erp.saveSubcontractStatusState({ payload: next, sourceFilename: "Master File Upload", viaMasterFileUpload: true });
+  if (saved && saved.ok) refreshCircularSubcontract();
+  return saved;
 }
 function mfuRenderPreview() {
   const box = $("#masterFilePreview");

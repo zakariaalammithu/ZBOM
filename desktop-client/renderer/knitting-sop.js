@@ -158,8 +158,7 @@
         "<td>" + esc(statusOf(r)) + "<br>" + esc(f(r, "Production Result") || "—") + "<br><small>" + esc(f(r, "Technical Remarks")) + "</small></td>" +
         '<td><button class="secondary" data-ksop-open="' + r.uid + '">Open</button></td></tr>';
     }).join("");
-    return '<p class="z-summary-note">Match score = matched criteria weight ÷ criteria present, +10 Approved, +10 Successful production. This is reference only — no stitch length is auto-calculated; the programmer decides.</p>' +
-      '<div class="table-scroll"><table class="ksop-table"><thead><tr><th>Match</th><th>Previous Order</th><th>Construction</th><th>GSM</th><th>Dia / Stitch Length</th><th>Result</th><th></th></tr></thead><tbody>' + rows + "</tbody></table></div>";
+    return '<div class="table-scroll"><table class="ksop-table"><thead><tr><th>Match</th><th>Previous Order</th><th>Construction</th><th>GSM</th><th>Dia / Stitch Length</th><th>Result</th><th></th></tr></thead><tbody>' + rows + "</tbody></table></div>";
   }
   function formHtml(r) {
     var vals = r ? r.fields : {};
@@ -237,7 +236,7 @@
       '<button class="secondary" id="ksopExport">Export Filtered Excel</button></div>' +
       (admin ? "" : '<p class="z-summary-note">Master Excel upload / replace is Admin only.' + (edit ? " You can create and work on SOP records." : " You can view and search SOP records.") + "</p>");
     root.innerHTML =
-      '<div class="dia-summary-heading"><div><span>CIRCULAR KNITTING</span><h2>Knitting SOP</h2><p>Order-wise Technical Reference — previous approved Machine Dia &amp; Stitch Length for new orders. No auto stitch-length calculation.</p></div></div>' +
+      '<div class="dia-summary-heading"><div><span>CIRCULAR KNITTING</span><h2>Knitting SOP</h2></div></div>' +
       '<p id="ksopNotice" class="ksop-notice">' + esc(notice) + "</p>" + dashboardHtml() +
       filtersHtml() +
       (editingUid ? formHtml(editing) : "") +
