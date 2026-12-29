@@ -2877,11 +2877,6 @@ function renderCircularDashboard() {
     ? ((mAgg.byDepartmentFloor.find((d) => d.department === "Knitting") || {}).floors || [])
     : [];
   const esc = escapeHtmlLocal;
-  const diaAgg = state.dyeTypeFilter ? aggregateZSummary(zSummaryDyeFiltered(zRows)) : agg;
-  const diaMaxF = Math.max(1, ...diaAgg.byDia.map((g) => g.kg));
-  const diaRows = zRows.length
-    ? diaAgg.byDia.map((g) => `<div class="ckd-dia-row"><span>${esc(g.key)}</span><div class="ckd-bar"><i style="width:${Math.max(2, Math.round((g.kg / diaMaxF) * 100))}%"></i></div><b>${esc(formatTons2(g.kg))}</b></div>`).join("")
-    : `<p class="ckd-empty">Upload the latest Z Summary file in Dia Wise Summary to see MRP / TBC and DIA balances here.</p>`;
   const fabricGroups = zSummaryFabricTypeTotals(state.dyeTypeFilter ? zSummaryDyeFiltered(zRows) : zRows);
   const fabricMax = Math.max(1, ...fabricGroups.map((g) => g.kg));
   const fabricRows = fabricGroups.map((g) => `<div class="ckd-dia-row${g.key === "Need Dia" ? " ckd-need-dia" : ""}"><span>${esc(g.key)}</span><div class="ckd-bar"><i style="width:${g.kg > 0 ? Math.max(2, Math.round((g.kg / fabricMax) * 100)) : 0}%"></i></div><b>${esc(formatTons2(g.kg))}</b></div>`).join("");
@@ -2923,11 +2918,10 @@ function renderCircularDashboard() {
         </button>
       </div>
     </div>
-    <div class="ckd-panels">
-      <section class="ckd-panel"><h3>DIA-wise Balance${state.dyeTypeFilter ? ` — ${state.dyeTypeFilter === "yarn" ? "Yarn Dyed" : "Solid Dyed"} only` : ""}</h3>${dyeFilterNoteHtml()}${diaRows}</section>
-      <section class="ckd-panel"><h3>Machine Status</h3>${machineBody}</section>
+    <div class="ckd-panels${zRows.length ? "" : " ckd-panels-single"}">
+      ${zRows.length ? `<section class="ckd-panel ckd-fabric-panel"><h3>Fabric Type-wise Balance${state.dyeTypeFilter ? ` — ${state.dyeTypeFilter === "yarn" ? "Yarn Dyed" : "Solid Dyed"} only` : ""}</h3>${dyeFilterNoteHtml()}<div class="ckd-fabric-grid" style="grid-template-rows:repeat(${Math.ceil(fabricGroups.length / 2)},auto)">${fabricRows}</div></section>` : ""}
+      <section class="ckd-panel ckd-machine-panel"><h3>Machine Status</h3>${machineBody}</section>
     </div>
-    ${zRows.length ? `<section class="ckd-panel ckd-fabric-panel"><h3>Fabric Type-wise Balance${state.dyeTypeFilter ? ` — ${state.dyeTypeFilter === "yarn" ? "Yarn Dyed" : "Solid Dyed"} only` : ""}</h3><div class="ckd-fabric-grid" style="grid-template-rows:repeat(${Math.ceil(fabricGroups.length / 2)},auto)">${fabricRows}</div></section>` : ""}
     <div class="ckd-shortcuts">
       ${shortcuts.map(([view, label]) => `<button type="button" data-go="${view}"><b>${esc(label)}</b></button>`).join("")}
       <button type="button" id="circularSearchToggle"><b>${state.circularSearchOpen ? "Hide Order Search" : "Search Orders"}</b></button>
@@ -6397,12 +6391,12 @@ const Z_CHART_PALETTE = ["#0a6ed1"]; // user 2026-12-29: all chart bars one colo
 function zSummaryBarChart(series, title) {
   const data = Array.isArray(series) ? series : [];
   if (!data.length) return `<p class="z-summary-empty">No data to chart.</p>`;
-  const W = 660;
-  const H = 280;
+  const W = 980;
+  const H = 190;
   const left = 64;
   const right = 10;
-  const top = 26;
-  const bottom = 32;
+  const top = 20;
+  const bottom = 28;
   const plotW = W - left - right;
   const plotH = H - top - bottom;
   const tons = data.map((d) => (Number(d.kg) || 0) / 1000);
@@ -6411,7 +6405,7 @@ function zSummaryBarChart(series, title) {
   const niceCeil = (v) => {
     if (v <= 0) return 0;
     const pow = 10 ** Math.floor(Math.log10(v));
-    for (const m of [1, 2, 2.5, 5, 10]) if (m * pow >= v) return m * pow;
+    for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * pow >= v) return m * pow;
     return 10 * pow;
   };
   const yPos = niceCeil(posMax) || 1;
@@ -6420,7 +6414,7 @@ function zSummaryBarChart(series, title) {
   const zeroY = top + (plotH * yPos) / total;
   const yFor = (t) => zeroY - (plotH * t) / total;
   const slot = plotW / data.length;
-  const barW = Math.min(44, slot * 0.62);
+  const barW = Math.min(64, slot * 0.62);
   const fmtTick = (t) => String(Math.round(t));
   const parts = [];
   parts.push(`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${escSvgText(title)}" class="z-summary-svg">`);
