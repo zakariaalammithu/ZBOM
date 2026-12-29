@@ -8904,7 +8904,7 @@ function escSvgText(value) {
 // Negative bars go BELOW the zero line in red; positive bars are blue.
 // Professional chart palette (user 2026-12-29): one distinct colour
 // per bar, matching the Circular Knitting dashboard colours.
-const Z_CHART_PALETTE = ["#0a6ed1", "#e9730c", "#107e3e", "#5b5bd6", "#c2185b", "#00838f", "#7b1fa2", "#ef6c00", "#2e7d32", "#1565c0", "#6a4c93"];
+const Z_CHART_PALETTE = ["#0a6ed1"]; // user 2026-12-29: all chart bars one color (negative red)
 function zSummaryBarChart(series, title) {
   const data = Array.isArray(series) ? series : [];
   if (!data.length) return `<p class="z-summary-empty">No data to chart.</p>`;
